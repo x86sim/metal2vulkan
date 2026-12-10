@@ -35,6 +35,25 @@
 //! heap handles that `phi`, `select`, `freeze`, and casts merge, so the texture family declares one
 //! heap class per group from all of its uses, as it declares one image per slot.
 //!
+//! **Untyped argument buffers**. A buffer parameter whose AIR states no layout (an untyped
+//! `const constant void*`, which a frontend hands to a linked `[[visible]]` function that reads it
+//! as its own struct of textures and samplers, the function's `!air.visible` metadata stating no
+//! layout either) holds handles as any argument buffer does: the 8-byte resource ID at the offset
+//! the load reads. A handle loaded from one at one constant offset is a heap handle; the loads of
+//! one offset join one group, and that group's access is the access qualifier its texture
+//! operations state (their trailing `i32 access` immediate, the texture's declared `access::`),
+//! which every one of them must state alike. Any other untyped load (offsets that are not one
+//! constant, a buffer nested in an untyped one) is `ArgumentBufferTextures`, `NotImplemented`.
+//!
+//! **Loads through no object**. A handle loaded through an address that is no object's (a null,
+//! `undef` or `poison` pointer, a literal integer cast to a pointer, or a pointer read through such
+//! an address, displaced by `getelementptr`s and casts) is one a program reaches only behind a
+//! guard its run never takes: an argument buffer a function constant removed is null
+//! (`canon::interface`), and the frontend folds the members of a buffer it removed into literal
+//! addresses. Metal defines no such load, so it reads the resource ID wherever its address points
+//! and joins no other load; its group's access is the one its texture operations state, as an
+//! untyped argument buffer's, and the sampled one where none states one.
+//!
 //! **The out-of-bounds alpha**. A module whose shader-checked heap read observes the alpha takes
 //! flagged handles ([`Lookup::Flagged`]): the handle is the element with the resource ID word's
 //! missing-alpha flag in bit 31 ([`HANDLE_ALPHA_ONE`]), which every heap access masks off
@@ -64,7 +83,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::abi::{AbiHandle, AbiInt, Access as AbiAccess, ParamBinding, ParamRole};
-use crate::air::ir::{AddrSpace, Body, GlobalId, InstId, InstKind, Type, Value};
+use crate::air::intrinsics::{Access as TexAccess, AirIntrinsic, TexRole};
+use crate::air::ir::{AddrSpace, Body, Callee, GlobalId, InstId, InstKind, Type, Value};
 use crate::air::Entry;
 use crate::error::{
     AccessCause, Error, Feature, InternalError, InternalKind, LowerFamily, Unsupported,
@@ -499,17 +519,32 @@ fn is_null_handle(e: &Entry, mp: &MemoryPlan, v: Value) -> bool {
     }
 }
 
-/// The argument-buffer texture member a heap handle load reads: the argument buffer's parameter,
-/// the member's position (`(layout, index)` in `Entry::structs`, so loads of one member, or of
-/// elements of one member array, compare equal), and its heap array access.
+/// What a heap handle load reads: the argument buffer's parameter, and the member there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LoadedMember {
     param: u32,
-    member: (usize, usize),
-    /// The index of the last member the load may read: `member.1` but for a run of adjacent
-    /// members of one access (`member_run`).
-    last: usize,
-    access: MemberHandle,
+    at: LoadedAt,
+}
+
+/// The member a heap handle load reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadedAt {
+    /// A member of the argument buffer's layout: its position (`(layout, index)` in
+    /// `Entry::structs`, so loads of one member, or of elements of one member array, compare
+    /// equal), and its heap array access.
+    Member {
+        member: (usize, usize),
+        /// The index of the last member the load may read: `member.1` but for a run of adjacent
+        /// members of one access (`member_run`).
+        last: usize,
+        access: MemberHandle,
+    },
+    /// The handle at byte `offset` of an untyped argument buffer (the module documentation),
+    /// whose kind and access its uses state.
+    Untyped { offset: u64 },
+    /// A handle loaded through no object (the module documentation), whose access its uses
+    /// state.
+    Nowhere,
 }
 
 /// What an argument-buffer handle member holds: a texture, by its heap array access, or a
@@ -532,16 +567,27 @@ enum MemberHandle {
 /// thread or threadgroup memory (a handle cell) is `Lowering(Access)`; one from a buffer whose
 /// member is not known (a pointer loaded from memory that no nested-argument-buffer member holds,
 /// an address merged by a `phi` or `select`, or offsets spanning other members) is not implemented.
+///
+/// A load at one constant offset of an untyped argument buffer reads a handle its uses type (the
+/// module documentation): its access is its group's ([`HeapGroups`]).
 pub fn member_access(
     e: &Entry,
     mp: &MemoryPlan,
     body: &Body,
     ptr: Value,
     align: u64,
-) -> Result<ImageAccess, Error> {
-    match loaded_member(e, mp, body, ptr, align)?.access {
-        MemberHandle::Texture(access) => Ok(access),
-        MemberHandle::Sampler => Err(not_implemented(Feature::ArgumentBufferTextures)),
+) -> Result<(), Error> {
+    match loaded_member(e, mp, body, ptr, align)?.at {
+        LoadedAt::Member {
+            access: MemberHandle::Texture(_),
+            ..
+        }
+        | LoadedAt::Untyped { .. }
+        | LoadedAt::Nowhere => Ok(()),
+        LoadedAt::Member {
+            access: MemberHandle::Sampler,
+            ..
+        } => Err(not_implemented(Feature::ArgumentBufferTextures)),
     }
 }
 
@@ -596,9 +642,15 @@ fn loaded_member(
     let at = located(e, mp, body, ptr, align, 0)?;
     Ok(LoadedMember {
         param: at.param,
-        member: at.member,
-        last: at.last,
-        access: handle_of(at.mem).ok_or_else(unknown_member)?,
+        at: match at.read {
+            Read::Member { member, last, mem } => LoadedAt::Member {
+                member,
+                last,
+                access: handle_of(mem).ok_or_else(unknown_member)?,
+            },
+            Read::Untyped { offset } => LoadedAt::Untyped { offset },
+            Read::Nowhere => LoadedAt::Nowhere,
+        },
     })
 }
 
@@ -608,21 +660,35 @@ fn unknown_member() -> Error {
 }
 
 /// The argument-buffer member a load through buffer pointer `ptr` with alignment `align` reads:
-/// the outermost argument buffer's parameter, the member's place (`(layout, index)` in
-/// `Entry::structs`), the last member of a run (`member_run`), and the member itself.
+/// the outermost argument buffer's parameter, and what it reads there.
 struct Located<'s> {
     param: u32,
-    member: (usize, usize),
-    last: usize,
-    mem: &'s crate::air::abi::Member,
+    read: Read<'s>,
+}
+
+/// What a load reads in an argument buffer.
+enum Read<'s> {
+    /// A member of its layout: the member's place (`(layout, index)` in `Entry::structs`), the
+    /// last member of a run (`member_run`), and the member itself.
+    Member {
+        member: (usize, usize),
+        last: usize,
+        mem: &'s crate::air::abi::Member,
+    },
+    /// Byte `offset` of an untyped argument buffer, which states no layout.
+    Untyped { offset: u64 },
+    /// No object: the address is a constant one or was read through one (the module
+    /// documentation).
+    Nowhere,
 }
 
 /// Where in an argument buffer a pointer points: the outermost argument buffer's parameter, the
-/// layout of the argument buffer it points into, the size of one such argument buffer (for an
-/// index over an array of them), and the pointer's offsets from that argument buffer's start.
+/// layout of the argument buffer it points into (`None`: an untyped one, the module
+/// documentation), the size of one such argument buffer (for an index over an array of them), and
+/// the pointer's offsets from that argument buffer's start.
 struct Within {
     param: u32,
-    layout: crate::air::abi::StructRef,
+    layout: Option<crate::air::abi::StructRef>,
     element: Option<u32>,
     offsets: Offsets,
 }
@@ -649,12 +715,30 @@ fn located<'e>(
     align: u64,
     depth: u64,
 ) -> Result<Located<'e>, Error> {
-    let Within {
+    let Some(Within {
         param,
         layout,
         element,
         offsets,
-    } = within(e, mp, body, ptr, depth)?;
+    }) = within(e, mp, body, ptr, depth)?
+    else {
+        return Ok(Located {
+            param: 0,
+            read: Read::Nowhere,
+        });
+    };
+    // An untyped argument buffer: the handle at one constant offset.
+    let Some(layout) = layout else {
+        return match offsets {
+            Offsets::Span { lo, hi } if lo == hi => Ok(Located {
+                param,
+                read: Read::Untyped {
+                    offset: u64::try_from(lo).map_err(|_| unknown_member())?,
+                },
+            }),
+            _ => Err(unknown_member()),
+        };
+    };
     let member = match offsets {
         Offsets::Span { lo, hi } => {
             let (Ok(lo), Ok(hi)) = (u64::try_from(lo), u64::try_from(hi)) else {
@@ -671,9 +755,11 @@ fn located<'e>(
                     .ok_or_else(unknown_member)?;
                 return Ok(Located {
                     param,
-                    member: first.0,
-                    last: run,
-                    mem: first.1,
+                    read: Read::Member {
+                        member: first.0,
+                        last: run,
+                        mem: first.1,
+                    },
                 });
             }
             first
@@ -685,9 +771,11 @@ fn located<'e>(
     };
     Ok(Located {
         param,
-        member: member.0,
-        last: member.0 .1,
-        mem: member.1,
+        read: Read::Member {
+            member: member.0,
+            last: member.0 .1,
+            mem: member.1,
+        },
     })
 }
 
@@ -695,6 +783,8 @@ fn located<'e>(
 /// parameter's:
 /// - into the argument buffer an entry parameter binds (a static root: the parameter, or an
 ///   element of its buffer table), at the offsets the memory plan knows;
+/// - or nowhere (`None`): `ptr` is an address of no object, or was read through one (the module
+///   documentation);
 /// - or into a **nested argument buffer**: `ptr` is the address loaded from an argument-buffer
 ///   member whose role is itself an argument buffer with a layout (`constant Sub *sub [[id(n)]]`,
 ///   its struct's `air.struct_type_info`), displaced by `getelementptr`s (constant indices, and at
@@ -708,56 +798,104 @@ fn within(
     body: &Body,
     ptr: Value,
     depth: u64,
-) -> Result<Within, Error> {
+) -> Result<Option<Within>, Error> {
     use crate::air::abi::{IndirectArg, MemberKind};
+    if no_object(e, ptr, crate::budget::LAYOUT_NESTING) {
+        return Ok(None);
+    }
     let Some(Repr::BufPtr { roots, wide }) = mp.repr(ptr) else {
         return Err(unknown_member());
     };
     match (mp.roots(roots), wide) {
+        ([Root::Null], _) => Ok(None),
         ([Root::Param(param)] | [Root::BufferElement { param, .. }], false) => {
             let binding = mp.abi.binding(e, *param);
-            let Some(ParamRole::ArgumentBuffer(arg)) = binding.map(|b| &b.role) else {
-                return Err(unknown_member());
+            // An argument buffer, or a buffer whose type states no layout: an untyped argument
+            // buffer (the module documentation). A buffer with a layout holds no handle.
+            let layout = match binding.map(|b| &b.role) {
+                Some(ParamRole::ArgumentBuffer(arg)) => arg.layout,
+                Some(ParamRole::Buffer(arg)) if arg.layout.is_none() => None,
+                _ => return Err(unknown_member()),
             };
-            let layout = arg.layout.ok_or_else(unknown_member)?;
             let offsets = match (mp.offset(ptr), mp.strided(ptr)) {
                 (Some(OffsetRange::Span { lo, hi }), _) => Offsets::Span { lo, hi },
                 (_, Some((base, stride))) => Offsets::Strided { base, stride },
                 _ => return Err(unknown_member()),
             };
-            Ok(Within {
+            Ok(Some(Within {
                 param: *param,
                 layout,
                 // The size of one argument buffer the parameter points to (`air.arg_type_size`).
                 element: binding.and_then(|b| b.ty.size),
                 offsets,
-            })
+            }))
         }
         ([Root::Dynamic], _) if depth < crate::budget::LAYOUT_NESTING => {
             let (from, from_align, offsets) =
                 nested_address(e, &mp.layouts, body, ptr).ok_or_else(unknown_member)?;
             let outer = located(e, mp, body, from, from_align, depth + 1)?;
+            // A buffer nested in an untyped one has no known layout; an address read through no
+            // object points to none.
+            let (member, last, mem) = match outer.read {
+                Read::Member { member, last, mem } => (member, last, mem),
+                Read::Nowhere => return Ok(None),
+                Read::Untyped { .. } => return Err(unknown_member()),
+            };
             let MemberKind::Indirect(IndirectArg {
                 role: ParamRole::ArgumentBuffer(arg),
                 ty,
                 ..
-            }) = &outer.mem.kind
+            }) = &mem.kind
             else {
                 return Err(unknown_member());
             };
             let layout = arg.layout.ok_or_else(unknown_member)?;
-            if outer.last != outer.member.1 {
+            if last != member.1 {
                 return Err(unknown_member());
             }
-            Ok(Within {
+            Ok(Some(Within {
                 param: outer.param,
-                layout,
+                layout: Some(layout),
                 element: ty.size,
                 offsets,
-            })
+            }))
         }
         _ => Err(unknown_member()),
     }
+}
+
+/// Whether pointer `v` is the address of no object: a null, `undef` or `poison` pointer constant,
+/// a literal integer cast to a pointer, or such a constant displaced by a constant `getelementptr`
+/// or cast, at most `steps` deep (the module documentation). A global's address is an object's.
+fn no_object(e: &Entry, v: Value, steps: u64) -> bool {
+    use crate::air::ir::{CastOp, Const, ConstExpr};
+    let Value::Const(mut c) = v else {
+        return false;
+    };
+    for _ in 0..steps {
+        match e.module.consts().get(c).map(|k| &k.value) {
+            Some(Const::Null | Const::Undef | Const::Poison) => return true,
+            Some(Const::Expr(ConstExpr::Cast {
+                op: CastOp::IntToPtr,
+                ops: [i],
+            })) => {
+                return matches!(
+                    e.module.consts().get(*i).map(|k| &k.value),
+                    Some(Const::Int(_) | Const::Null | Const::Undef | Const::Poison)
+                )
+            }
+            Some(Const::Expr(ConstExpr::Cast {
+                op: CastOp::Bitcast | CastOp::AddrSpaceCast,
+                ops: [b],
+            })) => c = *b,
+            Some(Const::Expr(ConstExpr::Gep { ops, .. })) => match ops.first() {
+                Some(b) => c = *b,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The most `getelementptr`s and casts [`nested_address`] follows back to a load.
@@ -884,9 +1022,17 @@ pub fn sampler_member(
     ptr: Value,
     align: u64,
 ) -> Result<(), Error> {
-    match loaded_member(e, mp, body, ptr, align)?.access {
-        MemberHandle::Sampler => Ok(()),
-        MemberHandle::Texture(_) => Err(not_implemented(Feature::ArgumentBufferTextures)),
+    match loaded_member(e, mp, body, ptr, align)?.at {
+        LoadedAt::Member {
+            access: MemberHandle::Sampler,
+            ..
+        }
+        | LoadedAt::Untyped { .. }
+        | LoadedAt::Nowhere => Ok(()),
+        LoadedAt::Member {
+            access: MemberHandle::Texture(_),
+            ..
+        } => Err(not_implemented(Feature::ArgumentBufferTextures)),
     }
 }
 
@@ -957,7 +1103,8 @@ fn strided_member<'s>(
 /// elements of one member array) name textures of its one declared type, so a read or write of the
 /// member anywhere in the function types every handle loaded from it (the declared type itself is
 /// only the MSL type name, which never decides anything). Each group has the access of the
-/// argument-buffer members its loads read.
+/// argument-buffer members its loads read; a group that reads an untyped argument buffer (the
+/// module documentation) has the access its texture operations state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeapGroups {
     /// The group of each instruction defining a heap texture handle.
@@ -1017,6 +1164,14 @@ struct Working {
     links: Vec<(u32, u32)>,
     /// The first load of each member, which every later load of it joins.
     first_load: BTreeMap<(u32, (usize, usize)), u32>,
+    /// The first load of each offset of an untyped argument buffer, which every later load of it
+    /// joins.
+    first_untyped: BTreeMap<(u32, u64), u32>,
+    /// The handles loaded from an untyped argument buffer or through no object, whose uses
+    /// state their access.
+    untyped: BTreeSet<u32>,
+    /// The handles of [`Working::untyped`] loaded from an untyped argument buffer.
+    offsets: BTreeSet<u32>,
     /// Each group's number, by its representative.
     number: BTreeMap<u32, u32>,
     /// The ledger bytes the tables hold, besides the union-find's.
@@ -1060,17 +1215,57 @@ impl Working {
             // A load of a member, or the integer round trip of one.
             match (member_load(e, mp, body, inst), &inst.kind) {
                 (Some((ptr, align)), _) => {
-                    let member = loaded_member(e, mp, body, ptr, align)?;
-                    let MemberHandle::Texture(access) = member.access else {
-                        return Err(not_implemented(Feature::ArgumentBufferTextures));
+                    let loaded = loaded_member(e, mp, body, ptr, align)?;
+                    let (member, last, access) = match loaded.at {
+                        LoadedAt::Member {
+                            member,
+                            last,
+                            access: MemberHandle::Texture(access),
+                        } => (member, last, access),
+                        LoadedAt::Member { .. } => {
+                            return Err(not_implemented(Feature::ArgumentBufferTextures))
+                        }
+                        // Through no object: it joins nothing, and its uses state its access.
+                        LoadedAt::Nowhere => {
+                            self.charge(std::mem::size_of::<u32>().saturating_mul(4), m)?;
+                            self.untyped.insert(me);
+                            at = self
+                                .index
+                                .range((std::ops::Bound::Excluded(id), std::ops::Bound::Unbounded))
+                                .next()
+                                .map(|(k, _)| *k);
+                            continue;
+                        }
+                        // Joined with every load of its offset; its uses state its access.
+                        LoadedAt::Untyped { offset } => {
+                            self.charge(std::mem::size_of::<u32>().saturating_mul(8), m)?;
+                            self.untyped.insert(me);
+                            self.offsets.insert(me);
+                            match self.first_untyped.get(&(loaded.param, offset)) {
+                                Some(&o) => {
+                                    push_working(&mut self.links, (me, o), &mut self.charged, m)?
+                                }
+                                None => {
+                                    self.charge(map_entry_bytes::<(u32, u64), u32>(), m)?;
+                                    self.first_untyped.insert((loaded.param, offset), me);
+                                }
+                            }
+                            at = self
+                                .index
+                                .range((std::ops::Bound::Excluded(id), std::ops::Bound::Unbounded))
+                                .next()
+                                .map(|(k, _)| *k);
+                            continue;
+                        }
                     };
                     if let Some(s) = self.seed.get_mut(me as usize) {
                         *s = Some(access);
                     }
+                    let param = loaded.param;
                     // Joined with every member it may read (one, or a run of them).
-                    for index in member.member.1..=member.last {
+                    for index in member.1..=last {
                         m.tick(1)?;
-                        let key = (member.param, (member.member.0, index));
+                        let key = (param, (member.0, index));
                         match self.first_load.get(&key) {
                             Some(&o) => {
                                 push_working(&mut self.links, (me, o), &mut self.charged, m)?
@@ -1115,8 +1310,13 @@ impl Working {
             self.uf.union(a, b, m)?;
             k += 1;
         }
+        // The access each texture operation on a handle of an untyped argument buffer's group
+        // states.
+        let stated = self.stated_accesses(body, m)?;
         // Number the groups densely in the order of their first handle, and join their accesses.
         let mut access: Vec<Option<ImageAccess>> = Vec::new();
+        let mut untyped: Vec<bool> = Vec::new();
+        let mut offsets: Vec<bool> = Vec::new();
         let mut group = BTreeMap::new();
         let mut retained = 0usize;
         let mut at = self.index.iter().next().map(|(k, v)| (*k, *v));
@@ -1135,6 +1335,18 @@ impl Working {
             };
             if g as usize == access.len() {
                 push_working(&mut access, None, &mut retained, m)?;
+                push_working(&mut untyped, false, &mut self.charged, m)?;
+                push_working(&mut offsets, false, &mut self.charged, m)?;
+            }
+            if self.untyped.contains(&me) {
+                if let Some(u) = untyped.get_mut(g as usize) {
+                    *u = true;
+                }
+            }
+            if self.offsets.contains(&me) {
+                if let Some(o) = offsets.get_mut(g as usize) {
+                    *o = true;
+                }
             }
             let slot = access
                 .get_mut(g as usize)
@@ -1154,12 +1366,88 @@ impl Working {
                 .next()
                 .map(|(k, v)| (*k, *v));
         }
+        // An untyped group's access: the one every texture operation on its handles states (and
+        // its members', where it also loads a typed member).
+        for (me, op) in stated {
+            m.tick(1)?;
+            let root = self.uf.find(me, m)?;
+            let Some(&g) = self.number.get(&root) else {
+                return Err(invariant("a used heap handle outside every group"));
+            };
+            if !untyped.get(g as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            let slot = access
+                .get_mut(g as usize)
+                .ok_or_else(|| invariant("a heap group out of range"))?;
+            match (*slot, op) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(not_implemented(Feature::ArgumentBufferTextures))
+                }
+                (None, b) => *slot = b,
+                _ => {}
+            }
+        }
+        // An untyped argument buffer's group no operation states an access for is not typed. A
+        // group read only through no object, which Metal defines no read of, reads the sampled
+        // class.
+        for ((a, u), o) in access.iter_mut().zip(untyped.iter()).zip(offsets.iter()) {
+            match (*a, *u, *o) {
+                (None, true, true) => return Err(not_implemented(Feature::ArgumentBufferTextures)),
+                (None, true, false) => *a = Some(ImageAccess::Sampled),
+                _ => {}
+            }
+        }
         // A group with no load merges only null handles, which the domain calls static.
         let access = access
             .into_iter()
             .map(|a| a.ok_or_else(|| invariant("a heap handle group without a load")))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(HeapGroups { group, access })
+    }
+
+    /// The texture operations on heap handles of `body` that state an access qualifier: each
+    /// handle's union-find index, with its heap array access (`sample` and `read` sampled images,
+    /// `write` and `read_write` storage images, as for argument-buffer members, `handle_of`), or
+    /// `None` for an operation that states none. Metered: one work unit per instruction.
+    fn stated_accesses(
+        &mut self,
+        body: &Body,
+        m: &mut Meter,
+    ) -> Result<Vec<(u32, Option<ImageAccess>)>, Error> {
+        let mut out = Vec::new();
+        if self.untyped.is_empty() {
+            return Ok(out);
+        }
+        for (_, inst) in body.insts.iter() {
+            m.tick(1)?;
+            let InstKind::Call(call) = &inst.kind else {
+                continue;
+            };
+            let Callee::Air {
+                op: AirIntrinsic::Texture(t),
+                ..
+            } = &call.callee
+            else {
+                continue;
+            };
+            let Some(Value::Inst(tex)) = t
+                .layout()
+                .index(TexRole::Texture)
+                .and_then(|i| call.args.get(i))
+            else {
+                continue;
+            };
+            let Some(&me) = self.index.get(tex) else {
+                continue;
+            };
+            let access = t.access.map(|a| match a {
+                TexAccess::Sample | TexAccess::Read => ImageAccess::Sampled,
+                TexAccess::Write | TexAccess::ReadWrite => ImageAccess::Storage,
+            });
+            push_working(&mut out, (me, access), &mut self.charged, m)?;
+        }
+        Ok(out)
     }
 
     /// Join heap handle `me` with operand `v` of its merge: another heap handle, or a null handle

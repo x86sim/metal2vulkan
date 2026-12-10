@@ -1678,11 +1678,13 @@ fn const_index(cx: &SelectCx<'_>, v: Value) -> Option<i64> {
     }
 }
 
-/// The value id of an instruction or parameter operand, or of a null device or constant pointer
+/// The value id of an instruction or parameter operand, of a null device or constant pointer
 /// constant (`null`, `undef`, or `poison`: the null fat pointer `uvec2(0, 0)`,
-/// `pointer::null_operand`); any other constant is refused.
+/// `pointer::null_operand`), or of a literal address the plan reads as a wide pointer (the address,
+/// `pointer::literal_operand`); any other constant is refused.
 fn operand(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
-    if matches!(v, Value::Const(_)) && !pointer::null_constant(cx, v) {
+    let literal = pointer::literal_address(cx.entry, v).is_some() && dynamic::is_wide(cx, v);
+    if matches!(v, Value::Const(_)) && !pointer::null_constant(cx, v) && !literal {
         return Err(refuse(AccessCause::ConstantOperand));
     }
     cx.values

@@ -833,6 +833,10 @@ impl<'a> EmitCx<'a> {
             if let Some(x) = access::pointer::null_operand(self, fb, v)? {
                 return Ok(x);
             }
+            // A literal address, a wide pointer: the address.
+            if let Some(x) = access::pointer::literal_operand(self, fb, v)? {
+                return Ok(x);
+            }
             return Err(self.fail(format!("{v:?} has no value in this block")));
         };
         match arith::materialize(fb, &k)? {

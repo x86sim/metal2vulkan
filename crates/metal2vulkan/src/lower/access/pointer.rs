@@ -557,6 +557,56 @@ pub fn null_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option
     Ok(Some(fb.module().const_value(c)?))
 }
 
+/// The address a literal pointer constant holds: a device or constant pointer constant that casts
+/// a literal integer (`inttoptr`). The memory plan reads it as a wide pointer
+/// (`memory::provenance`), and it is one only behind a guard a run never takes: the frontend folds
+/// the members of a buffer a function constant removed into literal addresses
+/// (`memory::handles`'s loads through no object). Metal reads such an address as it is, and so does
+/// the access, through the device address it holds. `None` for any other value.
+pub fn literal_address(e: &crate::air::Entry, v: Value) -> Option<u64> {
+    use crate::air::ir::ConstExpr;
+    let Value::Const(c) = v else { return None };
+    let k = e.module.consts().get(c)?;
+    if !matches!(
+        e.module.types().get(k.ty),
+        Some(Type::Ptr {
+            space: crate::air::ir::AddrSpace::Device | crate::air::ir::AddrSpace::Constant
+        })
+    ) {
+        return None;
+    }
+    let Const::Expr(ConstExpr::Cast {
+        op: CastOp::IntToPtr,
+        ops: [i],
+    }) = &k.value
+    else {
+        return None;
+    };
+    match e.module.consts().get(*i).map(|k| &k.value)? {
+        Const::Int(a) => Some(*a),
+        _ => None,
+    }
+}
+
+/// The value of AIR value `v` when it is a literal pointer constant ([`literal_address`]): the
+/// device address it holds, the one form selection takes it in (`access::operand`, only where the
+/// plan reads it as a wide pointer). `None` for any other value.
+pub fn literal_operand(
+    cx: &EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    v: ValueId,
+) -> BResult<Option<SValue>> {
+    match cx
+        .plan
+        .values
+        .value(v)
+        .and_then(|val| literal_address(cx.entry, val))
+    {
+        Some(a) => Ok(Some(k64(fb, a)?)),
+        None => Ok(None),
+    }
+}
+
 /// Whether AIR value `v` is a device or constant pointer constant that is the null root (the
 /// emitter's view of [`null_constant`]).
 fn null_source(cx: &EmitCx<'_>, v: ValueId) -> bool {

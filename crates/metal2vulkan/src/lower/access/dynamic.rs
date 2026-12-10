@@ -339,8 +339,8 @@ fn wide(cx: &SelectCx<'_>, v: Value) -> Option<RootSetId> {
     }
 }
 
-/// The wide operand `v`: refused unless it is a wide pointer value (a constant pointer is not
-/// materialized).
+/// The wide operand `v`: refused unless it is a wide pointer value, a literal address among
+/// constants (`pointer::literal_operand`).
 fn wide_operand(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
     if wide(cx, v).is_none() {
         return Err(refuse(AccessCause::ConstantOperand));
