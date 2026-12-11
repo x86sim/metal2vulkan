@@ -202,6 +202,7 @@ surface! {
         enum FormatCause N;
         enum StageIoCause N;
         enum VaryingCause N;
+        enum ArgumentBufferCause N;
         enum PrivateRenderField N;
         enum RuntimeInput N;
         enum DescriptorError N;
@@ -234,6 +235,7 @@ surface! {
         struct DeviceProfile O;
         const KERNEL_BUFFER_BINDINGS;
         const IDENTITY_BUFFER_BYTES;
+        const CONSTANT_COPY_ALIGNMENT;
         struct SpirvValidation N;
         struct EnabledCaps N;
         struct FragmentCaps N;

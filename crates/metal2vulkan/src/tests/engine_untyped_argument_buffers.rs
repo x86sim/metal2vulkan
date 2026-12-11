@@ -201,8 +201,9 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 "#;
 
 /// The guarded reads through no object compile wherever the profile has a sampled heap: the
-/// texture through the literal light buffer and the one through the null argument buffer are heap
-/// lookups, and the word reads its literal device address.
+/// literal addresses are the null pointer displaced (`memory::provenance`), so the texture through
+/// the literal light buffer and the one through the null argument buffer are the null handle, read
+/// from no memory, and the word through its literal address is zero (`access::absent`).
 #[test]
 fn reads_through_no_object_compile() {
     let Some(bc) = assemble("nowhere", NOWHERE) else {
@@ -214,7 +215,9 @@ fn reads_through_no_object_compile() {
             Ok(a) => {
                 assert!(has_sampled_heap(&p), "{stem}");
                 link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem} nowhere: L3: {e}"));
-                assert_eq!(lookups(&a, "access.handle.lookup"), 2, "{stem}");
+                assert_eq!(lookups(&a, "access.handle.lookup"), 0, "{stem}");
+                assert_eq!(uses(&a, "access.handle.null_load"), 2, "{stem}");
+                assert_eq!(uses(&a, "access.absent_read"), 1, "{stem}");
                 compiled.push(stem);
             }
             Err(e) => {

@@ -23,7 +23,7 @@
 //!   gaps of pipeline states), and the argument buffer's form joins the test once they do.
 //! - A memory-writing fragment at 4 samples: `lw_count` reads `[[sample_mask]]`, adds 1 to its
 //!   pixel's run count and ORs the mask into its pixel's word, drawn by `lw_half` over the
-//!   target's lower-left half. Apple's GPUs were measured to run such a function once per covered
+//!   target's lower-left half. An Apple M3 Max was measured to run such a function once per covered
 //!   sample, each run reading the pixel's whole coverage; documented Metal names no count, and the
 //!   runtime runs it as the device does (`PrecisionNote::DeviceFragmentRuns`). The test holds the
 //!   device to what Vulkan promises: every pixel the triangle covers ran at least once and no
@@ -36,6 +36,7 @@
 mod on_device {
     use crate::tests::command::on_device::each_device;
     use crate::tests::draw::on_device::{library, pass, run, state, Buffers};
+    use crate::tests::labels::Label;
     use crate::{
         ColorAttachmentDescriptor, CullMode, Device, Error, FunctionDescriptor, IndexClass,
         Library, NumberedSampler, PixelFormat, PrecisionNote, PrimitiveType, Region,
@@ -222,7 +223,7 @@ mod on_device {
             return;
         };
         let pixels = (WIDTH * HEIGHT) as usize;
-        each_device("lost_writes_early_tests", |name, _, device| {
+        each_device(Label::LostWritesEarlyTests, |name, _, device| {
             (device.grant_indices(IndexClass::Texture, TEXTURES, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             for samples in [1, 4] {
@@ -266,7 +267,7 @@ mod on_device {
             return;
         };
         let d = descriptor(&library, "lw_cover", "lw_dropped", 1);
-        each_device("lost_writes_discard", |name, _, device| {
+        each_device(Label::LostWritesDiscard, |name, _, device| {
             for (class, first, count) in [
                 (IndexClass::Texture, TEXTURES, 2),
                 (IndexClass::Sampler, 1, 4),
@@ -365,7 +366,7 @@ mod on_device {
             return;
         };
         let d = descriptor(&library, "lw_half", "lw_count", 4);
-        each_device("lost_writes_per_sample", |name, _, device| {
+        each_device(Label::LostWritesPerSample, |name, _, device| {
             let state = state(name, &device, &d);
             assert!(
                 state

@@ -58,6 +58,7 @@ pub mod buffer_texture_blits;
 pub mod buffer_textures;
 pub mod chroma_pairs;
 pub mod color_write_masks;
+pub mod command_buffer_errors;
 pub mod command_buffer_facts;
 pub mod command_queues;
 pub mod compressed_blits;
@@ -123,6 +124,7 @@ pub mod int_attributes;
 pub mod layered_targets;
 pub mod level_sizes;
 pub mod library_facts;
+pub mod line_multisample_coverage;
 pub mod managed_naming;
 pub mod math_routines;
 pub mod mesh_barriers;
@@ -230,6 +232,7 @@ pub mod vertex_constant_step;
 pub mod vertex_fetch_reach;
 pub mod vertex_formats;
 pub mod vertex_step_rate;
+pub mod vertex_stride_binds;
 pub mod viewport_cuts;
 pub mod visibility;
 pub mod visible_tables;
@@ -591,6 +594,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.extend(compute_encoder_commands::all());
     cases.extend(attribute_strides::all());
     cases.extend(vertex_attribute_strides::all());
+    cases.extend(vertex_stride_binds::all());
     cases.extend(vertex_fetch_reach::all());
     cases.extend(vertex_constant_step::all());
     cases.extend(vertex_step_rate::all());
@@ -614,6 +618,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     }
     cases.extend(sparse_mappings::all());
     cases.extend(command_buffer_facts::all());
+    cases.extend(command_buffer_errors::all());
     cases.extend(empty_command_buffers::all());
     cases.extend(managed_naming::all());
     cases.extend(fresh_contents::all());
@@ -670,6 +675,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.extend(render_state::all());
     cases.extend(render_draw_forms::all());
     cases.extend(primitive_type_crossings::boxed());
+    cases.extend(line_multisample_coverage::all());
     cases.extend(render_depth_stencil_state::all());
     cases.extend(depth_stencil_space::all());
     cases.extend(depth_resolve_pairs::all());

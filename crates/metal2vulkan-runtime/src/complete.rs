@@ -40,9 +40,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How long [`Done::wait`] waits on the GPU at a time before it checks for a loss, and how long
-/// [`wait_through`] pauses after a failed call before it calls again.
-const LOSS_POLL: Duration = Duration::from_millis(100);
+/// How long [`Done::wait`] waits on the GPU at a time before it checks for a loss, how long
+/// [`wait_through`] pauses after a failed call before it calls again, and how long a submission
+/// or a recording that failed for want of memory waits for the block-maker thread's frees before
+/// its retry (`crate::submit`, `crate::record`).
+pub(crate) const LOSS_POLL: Duration = Duration::from_millis(100);
 
 /// Calls `wait`, a host wait on what the GPU has pending, again until it succeeds or the device
 /// is lost: a loss it reports, or one the runtime has seen, leaves nothing pending (Lost Device:
@@ -467,6 +469,8 @@ impl Done {
         }
         for (cb, pending, error) in finished {
             let written = pending.stamps_written();
+            // Its segments never submitted owe nothing for their writes.
+            command::unpend(&pending.gpu.segments[pending.next..]);
             let Pending {
                 value,
                 gpu,
@@ -505,6 +509,8 @@ impl Done {
         let mut state = self.lock();
         for (cb, pending, error) in ended {
             let written = pending.stamps_written();
+            // Its segments never submitted owe nothing for their writes.
+            command::unpend(&pending.gpu.segments[pending.next..]);
             let Pending {
                 value,
                 gpu,
@@ -669,6 +675,9 @@ impl Round {
 /// times where they were read, its round, and the GPU spans retired before it.
 pub(crate) struct Completion<'a> {
     pub(crate) gpu_times: Option<(u64, u64)>,
+    /// Its GPU run, by its two timestamps' own span (`Ticks::span`), where
+    /// both were read.
+    pub(crate) gpu_run: Option<u64>,
     pub(crate) round: &'a Round,
     pub(crate) spans: &'a Spans,
     /// Whether its GPU run feeds its queue's expected run as it retires (`QueueInner::ran`): not
@@ -711,8 +720,10 @@ pub(crate) fn reached_by_wait(
 pub(crate) fn run(core: Arc<Core>) {
     let done = &core.done;
     let device = &core.device;
-    // The GPU clock on the host's: read as the device starts, and again at a completion once the
-    // period has passed since the last reading.
+    // The pairing of the GPU's clock with the host's (`Calibration`): on a device with clock
+    // calibration, read as the device starts and again at a completion once the period has
+    // passed since the last; on one without, taken at its first completion and again at a
+    // completion once the period has passed.
     let mut calibration = Calibration::read(&core);
     // The latest end timestamp of a command buffer retired, and the value of the last held
     // group's submission whose gap was counted (`Metrics::held_start_gap_nanos`).
@@ -851,10 +862,12 @@ pub(crate) fn run(core: Arc<Core>) {
             core.pool.retired();
             // Handlers and listeners run with no lock held.
             // Each completed command buffer's timestamps are placed on the host clock by the
-            // last calibration, read again first where the period has passed since it, and moved
+            // last pairing, taken again first where the period has passed since it, and moved
             // earlier where it would place an end after the host time the thread saw it complete.
-            // The round's steps are timed by clock reads around them (`Round`): two, and a third
-            // where it calibrates.
+            // A device with clock calibration reads both clocks; one without pairs the round's
+            // latest end with that host time, so the round's own command buffers are placed by
+            // it, the device's first included. The round's steps are timed by clock reads around
+            // them (`Round`): two, and a third where it reads a calibration.
             let seen = seen_at.unwrap_or_else(times::host_time);
             let read = times::host_time();
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -868,10 +881,17 @@ pub(crate) fn run(core: Arc<Core>) {
                     stamped.saturating_sub(last.host()) >= times::CALIBRATION_PERIOD
                 })
             {
-                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-                done.enter("reading the GPU clock's calibration".to_owned());
-                calibration = Calibration::read(&core).or(calibration);
-                calibrated = times::host_time();
+                let taken = match core.calibrated {
+                    Some(_) => {
+                        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                        done.enter("reading the GPU clock's calibration".to_owned());
+                        let read = Calibration::read(&core);
+                        calibrated = times::host_time();
+                        read
+                    }
+                    None => Calibration::seen(&core, stamps.iter().flatten().map(|s| s.1), seen),
+                };
+                calibration = taken.or(calibration);
             }
             let round = Round::at(seen, read, stamped, calibrated);
             for (retiree, stamps) in retire.into_iter().zip(stamps) {
@@ -897,18 +917,18 @@ pub(crate) fn run(core: Arc<Core>) {
                 let times = stamps
                     .zip(calibration.as_mut())
                     .map(|(stamps, calibration)| calibration.place(&core.ticks, stamps, seen));
+                let gpu_run = stamps.map(|(start, end)| core.ticks.span(start, end));
                 let early = retiree.value < retiree.last;
                 if !early {
                     for (queue, run) in deferred.drain(..) {
                         queue.ran(run);
                     }
-                } else if let (Item::Command { cb, .. }, Some((start, end))) =
-                    (&retiree.item, times)
-                {
-                    deferred.push((cb.queue.clone(), end.saturating_sub(start)));
+                } else if let (Item::Command { cb, .. }, Some(run)) = (&retiree.item, gpu_run) {
+                    deferred.push((cb.queue.clone(), run));
                 }
                 let completion = Completion {
                     gpu_times: times,
+                    gpu_run,
                     round: &round,
                     spans: &spans,
                     expects: !early,

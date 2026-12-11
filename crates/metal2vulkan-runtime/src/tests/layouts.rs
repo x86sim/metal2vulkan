@@ -17,6 +17,11 @@
 //! memory's mapping as `vkMapMemory` named it ([`coherence_calls`]): the calls themselves, which
 //! the runtime's own counters of them claim (`crate::coherence`).
 //!
+//! It keeps the device's queues too: the queue create infos of the create info the device was
+//! made with ([`queues_asked`]), each `vkGetDeviceQueue` and `vkGetDeviceQueue2` call with the
+//! queue it gave ([`queues_gotten`]), and each queue a `vkQueueSubmit2` call named
+//! ([`submitted_on`]).
+//!
 //! Each command buffer's barriers, copies to a buffer and timestamp writes are kept in the order
 //! recorded, for every command buffer submitted ([`submitted`]). So are each barrier's entries
 //! that move ownership to or from another API's queue family, the external or the foreign one, its
@@ -58,6 +63,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::thread;
 
 /// Whether a device made now has its commands' layouts recorded.
 pub(crate) static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -158,6 +164,7 @@ struct Driver {
     begin_command_buffer: vk::PFN_vkBeginCommandBuffer,
     create_image: vk::PFN_vkCreateImage,
     get_device_queue: vk::PFN_vkGetDeviceQueue,
+    get_device_queue2: vk::PFN_vkGetDeviceQueue2,
     queue_submit2: vk::PFN_vkQueueSubmit2,
     allocate_command_buffers: vk::PFN_vkAllocateCommandBuffers,
     create_image_view: vk::PFN_vkCreateImageView,
@@ -186,6 +193,8 @@ struct Record {
     named: Vec<Named>,
     /// Each recorded device's `vkCmdPipelineBarrier2` calls.
     barriers: HashMap<vk::Device, u64>,
+    /// Of those, each recorded device's on its submit thread ([`submit_thread_barriers`]).
+    submit_barriers: HashMap<vk::Device, u64>,
     /// Each recorded device's driver commands.
     drivers: HashMap<vk::Device, Driver>,
     /// Each recorded device's `vkFlushMappedMemoryRanges` and `vkInvalidateMappedMemoryRanges`
@@ -218,6 +227,12 @@ struct Record {
     discarding: HashSet<(vk::Device, vk::Image)>,
     /// Each queue's device.
     queues: HashMap<vk::Queue, vk::Device>,
+    /// Each recorded device's queue create infos, as its create info named them.
+    asked: HashMap<vk::Device, Vec<QueueAsked>>,
+    /// Each recorded device's `vkGetDeviceQueue` and `vkGetDeviceQueue2` calls, in the order made.
+    gotten: HashMap<vk::Device, Vec<QueueGotten>>,
+    /// The queues each recorded device's `vkQueueSubmit2` calls named.
+    submitted_on: HashMap<vk::Device, HashSet<vk::Queue>>,
     /// Each command buffer's steps since its begin, in the order recorded.
     steps: HashMap<vk::CommandBuffer, Vec<(vk::Image, Step)>>,
     /// Each image made while recording, and whether it moved home: a handle made again starts
@@ -243,6 +258,29 @@ struct Record {
     render_passes: HashMap<(vk::Device, vk::RenderPass), Begins>,
     /// Each framebuffer made while recording, of views: its views, by attachment.
     framebuffers: HashMap<(vk::Device, vk::Framebuffer), Vec<vk::ImageView>>,
+}
+
+/// A queue create info of the create info a device was made with (`VkDeviceQueueCreateInfo`), as
+/// [`queues_asked`] keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueAsked {
+    pub(crate) family: u32,
+    /// Its `queueCount`.
+    pub(crate) count: u32,
+    /// Its `VkDeviceQueueCreateFlags`, raw: ash's flags implement no `Debug` without its `debug`
+    /// feature.
+    pub(crate) flags: u32,
+}
+
+/// A `vkGetDeviceQueue` or `vkGetDeviceQueue2` call of a device, as [`queues_gotten`] keeps it:
+/// the family and index it named, the flags (none for `vkGetDeviceQueue`), raw as
+/// [`QueueAsked`]'s, and the queue it gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueGotten {
+    pub(crate) family: u32,
+    pub(crate) index: u32,
+    pub(crate) flags: u32,
+    pub(crate) queue: vk::Queue,
 }
 
 /// A render pass object's attachments as a pass begins them: each one's layout, where the begin
@@ -385,6 +423,14 @@ pub(crate) fn barriers(device: vk::Device) -> u64 {
     record().barriers.get(&device).copied().unwrap_or(0)
 }
 
+/// The name of each device's submit thread (`crate::device`).
+const SUBMIT_THREAD: &str = "m2v-submit";
+
+/// Of [`barriers`], those recorded for `device` on its submit thread so far.
+pub(crate) fn submit_thread_barriers(device: vk::Device) -> u64 {
+    record().submit_barriers.get(&device).copied().unwrap_or(0)
+}
+
 /// Forgets the layouts recorded so far: a handle of a destroyed image may name another since.
 pub(crate) fn forget() {
     record().named.clear();
@@ -396,6 +442,28 @@ pub(crate) fn forget() {
 /// `u64::MAX` bytes. `None` for a device made while no [`Recording`] lived.
 pub(crate) fn coherence_calls(device: vk::Device) -> Option<[u64; 4]> {
     record().coherence.get(&device).copied()
+}
+
+/// The queue create infos of the create info `device` was made with, in its order. `None` for a
+/// device made while no [`Recording`] lived.
+pub(crate) fn queues_asked(device: vk::Device) -> Option<Vec<QueueAsked>> {
+    record().asked.get(&device).cloned()
+}
+
+/// `device`'s `vkGetDeviceQueue` and `vkGetDeviceQueue2` calls since it was made, in the order
+/// made.
+pub(crate) fn queues_gotten(device: vk::Device) -> Vec<QueueGotten> {
+    record().gotten.get(&device).cloned().unwrap_or_default()
+}
+
+/// The queues `device`'s `vkQueueSubmit2` calls named since it was made, each once, in the order
+/// of their handles.
+pub(crate) fn submitted_on(device: vk::Device) -> Vec<vk::Queue> {
+    let mut queues: Vec<vk::Queue> = (record().submitted_on.get(&device))
+        .map(|queues| queues.iter().copied().collect())
+        .unwrap_or_default();
+    queues.sort_by_key(|&queue| ash::vk::Handle::as_raw(queue));
+    queues
 }
 
 /// Every copy between images `device` recorded so far, in the order recorded.
@@ -516,17 +584,32 @@ const UNRECORDED: [&CStr; 10] = [
     c"vkCmdBeginRenderPass",
 ];
 
-/// `device`, made from `instance` just now, with its commands' layouts recorded where
-/// [`RECORDING`] is set; else `device` itself.
+/// `device`, made from `instance` just now with `info`, with its commands' layouts recorded, and
+/// `info`'s queue create infos kept ([`queues_asked`]), where [`RECORDING`] is set; else `device`
+/// itself.
 ///
 /// # Safety
 ///
-/// `device` was made from `instance`, and nothing has used it yet.
-pub(crate) unsafe fn recorded(instance: &ash::Instance, device: ash::Device) -> ash::Device {
+/// `device` was made from `instance` with `info`, whose arrays are live, and nothing has used it
+/// yet.
+pub(crate) unsafe fn recorded(
+    instance: &ash::Instance,
+    info: &vk::DeviceCreateInfo<'_>,
+    device: ash::Device,
+) -> ash::Device {
     if !RECORDING.load(Ordering::Relaxed) {
         return device;
     }
     let handle = device.handle();
+    // SAFETY: the caller's contract: `info`'s queue create infos are live.
+    let asked = unsafe { slice(info.p_queue_create_infos, info.queue_create_info_count) };
+    let asked = (asked.iter())
+        .map(|asked| QueueAsked {
+            family: asked.queue_family_index,
+            count: asked.queue_count,
+            flags: asked.flags.as_raw(),
+        })
+        .collect();
     // SAFETY: the caller's contract: `handle` is a device of `instance`.
     let driver_fn = |name: &CStr| unsafe { instance.get_device_proc_addr(handle, name.as_ptr()) };
     let load = |name: &CStr| {
@@ -545,6 +628,9 @@ pub(crate) unsafe fn recorded(instance: &ash::Instance, device: ash::Device) -> 
             get_device_queue: std::mem::transmute::<*const c_void, vk::PFN_vkGetDeviceQueue>(load(
                 c"vkGetDeviceQueue",
             )),
+            get_device_queue2: std::mem::transmute::<*const c_void, vk::PFN_vkGetDeviceQueue2>(
+                load(c"vkGetDeviceQueue2"),
+            ),
             queue_submit2: std::mem::transmute::<*const c_void, vk::PFN_vkQueueSubmit2>(load(
                 c"vkQueueSubmit2",
             )),
@@ -623,6 +709,9 @@ pub(crate) unsafe fn recorded(instance: &ash::Instance, device: ash::Device) -> 
     fresh.drivers.insert(handle, driver);
     // A handle made again starts again.
     fresh.coherence.insert(handle, [0; 4]);
+    fresh.asked.insert(handle, asked);
+    fresh.gotten.remove(&handle);
+    fresh.submitted_on.remove(&handle);
     fresh.mapped.retain(|&(device, _), _| device != handle);
     fresh.imported.retain(|&(device, _)| device != handle);
     fresh.foreign.retain(|&(device, _)| device != handle);
@@ -632,6 +721,7 @@ pub(crate) unsafe fn recorded(instance: &ash::Instance, device: ash::Device) -> 
             b"vkBeginCommandBuffer" => begin_command_buffer as *const c_void,
             b"vkCreateImage" => create_image as *const c_void,
             b"vkGetDeviceQueue" => get_device_queue as *const c_void,
+            b"vkGetDeviceQueue2" => get_device_queue2 as *const c_void,
             b"vkQueueSubmit2" => queue_submit2 as *const c_void,
             b"vkAllocateCommandBuffers" => allocate_command_buffers as *const c_void,
             b"vkCreateImageView" => create_image_view as *const c_void,
@@ -896,7 +986,39 @@ unsafe extern "system" fn get_device_queue(
     unsafe { (driver.get_device_queue)(device, family, index, queue) };
     // SAFETY: the call wrote the queue.
     let queue = unsafe { *queue };
-    record().queues.insert(queue, device);
+    let gotten = QueueGotten {
+        family,
+        index,
+        flags: 0,
+        queue,
+    };
+    got(device, gotten);
+}
+
+unsafe extern "system" fn get_device_queue2(
+    device: vk::Device,
+    info: *const vk::DeviceQueueInfo2<'_>,
+    queue: *mut vk::Queue,
+) {
+    let driver = record().drivers[&device];
+    // SAFETY: the caller's arguments, passed on.
+    unsafe { (driver.get_device_queue2)(device, info, queue) };
+    // SAFETY: the caller's info, and the queue the call wrote.
+    let (info, queue) = unsafe { (*info, *queue) };
+    let gotten = QueueGotten {
+        family: info.queue_family_index,
+        index: info.queue_index,
+        flags: info.flags.as_raw(),
+        queue,
+    };
+    got(device, gotten);
+}
+
+/// Notes `gotten`, a queue of `device`'s.
+fn got(device: vk::Device, gotten: QueueGotten) {
+    let mut record = record();
+    record.queues.insert(gotten.queue, device);
+    record.gotten.entry(device).or_default().push(gotten);
 }
 
 unsafe extern "system" fn queue_submit2(
@@ -908,6 +1030,7 @@ unsafe extern "system" fn queue_submit2(
     let driver = {
         let mut record = record();
         let device = record.queues[&queue];
+        record.submitted_on.entry(device).or_default().insert(queue);
         // SAFETY: the caller's `count` submissions, each with its command buffer infos.
         for submit in unsafe { slice(submits, count) } {
             // SAFETY: as above.
@@ -991,6 +1114,9 @@ unsafe extern "system" fn cmd_pipeline_barrier2(
 ) {
     let (device, driver) = driver_of(command_buffer);
     *record().barriers.entry(device).or_default() += 1;
+    if thread::current().name() == Some(SUBMIT_THREAD) {
+        *record().submit_barriers.entry(device).or_default() += 1;
+    }
     ordered(command_buffer, Ordered::Barrier);
     // SAFETY: the caller's dependency info and its image and buffer barriers.
     let (barriers, buffers) = unsafe {
@@ -1498,8 +1624,12 @@ fn a_first_move_from_the_general_layout_is_a_move_home_only_over_another_api_s_m
 }
 
 mod on_device {
-    use super::{barriers, forget, moves, named, submitted, Ordered, Recording, COPY_IN};
+    use super::{
+        barriers, forget, moves, named, submit_thread_barriers, submitted, Ordered, Recording,
+        COPY_IN,
+    };
     use crate::tests::command::on_device::{each_device, finished};
+    use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
         BufferLayout, ClearColor, HostBytes, IndexClass, LoadAction, MemoryClass, PixelFormat,
@@ -1526,7 +1656,7 @@ mod on_device {
     #[test]
     fn a_texture_over_a_buffer_in_place_is_in_the_general_layout_in_every_command() {
         let _recording = Recording::start();
-        each_device("layouts", |name, _, device| {
+        each_device(Label::Layouts, |name, _, device| {
             let handle = device.core().device.handle();
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1682,7 +1812,7 @@ mod on_device {
     #[test]
     fn every_barrier_rt_records_is_counted() {
         let _recording = Recording::start();
-        each_device("barrier count", |name, _, device| {
+        each_device(Label::BarrierCount, |name, _, device| {
             let handle = device.core().device.handle();
             let causes = |m: &crate::Metrics| {
                 [
@@ -1772,6 +1902,127 @@ mod on_device {
         });
     }
 
+    /// The barriers the submit thread records are counted in
+    /// [`crate::Metrics::submit_barriers`] but the one after textures' zeroing
+    /// ([`crate::Metrics::texture_clear_barriers`]), and the rest of
+    /// [`crate::Metrics::barriers`] are those recorded off it. First, new textures that no call
+    /// uses before a command buffer's submission, which blits one into another: the submit thread
+    /// moves them home, zeroing them, and ends the upload, so every barrier of theirs is its own,
+    /// and the blit's and the segment's end are recorded at the calls. Then, over those textures,
+    /// home now: a replace, a blit, a pass and a read, whose staging copies' and command buffer's
+    /// barriers are recorded at the calls, and each upload's end on the submit thread, with no
+    /// zeroing. Counted against the barrier commands the device's table saw on each thread.
+    #[test]
+    fn the_submit_thread_s_barriers_are_counted_apart() {
+        let _recording = Recording::start();
+        each_device(Label::SubmitBarriers, |name, _, device| {
+            let handle = device.core().device.handle();
+            // The barriers counted, the submit thread's and those after clears, then the barrier
+            // commands seen and the submit thread's.
+            let read = || {
+                let m = device.counters().metrics();
+                [
+                    m.barriers,
+                    m.submit_barriers,
+                    m.texture_clear_barriers,
+                    barriers(handle),
+                    submit_thread_barriers(handle),
+                ]
+            };
+            let grown = |before: [u64; 5]| {
+                let after = read();
+                std::array::from_fn::<u64, 5, _>(|at| after[at] - before[at])
+            };
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
+            let first = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, first, 3)).expect("a grant");
+            let new = |d: &TextureDescriptor, index| {
+                (device.new_texture(d, Some(index))).unwrap_or_else(|e| panic!("{name}: {e}"))
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let before = read();
+            let (a, b) = (new(&d, first), new(&d, first + 1));
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let target = new(&d, first + 2);
+            let size = [WIDTH, HEIGHT, 1];
+            let at = TexturePlace::default();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            (blit.copy_from_texture(&a, at, size, &b, at))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            blit.end_encoding();
+            command_buffer.commit().expect("a commit");
+            finished(name, &command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+            let [all, submit, clears, recorded, on_submit] = grown(before);
+            println!(
+                "submit barriers: {name}: new textures: {recorded} recorded, {on_submit} on the \
+                 submit thread; counted {all}, {submit} at submission, {clears} after clears"
+            );
+            assert!(
+                clears >= 1,
+                "{name}: the textures' zeroing, a barrier after it"
+            );
+            // At least the textures' move home and the upload's end.
+            assert!(submit >= 2, "{name}: {submit} submit barriers");
+            assert_eq!(
+                (all, submit + clears),
+                (recorded, on_submit),
+                "{name}: new textures: the barriers and the submit thread's, against those seen"
+            );
+            let before = read();
+            let whole = Region {
+                origin: [0; 3],
+                size,
+            };
+            let written = vec![0x3Cu8; (ROW * u64::from(HEIGHT)) as usize];
+            (a.replace_region(whole, 0, 0, HostBytes::from(&written[..]), ROW, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            (blit.copy_from_texture(&a, at, size, &b, at))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            blit.end_encoding();
+            let mut pass = RenderPassDescriptor::default();
+            let color = &mut pass.color_attachments[0];
+            color.texture = Some(target.clone());
+            color.load_action = LoadAction::Clear;
+            color.store_action = StoreAction::Store;
+            let encoder = (command_buffer.render_command_encoder(&pass))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.end_encoding();
+            command_buffer.commit().expect("a commit");
+            finished(name, &command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+            let mut bytes = vec![0u8; written.len()];
+            (b.get_bytes(&mut bytes, ROW, 0, whole, 0, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(bytes, written, "{name}: the bytes through the copy");
+            let [all, submit, clears, recorded, on_submit] = grown(before);
+            println!(
+                "submit barriers: {name}: calls: {recorded} recorded, {on_submit} on the submit \
+                 thread; counted {all}, {submit} at submission, {clears} after clears"
+            );
+            assert_eq!(clears, 0, "{name}: no texture zeroed");
+            // At least the replace's upload's end and the read's.
+            assert!(submit >= 2, "{name}: {submit} submit barriers");
+            // At least two for the replace, two for the blit, two for the pass, the segment's
+            // end and two for the read.
+            assert!(
+                all - submit >= 9,
+                "{name}: {} barriers at the calls",
+                all - submit
+            );
+            assert_eq!(
+                (all, submit),
+                (recorded, on_submit),
+                "{name}: calls: the barriers and the submit thread's, against those seen"
+            );
+            drop((a, b, target, command_buffer, queue));
+        });
+    }
+
     /// A command buffer's end timestamp is its last command, after its tail: a blit writes a
     /// texture over a Shared buffer in an image of its own (a texel off the linear image's memory
     /// alignment), so the command buffer's last segment ends with the copy of that image back to
@@ -1783,7 +2034,7 @@ mod on_device {
     #[test]
     fn a_command_buffer_s_end_timestamp_follows_its_tail() {
         let _recording = Recording::start();
-        each_device("end stamp", |name, _, device| {
+        each_device(Label::EndStamp, |name, _, device| {
             let handle = device.core().device.handle();
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1858,7 +2109,7 @@ mod on_device {
     #[test]
     fn an_over_image_is_copied_in_from_undefined_and_back_from_home() {
         let _recording = Recording::start();
-        each_device("over copy layouts", |name, _, device| {
+        each_device(Label::OverCopyLayouts, |name, _, device| {
             let handle = device.core().device.handle();
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1955,7 +2206,7 @@ mod on_device {
     #[test]
     fn a_whole_copy_in_moves_from_undefined_through_each_entry_and_a_short_one_from_home() {
         let _recording = Recording::start();
-        each_device("whole copy in layouts", |name, _, device| {
+        each_device(Label::WholeCopyInLayouts, |name, _, device| {
             let handle = device.core().device.handle();
             let block = (device.take_block(MemoryClass::Shared, LEN))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));

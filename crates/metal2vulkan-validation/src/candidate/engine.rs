@@ -91,6 +91,8 @@ pub mod resources;
 pub(crate) mod tests;
 pub mod variants;
 
+use variants::KernelGrid;
+
 /// The executor ABI of engine candidate observations. Every recorded candidate row, the
 /// authored compile census and the C3 records key on it, so a bump makes every recorded row stale.
 ///
@@ -98,7 +100,7 @@ pub mod variants;
 /// how it decides a match. A change no recorded row can observe (a case kind no earlier executor
 /// ran, or one it refused) needs no bump; its commit says why. The commit that bumps it says what
 /// changed; this comment keeps no history.
-pub const ENGINE_EXECUTOR_ABI: &str = "vulkan-engine-v217";
+pub const ENGINE_EXECUTOR_ABI: &str = "vulkan-engine-v219";
 
 /// One kernel case in the terms the runtime route takes: what this executor supports of an
 /// [`AuthoredCase`] (buffers, device buffer arrays, argument-buffer buffers and textures,
@@ -160,6 +162,37 @@ pub struct ComputeCase {
     /// (`budgets::creation_within`): the case's declared one (`AuthoredCase::creation_bound`), or
     /// the shared ceiling.
     pub creation_bound: Duration,
+}
+
+impl ComputeCase {
+    /// The case's dispatch as the runtime's encoder takes it (`metal2vulkan_runtime::Dispatch`:
+    /// a `dispatchThreads` grid's threads, or a `dispatchThreadgroups` grid's threadgroups), and
+    /// its threadgroup size: what a run through the runtime dispatches, and what decides the
+    /// module the case's own compile names ([`kernel_request`]). A dispatch the runtime route
+    /// does not make (a threadgroup range) is a failure.
+    pub fn runtime_dispatch(
+        &self,
+    ) -> Result<(metal2vulkan_runtime::Dispatch, [u32; 3]), ExecutorError> {
+        match self.dispatch {
+            Dispatch::Threads {
+                threads,
+                threads_per_group,
+            } => Ok((
+                metal2vulkan_runtime::Dispatch::Threads(threads),
+                threads_per_group,
+            )),
+            Dispatch::Threadgroups {
+                groups,
+                threads_per_group,
+            } => Ok((
+                metal2vulkan_runtime::Dispatch::Threadgroups(groups),
+                threads_per_group,
+            )),
+            other => Err(ExecutorError::Failed(format!(
+                "a run through the runtime dispatches by threads or threadgroups, not {other:?}"
+            ))),
+        }
+    }
 }
 
 /// Which bytes of the run are the observation.
@@ -636,8 +669,10 @@ fn run_on_runtime(prepared: &PreparedCase, compute: &ComputeCase) -> RunAttempt 
 
 /// The usage each argument-buffer texture of `case` is made with in a run through the runtime,
 /// by its field, as the Metal oracle makes it (`metal::platform::argument_buffers`): its role's,
-/// narrowed by the access its AIR member declares. A field with no texture member has none, and
-/// the run fails, as the oracle's does.
+/// narrowed by the access its AIR member declares, or, for a texture placed in a plain buffer
+/// ([`AirInterface::plain_buffer_at`]), by whether an operation on the handle loaded there states
+/// a written access ([`AirInterface::loaded_texture_written`]). A field with no texture member
+/// has none, and the run fails, as the oracle's does.
 fn runtime_member_usages(
     case: &AuthoredCase,
     interface: &AirInterface,
@@ -647,6 +682,12 @@ fn runtime_member_usages(
     case.argument_buffer_textures
         .iter()
         .filter_map(|texture| {
+            if let Some(param) = interface.plain_buffer_at(texture.buffer_binding) {
+                let written = interface
+                    .loaded_texture_written(param.binding.param, u64::from(texture.field_offset));
+                let usage = texture_shader_usage(texture.role, Some(written));
+                return Some(((texture.buffer_binding, texture.field_offset), usage));
+            }
             let (_, member) = interface.member_at(texture.buffer_binding, texture.field_offset)?;
             let ParamRole::Texture(declared) = member.role else {
                 return None;
@@ -1085,21 +1126,26 @@ fn linking(
 }
 
 /// The compile request for `case`'s kernel from `library` as the runtime compiles it for the
-/// case's dispatch (`PipelineRequest::Kernel`, its threadgroup size, under the case's
-/// stage-input descriptor), linking the functions of `linked`, and its libraries in
-/// [`PipelineRequest::libraries`] order (`library`, then each of `linked`'s): the authored compile
-/// census's.
+/// case's own dispatch (`PipelineRequest::Kernel` of its threadgroup size, under the case's
+/// stage-input descriptor, over the grid the runtime decides for it, [`KernelGrid::of`] of
+/// [`ComputeCase::runtime_dispatch`]): a kernel that observes its threadgroup partition runs its
+/// plain module for a whole grid and its partial-threadgroups variant for a ragged one, and one
+/// that does not runs that variant alone for either. It links the functions of `linked`, and its
+/// libraries are in [`PipelineRequest::libraries`] order (`library`, then each of `linked`'s): the
+/// authored compile census's. A dispatch the runtime route does not make is a failure.
 pub fn kernel_request<'a>(
     library: &RowSource<'a>,
     linked: &[LinkedModule],
     case: &ComputeCase,
-) -> (PipelineRequest, Vec<RowSource<'a>>) {
+) -> Result<(PipelineRequest, Vec<RowSource<'a>>), ExecutorError> {
+    let (dispatch, threads_per_threadgroup) = case.runtime_dispatch()?;
     let request = PipelineRequest::Kernel {
         function: linking(&case.entry, &case.constants, linked),
-        threads_per_threadgroup: case.dispatch.threads_per_group(),
+        threads_per_threadgroup,
         stage_input: case.stage_input.clone(),
+        grid: KernelGrid::of(dispatch, threads_per_threadgroup),
     };
-    (request, with_linked(&[library], linked))
+    Ok((request, with_linked(&[library], linked)))
 }
 
 /// The source of `case`'s generated companion, when it has one: its opaque AIR text, which the
@@ -1435,6 +1481,48 @@ impl CaseCompile<'_> {
             }
         }
     }
+
+    /// For a kernel, compile in `worker` for `device` its partial-threadgroups variant: the module
+    /// the runtime makes with every state of a kernel from a function (`Compiled::of` in
+    /// `metal2vulkan-runtime`), which runs a `dispatchThreads` grid that is not a whole number of
+    /// threadgroups, and every dispatch of a kernel that does not observe its threadgroup
+    /// partition. It is the request of [`CaseCompile::compile`] over `KernelGrid::Ragged`, so for
+    /// a kernel that observes its partition on emulated simdgroups where the case's threadgroup
+    /// ends in a partial simdgroup of the variant (the module the runtime lowers at the first such
+    /// dispatch), and for one that does not, or a case whose own dispatch is a ragged grid, the
+    /// module [`CaseCompile::compile`] compiles too, compiled again: two compiles of one module,
+    /// recorded in `artifact` as [`CaseCompile::compile`] records the case's own. `None` for a
+    /// draw, which has no such variant.
+    pub fn compile_partial_threadgroups(
+        &self,
+        worker: &CompileWorker,
+        device: &WorkerDevice,
+        artifact: &mut artifact::CaseArtifact,
+    ) -> Option<(Result<(), CompileFailure>, Option<crate::worker::Measured>)> {
+        let PlannedPipeline::Compute { request, libraries } = &self.pipeline else {
+            return None;
+        };
+        let PipelineRequest::Kernel {
+            function,
+            threads_per_threadgroup,
+            stage_input,
+            ..
+        } = request
+        else {
+            return None;
+        };
+        let ragged = PipelineRequest::Kernel {
+            function: function.clone(),
+            threads_per_threadgroup: *threads_per_threadgroup,
+            stage_input: stage_input.clone(),
+            grid: KernelGrid::Ragged,
+        };
+        let attempt = compute_attempt(worker, device, libraries, &ragged);
+        let result = attempt.result.and_then(|pipeline| {
+            (artifact.record(pipeline.content_digest())).map_err(CompileFailure::Artifact)
+        });
+        Some((result, attempt.measured))
+    }
 }
 
 /// The pipeline a run of `prepared` compiles before it reads any device output, compiled as the
@@ -1446,7 +1534,7 @@ pub fn case_compile(prepared: &PreparedCase) -> Result<CaseCompile<'_>, Executor
     let linked = prepared.linked.as_slice();
     let pipeline = match &prepared.mapped {
         Mapped::Compute(compute) => {
-            let (request, libraries) = kernel_request(&library, linked, compute);
+            let (request, libraries) = kernel_request(&library, linked, compute)?;
             PlannedPipeline::Compute { request, libraries }
         }
         Mapped::Render(render) => {
@@ -1745,34 +1833,38 @@ pub fn execute_prepared(
 }
 
 /// The status of a run of `checked` whose words were judged `judgement`, and the answer gap that
-/// holds it open: a match; a mismatch, held open by the gap whose note reaches every word no note
-/// excuses ([`AnswerGap::held_by_words`]), if one does; or a noted difference unless the C3
-/// reviewed list (`list`, read only then) holds the case under an answer gap its structure meets
-/// ([`AnswerGap::met_by`]), which keeps it a mismatch (the user's decision of 2026-10-06). Which
-/// venues' devices have the gap is C3's to judge; here the case's difference is a mismatch on every
-/// device, which hides none.
+/// holds it open: a match; or, for a difference of outputs of one length, the C3 reviewed list's
+/// answer gap first (`list`, read only then): where the list holds the case under a gap its
+/// structure meets ([`AnswerGap::met_by`]), a noted or a mismatching verdict is a mismatch naming
+/// the gap (the user's decision of 2026-10-06), as C3 reads a mismatch's reason from the list
+/// before the row's words (`ReviewedList::holding_open`, the one lookup both make). Otherwise a
+/// mismatch is held open by the gap whose note reaches every word no note excuses
+/// ([`AnswerGap::held_by_words`]), if one does, and a noted verdict is a noted difference. Outputs
+/// of different lengths, or a run whose out-of-bounds targets escaped, are a mismatch the list
+/// holds open under no gap. Which venues' devices have the gap is C3's to judge; here the case's
+/// difference is a mismatch on every device, which hides none.
 pub fn difference_status(
     checked: &CheckedCase,
     judgement: &Judgement,
     list: impl FnOnce() -> Result<ReviewedList, String>,
 ) -> Result<(CandidateStatus, Option<AnswerGap>), String> {
-    match judgement.verdict() {
-        Verdict::Match => return Ok((CandidateStatus::Match, None)),
-        Verdict::Mismatch => {
-            return Ok((
-                CandidateStatus::Mismatch,
-                AnswerGap::held_by_words(judgement),
-            ))
-        }
-        Verdict::Noted => {}
+    let verdict = judgement.verdict();
+    if verdict == Verdict::Match {
+        return Ok((CandidateStatus::Match, None));
     }
-    let case_id = &checked.primary.case.case_id;
-    Ok(
-        match list()?.holding_open(case_id, |gap| gap.met_by(checked)) {
-            Some(gap) => (CandidateStatus::Mismatch, Some(gap)),
-            None => (CandidateStatus::NotedDifference, None),
-        },
-    )
+    if !judgement.lengths_differ {
+        let case_id = &checked.primary.case.case_id;
+        if let Some(gap) = list()?.holding_open(case_id, |gap| gap.met_by(checked)) {
+            return Ok((CandidateStatus::Mismatch, Some(gap)));
+        }
+    }
+    Ok(match verdict {
+        Verdict::Noted => (CandidateStatus::NotedDifference, None),
+        _ => (
+            CandidateStatus::Mismatch,
+            AnswerGap::held_by_words(judgement),
+        ),
+    })
 }
 
 /// The bytes of `output` from the final buffer contents and the final texture contents, by Metal

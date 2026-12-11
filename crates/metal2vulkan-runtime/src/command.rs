@@ -95,8 +95,9 @@ pub enum CommandBufferStatus {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandBufferError {
-    /// The `VkDevice` was lost, or a submission failed, which the runtime takes as a loss. With
-    /// one device, a fault anywhere ends every queue's work. `in_flight`: some of the command
+    /// The `VkDevice` was lost, or a submission failed other than for want of memory
+    /// ([`OutOfMemory`](Self::OutOfMemory)), which the runtime takes as a loss. With one device, a
+    /// fault anywhere ends every queue's work. `in_flight`: some of the command
     /// buffer had passed `vkQueueSubmit2` (Metal's hang or victim); false for one held or not yet
     /// submitted, and for every commit after the loss. [`Device::loss`] names the Vulkan call and
     /// result that lost it.
@@ -117,6 +118,27 @@ pub enum CommandBufferError {
     /// The rest of the command buffer runs, where Metal documents nothing of what a failed
     /// command buffer ran.
     InvalidResource,
+    /// `MTLCommandBufferErrorOutOfMemory`: the `vkQueueSubmit2` of a part of its submission
+    /// answered out of host or device memory twice, the second time after a wait for the work
+    /// submitted before it and a free of the pool's idle allocations
+    /// ([`Metrics::submit_retries`](crate::Metrics::submit_retries)). Vulkan leaves every resource
+    /// and synchronization primitive such a call names as it was, and the device lives
+    /// ([`Device::loss`] stays `None`). The command buffer, and every other command buffer of the
+    /// guest's in that part or a later part of the same submission, never runs: none of its
+    /// commands, its timestamps (its GPU times stay 0) or its signals. An event signal it holds
+    /// is withdrawn, so the event keeps its value and a waiter waits for a later signal; a
+    /// drawable it presents stays acquired, as for [`NotRun`](Self::NotRun)
+    /// ([`CommandBuffer::present_drawable`]). Segments of it in an earlier part, or an earlier
+    /// submission, ran. What the runtime submits for the command buffers runs all the same, in
+    /// order: their uploads, the Managed copy-ins they take, the moves of heap textures from
+    /// undefined that their commands owe, and the progress each later command buffer retires
+    /// behind ([`Metrics::command_buffers_out_of_memory`](crate::Metrics::command_buffers_out_of_memory)).
+    /// A texture or buffer the command buffer was to write keeps the bytes it held, but for a
+    /// heap texture whose move from undefined it owed, whose bytes are undefined. Where that
+    /// call of the runtime's work fails, or recording the moves it makes in the command
+    /// buffers' stead fails (twice for want of memory, or once otherwise), the device is lost and
+    /// they end [`DeviceLost`](Self::DeviceLost) instead.
+    OutOfMemory,
 }
 
 /// The cause of a device's first loss ([`Device::loss`]): the Vulkan call that failed and what it
@@ -129,7 +151,19 @@ pub enum CommandBufferError {
 /// `vkCreateCommandPool`, `vkAllocateCommandBuffers` or `vkBeginCommandBuffer` for a command buffer
 /// of the runtime's own that a submission could not record, and `vkGetSemaphoreCounterValue` or
 /// `vkWaitSemaphores` for the completion thread's read of the GPU's progress. Each takes any
-/// failed result as a loss, an out-of-memory one included. `call` can also be the consumer's own
+/// failed result as a loss, an out-of-memory one included, but two. A `vkQueueSubmit2` that
+/// answers out of memory is retried and then ends the guest's command buffers
+/// [`CommandBufferError::OutOfMemory`] with the device alive: it is a loss only where the call of
+/// the runtime's own work that follows fails too. A recording of the runtime's own that answers
+/// out of memory (an upload begun for copies, a hand-over of memory another API shares, the moves
+/// of heap textures from undefined that a withdrawn command buffer made) is made again once from a
+/// new begin, after a free of the pool's idle allocations
+/// ([`Metrics::record_retries`](crate::Metrics::record_retries)): it is a loss where that second
+/// recording fails too. Two are not made again, each a loss at its first failure, where Metal
+/// would end one command buffer `OutOfMemory` (the runtime's known gaps): the `vkEndCommandBuffer`
+/// of an upload, whose commands earlier calls recorded, and the recording of the moves a segment's
+/// checks find owed as it is staged, which runs under the work lock that the free of idle
+/// allocations needs. `call` can also be the consumer's own
 /// Vulkan call on the device, such as `vkQueuePresentKHR`, whose loss the consumer reports with a
 /// `DeviceLoss` it makes of that call's name and result ([`Device::report_loss`]).
 ///
@@ -178,7 +212,7 @@ pub(crate) struct CbInner {
     changed: Condvar,
 }
 
-struct CbState {
+pub(crate) struct CbState {
     status: CommandBufferStatus,
     error: Option<CommandBufferError>,
     /// The handlers have run: waits for completion return.
@@ -186,8 +220,9 @@ struct CbState {
     /// Scheduled, and its scheduled handlers have returned (or it has none): waits for
     /// scheduling return.
     scheduled_ran: bool,
-    /// Until commit: what is recorded, and the device.
-    building: Option<Building>,
+    /// Until commit: what is recorded, and the device, boxed once at the command buffer's making,
+    /// so that an encoder's open and close move its box alone.
+    pub(crate) building: Option<Box<Building>>,
     /// Ended while enqueued and not yet committed (an abandon, a loss or a quiesce): the commit
     /// ends it with this error, behind its queue's work held or in flight.
     ended: Option<CommandBufferError>,
@@ -211,7 +246,7 @@ impl CbState {
             return Err(Error::Refused(Refusal::EncoderOpen));
         }
         self.building
-            .as_mut()
+            .as_deref_mut()
             .ok_or(Error::Refused(Refusal::Committed))
     }
 }
@@ -293,9 +328,12 @@ pub(crate) struct Building {
     pushed: Pushed,
     /// The current segment wrote memory the host may read: its end barrier reaches the host.
     host_written: bool,
-    /// The vertex buffers bound in the current segment's command buffer: binding, buffer and
-    /// offset. Vulkan keeps a binding across renderings and pipeline binds of one command buffer.
-    vertex: Vec<(u32, vk::Buffer, u64)>,
+    /// The vertex buffers bound in the current segment's command buffer: binding, buffer, offset
+    /// and the stride bound as dynamic state, `None` where the binding holds none: it was bound
+    /// without one, or a pipeline whose strides are static was bound since, which leaves the
+    /// dynamic strides undefined (Vulkan's dynamic state). Vulkan keeps a binding across
+    /// renderings and pipeline binds of one command buffer.
+    vertex: Vec<(u32, vk::Buffer, u64, Option<u64>)>,
     /// What the encoders counted since the last one ended, added to the device's counters as each
     /// ends ([`CommandBuffer::close_encoder`]).
     tally: Tally,
@@ -408,6 +446,28 @@ pub(crate) struct Gpu {
     /// for, and recorded nothing: it retires with [`CommandBufferError::InvalidResource`]
     /// ([`Building::invalid_resource`]).
     pub(crate) invalid_resource: bool,
+    /// The first of its commands that may reach a resource past what it keeps
+    /// ([`Building::reaches_unbound`]); None where every command reaches only what it keeps.
+    pub(crate) unbound: Option<Unbound>,
+}
+
+/// What makes a command buffer reach a resource past the objects it keeps ([`Gpu::kept`],
+/// [`Gpu::blocks`]): a resource no encoder call named, through an address or a resource ID that
+/// memory holds. A release waits for every such command buffer committed before it, and for no
+/// other (`crate::memory::Wait`): what a command buffer keeps is not released before it retires.
+/// These are every path that sets [`Gpu::unbound`], and [`Building::reaches_unbound`] is the one
+/// setter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unbound {
+    /// A dispatch or a draw of a pipeline state whose functions may reach a resource through
+    /// something other than their bound slots, for any use
+    /// (`PipelineInterface::reaches_unbound_handles`): an argument buffer's resources, an address
+    /// stored in a buffer, a resource ID, an indirect command buffer, ray tracing, a call the
+    /// translator cannot see into, or a fact the interface does not state.
+    Pipeline,
+    /// An execution of an indirect command buffer's commands: its records name buffers by address
+    /// and states the runtime resolves, which no encoder call named.
+    IndirectCommands,
 }
 
 /// Whether `segments` hold nothing for the GPU: no commands, wait or signal ([`Gpu::is_empty`]).
@@ -488,6 +548,8 @@ pub(crate) struct Pending {
     pub(crate) handlers: Handlers,
     /// It took a pair of timestamp queries.
     pub(crate) timed: bool,
+    /// The host time at its commit ([`host_time`](crate::host_time)).
+    pub(crate) committed: u64,
 }
 
 impl Pending {
@@ -496,7 +558,8 @@ impl Pending {
     /// in the last segment, which its commit gave commands unless the command buffer has nothing
     /// for the GPU. A segment is passed once the submit thread stages it into its queue's group,
     /// which is always submitted: it goes before any later one, and at a loss or a failed
-    /// submission the command buffer ends `DeviceLost`, whose timestamps are never read. So the
+    /// submission the command buffer ends `DeviceLost`, or `OutOfMemory` where the submission
+    /// withdrew it, whose timestamps are never read. So the
     /// completion thread reads, with no wait, only queries of a submission it saw complete
     /// (`readback::timestamps`), which wrote both unless the device cancelled it.
     pub(crate) fn stamps_written(&self) -> u32 {
@@ -540,7 +603,7 @@ impl CommandBuffer {
                     error: None,
                     finished: false,
                     scheduled_ran: false,
-                    building: Some(Building {
+                    building: Some(Box::new(Building {
                         device,
                         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                         buffer_lends: 0,
@@ -563,6 +626,7 @@ impl CommandBuffer {
                             input_sets: crate::bound::Sets::default(),
                             coherence,
                             invalid_resource: false,
+                            unbound: None,
                         },
                         handlers: Handlers {
                             scheduled: Vec::new(),
@@ -584,7 +648,7 @@ impl CommandBuffer {
                         tally: Tally::default(),
                         presents: Vec::new(),
                         marks: None,
-                    }),
+                    })),
                     ended: None,
                     times: Times::default(),
                     encoding: false,
@@ -626,7 +690,7 @@ impl CommandBuffer {
 
     /// Takes what is being recorded for an encoder, until [`close_encoder`](Self::close_encoder).
     /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`].
-    pub(crate) fn open_encoder(&self) -> Result<Building, Error> {
+    pub(crate) fn open_encoder(&self) -> Result<Box<Building>, Error> {
         let mut state = self.state();
         state.open()?;
         state.encoding = true;
@@ -638,7 +702,7 @@ impl CommandBuffer {
 
     /// Gives back what an encoder recorded into, adding what it counted to the device's counters:
     /// once an encoder, so that no command it recorded wrote a counter the device's threads share.
-    pub(crate) fn close_encoder(&self, mut building: Building) {
+    pub(crate) fn close_encoder(&self, mut building: Box<Building>) {
         (building.device.core().counters).add(&mut building.tally);
         let mut state = self.state();
         state.building = Some(building);
@@ -698,7 +762,8 @@ impl CommandBuffer {
     /// drawable is presented at the commit: from then it is the presentation engine's, until the
     /// consumer acquires it again ([`Texture::drawable_acquired`]). A command buffer dropped
     /// uncommitted leaves it acquired. One that ends without running
-    /// ([`CommandBufferError::NotRun`], [`CommandBufferError::DeviceLost`]) before its submission
+    /// ([`CommandBufferError::NotRun`], [`CommandBufferError::DeviceLost`]) before its submission,
+    /// or that its submission withdrew for want of memory ([`CommandBufferError::OutOfMemory`]),
     /// is never scheduled and signals nothing: its status goes to [`CommandBufferStatus::Error`],
     /// its scheduled handlers run as it retires, and the image stays acquired, in its home layout
     /// or not yet moved there; the consumer presents nothing and makes its swapchain again.
@@ -874,7 +939,7 @@ impl CommandBuffer {
             stamps,
             presents,
             ..
-        } = building;
+        } = *building;
         state.times.kernel_start = times::host_time();
         state.stamps = stamps;
         // Its drawables are presented: the presentation engine's once it has run.
@@ -882,8 +947,10 @@ impl CommandBuffer {
             drawable.presented();
         }
         let seq = work.seq();
-        // What is given back from now waits for this command buffer (`crate::memory::Wait`).
-        core.pool.committed(seq);
+        // What is given back from now waits for this command buffer where it may reach past what
+        // it keeps (`crate::memory::Wait`).
+        core.pool
+            .committed(seq, gpu.unbound.is_some(), state.times.kernel_start);
         let pending = Pending {
             seq,
             next: 0,
@@ -891,6 +958,7 @@ impl CommandBuffer {
             gpu,
             handlers,
             timed: stamps.is_some(),
+            committed: state.times.kernel_start,
         };
         state.status = CommandBufferStatus::Committed;
         if state.waiters > 0 {
@@ -1082,13 +1150,24 @@ impl CommandBuffer {
 
     /// `GPUStartTime`, in nanoseconds of [`host_time`](crate::host_time) where Metal gives
     /// seconds: the timestamp written where its first commands began, placed on the host clock by
-    /// the device's last calibration of its clock against the host's
-    /// (`vkGetCalibratedTimestampsEXT`, read as the device starts and again at a completion once
-    /// 100 ms have passed since the last), and never later than the completion the runtime
-    /// observed. 0 until it completes, and for one that ended with an error. One whose segments
-    /// hold no commands, no event wait and no event signal writes no timestamp: its start and end
-    /// are one time, the latest GPU end of its queue's command buffers before it, or its kernel
-    /// end where that is later, as Metal reports for a command buffer that does no work.
+    /// the device's last pairing of its clock with the host's, and never later than the
+    /// completion the runtime observed. A device with clock calibration pairs by reading both
+    /// clocks together (`vkGetCalibratedTimestampsKHR`, or the EXT's, as the device starts and
+    /// again at a completion once 100 ms have passed since the last). A device without it pairs
+    /// by the completion: the latest end timestamp of the command buffers the runtime saw complete
+    /// together, at the host time it saw them, taken at the first completion and again at a
+    /// completion once 100 ms have passed. Where Metal reports the moment the GPU began, such a
+    /// device reports one later by up to the time the runtime took to see a completion, and two
+    /// command buffers of one queue can be reported overlapping, or a later one starting before
+    /// an earlier one's end, by up to the difference of two completions' latencies (the runtime's
+    /// known gaps). 0 until it completes; for one that ended with an error, its run's times where
+    /// the GPU ran it, as Metal reports them for such a command buffer, and 0 where no timestamp
+    /// was read (the device lost, out of memory, or it ended before its work was submitted). One
+    /// whose segments hold no commands, no event wait and no event signal writes no timestamp:
+    /// where it completed or ended [`InvalidResource`](CommandBufferError::InvalidResource), its
+    /// start and end are one time, the latest GPU end of its queue's command buffers before it,
+    /// or its kernel end where that is later, as Metal reports for a command buffer that does no
+    /// work.
     pub fn gpu_start_time(&self) -> u64 {
         self.state().times.gpu_start
     }
@@ -1097,13 +1176,15 @@ impl CommandBuffer {
     /// the timestamp written as the last command of its last segment, after the copies back of
     /// the images its commands wrote to their buffers and its end barrier (with the moves of the
     /// drawables it presents), so that from [`gpu_start_time`](Self::gpu_start_time) it spans all
-    /// the GPU work done for it. Placed on the host clock through the device's calibrated
-    /// timestamps as [`gpu_start_time`](Self::gpu_start_time) is, and never later than the
-    /// completion the runtime observed; their difference is the two timestamps' own span. The
-    /// uploads and copy-ins the runtime submits ahead of it are not in it
+    /// the GPU work done for it. Placed on the host clock by the device's last pairing as
+    /// [`gpu_start_time`](Self::gpu_start_time) is, with its differences from Metal's, and never
+    /// later than the completion the runtime observed; their difference is the two timestamps'
+    /// own span on every device. The uploads and copy-ins the runtime submits ahead of it are not
+    /// in it
     /// ([`Metrics::runtime_command_buffer_gpu_nanos`](crate::Metrics::runtime_command_buffer_gpu_nanos)).
-    /// 0 until it completes, and for one that ended with an error; its start time for one that
-    /// writes no timestamp.
+    /// 0 until it completes; for one that ended with an error, its run's end where the GPU ran
+    /// it, and 0 where no timestamp was read, as [`gpu_start_time`](Self::gpu_start_time); its
+    /// start time for one that writes no timestamp.
     pub fn gpu_end_time(&self) -> u64 {
         self.state().times.gpu_end
     }
@@ -1153,7 +1234,7 @@ impl CommandBuffer {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn alias_checks_for_test(&self) -> Vec<usize> {
         let state = self.state();
-        let building = (state.building.as_ref()).expect("a command buffer not yet committed");
+        let building = (state.building.as_deref()).expect("a command buffer not yet committed");
         (building.gpu.segments.iter())
             .map(|segment| segment.aliased.as_ref().map_or(0, |part| part.checks()))
             .collect()
@@ -1709,24 +1790,61 @@ impl Building {
     /// Whether the graphics pipeline `pipeline` needs binding in the current command buffer, and
     /// whether it is the command buffer's first, before which set 1 is bound at the graphics bind
     /// point; it is bound from now.
-    pub(crate) fn bind_graphics(&mut self, pipeline: vk::Pipeline) -> (bool, bool) {
+    ///
+    /// A pipeline whose vertex binding strides are static (`strides` false) leaves every binding
+    /// without a dynamic stride once bound.
+    pub(crate) fn bind_graphics(&mut self, pipeline: vk::Pipeline, strides: bool) -> (bool, bool) {
         let first = self.drawn.is_none();
         let needed = self.drawn != Some(pipeline);
         self.drawn = Some(pipeline);
+        if needed && !strides {
+            self.forget_strides();
+        }
         (needed, first)
     }
 
-    /// Whether vertex buffer `binding` needs binding to `buffer` at `offset` in the current
-    /// command buffer: it holds another binding there, or none. It is bound so from now.
-    pub(crate) fn vertex_needed(&mut self, binding: u32, buffer: vk::Buffer, offset: u64) -> bool {
+    /// The runtime's own graphics pipeline `pipeline` is bound in the current command buffer
+    /// outside a render encoder (a sample copy's draw, `crate::blit::samples`): a draw after it
+    /// binds its own pipeline again, and its vertex buffers with their strides, which the bind of
+    /// a pipeline whose strides are static leaves undefined. Set 1 stays as it was bound: the own
+    /// pipeline is of the device's layout, and its bind disturbs no set, so a command buffer whose
+    /// first graphics pipeline it is still binds set 1 at its first draw.
+    pub(crate) fn own_graphics_bound(&mut self, pipeline: vk::Pipeline) {
+        if self.drawn.is_some() {
+            self.drawn = Some(pipeline);
+        }
+        self.forget_strides();
+    }
+
+    /// Every vertex binding the command buffer holds, as bound with no dynamic stride.
+    fn forget_strides(&mut self) {
+        for (.., stride) in &mut self.vertex {
+            *stride = None;
+        }
+    }
+
+    /// Whether vertex buffer `binding` needs binding to `buffer` at `offset`, with `stride` as
+    /// dynamic state where it is one, in the current command buffer: it holds another binding
+    /// there, or none, or another stride or none where one is asked. It is bound so from now.
+    pub(crate) fn vertex_needed(
+        &mut self,
+        binding: u32,
+        buffer: vk::Buffer,
+        offset: u64,
+        stride: Option<u64>,
+    ) -> bool {
         match self.vertex.iter_mut().find(|(held, ..)| *held == binding) {
-            Some((_, held, at)) if (*held, *at) == (buffer, offset) => false,
-            Some((_, held, at)) => {
-                (*held, *at) = (buffer, offset);
+            Some((_, held, at, kept))
+                if (*held, *at) == (buffer, offset) && (stride.is_none() || *kept == stride) =>
+            {
+                false
+            }
+            Some((_, held, at, kept)) => {
+                (*held, *at, *kept) = (buffer, offset, stride);
                 true
             }
             None => {
-                self.vertex.push((binding, buffer, offset));
+                self.vertex.push((binding, buffer, offset, stride));
                 true
             }
         }
@@ -1794,6 +1912,13 @@ impl Building {
         self.gpu.invalid_resource = true;
     }
 
+    /// A command recorded may reach a resource past what the command buffer keeps, by `cause`
+    /// ([`Unbound`]): every release from its commit waits for it to retire. The first cause is
+    /// kept.
+    pub(crate) fn reaches_unbound(&mut self, cause: Unbound) {
+        self.gpu.unbound.get_or_insert(cause);
+    }
+
     /// Copies `bytes` into the parameter ring, returning their address.
     pub(crate) fn write_ring(&mut self, bytes: &[u8]) -> Result<u64, Error> {
         Ok(self.write_ring_placed(bytes)?.address)
@@ -1803,6 +1928,13 @@ impl Building {
     pub(crate) fn write_ring_placed(&mut self, bytes: &[u8]) -> Result<Placed, Error> {
         self.tally.count(Metric::RingWrites);
         self.gpu.ring.write(self.device.core(), bytes)
+    }
+
+    /// Copies `bytes`, a compute encoder's `set_bytes` copy, into the parameter ring
+    /// ([`crate::ring::Writes::write_constant`]), returning where they lie.
+    pub(crate) fn write_ring_constant(&mut self, bytes: &[u8]) -> Result<Placed, Error> {
+        self.tally.count(Metric::RingWrites);
+        self.gpu.ring.write_constant(self.device.core(), bytes)
     }
 
     /// Keeps `buffer`, with its block and its device copy where it has one, until the command
@@ -1986,6 +2118,33 @@ impl Building {
             self.split()?;
         }
         let copies = self.overs_owed(reached, unbound);
+        self.record_overs(copies)
+    }
+
+    /// [`overs_before`](Self::overs_before) for a render pass's begin, which reaches no memory
+    /// outside its resources: of the copies in it records, those into an image `whole` names, an
+    /// attachment the pass's load writes whole, counted
+    /// ([`Metrics::over_copies_before_clears`](crate::Metrics::over_copies_before_clears)), which
+    /// `Reached::Whole` leaves none of.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    pub(crate) fn overs_before_pass<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+        whole: impl Fn(vk::Image) -> bool,
+    ) -> Result<(), Error> {
+        if !self.copies_over() {
+            return Ok(());
+        }
+        if !self.last().signals.is_empty() {
+            self.split()?;
+        }
+        let copies = self.overs_owed(reached, false);
+        for copy in copies.into.iter().filter(|copy| whole(copy.image)) {
+            self.tally.count(Metric::OverCopiesBeforeClears);
+            self.tally
+                .count_by(Metric::OverCopyBytesBeforeClears, copy.bytes);
+        }
         self.record_overs(copies)
     }
 
@@ -2180,6 +2339,7 @@ impl CbInner {
         // Its kernel start is still the host time at its commit.
         let committed = state.times.kernel_start;
         (self.queue.counters).stage(Stage::CommitToScheduled, now.saturating_sub(committed));
+        (self.queue.counters).unsubmitted_for(now.saturating_sub(committed));
         let before = self.queue.last_scheduled.fetch_max(now, Relaxed);
         state.times.kernel_start = state.times.kernel_start.max(before);
         state.times.kernel_end = now;
@@ -2253,6 +2413,7 @@ pub(crate) fn retire(
 ) {
     let Completion {
         gpu_times,
+        gpu_run,
         round,
         spans,
         expects,
@@ -2267,8 +2428,8 @@ pub(crate) fn retire(
     // Its own GPU run, by its timestamps, sets what its queue expects of the next
     // (`QueueInner::expected_run`, which bounds the groups `submit.rs` joins), now or as its
     // submission's last retires (`Completion::expects`).
-    if let (true, Some((start, end))) = (expects, gpu_times) {
-        inner.queue.ran(end.saturating_sub(start));
+    if let (true, Some(run)) = (expects, gpu_run) {
+        inner.queue.ran(run);
     }
     // The GPU's writes to Shared memory are the host's before anything tells it the command buffer
     // completed: its status, a wait for it, its handlers (`crate::coherence`). Settled while it
@@ -2282,13 +2443,22 @@ pub(crate) fn retire(
         }
     }
     // What was released while it was in flight may go (`crate::memory::Wait`).
-    core.pool.ended();
+    core.pool.ended(gpu.unbound.is_some());
     let (stamps, stages) = {
         let mut state = lock(&inner.state);
-        // One with nothing for the GPU, as Metal reports it: its start and end equal, at its
-        // queue's previous command buffer's end or its own kernel end, whichever is later.
+        // One whose timestamps were read has the times they place, as Metal reports the run of a
+        // command buffer that ended with an error after the GPU ran it as well as one that
+        // completed. One with nothing for the GPU that completed, or that ended
+        // `InvalidResource`, an error decided as it was encoded that leaves it to its queue's
+        // order, has the times Metal reports for a command buffer that does no work: its start
+        // and end equal, at its queue's previous command buffer's end or its own kernel end,
+        // whichever is later; Metal reported positive, ordered times for every command buffer
+        // measured to end with an error. Any other that ended with an error with no timestamp
+        // read (`NotRun`, `DeviceLost`, `OutOfMemory`) has GPU times of 0, `MTLCommandBuffer.h`'s
+        // answer for one that "has not started".
+        let placed = matches!(error, None | Some(CommandBufferError::InvalidResource));
         let gpu_times = gpu_times.or_else(|| {
-            (error.is_none() && nothing_for_the_gpu(&gpu.segments)).then(|| {
+            (placed && nothing_for_the_gpu(&gpu.segments)).then(|| {
                 let at = (inner.queue.last_end.load(Relaxed)).max(state.times.kernel_end);
                 (at, at)
             })
@@ -2298,10 +2468,11 @@ pub(crate) fn retire(
             state.times.gpu_end = end;
             inner.queue.last_end.fetch_max(end, Relaxed);
         }
-        // One whose submission was a copy-in it took counts no stages: the copy's GPU run is the
-        // runtime's own (`Metrics::runtime_command_buffer_gpu_nanos`), and its handlers wait for
-        // that run, not for a GPU end of its own.
-        let stages = (gpu_times.filter(|_| error.is_none() && !gpu.copy_in_only))
+        // Its stages are those of the times it reports, an error's included. One whose
+        // submission was a copy-in it took counts no stages: the copy's GPU run is the runtime's
+        // own (`Metrics::runtime_command_buffer_gpu_nanos`), and its handlers wait for that run,
+        // not for a GPU end of its own.
+        let stages = (gpu_times.filter(|_| !gpu.copy_in_only))
             .map(|(start, end)| (state.times.kernel_end, start, end));
         state.status = match error {
             Some(_) => CommandBufferStatus::Error,
@@ -2329,6 +2500,7 @@ pub(crate) fn retire(
         input_sets,
         coherence: _,
         invalid_resource: _,
+        unbound: _,
     } = gpu;
     if let Some(recorder) = recorder {
         core.recorders.give_back(core, recorder);
@@ -2379,6 +2551,18 @@ pub(crate) fn retire(
     handle.inner.changed.notify_all();
 }
 
+/// The writes `segments` recorded of textures over a Managed buffer's device copy in an image of
+/// their own, which never run (their command buffer never committed, or ended before they were
+/// submitted): each owes nothing, so a texture's release keeps no image for one
+/// (`crate::over::ManagedOvers`).
+pub(crate) fn unpend(segments: &[Segment]) {
+    for (texture, _) in segments.iter().flat_map(|segment| &segment.managed_wrote) {
+        if let Some(buffer) = texture.managed_over() {
+            buffer.over_entries().unpend(texture.id());
+        }
+    }
+}
+
 impl Drop for CbInner {
     fn drop(&mut self) {
         let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -2391,7 +2575,7 @@ impl Drop for CbInner {
             stamps,
             presents,
             ..
-        }) = state.building.take()
+        }) = state.building.take().map(|building| *building)
         {
             // Its drawables stay acquired, for another present.
             for (drawable, _) in &presents {
@@ -2400,6 +2584,7 @@ impl Drop for CbInner {
             let core = device.core();
             let Gpu {
                 recorder,
+                segments,
                 mut kept,
                 ring,
                 queries,
@@ -2407,6 +2592,7 @@ impl Drop for CbInner {
                 input_sets,
                 ..
             } = gpu;
+            unpend(&segments);
             if let Some(recorder) = recorder {
                 core.recorders.give_back(core, recorder);
             }

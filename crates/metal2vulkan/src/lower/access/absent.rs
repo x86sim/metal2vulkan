@@ -46,6 +46,23 @@ impl AbsentRead {
 /// Select the read of `inst` when it is a [`FunctionConstant::AbsentRead`] or
 /// [`FunctionConstant::AbsentMemory`] call, `None` otherwise.
 pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Option<AbsentRead>, Error> {
+    // x86Sim: a load of a value (not a pointer) through a constant device or constant address that
+    // can only be null: the frontend folds the members of a buffer a function constant removed into
+    // literal addresses (`memory::provenance` reads them as the null pointer displaced) behind a
+    // guard the run never takes. A load through a gated-off buffer reads zero.
+    if let InstKind::Load {
+        ptr: ptr @ Value::Const(_),
+        volatile: false,
+        atomic: None,
+        ..
+    } = &inst.kind
+    {
+        let pointer = matches!(cx.entry.module.types().get(inst.ty), Some(Type::Ptr { .. }));
+        if !pointer && super::pointer::only_null(cx, *ptr) {
+            let result = Some(cx.lowered_repr(Value::Inst(at), inst.ty)?);
+            return Ok(Some(AbsentRead { result }));
+        }
+    }
     let InstKind::Call(call) = &inst.kind else {
         return Ok(None);
     };

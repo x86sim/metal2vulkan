@@ -7,7 +7,8 @@ use crate::air::ir::{BinOp, Const, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::device::requirements::{VkFeature, VkLimit};
 use crate::error::{
-    Capability, Error, Feature, InternalError, InternalKind, LowerFamily, Unsupported,
+    ArgumentBufferCause, Capability, Error, Feature, InternalError, InternalKind, LowerFamily,
+    Unsupported,
 };
 use crate::lower::access::handle::HandleTarget;
 use crate::lower::select::SelectCx;
@@ -290,26 +291,37 @@ pub fn select_sampling(
     if texture == HandleTarget::One(Candidate::Absent) {
         return AbsentArgument::select(cx, at, inst);
     }
-    // A static texture sampled through an argument buffer's sampler would pair the slot's own
-    // image with the heap sampler; it is not implemented.
-    if crate::lower::access::handle::heap_sampler_target(cx, smp)?.is_some() {
-        return Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into());
-    }
-    let sampler = crate::lower::access::handle::sampler_target(cx, smp, m)?;
-    // A sampling through the absent sampler is the absent read too.
-    if sampler == HandleTarget::One(Candidate::Absent) {
-        return AbsentArgument::select(cx, at, inst);
-    }
-    if matches!(texture, HandleTarget::Null) {
+    let null_only = match &texture {
+        HandleTarget::Null => true,
+        // x86Sim: a handle loaded through the null pointer (`HandleStrategy::NullLoad`) has the
+        // null candidate alone, a switch of no arm
+        HandleTarget::Switch { cands, .. } => cands.is_empty(),
+        HandleTarget::One(_) => false,
+    };
+    if null_only {
         // A sample of the null texture (a `null`, `undef`, or `poison` handle; an absent texture
         // argument's observed reads are absent reads) is the null arm alone, zero, as any read of
-        // it; it reads no image and has no tangled instruction.
+        // it; it reads no image and has no tangled instruction. x86Sim: whatever samples it, an
+        // argument buffer's sampler too (a texture read through a literal address,
+        // `memory::provenance`'s loads through null).
         return Ok(TextureStrategy::Switch(Box::new(Switch {
             handles: Vec::new(),
             arms: Vec::new(),
             null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
             prelude: Prelude::Nothing,
         })));
+    }
+    // A static texture sampled through an argument buffer's sampler would pair the slot's own
+    // image with the heap sampler; it is not implemented.
+    if crate::lower::access::handle::heap_sampler_target(cx, smp)?.is_some() {
+        return Err(
+            Unsupported::argument_buffer(ArgumentBufferCause::HeapSamplerOnSlotTexture).into(),
+        );
+    }
+    let sampler = crate::lower::access::handle::sampler_target(cx, smp, m)?;
+    // A sampling through the absent sampler is the absent read too.
+    if sampler == HandleTarget::One(Candidate::Absent) {
+        return AbsentArgument::select(cx, at, inst);
     }
     if matches!(sampler, HandleTarget::Null) {
         // A texture that may be present sampled through the null sampler (a `null`, `undef`, or
@@ -1943,7 +1955,9 @@ fn select_one(
             }
         }
         (ImageRef::Slot(_), SamplerArg::Heap(_)) => {
-            return Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into())
+            return Err(
+                Unsupported::argument_buffer(ArgumentBufferCause::HeapSamplerOnSlotTexture).into(),
+            )
         }
     };
     // A depth comparison, the device's, reads the texture's depth image, which Vulkan may hold

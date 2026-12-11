@@ -339,8 +339,8 @@ fn wide(cx: &SelectCx<'_>, v: Value) -> Option<RootSetId> {
     }
 }
 
-/// The wide operand `v`: refused unless it is a wide pointer value, a literal address among
-/// constants (`pointer::literal_operand`).
+/// The wide operand `v`: refused unless it is a wide pointer value (a constant pointer is not
+/// materialized).
 fn wide_operand(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
     if wide(cx, v).is_none() {
         return Err(refuse(AccessCause::ConstantOperand));
@@ -496,7 +496,8 @@ fn static_access(
     m: &mut Meter,
 ) -> Result<Access, Error> {
     let (targets, null) = static_roots(cx, ptr, m)?;
-    let fixed = super::fixed_offset(cx, ptr) && !speculative;
+    let constant = super::fixed_offset(cx, ptr);
+    let fixed = constant && !speculative;
     for t in &targets {
         let plan = cx
             .memory
@@ -506,6 +507,9 @@ fn static_access(
         let slot = plan.slot;
         cx.push.insert(PushField::SlotBindOffset(slot));
         super::note_variable(cx, slot, fixed, !write);
+        if !constant {
+            super::note_indexed(cx, slot);
+        }
     }
     Ok(Access {
         ptr: operand(cx, ptr)?,
@@ -585,7 +589,7 @@ pub fn select(
                 c => operand(cx, *c)?,
             };
             let side = |v: Value| -> Result<Side, Error> {
-                if super::pointer::null_constant(cx, v) {
+                if super::pointer::null_pointer(cx, v) {
                     return Ok(Side::Null);
                 }
                 wide_operand(cx, v).map(Side::Ptr)
@@ -950,9 +954,10 @@ fn cell(cx: &mut SelectCx<'_>, ptr: Value, leaf: Leaf, write: bool) -> Result<Lo
     })
 }
 
-/// Whether `v` is a null pointer constant (`null`, `undef`, or `poison`).
+/// Whether `v` is the null pointer: a null pointer constant (`null`, `undef`, or `poison`), or a
+/// pointer whose only root is null at offset 0 (`pointer::null_pointer`).
 fn is_null(cx: &SelectCx<'_>, v: Value) -> bool {
-    super::pointer::null_constant(cx, v)
+    super::pointer::null_pointer(cx, v)
 }
 
 fn align_of(a: Option<Align>) -> u64 {

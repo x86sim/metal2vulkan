@@ -66,7 +66,9 @@ pub use words::{Member as WordMember, Source as WordSource, WordWebs};
 /// Where a pointer value may point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Root {
-    /// The null pointer (also `undef`/`poison` pointers, a valid refinement): root 0.
+    /// The null pointer (also `undef`/`poison` pointers, a valid refinement): root 0. A pointer
+    /// loaded through a device or constant pointer whose only root is null is null too: such a
+    /// load reads zero.
     Null,
     /// Entry parameter `n` (a buffer, argument buffer, threadgroup region, or resource handle;
     /// for a buffer table, the table itself).
@@ -1388,6 +1390,29 @@ impl<'a> Cx<'a> {
         self.e.module.types().get(t)
     }
 
+    /// x86Sim: the address of a device or constant pointer constant that casts a literal integer
+    /// (`inttoptr`), read as the null pointer's offset (the fact of such a constant). `None` for
+    /// any other constant.
+    fn literal_offset(&self, value: &Const, ty: TypeId) -> Option<i64> {
+        let Const::Expr(ConstExpr::Cast {
+            op: CastOp::IntToPtr,
+            ops: [i],
+        }) = value
+        else {
+            return None;
+        };
+        if !matches!(
+            self.space_of(ty),
+            Some(AddrSpace::Device | AddrSpace::Constant)
+        ) {
+            return None;
+        }
+        match self.e.module.consts().get(*i).map(|c| &c.value)? {
+            Const::Int(a) => i64::try_from(*a).ok(),
+            _ => None,
+        }
+    }
+
     fn space_of(&self, t: TypeId) -> Option<AddrSpace> {
         match self.ty(t)? {
             Type::Ptr { space } => Some(*space),
@@ -1474,6 +1499,7 @@ impl<'a> Cx<'a> {
                 stack.extend(pending);
                 continue;
             }
+            let literal = self.literal_offset(&k.value, k.ty);
             let fact = match &k.value {
                 Const::Null | Const::Undef | Const::Poison => {
                     let s = self.sets.single(Root::Null, m)?;
@@ -1482,6 +1508,20 @@ impl<'a> Cx<'a> {
                 Const::GlobalAddr(g) => {
                     let s = self.sets.single(Root::Global(*g), m)?;
                     PtrFact::at(s, 0)
+                }
+                // x86Sim: a device or constant pointer of a literal address points into no object:
+                // the frontend folds the members of a buffer a function constant removed into
+                // literal addresses (a custom surface shader's light buffer: a pointer at 272, a
+                // word at 192) behind a guard the run never takes. As a buffer so removed is the
+                // null reference (`canon::interface`), the address is the null pointer displaced
+                // by it, as a constant `getelementptr` of null is, and a load through it reads
+                // zero: the null pointer, the null handle.
+                Const::Expr(ConstExpr::Cast {
+                    op: CastOp::IntToPtr,
+                    ..
+                }) if literal.is_some() => {
+                    let s = self.sets.single(Root::Null, m)?;
+                    PtrFact::at(s, literal.unwrap_or(0))
                 }
                 Const::Expr(ConstExpr::Cast {
                     op: CastOp::IntToPtr,
@@ -1687,6 +1727,29 @@ impl<'a> Cx<'a> {
         Ok(true)
     }
 
+    /// The fact of a pointer loaded through device or constant pointer `ptr` of fact `f` when `f`'s
+    /// only root is null: the null pointer, at offset 0. Such a load reads zero (a buffer or
+    /// argument buffer a function constant removes is the null reference, `canon::interface`), so
+    /// the pointer it reads is null, and a texture or sampler it reads is the null handle. `None`
+    /// for any other pointer.
+    fn loaded_through_null(
+        &mut self,
+        ptr: Value,
+        f: PtrFact,
+        m: &mut Meter,
+    ) -> Result<Option<PtrFact>, Error> {
+        if self.sets.get(f.roots) != [Root::Null]
+            || !matches!(
+                self.space_of_value(ptr),
+                Some(AddrSpace::Device | AddrSpace::Constant)
+            )
+        {
+            return Ok(None);
+        }
+        let s = self.sets.single(Root::Null, m)?;
+        Ok(Some(PtrFact::at(s, 0)))
+    }
+
     /// The transfer function of pointer-typed instruction `id`.
     fn transfer(&mut self, id: InstId, inst: &Inst, m: &mut Meter) -> Result<PtrFact, Error> {
         // An element of a handle-array parameter is one of that parameter's handles: the
@@ -1698,6 +1761,9 @@ impl<'a> Cx<'a> {
             // handle-array element never joins a premature `Dynamic`.
             if f == PtrFact::BOTTOM {
                 return Ok(f);
+            }
+            if let Some(null) = self.loaded_through_null(*ptr, f, m)? {
+                return Ok(null);
             }
             if let [Root::Param(p)] = self.sets.get(f.roots) {
                 let p = *p;
@@ -1729,6 +1795,10 @@ impl<'a> Cx<'a> {
                 // As for a load: revisited through the flow edge once the operand is reached.
                 if f == PtrFact::BOTTOM {
                     return Ok(f);
+                }
+                // The integer a load through the null pointer reads is zero, as a pointer load's.
+                if let Some(null) = self.loaded_through_null(ptr, f, m)? {
+                    return Ok(null);
                 }
                 if let [Root::Param(p)] = self.sets.get(f.roots) {
                     if self.abi.handle_array(*p).is_some() {

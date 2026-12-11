@@ -14,7 +14,7 @@ use std::path::Path;
 /// bumps it says what changed; this comment keeps no history.
 macro_rules! analyzer_version {
     () => {
-        "structural-triage-v87"
+        "structural-triage-v93"
     };
 }
 
@@ -104,6 +104,18 @@ pub struct StructuralTriage {
     /// ([`AuditTarget::UlongTextures`]) whatever its requirements.
     #[serde(default)]
     pub ulong_texture: bool,
+    /// Some texture or sampler operation of the entry's module reads its handle out of a buffer
+    /// that binds no argument buffer: a `void *` or plain-data buffer argument read as a struct of
+    /// handles, at its own bytes or through a pointer loaded from them, or handed to code this
+    /// module does not show
+    /// ([`crate::executor_contract::layoutless_handles::LayoutlessHandles::family`]). Descriptive,
+    /// like `ulong_texture`: both executors place a handle at the bound buffer's own bytes, the
+    /// requirement names what no case places, and the focused audit selects the family by this
+    /// fact ([`AuditTarget::LayoutlessBufferHandles`]) whatever its requirements. A handle a
+    /// linked function reads from such a buffer is in the linked module, not this one: those rows
+    /// are [`AuditTarget::LinkedFunctions`]'.
+    #[serde(default)]
+    pub layoutless_buffer_handles: bool,
     /// The declared type of each varying the entry reads, in location order, when it is a
     /// fragment function (the reflection's `varyings`; `?` where the AIR names no type); empty
     /// for any other entry. Descriptive, like `ulong_texture`: both executors draw a fragment case
@@ -144,6 +156,9 @@ pub enum AuditTarget {
     SampleRate,
     /// Modules that operate on a Metal `ulong` texture ([`StructuralTriage::ulong_texture`]).
     UlongTextures,
+    /// Entries whose module reads a texture or sampler handle out of a buffer that binds no
+    /// argument buffer ([`StructuralTriage::layoutless_buffer_handles`]).
+    LayoutlessBufferHandles,
     /// Fragment functions that read varyings ([`StructuralTriage::fragment_varyings`]).
     FragmentVaryings,
     /// Entries that reference visible functions of another module
@@ -154,6 +169,11 @@ pub enum AuditTarget {
     TileFunctions,
     /// Object and mesh functions ([`StructuralTriage::mesh_draw`]).
     MeshDraws,
+    /// Modules that call a barrier, `air.wg.barrier` or `air.simdgroup.barrier`, in either AIR
+    /// form (the two-operand AIR 2.8 call or the three-operand AIR 2.9 one share the symbol), by
+    /// their calls ([`StructuralTriage::air_calls`]). A fence (`air.atomic.fence`) is not a
+    /// barrier.
+    Barriers,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -282,6 +302,9 @@ pub fn select_cached_audit_target_after(
             "coalesce(json_array_length(t.result_json, '$.sample_rate'), 0) > 0"
         }
         AuditTarget::UlongTextures => "json_extract(t.result_json, '$.ulong_texture') = 1",
+        AuditTarget::LayoutlessBufferHandles => {
+            "json_extract(t.result_json, '$.layoutless_buffer_handles') = 1"
+        }
         AuditTarget::FragmentVaryings => {
             "coalesce(json_array_length(t.result_json, '$.fragment_varyings'), 0) > 0"
         }
@@ -290,6 +313,10 @@ pub fn select_cached_audit_target_after(
         }
         AuditTarget::TileFunctions => "json_extract(t.result_json, '$.tile_function') = 1",
         AuditTarget::MeshDraws => "json_type(t.result_json, '$.mesh_draw') = 'object'",
+        AuditTarget::Barriers => {
+            "EXISTS (SELECT 1 FROM json_each(t.result_json, '$.air_calls') c \
+             WHERE c.key IN ('air.wg.barrier', 'air.simdgroup.barrier'))"
+        }
     };
     let sql = format!(
         "SELECT s.air_sha256 FROM sources s JOIN triage_analysis t USING (air_sha256) \
@@ -704,6 +731,32 @@ pub fn classify(source: &SourceRow) -> Result<StructuralTriage, String> {
     Ok(classify_inner(&*entry_row(source)?, true))
 }
 
+/// The plain buffers' handles of `source`'s entry ([`entry_row`]), as classification reads them for
+/// [`StructuralTriage::layoutless_buffer_handles`] and the requirement, with the reasons it raises
+/// for: what the focused audit counts. `None` where the entry does not reflect.
+pub fn layoutless_handles(
+    source: &SourceRow,
+) -> Result<Option<crate::executor_contract::layoutless_handles::LayoutlessHandles>, String> {
+    let row = entry_row(source)?;
+    Ok(reflect(&row).map(|(_, reflection)| {
+        crate::executor_contract::layoutless_handles::layoutless_handles(&row.air_ll, &reflection)
+    }))
+}
+
+/// Where the layoutless trace gave up on the handles it raises as untraced in `source`'s entry
+/// ([`crate::executor_contract::layoutless_handles::untraced_steps`]); empty where the entry does
+/// not reflect.
+pub fn layoutless_untraced_steps(
+    source: &SourceRow,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let row = entry_row(source)?;
+    Ok(reflect(&row)
+        .map(|(_, reflection)| {
+            crate::executor_contract::layoutless_handles::untraced_steps(&row.air_ll, &reflection)
+        })
+        .unwrap_or_default())
+}
+
 /// Classify corpus-wide support requirements without deriving the expensive per-call structural
 /// signature. The blocker and tooling results are identical to [`classify`].
 pub fn classify_summary(source: &SourceRow) -> Result<StructuralTriage, String> {
@@ -742,6 +795,10 @@ fn classify_inner(source: &SourceRow, include_signature: bool) -> StructuralTria
         &calls,
     );
     let ulong_texture = crate::executor_contract::calls_ulong_texture(&calls);
+    let layoutless_buffer_handles = reflection.as_ref().is_some_and(|(_, reflection)| {
+        crate::executor_contract::layoutless_handles::layoutless_handles(&source.air_ll, reflection)
+            .family
+    });
     let fragment_varyings = reflection
         .as_ref()
         .filter(|(stage, _)| *stage == crate::case::Stage::Fragment)
@@ -767,6 +824,7 @@ fn classify_inner(source: &SourceRow, include_signature: bool) -> StructuralTria
         rasterization_rate_map,
         sample_rate,
         ulong_texture,
+        layoutless_buffer_handles,
         fragment_varyings,
         linked_functions,
         tooling_requirements,
@@ -1140,7 +1198,7 @@ entry:
         connection
             .execute_batch(
                 "CREATE TABLE sources (air_sha256 TEXT PRIMARY KEY, stage TEXT NOT NULL);\n\
-                 INSERT INTO sources VALUES ('device', 'Kernel'), ('ray', 'Kernel'), ('visible', 'Kernel'), ('command-call', 'Kernel'), ('command-resource', 'Kernel'), ('imageblock', 'Fragment'), ('pipelines', 'Kernel'), ('tile', 'Kernel'), ('rate-map', 'Kernel'), ('sample-rate', 'Fragment'), ('ulong', 'Kernel'), ('varyings', 'Fragment'), ('linked', 'Kernel'), ('mesh', 'Mesh');",
+                 INSERT INTO sources VALUES ('device', 'Kernel'), ('ray', 'Kernel'), ('visible', 'Kernel'), ('command-call', 'Kernel'), ('command-resource', 'Kernel'), ('imageblock', 'Fragment'), ('pipelines', 'Kernel'), ('tile', 'Kernel'), ('rate-map', 'Kernel'), ('sample-rate', 'Fragment'), ('ulong', 'Kernel'), ('varyings', 'Fragment'), ('linked', 'Kernel'), ('mesh', 'Mesh'), ('barrier-2-8', 'Kernel'), ('barrier-2-9', 'Kernel'), ('fence', 'Kernel');",
             )
             .unwrap();
         drop(connection);
@@ -1270,6 +1328,23 @@ entry:
         assert!(visible.linked_functions.is_empty() && varyings.linked_functions.is_empty());
         let mesh = classify(&entry_of("engine/mesh_draws.ll", "mesh_draws_mesh")).unwrap();
         assert!(mesh.mesh_draw.is_some() && tile.mesh_draw.is_none());
+        // Barriers of both AIR forms, a two-operand AIR 2.8 module and a three-operand AIR 2.9
+        // one: described by their calls, whatever their requirements. A fence alone is not one.
+        let barrier_2_8 = classify(&entry_of(
+            "engine/a4_simdgroup_barrier_skipped.ll",
+            "a4_simdgroup_barrier_skipped",
+        ))
+        .unwrap();
+        let barrier_2_9 =
+            classify(&entry_of("engine/a27_memory_order.ll", "a27_memory_order")).unwrap();
+        let fence = classify(&entry_of("engine/a4_device_fence.ll", "a4_device_fence")).unwrap();
+        assert!(barrier_2_8.air_calls.contains_key("air.simdgroup.barrier"));
+        assert!(barrier_2_9.air_calls.contains_key("air.wg.barrier"));
+        assert!(fence.air_calls.contains_key("air.atomic.fence"));
+        assert!(!fence
+            .air_calls
+            .keys()
+            .any(|call| call.ends_with(".barrier")));
         write_cached(
             &index,
             [
@@ -1287,9 +1362,16 @@ entry:
                 ("varyings", &varyings),
                 ("linked", &linked),
                 ("mesh", &mesh),
+                ("barrier-2-8", &barrier_2_8),
+                ("barrier-2-9", &barrier_2_9),
+                ("fence", &fence),
             ],
         )
         .unwrap();
+        assert_eq!(
+            select_cached_audit_target_after(&index, AuditTarget::Barriers, None, 10).unwrap(),
+            ["barrier-2-8", "barrier-2-9"]
+        );
         assert_eq!(
             select_cached_audit_target_after(&index, AuditTarget::MeshDraws, None, 10).unwrap(),
             ["mesh"]
