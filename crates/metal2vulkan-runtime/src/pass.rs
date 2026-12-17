@@ -9,7 +9,7 @@
 //! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]).
 //! An encoder can interrupt a rendering to record a copy or a memory barrier. Such a rendering
 //! must store even `DontCare` and `MultisampleResolve` attachments so a resume can load them. An
-//! eligible pass with cleared or `DontCare`-loaded memoryless `DontCare` or direct
+//! eligible pass with cleared or `DontCare`-loaded memoryless `DontCare` or
 //! `MultisampleResolve` colour, depth, or stencil attachments can defer its first begin until the
 //! encoder ends or interrupts, on both render pass objects (`crate::render_pass`) and dynamic
 //! rendering. Only the uninterrupted case discards those memoryless attachments. Unknown and late
@@ -47,8 +47,9 @@
 //! action normally stores the multisample texels too, as a `DontCare` store does: a rendering the
 //! encoder ends early and begins again resolves again as it ends, and its last resolve holds the
 //! pass's whole result; an uninterrupted pass with a `Memoryless` colour, depth, or stencil
-//! attachment and `MultisampleResolve` into a direct resolve target (or `DontCare` store) may omit
-//! the final store of the memoryless attachment while still storing the resolve target. A texture in place
+//! attachment and `MultisampleResolve` (including copy-out and stand-in resolves, whose resolved
+//! image stays stored) or `DontCare` store may omit the final store of the memoryless attachment
+//! while still storing the resolve target. A texture in place
 //! over a buffer whose linear image takes no attachment usage is
 //! resolved into through its resolve image (`Resolve::copy`): the pass moves the image from
 //! undefined, resolves into it, moves it to the transfer source layout as it ends, and the
@@ -1042,9 +1043,9 @@ impl DiscardMask {
 
 /// Passes with persistent output (stored directly or resolved) and discardable `Memoryless`
 /// colour, depth, or stencil attachments (`DontCare`, or `MultisampleResolve` whose resolve target
-/// is stored directly). Excludes visibility queries, late stores, internal copies, layered
-/// rendering, and extra planes. An interrupted encoder must retain every attachment in memory
-/// until resumed draws finish.
+/// is stored directly or copied out from the resolved image at encoder end). Excludes visibility
+/// queries, late stores, source stand-ins/YCbCr, layered rendering, and extra planes. An
+/// interrupted encoder must retain every attachment in memory until resumed draws finish.
 pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
     if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
         return DiscardMask::EMPTY;
@@ -1078,12 +1079,13 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
                 )
             }
             StoreAction::MultisampleResolve => {
-                let (Some(resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
+                // `resolve.copy` and `resolve.stand_in` copy out the 1x resolved image (whose
+                // storeOp remains STORE) after the render pass ends and never read the multisample
+                // source attachment, so an uninterrupted pass may still discard a Memoryless
+                // multisample source attachment.
+                let (Some(_resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
                     return None;
                 };
-                if resolve.stand_in.is_some() || resolve.copy.is_some() {
-                    return None;
-                }
                 *stored = true;
                 Some(
                     matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
