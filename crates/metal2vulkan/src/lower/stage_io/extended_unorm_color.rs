@@ -159,6 +159,12 @@ pub(super) fn encode(
     if four {
         return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
     }
+    // An image with red and blue exchanged (`ExtendedUnormColor::exchanged`): `BGR10_XR`'s bits in
+    // `A2B10G10R10_UNORM_PACK32`.
+    let fractions = match e.exchanged {
+        true => fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3])?,
+        false => fractions,
+    };
     // `RGB10A8_2P_XR10`'s color plane: its alpha bits zeros, or under Vulkan's blend the clamped
     // source alpha, which the blend's factors read and its alpha factors of zero store as zeros.
     if e.plane.is_some() {

@@ -377,7 +377,7 @@ pub(crate) fn check(
     });
     if writes_hold(fragment, colors, (alpha_to_coverage, rounding), p)
         && wanted_extended_range(fragment, colors, rounding) == io.extended_range_colors
-        && wanted_extended_unorm(fragment, colors) == io.extended_unorm_colors
+        && wanted_extended_unorm(fragment, colors, p) == io.extended_unorm_colors
         && wanted_word_colors(fragment, colors, alpha_to_coverage, p) == io.word_colors
         && wanted_rotated(fragment, colors, p) == io.rotated_colors
         && wanted_alpha_in_red(fragment, colors, p) == io.alpha_in_red_colors
@@ -426,6 +426,7 @@ pub(crate) fn extended_unorm_blended(c: &ColorAttachmentDescriptor) -> bool {
 /// with its alpha plane's Vulkan color attachment (`metal::format::second_plane_attachments`).
 pub(crate) fn extended_unorm_colors(
     colors: &[Option<ColorAttachmentDescriptor>],
+    p: &DeviceProfile,
 ) -> BTreeMap<u32, ExtendedUnormColor> {
     let formats: Vec<Option<metal::PixelFormat>> =
         colors.iter().map(|c| c.map(|c| c.pixel_format)).collect();
@@ -440,7 +441,16 @@ pub(crate) fn extended_unorm_colors(
             if !metal::format::extended_unorm(c.pixel_format) {
                 return None;
             }
-            let write = ExtendedUnormColor::new(c.pixel_format);
+            // The image the device renders it in: red and blue exchanged where it holds the format
+            // in its fallback (`metal::format::extended_unorm_exchanged`).
+            let mut usages =
+                BTreeSet::from([crate::device::requirements::FormatUsage::ColorAttachment]);
+            if c.blending_enabled {
+                usages.insert(crate::device::requirements::FormatUsage::ColorAttachmentBlend);
+            }
+            let exchanged = metal::format::vk_format(c.pixel_format, &usages, p)
+                .is_ok_and(|m| metal::format::extended_unorm_exchanged(c.pixel_format, m.format));
+            let write = ExtendedUnormColor::new(c.pixel_format).with_exchanged(exchanged);
             let write = match c.blending_enabled {
                 true => write.with_blend(ExtendedUnormBlend::of(c)),
                 false => write,
@@ -462,9 +472,10 @@ pub(crate) fn extended_unorm_colors(
 pub(crate) fn wanted_extended_unorm(
     fragment: &FunctionArtifact,
     colors: &[Option<ColorAttachmentDescriptor>],
+    p: &DeviceProfile,
 ) -> BTreeMap<u32, ExtendedUnormColor> {
     let used: BTreeSet<u32> = written(fragment).chain(fetched(fragment)).collect();
-    let mut out = extended_unorm_colors(colors);
+    let mut out = extended_unorm_colors(colors, p);
     out.retain(|a, _| used.contains(a));
     out
 }

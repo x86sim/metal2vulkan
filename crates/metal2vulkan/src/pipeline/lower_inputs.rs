@@ -852,6 +852,12 @@ pub struct ExtendedUnormColor {
     /// (`lower::stage_io::extended_unorm_color`): `None` for every other format.
     #[cfg_attr(feature = "serde", serde(default))]
     pub plane: Option<u32>,
+    /// The attachment's image has red and blue exchanged beyond the format's own holding
+    /// (`metal::format::extended_unorm_exchanged`: `BGR10_XR` in `A2B10G10R10_UNORM_PACK32` on a
+    /// device that renders no `A2R10G10B10_UNORM_PACK32`), so the function writes the two
+    /// exchanged.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exchanged: bool,
 }
 
 impl ExtendedUnormColor {
@@ -861,7 +867,14 @@ impl ExtendedUnormColor {
             pixel_format,
             blend: None,
             plane: None,
+            exchanged: false,
         }
+    }
+
+    /// This write into an image whose red and blue are exchanged
+    /// ([`exchanged`](Self::exchanged)) where `exchanged`.
+    pub fn with_exchanged(self, exchanged: bool) -> ExtendedUnormColor {
+        ExtendedUnormColor { exchanged, ..self }
     }
 
     /// This write with its alpha plane at Vulkan's color attachment `plane`
