@@ -1037,13 +1037,13 @@ impl Bare {
 /// The cell of one of a content's `VkPipeline`s: a main one ([`Cells::primary`],
 /// [`Cells::named`]), made by a state's [`RenderPipelineState::finish_pipeline`] call or by the
 /// first draw that needs it, or another ([`Cells::later`]), made by the first draw that takes it;
-/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a make
-/// that failed keeps nothing, and the next call or draw, a draw that waited for it included,
-/// makes it again.
+/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a transient
+/// failure keeps nothing so the next call or draw tries again, while a permanent Vulkan creation
+/// refusal is kept so draws do not re-submit a pipeline the driver refuses.
 #[derive(Default)]
 pub(crate) struct Main {
-    /// The pipeline once made, which a draw reads with no lock.
-    made: OnceLock<vk::Pipeline>,
+    /// The pipeline once made, or a permanent Vulkan creation refusal, which a draw reads with no lock.
+    made: OnceLock<Result<vk::Pipeline, (&'static str, vk::Result)>>,
     /// Whether a thread is making it.
     making: Mutex<bool>,
     /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
@@ -1146,24 +1146,76 @@ impl Drop for Making<'_> {
     }
 }
 
+/// Returns the `(call, result)` of a Vulkan creation refusal that should be cached on a [`Main`]
+/// cell rather than retried on every draw. Transient errors (out of memory or a lost device) and
+/// non-Vulkan errors return `None`.
+fn permanent_failure(error: &Error) -> Option<(&'static str, vk::Result)> {
+    match *error {
+        Error::Vulkan { call, result }
+            if !matches!(
+                result,
+                vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                    | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    | vk::Result::ERROR_DEVICE_LOST
+            ) =>
+        {
+            Some((call, result))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a requested pipeline make against a companion cell's `make_ahead` result.
+///
+/// When the requested pipeline succeeded and the companion failed with a permanent Vulkan
+/// refusal, the companion cell has already cached that refusal; keep the requested pipeline
+/// usable rather than discarding it and poisoning the requested cell. Transient companion
+/// errors discard the requested handle and return the error so both cells may retry.
+pub(crate) fn combine_companion(
+    primary: Result<vk::Pipeline, Error>,
+    companion: Result<(), Error>,
+    discard: impl FnOnce(vk::Pipeline),
+) -> Result<vk::Pipeline, Error> {
+    match (primary, companion) {
+        (Ok(pipeline), Ok(())) => Ok(pipeline),
+        (Ok(pipeline), Err(error)) if permanent_failure(&error).is_some() => Ok(pipeline),
+        (Ok(pipeline), Err(error)) => {
+            discard(pipeline);
+            Err(error)
+        }
+        (Err(error), _) => Err(error),
+    }
+}
+
 impl Main {
     /// The pipeline, where it is made.
     fn get(&self) -> Option<vk::Pipeline> {
-        self.made.get().copied()
+        self.made.get().and_then(|r| r.ok())
     }
 
-    /// Makes the pipeline with `make` on the calling thread, where it is neither made nor being
-    /// made: its nanoseconds where this made it, none where it did not need to, or the make's
-    /// error, which keeps nothing.
+    /// The resolved outcome, where the pipeline was made or permanently refused.
+    fn resolved(&self) -> Option<Result<vk::Pipeline, Error>> {
+        self.made
+            .get()
+            .map(|r| r.map_err(|(call, result)| Error::Vulkan { call, result }))
+    }
+
+    /// Makes the pipeline with `make` on the calling thread, where it is neither resolved nor being
+    /// made: its nanoseconds where this made it, `None` where it is already made or another thread
+    /// is making it, or the error (permanent Vulkan refusals are cached and returned immediately;
+    /// transient failures keep nothing).
     pub(crate) fn make_ahead(
         &self,
         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
     ) -> Result<Option<u64>, Error> {
-        if self.made.get().is_some() {
-            return Ok(None);
+        if let Some(resolved) = self.resolved() {
+            return resolved.map(|_| None);
         }
         let mut making = lock(&self.making);
-        if *making || self.made.get().is_some() {
+        if let Some(resolved) = self.resolved() {
+            return resolved.map(|_| None);
+        }
+        if *making {
             return Ok(None);
         }
         *making = true;
@@ -1173,17 +1225,18 @@ impl Main {
         Ok(Some(host_time().saturating_sub(began)))
     }
 
-    /// The pipeline: read with no lock where it is made; else waited for where another thread is
-    /// making it, and made with `make` on the calling thread where none is or that make failed. A
-    /// call that did not find it made is a first-use wait at `site`.
+    /// The pipeline: read with no lock where it is made or permanently refused; else waited for
+    /// where another thread is making it, and made with `make` on the calling thread where none is
+    /// or that make failed transiently. A call that did not find it resolved is a first-use wait at
+    /// `site`.
     pub(crate) fn pipeline(
         &self,
         counters: &Counters,
         site: FirstUse,
         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
     ) -> Result<vk::Pipeline, Error> {
-        if let Some(pipeline) = self.get() {
-            return Ok(pipeline);
+        if let Some(resolved) = self.resolved() {
+            return resolved;
         }
         let began = host_time();
         let pipeline = self.waited(make)?;
@@ -1197,8 +1250,8 @@ impl Main {
         &self,
         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
     ) -> Result<vk::Pipeline, Error> {
-        if let Some(pipeline) = self.get() {
-            return Ok(pipeline);
+        if let Some(resolved) = self.resolved() {
+            return resolved;
         }
         let mut making = lock(&self.making);
         while *making {
@@ -1211,27 +1264,37 @@ impl Main {
             });
             making = (self.ended.wait(making)).unwrap_or_else(PoisonError::into_inner);
         }
-        let made = self.get();
-        if made.is_none() {
+        let resolved = self.resolved();
+        if resolved.is_none() {
             *making = true;
         }
         drop(making);
-        match made {
-            Some(pipeline) => Ok(pipeline),
+        match resolved {
+            Some(result) => result,
             None => self.make(make),
         }
     }
 
-    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made.
+    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made (or a
+    /// permanent Vulkan refusal).
     fn make(
         &self,
         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
     ) -> Result<vk::Pipeline, Error> {
         let _making = Making(self);
-        let pipeline = make()?;
-        // Only the thread that marked the cell sets it, and it was empty when marked.
-        let _ = self.made.set(pipeline);
-        Ok(pipeline)
+        match make() {
+            Ok(pipeline) => {
+                // Only the thread that marked the cell sets it, and it was empty when marked.
+                let _ = self.made.set(Ok(pipeline));
+                Ok(pipeline)
+            }
+            Err(error) => {
+                if let Some(failure) = permanent_failure(&error) {
+                    let _ = self.made.set(Err(failure));
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -2950,14 +3013,36 @@ impl RenderCompiled {
         let primary = (
             self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
             &cells.primary,
+            [
+                self.bare.as_ref().map(|b| &b.cells.primary),
+                self.words.as_ref().map(|w| &w.cells.primary),
+                self.bare.as_ref().map(|b| &b.word_cells.primary),
+            ],
         );
-        let named = self.named.map(|list| (list, &cells.named));
+        let named = self.named.map(|list| {
+            (
+                list,
+                &cells.named,
+                [
+                    self.bare.as_ref().map(|b| &b.cells.named),
+                    self.words.as_ref().map(|w| &w.cells.named),
+                    self.bare.as_ref().map(|b| &b.word_cells.named),
+                ],
+            )
+        });
         let mut failed = None;
-        for (class, main) in std::iter::once(primary).chain(named) {
+        for (class, main, companions) in std::iter::once(primary).chain(named) {
             match main.make_ahead(|| self.make_formed(class, Raster::default(), true)) {
                 Ok(Some(nanos)) => self.core.counters.finished(nanos),
                 Ok(None) => {}
                 Err(error) => failed = failed.or(Some(error)),
+            }
+            // A permanent refusal of any companion form or words twin stays cached on its own
+            // cell without discarding a working requested form; still report it from finish_pipeline.
+            for companion in companions.into_iter().flatten() {
+                if let Some(Err(error)) = companion.resolved() {
+                    failed = failed.or(Some(error));
+                }
             }
         }
         match failed {
@@ -3219,13 +3304,9 @@ impl RenderCompiled {
             return Ok(plain);
         };
         let make = || self.make_twin(class, raster, inputs);
-        match self.ahead(cells, (class, raster), make) {
-            Ok(()) => Ok(plain),
-            Err(error) => {
-                (self.core.reaper).give(Job::Free(Free::Pipeline(plain)));
-                Err(error)
-            }
-        }
+        combine_companion(Ok(plain), self.ahead(cells, (class, raster), make), |p| {
+            (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
+        })
     }
 
     /// [`make_twinned`](Self::make_twinned) of the form `inputs` names, and, on a device without
@@ -3236,8 +3317,9 @@ impl RenderCompiled {
     /// other form's runs on one helper thread that lives only for this make, beside this form's
     /// on the calling thread, and the make takes as long as the longer of the two. Where the
     /// helper cannot start, the calling thread makes the other form after its own. Where the
-    /// other's fails, this form's is given back and the error answered; where this form's fails,
-    /// the other's stays in its cell.
+    /// other's fails permanently, that refusal stays cached on the other form's cell without
+    /// discarding a working requested form; where it fails transiently, this form's is given back
+    /// and the error answered. Where this form's fails, the other's stays in its cell.
     fn make_formed(
         &self,
         class: vk::PrimitiveTopology,
@@ -3264,14 +3346,9 @@ impl RenderCompiled {
             };
             (made, other)
         });
-        match (made, other) {
-            (Ok(made), Ok(())) => Ok(made),
-            (Ok(made), Err(error)) => {
-                (self.core.reaper).give(Job::Free(Free::Pipeline(made)));
-                Err(error)
-            }
-            (Err(error), _) => Err(error),
-        }
+        combine_companion(made, other, |p| {
+            (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
+        })
     }
 
     /// `make`, one form's make of a make of both ([`make_formed`](Self::make_formed)), for the
