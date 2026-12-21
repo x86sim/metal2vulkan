@@ -307,6 +307,7 @@ pub struct ComputeCommandEncoder {
     /// `use_resource` declarations.
     declared: Vec<Declared>,
     heaps: DeclaredHeaps,
+    padded: Option<crate::PixelFormat>,
     /// A `use_resource` declaration writes a Shared buffer.
     declared_shared_write: bool,
     /// What the first texture a `use_resource` declaration writes lacks for it: no storage
@@ -571,6 +572,7 @@ impl CommandBuffer {
             imageblock: [1, 1],
             declared: Vec::new(),
             heaps: DeclaredHeaps::default(),
+            padded: None,
             declared_shared_write: false,
             declared_unstored_write: None,
             last: None,
@@ -1056,10 +1058,6 @@ impl ComputeCommandEncoder {
                 if !texture.is_of(building.device.core()) {
                     return Err(Error::Refused(Refusal::OtherDevice));
                 }
-                // An indirect read has no slot at which to specialize the shader.
-                if texture.sampled_codes().is_some() {
-                    return Err(texture.conversion_gap());
-                }
                 // A texture of `Memoryless` storage: plain Metal fails the command buffer.
                 if texture.memoryless() {
                     building.invalid_resource();
@@ -1073,7 +1071,7 @@ impl ComputeCommandEncoder {
                 (
                     [texture.hazard_id(), texture.tracked_id()],
                     texture.host_reads(),
-                    texture.storage_gap(true, false),
+                    texture.handle_write_gap(),
                     Some(lent),
                     None,
                     TextureObject::object(texture).placement().cloned(),
@@ -1097,6 +1095,11 @@ impl ComputeCommandEncoder {
                 Resource::Buffer(buffer) => self.building().wrote_shared_buffer(buffer),
                 Resource::Texture(texture) => self.building().wrote_shared_texture(texture),
                 Resource::IndirectCommandBuffer(_) => {}
+            }
+        }
+        if let Resource::Texture(t) = resource {
+            if t.sampled_codes().is_some() {
+                self.padded.get_or_insert(t.descriptor().pixel_format);
             }
         }
         self.declared_shared_write |= access.writes() && shared;
@@ -1331,13 +1334,20 @@ impl ComputeCommandEncoder {
         // one lives on the device, and so for a texture held in two planes: a change of either
         // decides the content again.
         let float_handles = inner.whole.interface.handle_float_images;
+        // A heap alone can supply sampled planes. Indirect writes require
+        // use_resource with write usage, and unbound_storage also covers
+        // integer-only writers that cannot access a float plane.
         if float_handles {
             self.heaps
                 .check_float_handles(recording(&mut self.building).kept_blocks())?;
         }
         let handles = float_handles && self.core.counters.live(Gauge::ChromaTextures) > 0;
         let plane_handles = float_handles && self.core.counters.live(Gauge::TwoPlaneTextures) > 0;
-        if (handles, plane_handles) != (self.facts.chroma.handles, self.facts.chroma.plane_handles)
+        let padded_handles =
+            self.padded.is_some() && (float_handles || inner.whole.interface.unbound_storage);
+        if padded_handles != self.facts.chroma.padded_handles
+            || (handles, plane_handles)
+                != (self.facts.chroma.handles, self.facts.chroma.plane_handles)
         {
             self.facts.aligned = false;
         }
@@ -1448,6 +1458,7 @@ impl ComputeCommandEncoder {
                 handles,
                 planes: [planes, 0],
                 plane_handles,
+                padded_handles,
             };
             self.facts.chroma = chroma;
             // The variant of those slots and of the buffers bound at a multiple of 4 below their
@@ -1493,6 +1504,12 @@ impl ComputeCommandEncoder {
                         if chroma.four_two_two() {
                             return Err(Error::Unsupported(Gap::ChromaPairsUse {
                                 cause: ChromaPairsGap::CompiledFunction,
+                            }));
+                        }
+                        if let Some(pixel_format) = self.padded.filter(|_| chroma.padded_handles) {
+                            return Err(Error::Unsupported(Gap::TextureFormat {
+                                pixel_format,
+                                cause: crate::TextureFormatCause::Conversion,
                             }));
                         }
                         if chroma.two_plane() {

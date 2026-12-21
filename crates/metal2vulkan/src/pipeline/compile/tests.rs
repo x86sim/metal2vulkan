@@ -680,6 +680,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", chroma_handles: false", "")
                 .replace(", two_plane_slots: {}", "")
                 .replace(", two_plane_handles: false", "")
+                .replace(", padded_handles: false", "")
                 .replace(", input_attachments: {}", "")
                 .replace(", kept_colors: {}", "")
                 .replace(", tile_image_attachments: false", "")

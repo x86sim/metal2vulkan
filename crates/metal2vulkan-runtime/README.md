@@ -2588,8 +2588,10 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   writes and attachment clears leave the low six bits zero. A runtime sampler reads level zero
   for every mip filter. Reads and filtered samples use device arithmetic
   (`DevicePackConversion` and `BicubicFilterArithmetic`, docs/API.md).
-  A precompiled function cannot select this variant. An indirect declaration with
-  `use_resource` is refused. A dispatch or draw that can read float image handles is also
+  A precompiled function cannot select this variant. Compute kernels may also use these planes
+  through argument buffers declared with `use_resource` and carrying the format word
+  in RESOURCE-ID.md. Indirect writes require formatless storage writes. Indirect render
+  accesses remain unsupported. A dispatch or draw that can read float image handles is also
   refused when a block declared with `use_heap` contains a live indexed padded plane, even
   if the shader would select another texture in that block.
 - Other formats requiring conversion (the extended-range `_sRGB` formats, the two-plane one's

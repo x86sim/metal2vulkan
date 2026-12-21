@@ -204,6 +204,12 @@ mod atomic;
 pub(crate) mod chroma;
 mod cooperative;
 mod emit;
+
+// A blue border triplet of 010 cannot occur in a texture word: a channel
+// taking one at opaque black also takes one at opaque white. Both padded
+// plane formats have a zero blue channel. Keep bit 29 clear (chroma).
+pub(crate) const PADDED_MARK: u32 =
+    extended_unorm::HANDLE_EXTENDED | (0b010 << (HANDLE_WORD_SHIFT + 6));
 pub(crate) mod extended_unorm;
 pub(crate) mod planes;
 mod rows;
@@ -215,8 +221,8 @@ mod words;
 pub use atomic::TexAtomic;
 pub(crate) use emit::{
     dispatch, heap_element, heap_element_index, identity_id, identity_word, live_or_zero,
-    occupancy_live, rgb9e5_word, slot_image, with_word, zero_of_demote, NullLeaf,
-    SRGB_DECODE_WORDS,
+    occupancy_live, padded_element, padded_test, rgb9e5_word, slot_image, with_word,
+    zero_of_demote, NullLeaf, SRGB_DECODE_WORDS,
 };
 pub use emit::{emit, held_texel, to_image};
 pub(crate) use slot::depth_comparison;
@@ -1013,7 +1019,10 @@ pub fn declare(
             continue;
         };
         // And the `R32` class a group's texture atomic goes through.
-        for (class, decl) in std::iter::once((class, decl)).chain(h.atomic) {
+        for (class, decl) in std::iter::once((class, decl))
+            .chain(h.atomic)
+            .chain(h.padded)
+        {
             if d.heap.contains_key(&class) {
                 continue;
             }

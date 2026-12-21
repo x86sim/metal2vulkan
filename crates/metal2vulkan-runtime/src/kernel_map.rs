@@ -160,12 +160,13 @@ pub(crate) struct Chroma {
     pub(crate) handles: bool,
     pub(crate) planes: [u128; 2],
     pub(crate) plane_handles: bool,
+    pub(crate) padded_handles: bool,
 }
 
 impl Chroma {
     /// Whether a content is made for it: some slot, or a handle.
     pub(crate) fn any(self) -> bool {
-        self.four_two_two() || self.two_plane()
+        self.four_two_two() || self.two_plane() || self.padded_handles
     }
 
     /// Whether a content is made for a 4:2:2 texture: some slot, or a handle.

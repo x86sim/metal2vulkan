@@ -1372,6 +1372,7 @@ impl Compiled {
                 inputs.two_plane_slots = chroma_slots(Stage::Kernel, chroma.planes[0]);
                 inputs.two_plane_handles = chroma.plane_handles;
                 inputs.texture_rows = rows;
+                inputs.padded_handles = chroma.padded_handles;
                 // Constant-space slots through uniform buffers where the device binds them so,
                 // which this state can lower again as storage buffers for a dispatch that needs
                 // it (`LoweringInputs::uniform_constant_buffers`); the slots no uniform range

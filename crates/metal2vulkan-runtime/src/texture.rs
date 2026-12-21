@@ -3673,6 +3673,7 @@ impl Plan {
         }
         Plan {
             usage,
+            storage: self.storage && usage.contains(vk::ImageUsageFlags::STORAGE),
             extended: false,
             alias: None,
             view_formats: self.view_formats.clone(),
@@ -5066,6 +5067,15 @@ fn listed(
     if plan.extended {
         plan.usage |= vk::ImageUsageFlags::STORAGE;
         plan.alias = alias;
+        if padded_plane(pf).is_some()
+            && alias.is_some_and(|a| a.format == plan.format)
+            && profile.supports_format(
+                plan.format.into(),
+                FormatUsage::StorageImageWriteWithoutFormat,
+            )
+        {
+            plan.storage = true;
+        }
     }
     plan
 }
@@ -8419,6 +8429,16 @@ impl Texture {
                 alias.format == image.format || image.view_formats.contains(&alias.format)
             })
             .filter(|_| image.usage.contains(vk::ImageUsageFlags::STORAGE));
+        if padded_plane(d.pixel_format).is_some()
+            && alias.is_some_and(|a| a.format == plan.format)
+            && usable.contains(vk::ImageUsageFlags::STORAGE)
+            && profile.supports_format(
+                plan.format.into(),
+                FormatUsage::StorageImageWriteWithoutFormat,
+            )
+        {
+            plan.storage = true;
+        }
         if !usable.contains(vk::ImageUsageFlags::SAMPLED) {
             plan.sampled = None;
         }
@@ -10156,7 +10176,7 @@ pub(crate) trait TextureObject {
     }
 
     /// A sampled slot of an integer-backed photo plane must decode the codes.
-    /// Precompiled functions and argument-buffer handles cannot select that variant.
+    /// Precompiled functions cannot select a conversion variant.
     fn sampled_codes(&self) -> Option<AliasForm> {
         if self.emulation() != FormatEmulation::ExtendedRange {
             return None;
@@ -10212,6 +10232,15 @@ pub(crate) trait TextureObject {
     fn unread(&self) -> Option<PixelFormat> {
         let inner = self.object();
         (inner.stores() && !inner.storage_reads).then_some(inner.descriptor.pixel_format)
+    }
+
+    /// An explicitly declared compute texture can have both an alias for direct
+    /// slots and an unsigned storage element for argument-buffer writes.
+    fn handle_write_gap(&self) -> Option<StorageGap> {
+        if self.sampled_codes().is_some() && self.object().stores() {
+            return None;
+        }
+        self.storage_gap(true, false)
     }
 
     /// What a function's storage use of it lacks ([`Gap::StorageElement`] but its slot): an

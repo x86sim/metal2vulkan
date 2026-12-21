@@ -164,6 +164,7 @@ fn bare_vertex_reuses_untouched_lowering_only() {
         ],
     };
     let frag_chroma = Chroma {
+        padded_handles: false,
         slots: [0, 0b10],
         handles: false,
         planes: [0, 0b100],

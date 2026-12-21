@@ -902,7 +902,42 @@ pub(super) fn sampled_value<'c>(
     sampled_value_live(cx, fb, s, grads, None)
 }
 
-fn sampled_value_live(
+fn sampled_value_live<'c>(
+    cx: &mut EmitCx<'c>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    grads: Option<(SValue, SValue)>,
+    index: Option<SValue>,
+) -> BResult<SValue> {
+    use crate::lower::texture::{padded_test, ImageRef};
+    let (group, handle) = match s.source {
+        Source::Combined(_) => return sampled_native(cx, fb, s, grads, index),
+        Source::Heap { key, handle } => (key.group, handle),
+        Source::HeapSampler { key, handle, .. } => (key.group, handle),
+        Source::HeapArray { key, handle, .. } => (key.group, handle),
+    };
+    if matches!(s.op, SampleOp::QueryLevel { .. } | SampleOp::Lod { .. }) {
+        return sampled_native(cx, fb, s, grads, index);
+    }
+    let Some(test) = padded_test(cx, fb, ImageRef::Heap { group, handle })? else {
+        return sampled_native(cx, fb, s, grads, index);
+    };
+    let raw: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        let v = super::extended::padded_sample(cx, fb, s, group, handle, index)?;
+        Ok(ArmEnd::FallThrough(vec![v]))
+    });
+    let ordinary: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        let v = sampled_native(cx, fb, s, grads, index)?;
+        Ok(ArmEnd::FallThrough(vec![v]))
+    });
+    let Merged(merged) = fb.if_(cx, test, raw, Some(ordinary))?;
+    match merged[..] {
+        [v] => Ok(v),
+        _ => Err(cx.fail("missing padded sample")),
+    }
+}
+
+fn sampled_native(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,

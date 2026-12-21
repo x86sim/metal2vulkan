@@ -1342,6 +1342,19 @@ fn emit_identity_handle(
             let format = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
             let marks = crate::lower::texture::extended_unorm::handle_marks(fb, format)?;
             let h = fb.binary(BinOp::BitwiseOr, h, marks)?;
+            let h = if cx.plan.families.access.heap_padded {
+                use crate::metal::PixelFormat;
+                let one = k32(fb, PixelFormat::R10UnormX6.as_raw())?;
+                let two = k32(fb, PixelFormat::RG10UnormX12.as_raw())?;
+                let r = fb.binary(BinOp::IEqual, format, one)?;
+                let rg = fb.binary(BinOp::IEqual, format, two)?;
+                let photo = fb.binary(BinOp::LogicalOr, r, rg)?;
+                let mark = k32(fb, crate::lower::texture::PADDED_MARK)?;
+                let marked = fb.binary(BinOp::BitwiseOr, h, mark)?;
+                fb.select(photo, marked, h)?
+            } else {
+                h
+            };
             // And, under `LoweringInputs::chroma_handles`, a 4:2:2 texture's marks in place of
             // the word's low bits (`lower::texture::chroma`), and under
             // `LoweringInputs::two_plane_handles` a texture held as its planes' marks, range and

@@ -1751,7 +1751,14 @@ fn select_one(
             .is_some_and(|s| cx.inputs.chroma_pairs.contains(&s.slot)),
         ImageRef::Heap { .. } => cx.inputs.chroma_handles,
     };
-    if decodes && plane && !integer && matches!(op, SampleOp::Sample { dref: None, .. }) {
+    let padded = cx.stage == Stage::Kernel
+        && cx.inputs.padded_handles
+        && matches!(image, ImageRef::Heap { .. });
+    if padded && plane && !integer && matches!(op, SampleOp::Bicubic(_)) {
+        return Err(bicubic_refused());
+    }
+    if (decodes || padded) && plane && !integer && matches!(op, SampleOp::Sample { dref: None, .. })
+    {
         let nearest = match sampler {
             SamplerArg::Static(SamplerRef::Constexpr(words), _) => {
                 super::state_of(words)?.mag_filter != crate::air::abi::Filter::Linear

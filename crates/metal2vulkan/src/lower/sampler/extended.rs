@@ -621,6 +621,88 @@ fn define(
     fb.finish()
 }
 
+/// A single-level photo plane. Decode integer codes at each tap before
+/// filtering. The green border bit distinguishes the two channel counts.
+pub(super) fn padded_sample(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &super::Sampling,
+    group: u32,
+    handle: ValueId,
+    index: Option<SValue>,
+) -> BResult<SValue> {
+    use super::{chroma, SampleOp};
+    use crate::lower::texture::{padded_element, TexelConv};
+    let (offset, gather) = match &s.op {
+        SampleOp::Sample { offset, .. } | SampleOp::PixelFetch { offset } => (offset, None),
+        SampleOp::Gather {
+            offset, component, ..
+        } => (offset, Some(*component)),
+        _ => return Err(cx.fail("unsupported padded sampling operation")),
+    };
+    let (offset, passed) = chroma::offsets(cx, fb, offset.as_ref(), 2)?;
+    let at = At {
+        coord: cx.operand(fb, s.coord)?,
+        layer: None,
+        offset,
+        passed,
+        level: None,
+        half: s.texel.is_some_and(|v| v.conv == TexelConv::F16),
+    };
+    let element = padded_element(cx, fb, group, handle, index)?;
+    let t = Tys::new(fb)?;
+    let h = cx.operand(fb, handle)?;
+    let green = scalar(
+        fb,
+        t.u32_,
+        1 << (crate::lower::texture::HANDLE_WORD_SHIFT + 5),
+    )?;
+    let green = value(fb, green)?;
+    let white = fb.binary(BinOp::BitwiseAnd, h, green)?;
+    let rg = fb.binary(BinOp::IEqual, white, green)?;
+    let form = ExtendedRange::Rg10X12;
+    let both = scalar(fb, t.u32_, u64::from(flags(form)))?;
+    let one = scalar(fb, t.u32_, u64::from(flags(ExtendedRange::R10X6)))?;
+    let (both, one) = (value(fb, both)?, value(fb, one)?);
+    let tex = Texture {
+        img: element.img,
+        form,
+        flags: fb.select(rg, both, one)?,
+        image: CombinedImage {
+            plane: 2,
+            arrayed: false,
+            texel: element.decl.texel,
+        },
+    };
+    let word = match chroma::sampler_word(cx, fb, s)? {
+        chroma::Word::Read(v) => v,
+        chroma::Word::Known(w) => {
+            let w = scalar(fb, t.u32_, u64::from(w))?;
+            value(fb, w)?
+        }
+    };
+    let addressing = Addressing::Word { word, axes: 2 };
+    let x = if let Some(component) = gather {
+        gathered(cx, fb, &t, &at, &tex, addressing, component)?
+    } else {
+        let linear = word_linear(fb, &t, word)?;
+        let yes: ArmFn<'_, EmitCx<'_>> = Box::new(|fb, cx| {
+            let x = filtered(cx, fb, &t, &at, &tex, addressing)?;
+            Ok(ArmEnd::FallThrough(vec![x]))
+        });
+        let no: ArmFn<'_, EmitCx<'_>> = Box::new(|fb, cx| {
+            let x = nearest(cx, fb, &t, &at, &tex, addressing)?;
+            Ok(ArmEnd::FallThrough(vec![x]))
+        });
+        let Merged(merged) = fb.if_(cx, linear, yes, Some(no))?;
+        match merged[..] {
+            [x] => x,
+            _ => return Err(cx.fail("missing padded filter result")),
+        }
+    };
+    crate::lower::texture::with_word(cx, fb, &s.result, x, None)
+}
+
 /// The texel of extended-range sample shape `r` at coordinate `coord`, `layer` and the
 /// level `level` its mip filter reads at (module docs), in the open block of its routine: its texel
 /// offset the routine's call's value (`passed`).

@@ -512,12 +512,50 @@ mod on_device {
                     "{name}: {result:?}"
                 );
             };
-            refused(encoder.use_resource(Resource::Texture(&texture), ResourceUsage::READ));
+            // Declaration precedes pipeline selection. Refuse at dispatch instead.
+            encoder
+                .use_resource(Resource::Texture(&texture), ResourceUsage::READ)
+                .unwrap();
             encoder.set_compute_pipeline_state(&state).unwrap();
             encoder.set_texture(Some(&texture), 0).unwrap();
             encoder.set_buffer(Some(&arena.buffer()), 0, 0).unwrap();
             encoder.set_buffer(Some(&arena.buffer()), 0, 1).unwrap();
             refused(encoder.dispatch_threadgroups([1; 3], [1; 3]));
+            encoder.end_encoding();
+
+            // A precompiled function reading the plane by handle also cannot specialize.
+            let Some(kernel) = library_at(&fixtures_dir().join("examples/heap_samples.ll")) else {
+                return;
+            };
+            let function = FunctionDescriptor::new(kernel.function("hs_sample").unwrap());
+            let mut desc = ComputePipelineDescriptor::new(StageSource::Function(function.clone()));
+            let compiled = device
+                .translator()
+                .compile_function(
+                    &function,
+                    &desc.lowering_inputs(),
+                    &metal2vulkan::Budget::standard(),
+                )
+                .unwrap();
+            desc.kernel = StageSource::Compiled(compiled);
+            let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
+            let sampler = device
+                .new_sampler_state(&SamplerDescriptor::new(), 1)
+                .unwrap();
+            let state = device
+                .new_compute_pipeline_state(&desc, |s| Ok(vec![2; s.len()]))
+                .unwrap();
+            let mut encoder = command
+                .compute_command_encoder(DispatchType::Serial)
+                .unwrap();
+            encoder
+                .use_resource(Resource::Texture(&texture), ResourceUsage::READ)
+                .unwrap();
+            encoder.set_compute_pipeline_state(&state).unwrap();
+            encoder.set_buffer(Some(&arena.buffer()), 0, 0).unwrap();
+            encoder.set_buffer(Some(&arena.buffer()), 0, 1).unwrap();
+            encoder.set_sampler_state(Some(&sampler), 0).unwrap();
+            refused(encoder.dispatch_threadgroups([1; 3], [2, 2, 1]));
             encoder.end_encoding();
         });
     }
@@ -533,8 +571,21 @@ mod on_device {
         ) else {
             return;
         };
+
+        use crate::tests::storage_element::on_device::ARGUMENT_KERNELS;
+        // A uint-only writer cannot access the float plane in the same heap.
+        let source = ARGUMENT_KERNELS
+            .replace("write_texture_2d.v4f32", "write_texture_2d.u.v4i32")
+            .replace("texture2d<float, write>", "texture2d<uint, write>")
+            .replace(
+                "<4 x float> <float 1.0, float 0.5, float 0.25, float 1.0>",
+                "<4 x i32> <i32 7, i32 0, i32 0, i32 1>",
+            )
+            .replace("<4 x float>, i32, i32)", "<4 x i32>, i32, i32)");
+        let writer = metal2vulkan_devtools::llvm_assemble_text(&source).unwrap();
+        let writer = Library::from_air(&writer).unwrap();
         each_device(Label::PaddedPhotoHeap, |name, _, device| {
-            let _textures = device.grant_indices(IndexClass::Texture, 1, 3).unwrap();
+            let _textures = device.grant_indices(IndexClass::Texture, 1, 4).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
             let sampler = device
                 .new_sampler_state(&SamplerDescriptor::new(), 1)
@@ -560,10 +611,16 @@ mod on_device {
             let block = device
                 .take_block(MemoryClass::Private, MemoryClass::Private.block_len())
                 .unwrap();
+            let mut integer =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::R32Uint, 2, 2);
+            integer.storage_mode = StorageMode::Private;
+            integer.usage = TextureUsage::SHADER_WRITE;
+            let need = device.heap_texture_size_and_align(&integer).unwrap();
+            let at = fit.size.next_multiple_of(need.align);
             let heap = HeapRange {
                 block: block.id,
                 offset: 0,
-                len: fit.size,
+                len: at + need.size,
             };
             let queue = device.new_command_queue(1).unwrap();
             let command = queue.command_buffer().unwrap();
@@ -624,6 +681,27 @@ mod on_device {
                 refused(&dispatch) && refused(&draw),
                 "{name}: {dispatch:?} {draw:?}"
             );
+
+            {
+                let dst = device
+                    .new_heap_texture(&integer, Some(4), heap, at)
+                    .unwrap();
+                let writer = state(&device, &writer, "argument_write");
+                let arg = buffers.of(&device, &dst.gpu_resource_id().to_bits().to_le_bytes());
+                let queue = device.new_command_queue(1).unwrap();
+                let cmd = queue.command_buffer().unwrap();
+                let mut enc = cmd.compute_command_encoder(DispatchType::Serial).unwrap();
+                enc.use_heap(block.id).unwrap();
+                enc.use_resource(Resource::Texture(&dst), ResourceUsage::WRITE)
+                    .unwrap();
+                enc.set_compute_pipeline_state(&writer).unwrap();
+                enc.set_buffer(Some(&arg), 0, 0).unwrap();
+                enc.dispatch_threadgroups([1; 3], [2, 2, 1]).unwrap();
+                enc.end_encoding();
+                cmd.commit().unwrap();
+                finished(name, &cmd);
+                assert_eq!(cmd.error(), None);
+            }
             // Neither an unrelated block nor the original block after release is affected.
             let kept = [
                 device.block(block.id).unwrap(),
@@ -818,7 +896,11 @@ mod on_device {
             .unwrap_or_else(|error| panic!("{name}: hs_sample: {error}"));
             let codes = &CODES[..4];
             let made = |format: PixelFormat, index: u32| {
-                let texel_bytes = if format == PixelFormat::BGR10XR { 4 } else { 8 };
+                let texel_bytes = match format {
+                    PixelFormat::R10UnormX6 => 2,
+                    PixelFormat::RG10UnormX12 | PixelFormat::BGR10XR => 4,
+                    _ => 8,
+                };
                 let mut d = TextureDescriptor::new(TextureType::Type2D, format, 2, 2);
                 d.usage = TextureUsage::SHADER_READ;
                 let texture = (device.new_texture(&d, Some(index)))
@@ -827,50 +909,65 @@ mod on_device {
                     origin: [0; 3],
                     size: [2, 2, 1],
                 };
-                let written = bytes_of(format, codes);
+                let written = match format {
+                    PixelFormat::R10UnormX6 | PixelFormat::RG10UnormX12 => codes
+                        .iter()
+                        .flat_map(|texel| {
+                            texel[..texel_bytes as usize / 2]
+                                .iter()
+                                .flat_map(|c| (((c << 6) | 63) as u16).to_le_bytes())
+                        })
+                        .collect(),
+                    _ => bytes_of(format, codes),
+                };
                 let row = 2 * texel_bytes;
                 (texture.replace_region(whole, 0, 0, HostBytes::from(&written[..]), row, row * 2))
                     .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
                 texture
             };
-            let h = made(PixelFormat::BGRA10XR, 1);
-            let f = made(PixelFormat::BGR10XR, 2);
-            let mut arena = Arena::new(&device);
-            let held = arena.buffer();
-            let out = arena.buffer();
-            let ids: Vec<u8> = [&h, &f]
-                .iter()
-                .flat_map(|t| t.gpu_resource_id().to_bits().to_le_bytes())
-                .collect();
-            let contents = held.contents().expect("a Shared buffer");
-            // SAFETY: the buffer holds 256 bytes, at least the 16 written, and no work is pending.
-            unsafe { (ids.as_ptr()).copy_to_nonoverlapping(contents.as_ptr(), ids.len()) };
-            let queue = device.new_command_queue(1).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder =
-                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-            encoder
-                .set_compute_pipeline_state(&state)
-                .expect("the state");
-            encoder
-                .set_buffer(Some(&held), 0, 0)
-                .expect("the argument buffer");
-            encoder.set_buffer(Some(&out), 0, 1).expect("the output");
-            (encoder.set_sampler_state(Some(&nearest), 0)).expect("the sampler");
-            for texture in [&h, &f] {
-                (encoder.use_resource(Resource::Texture(texture), ResourceUsage::READ))
-                    .expect("a texture");
-            }
-            (encoder.dispatch_threadgroups([1, 1, 1], [2, 2, 1]))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            let contents = out.contents().expect("a Shared buffer");
-            // SAFETY: the dispatch that wrote the buffer finished, and its writes reach the host;
-            // the buffer holds 256 bytes, the 16 float4s written.
-            let floats = unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), 64) };
+            let sample = |half, float| {
+                let h = made(half, 1);
+                let f = made(float, 2);
+                let mut arena = Arena::new(&device);
+                let held = arena.buffer();
+                let out = arena.buffer();
+                let ids: Vec<u8> = [&h, &f]
+                    .iter()
+                    .flat_map(|t| t.gpu_resource_id().to_bits().to_le_bytes())
+                    .collect();
+                let contents = held.contents().expect("a Shared buffer");
+                // SAFETY: the buffer holds 256 bytes, at least the 16 written, and no work is pending.
+                unsafe { (ids.as_ptr()).copy_to_nonoverlapping(contents.as_ptr(), ids.len()) };
+                let queue = device.new_command_queue(1).expect("a queue");
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                encoder
+                    .set_compute_pipeline_state(&state)
+                    .expect("the state");
+                encoder
+                    .set_buffer(Some(&held), 0, 0)
+                    .expect("the argument buffer");
+                encoder.set_buffer(Some(&out), 0, 1).expect("the output");
+                (encoder.set_sampler_state(Some(&nearest), 0)).expect("the sampler");
+                for texture in [&h, &f] {
+                    (encoder.use_resource(Resource::Texture(texture), ResourceUsage::READ))
+                        .expect("a texture");
+                }
+                (encoder.dispatch_threadgroups([1, 1, 1], [2, 2, 1]))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                encoder.end_encoding();
+                command_buffer.commit().expect("a commit");
+                finished(name, &command_buffer);
+                assert_eq!(command_buffer.error(), None, "{name}");
+                let contents = out.contents().expect("a Shared buffer");
+                // SAFETY: the dispatch that wrote the buffer finished, and its writes reach the host;
+                // the buffer holds 256 bytes, the 16 float4s written.
+                let floats =
+                    unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), 64) };
+                <[f32; 64]>::try_from(floats).unwrap()
+            };
+            let floats = sample(PixelFormat::BGRA10XR, PixelFormat::BGR10XR);
             for (i, &c) in codes.iter().enumerate() {
                 let half = texel(PixelFormat::BGRA10XR, c);
                 let float = texel(PixelFormat::BGR10XR, c);
@@ -894,7 +991,29 @@ mod on_device {
                     assert_eq!(bits(got), bits(float), "{name}: BGR10_XR {through} {i}");
                 }
             }
-            drop((command_buffer, queue, state, nearest, h, f));
+            // Reuse the pipeline with padded planes, then with padded and ordinary
+            // handles in one dispatch. The six low bits are set in every lane.
+            for pf in [PixelFormat::RG10UnormX12, PixelFormat::R10UnormX6] {
+                let got = sample(PixelFormat::BGRA10XR, pf);
+                for (i, &[r, g, ..]) in codes.iter().enumerate() {
+                    let green = if pf == PixelFormat::RG10UnormX12 {
+                        g
+                    } else {
+                        0
+                    };
+                    let want = [r as f32 / 1023.0, green as f32 / 1023.0, 0.0, 1.0];
+                    for k in [16 * i, 16 * i + 8] {
+                        assert_eq!(&got[k..k + 4], &floats[k..k + 4]);
+                        for c in 0..4 {
+                            assert!(
+                                (got[k + 4 + c] - want[c]).abs() <= f32::EPSILON,
+                                "{name}: {pf:?} {i}: {:?} for {want:?}",
+                                &got[k + 4..k + 8]
+                            );
+                        }
+                    }
+                }
+            }
             println!("{name}: extended-range textures sampled through an argument buffer");
         });
     }
