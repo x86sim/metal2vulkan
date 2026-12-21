@@ -339,7 +339,7 @@ impl TextureInner {
 struct Planes {
     plane: Texture,
     /// An alpha plane's view that is the texture's element of set 2, read with its byte in every
-    /// lane (the mapping `metal::format::second_plane` names), where shaders read the texture;
+    /// lane (the mapping `metal::format::second_plane` names), for shader reads or feedback;
     /// `None` for one they do not read, which has no element there, and for a chroma plane, whose
     /// element is its own sampled view (`Device::texture_answered` names the element's readers).
     /// It goes before the plane's image.
@@ -2831,9 +2831,26 @@ impl Device {
                         }
                         Form::Tiled
                     }
-                    Unplaced::Copy | Unplaced::Refuse => {
+                    Unplaced::Copy | Unplaced::Refuse | Unplaced::FeedbackAlpha => {
                         let (at, pitch) = (*offset, *bytes_per_row);
-                        let checked = check_over(core, &d, &shape, &mut plan, buffer, at, pitch)?;
+                        let mut checked =
+                            check_over(core, &d, &shape, &mut plan, buffer, at, pitch)?;
+                        // A linear image lives in GENERAL. Fetch needs the second plane
+                        // at home in the feedback layout throughout the render pass.
+                        if matches!(unplaced, Unplaced::FeedbackAlpha)
+                            && plan
+                                .usage
+                                .contains(vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT)
+                        {
+                            checked = Err(OverCause::LinearFeatures);
+                            plan.home = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+                        } else if plan.plane_loop
+                            && answered.is_some()
+                            && !plan.linear_loop
+                            && checked.is_ok()
+                        {
+                            checked = Err(OverCause::LinearFeatures);
+                        }
                         if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
                             return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
                         }
@@ -3118,18 +3135,16 @@ impl Device {
         //   (`LoweringInputs::two_plane_slots`, `two_plane_handles`), where shaders read the
         //   texture: its usage has `ShaderRead`, Metal's unknown usage among them;
         // - a draw's `[[color(n)]]` read of its attachment's alpha (`PushField::FetchedPlane`),
-        //   where the plane is at home in the attachment feedback layout, as only the second image
-        //   of a texture the device makes is (`Plan::plane_loop`): `crate::render_encoder` refuses
-        //   that read of any other plane;
+        //   where the plane is at home in the attachment feedback layout
+        //   (including an IOSurface cache texture made with FeedbackAlpha).
         // - a pass's load of the planes into their image of floats
         //   (`YCbCrDraw::LoadRgb84442p` or `YCbCrDraw::LoadRgb84202p`).
         // The second plane over a surface's bytes is the element where its view is made: a
         // two-plane YCbCr texture's chroma plane through its own sampled view, the plane made with
         // shader-read usage, at home shader-read-only, for the first reader and the third; an
         // alpha plane through the view of its format's mapping (`Planes`'s `element`), made where
-        // shaders read the texture alone (`Buffer::new_ycbcr_texture`), as the second reader never
-        // reads it: one of render-target usage alone is at home in the attachment layout, which no
-        // sampled-image element may name (`VUID-VkWriteDescriptorSet-descriptorType-04149`). The
+        // shaders read the texture or fetch alpha in the feedback layout. An attachment-only
+        // layout cannot be sampled (`VUID-VkWriteDescriptorSet-descriptorType-04149`). The
         // second image of a texture whose own image holds the first plane ([`Image`]'s `plane`)
         // is the element where it has a sampled view, made for the first reader or the second
         // (`Plan::second_plane`). A reader added later names itself here, with the view it reads.
@@ -6704,6 +6719,8 @@ enum Unplaced {
     /// It makes the counted copy, an image of its own ([`Form::Copied`]):
     /// [`Buffer::new_texture`].
     Copy,
+    /// The alpha attachment is sampled at home by a framebuffer fetch.
+    FeedbackAlpha,
     /// It refuses ([`Refusal::TextureNotInPlace`]): [`Buffer::new_texture_in_place`].
     Refuse,
     /// It makes none in place: a tiled texture is an image of its own whatever the linear image
@@ -7430,7 +7447,10 @@ impl TextureInner {
     /// a two-plane YCbCr texture's chroma plane or an alpha plane, which a command that reaches
     /// the texture reaches too; `None` for any other texture.
     pub(crate) fn plane_texture(&self) -> Option<&Arc<TextureInner>> {
-        (self.planes.as_ref()).map(|planes| &planes.plane.inner)
+        self.planes
+            .as_ref()
+            .map(|planes| &planes.plane.inner)
+            .or_else(|| self.alpha_plane().map(|alpha| &alpha.inner))
     }
 
     /// The alpha plane over a surface's second plane of a texture of a format with a second plane
@@ -7438,7 +7458,9 @@ impl TextureInner {
     /// renders as an attachment of its own; `None` for any other texture.
     pub(crate) fn alpha_plane(&self) -> Option<&Texture> {
         let second = formats::second_plane(self.descriptor.pixel_format).is_some();
-        (self.planes.as_ref())
+        self.planes
+            .as_ref()
+            .or_else(|| self.view.as_ref()?.parent.planes.as_ref())
             .filter(|_| second)
             .map(|planes| &planes.plane)
     }
@@ -8228,9 +8250,8 @@ impl Texture {
         if p.storage_mode == StorageMode::Memoryless {
             return Err(Error::Refused(Refusal::MemorylessView));
         }
-        // A view of a texture whose alpha plane over a surface is a texture of its own is refused
-        // below where shaders read it or a pass renders it, as a view of a texture whose image
-        // holds no second plane is.
+        // A converted YCbCr texture has no view. An XR10 surface can share
+        // its alpha attachment with a same-format view (checked below).
         if inner.planes.is_some() && inner.alpha_plane().is_none() {
             return Err(Error::Unsupported(Gap::YCbCrPlanes {
                 pixel_format: p.pixel_format,
@@ -8335,7 +8356,12 @@ impl Texture {
         // does not make.
         let reaches = plan.read || plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
         let second = formats::second_plane(pixel_format).is_some();
-        let own_plane = second && pixel_format == p.pixel_format && inner.imaged().plane.is_some();
+        let alpha = inner
+            .imaged()
+            .plane
+            .as_ref()
+            .or_else(|| inner.alpha_plane().map(|a| a.inner.imaged()));
+        let own_plane = second && pixel_format == p.pixel_format && alpha.is_some();
         if (second || inner.imaged().plane.is_some()) && reaches && !own_plane {
             return gap(TextureViewKind::SecondPlane);
         }
@@ -8447,11 +8473,13 @@ impl Texture {
         ));
         // Where shaders read it over a second plane, its element of set 2: a view of the plane of
         // its levels and slices, through the plane's own mapping, as the texture's element is.
-        let planes = inner
-            .imaged()
-            .plane
-            .as_ref()
-            .filter(|_| own_plane && plan.read);
+        // form() describes the view, not the placement of its backing image.
+        // A render-only view still needs set 2 when a draw fetches alpha
+        // through the attachment feedback loop.
+        let planes = alpha.filter(|_| own_plane);
+        plan.plane_loop = planes.is_some_and(|plane| {
+            plane.home == vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+        });
         let plane = planes.zip(plan.second_of(&d).and_then(|second| second.sampled));
         let plane_view = |(plane, (components, aspect)): (&Arc<Image>, _)| {
             let usage = sampled_view_usage(plane.made_usage, None, components);
@@ -11103,13 +11131,10 @@ impl Buffer {
     /// size, each in place where the device's linear image takes it and the counted copy elsewhere,
     /// as [`Buffer::new_texture`] makes them. Where its usage has `ShaderRead`, the alpha plane's
     /// view, its byte in every lane, is the texture's element of the second-plane array, from which
-    /// a function lowered for the texture reads its alpha; one of `RenderTarget` usage alone has a
-    /// null element there, and a draw's read of its alpha (`[[color(n)]]`) is [`Gap::Draw`] of
-    /// [`DrawKind::FetchedAttachment`](crate::DrawKind::FetchedAttachment), as its alpha plane is
-    /// never at home in the attachment feedback layout. A pass renders the texture's colour words and its alpha plane, as two
-    /// colour attachments, into the buffer's bytes (or the copies' images, which go back to them).
-    /// Its copies move its colour words alone, as Metal's do; a view of it that shaders read or a
-    /// pass renders is [`Gap::TextureView`] of [`TextureViewKind::SecondPlane`].
+    /// a function lowered for the texture reads its alpha. A pass renders both planes as
+    /// separate attachments. Same-format views share the alpha plane. A render-only
+    /// texture made here can fetch alpha through its own input attachment where supported.
+    /// Copies of the texture move its colour words alone, as Metal's do.
     ///
     /// Err: [`Gap::TextureFormat`] for a format not held as its planes;
     /// [`Refusal::YCbCrTargetExtent`] for an `RGB8_420_2P` texture of `RenderTarget` usage, or of
@@ -11131,7 +11156,7 @@ impl Buffer {
         let d = self.over_descriptor(descriptor);
         let pf = d.pixel_format;
         if formats::second_plane(pf).is_some() {
-            return self.over_two_planes(&d, index, planes);
+            return self.over_two_planes(&d, index, planes, false);
         }
         let gap = || {
             Error::Unsupported(Gap::TextureFormat {
@@ -11252,28 +11277,42 @@ impl Buffer {
         Ok(texture)
     }
 
+    /// An IOSurface cache texture. The colour plane may take storage usage
+    /// while the R8 plane is sampled or rendered, just as in a private XR10 image.
+    pub fn new_surface_xr10(
+        &self,
+        descriptor: &TextureDescriptor,
+        index: Option<u32>,
+        planes: [(u64, u64); 2],
+    ) -> Result<Texture, Error> {
+        let d = self.over_descriptor(descriptor);
+        if d.pixel_format != PixelFormat::RGB10A82PXR10 {
+            return Err(Error::Unsupported(Gap::TextureOverBuffer {
+                pixel_format: d.pixel_format,
+            }));
+        }
+        self.over_two_planes(&d, index, planes, true)
+    }
+
     /// [`Buffer::new_ycbcr_texture`] of `d`, of a format with a second plane of its own
     /// (`metal::format::second_plane`, `RGB10A8_2P_XR10`): the texture's own image is `d`'s over
     /// `planes[0]`, its colour words; its alpha plane an `R8Unorm` texture of `d`'s size over
     /// `planes[1]`, its alpha bytes, of `d`'s shader-read and render-target usage, whose view
     /// through the format's mapping (its byte in every lane) is the texture's element of set 2
-    /// where shaders read the texture, its usage's `ShaderRead`: that view is made here alone, as
-    /// no other reader of set 2 reads an alpha plane over a surface (`Device::texture_answered`
-    /// names the readers). A pass renders the plane as the texture's alpha attachment
-    /// ([`TextureInner::alpha_plane`]). Each is the image [`Buffer::new_texture`] makes over the
-    /// buffer, in place where the device's linear image takes it and the counted copy elsewhere.
-    ///
-    /// Err: [`Gap::TextureOverBuffer`] for shader-write usage (Metal's unknown usage included) and
-    /// for a texture other than 2D of one level, sample and slice; what [`Device::new_texture`]
-    /// answers of a texture of the format, and [`Buffer::new_texture`] of either plane's.
+    /// for shader reads and attachment feedback. A pass renders the plane as the texture's
+    /// alpha attachment ([`TextureInner::alpha_plane`]). The IOSurface cache can request
+    /// shader writes on the colour plane and an optimal image for feedback on the alpha
+    /// plane. Other callers of [`Buffer::new_ycbcr_texture`] still reject shader writes,
+    /// including unknown usage. Both paths require one 2D level, sample and slice.
     fn over_two_planes(
         &self,
         d: &TextureDescriptor,
         index: Option<u32>,
         planes: [(u64, u64); 2],
+        surface: bool,
     ) -> Result<Texture, Error> {
         let taken = usage_taken(d);
-        if taken.contains(TextureUsage::SHADER_WRITE)
+        if !surface && taken.contains(TextureUsage::SHADER_WRITE)
             || d.texture_type != TextureType::Type2D
             || d.mipmap_level_count != 1
             || d.sample_count != 1
@@ -11293,10 +11332,16 @@ impl Buffer {
             swizzle: TextureSwizzleChannels::DEFAULT,
             ..*d
         };
-        let alpha = self.texture_over(&alpha, Reach::Views, planes[1], Unplaced::Copy, None)?;
+        let placement = if surface && plan.plane_loop {
+            Unplaced::FeedbackAlpha
+        } else {
+            Unplaced::Copy
+        };
+        let alpha = self.texture_over(&alpha, Reach::Views, planes[1], placement, None)?;
         let image = alpha.inner.imaged();
-        // Its element of set 2 where shaders read the texture, and none where they do not.
-        let read = taken.contains(TextureUsage::SHADER_READ);
+        // Supply set 2 for shader reads and for render-only feedback fetches.
+        let read = taken.contains(TextureUsage::SHADER_READ)
+            || image.home == vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         let mapped = (plan.second_of(d).and_then(|second| second.sampled)).filter(|_| read);
         let element = match (mapped, image.sampled) {
             (Some((components, aspect)), Some(_)) => {

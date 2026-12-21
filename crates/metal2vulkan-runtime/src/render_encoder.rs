@@ -6468,7 +6468,12 @@ impl RenderCommandEncoder {
             // format query made the plane so (`Plan::plane_loop`).
             if draws.planes_fetched.binary_search(&color).is_ok() {
                 let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
-                let plane = (self.pass.planes.iter()).find(|p| p.texture.hazard_id() == hazard);
+                let plane = (self.pass.planes.iter()).find(|p| {
+                    match TextureObject::object(texture).alpha_plane() {
+                        Some(alpha) => p.texture.id() == alpha.id(),
+                        None => p.texture.hazard_id() == hazard,
+                    }
+                });
                 if !texture.looped() || plane.is_none_or(|p| p.layout != looped) {
                     return fetched();
                 }

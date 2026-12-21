@@ -1286,68 +1286,98 @@ mod on_device {
             let state = state(name, &device, &d);
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
-            let color0 = target(&device, 1);
-            let usage = TextureUsage::RENDER_TARGET;
-            let c1 = texture(&device, PixelFormat::RGBA16Float, usage);
-            let c2 = texture(&device, PixelFormat::R32Float, usage);
-            let c3 = texture(&device, PixelFormat::RGBA8Unorm, usage);
-            let colors = [Some(&color0), Some(&c1), Some(&c2), Some(&c3)];
-            let queue = device.new_command_queue(4).expect("a queue");
-            let counters = device.counters();
+            for (surface_backed, view) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut backing = None;
+                let color0 = if surface_backed {
+                    let rows = [u64::from(SIDE) * 4, u64::from(SIDE)];
+                    let at = [0, rows[0] * u64::from(SIDE)];
+                    let buffer = surface(name, &device, at[1] + rows[1] * u64::from(SIDE));
+                    let mut desc = TextureDescriptor::new(TextureType::Type2D, TWO, SIDE, SIDE);
+                    desc.usage = TextureUsage::RENDER_TARGET;
+                    let texture = buffer
+                        .new_surface_xr10(&desc, Some(1), [(0, rows[0]), (at[1], rows[1])])
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    backing = Some((buffer, at, rows));
+                    texture
+                } else {
+                    target(&device, 1)
+                };
+                let color0 = if view {
+                    color0
+                        .new_texture_view(TWO, TextureType::Type2D, 0..1, 0..1, Some(2))
+                        .unwrap_or_else(|e| panic!("{name}: {e}"))
+                } else {
+                    color0
+                };
+                let usage = TextureUsage::RENDER_TARGET;
+                let c1 = texture(&device, PixelFormat::RGBA16Float, usage);
+                let c2 = texture(&device, PixelFormat::R32Float, usage);
+                let c3 = texture(&device, PixelFormat::RGBA8Unorm, usage);
+                let colors = [Some(&color0), Some(&c1), Some(&c2), Some(&c3)];
+                let queue = device.new_command_queue(4).expect("a queue");
+                let counters = device.counters();
 
-            for (case, same_pass_clear) in [("load-pass", false), ("clear-pass", true)] {
-                let before = counters.metrics();
-                if !same_pass_clear {
-                    let cb = queue.command_buffer().expect("a clear command buffer");
-                    let encoder = cb
-                        .render_command_encoder(&pass(&colors, Some(CLEAR)))
-                        .unwrap_or_else(|e| panic!("{name} {case} clear: {e}"));
+                for (case, same_pass_clear) in [("load-pass", false), ("clear-pass", true)] {
+                    let before = counters.metrics();
+                    if !same_pass_clear {
+                        let cb = queue.command_buffer().expect("a clear command buffer");
+                        let encoder = cb
+                            .render_command_encoder(&pass(&colors, Some(CLEAR)))
+                            .unwrap_or_else(|e| panic!("{name} {case} clear: {e}"));
+                        encoder.end_encoding();
+                        run(name, &cb);
+                    }
+                    let cb = queue.command_buffer().expect("a draw command buffer");
+                    let clear = same_pass_clear.then_some(CLEAR);
+                    let mut encoder = cb
+                        .render_command_encoder(&pass(&colors, clear))
+                        .unwrap_or_else(|e| panic!("{name} {case}: {e}"));
+                    encoder
+                        .set_render_pipeline_state(&state)
+                        .unwrap_or_else(|e| panic!("{name} {case}: {e}"));
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                        .unwrap_or_else(|e| panic!("{name} {case} draw: {e}"));
                     encoder.end_encoding();
                     run(name, &cb);
-                }
-                let cb = queue.command_buffer().expect("a draw command buffer");
-                let clear = same_pass_clear.then_some(CLEAR);
-                let mut encoder = cb
-                    .render_command_encoder(&pass(&colors, clear))
-                    .unwrap_or_else(|e| panic!("{name} {case}: {e}"));
-                encoder
-                    .set_render_pipeline_state(&state)
-                    .unwrap_or_else(|e| panic!("{name} {case}: {e}"));
-                encoder
-                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
-                    .unwrap_or_else(|e| panic!("{name} {case} draw: {e}"));
-                encoder.end_encoding();
-                run(name, &cb);
-                let after = counters.metrics();
-                assert!(
-                    after.attachment_loop_reads > before.attachment_loop_reads,
-                    "{name} {case}: expected feedback-loop fallback draw"
-                );
-
-                let words = read(&color0, 4);
-                let bytes = plane_bytes(name, &device, &reads, &color0);
-                for (i, &byte) in bytes.iter().enumerate() {
-                    let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
-                    let (color, top) = word(&words, i);
-                    assert_eq!(top, 0, "{name} {case}: high bits at ({x}, {y})");
-                    let got = (color, u32::from(byte));
-                    let want = codes([
-                        (x as f32 + 0.5 + r) * 0.5,
-                        (y as f32 + 0.5 + g) * 0.5,
-                        (1.0 + b) * 0.5,
-                        (alpha_in - 0.5) * 0.5,
-                    ]);
+                    let after = counters.metrics();
                     assert!(
-                        near(got, want),
-                        "{name} {case}: ({x}, {y}): {got:?} vs {want:?}"
+                        after.attachment_loop_reads > before.attachment_loop_reads,
+                        "{name} {case}: expected feedback-loop fallback draw"
                     );
+
+                    let (words, bytes) = match &backing {
+                        Some((buffer, at, rows)) => surface_planes(buffer, *at, *rows),
+                        None => (
+                            read(&color0, 4),
+                            plane_bytes(name, &device, &reads, &color0),
+                        ),
+                    };
+                    for (i, &byte) in bytes.iter().enumerate() {
+                        let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
+                        let (color, top) = word(&words, i);
+                        assert_eq!(top, 0, "{name} {case}: high bits at ({x}, {y})");
+                        let got = (color, u32::from(byte));
+                        let want = codes([
+                            (x as f32 + 0.5 + r) * 0.5,
+                            (y as f32 + 0.5 + g) * 0.5,
+                            (1.0 + b) * 0.5,
+                            (alpha_in - 0.5) * 0.5,
+                        ]);
+                        assert!(
+                            near(got, want),
+                            "{name} {case}: ({x}, {y}): {got:?} vs {want:?}"
+                        );
+                    }
                 }
+                println!(
+                    "two_plane_four_color_fetch: {name}: surface={surface_backed}, view={view}, render_pass_inputs={}, both planes exact",
+                    device.core().render_pass_inputs
+                );
             }
-            println!(
-                "two_plane_four_color_fetch: {name}: render_pass_inputs={}, both planes exact",
-                device.core().render_pass_inputs
-            );
-            drop((color0, c1, c2, c3, state, queue));
+            drop(state);
         });
     }
 
