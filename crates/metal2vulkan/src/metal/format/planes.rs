@@ -48,7 +48,7 @@ pub enum YCbCrMatrix {
 pub fn plane_formats(pf: PixelFormat) -> Option<[PixelFormat; 2]> {
     let f = ycbcr_format(pf)?;
     match (f.bits, f.packed, f.subsampling, f.reads) {
-        (10, false, ChromaSubsampling::Chroma420, YCbCrReads::Converted) => {
+        (10, false, ChromaSubsampling::Chroma420, YCbCrReads::Codes | YCbCrReads::Converted) => {
             Some([PixelFormat::R16Unorm, PixelFormat::RG16Unorm])
         }
         (
