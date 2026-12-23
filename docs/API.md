@@ -2077,15 +2077,15 @@ category, and says what makes an operation carry the note and what may differ. E
   its fragment stage (its vertex stage where it has none), on every device.
 - `metal2vulkan-degrade-compressed-texel-decode` (precision). `CompressedTexelDecode`: The static
   note of every texture or view whose own pixel format is block-compressed (BC1 to BC7, and the
-  ASTC, ETC2 and EAC formats where the device makes them; `Texture::precision_note`), on every
-  device. The texture's image is its
+  ASTC, ETC2 and EAC formats where the device makes them, and ASTC on every other;
+  `Texture::precision_note`), on every device. The texture's image is its
   own image of that format, which the device samples through its own decode: no BC texture keeps a
   decoded twin. The bounds are the
   largest differences from Metal's texels measured on random blocks of every format; a driver not
   named is unmeasured. Validation derives no tolerance from them; the conformance suite's BC1 to
   BC5 decode cases hold each texel to its family's largest bound on any driver (an sRGB form's to
   the sRGB decode's largest step over 4/255), and its ASTC cases each linear (`_LDR`) texel to
-  1/2048, plus both values' rounding to `float`, justified by the note alone.
+  1/510, plus both values' rounding to `float`, justified by the note alone.
   Cost: a read, sample or gather of its texels answers the device's decode of its blocks (an sRGB
   form's code through the device's sRGB decode), where Metal interpolates with 6-bit weights: a BC1
   to BC3 channel up to 4/255 off Metal's on NVIDIA (615.71.09, the RTX 3090 and RTX 5080 Laptop
@@ -2094,7 +2094,8 @@ category, and says what makes an operation carry the note and what may differ. E
   (Mesa 26.2.4, the Radeon 780M) a signed texel with an endpoint of -128 up to 1.7/255; a BC7
   channel a `float` ulp on lavapipe; its blocks' bytes, copies and sizes are Metal's. An ASTC LDR
   channel is up to 1/2048 off Metal's on ANV (Mesa 26.2.6, the Iris Xe of Raptor Lake-P), over the
-  fourteen footprints. Measured
+  fourteen footprints; on a device without the format the runtime decodes the blocks itself, into
+  8-bit codes at most 1/510 off (the runtime's README, ASTC textures). Measured
   on more drivers: NVIDIA's 620.70.06 (the RTX 2080) a BC1 to BC3 channel 3/255 (BC3's alpha
   6/255) and a BC4 or BC5 channel 7.33/255 (signed 0.064); ANV (the Iris Xe of Raptor Lake-P) and
   Intel's Windows driver (the UHD 630) BC3's alpha 2/255 and a BC4 or BC5 channel 1.4/255 (signed

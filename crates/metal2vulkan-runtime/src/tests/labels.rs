@@ -134,6 +134,8 @@ labels! {
     ArgumentTierUnreachedRelease = "argument_tier_unreached_release",
     ArgumentTierUnsubmitted = "argument_tier_unsubmitted",
     ArgumentTierWritable = "argument_tier_writable",
+    AstcViews = "astc_views",
+    AstcWrites = "astc_writes",
     AttachmentClear = "attachment_clear",
     AttachmentLevels = "attachment_levels",
     AttachmentPyramid = "attachment_pyramid",

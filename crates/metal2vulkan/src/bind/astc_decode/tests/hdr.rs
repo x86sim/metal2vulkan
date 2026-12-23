@@ -11,7 +11,7 @@ use crate::vk::Format;
 /// `seed | 1`, two words each (low first) and a third draw, which makes 1 in 16 an LDR
 /// void-extent block and 1 in 16 an HDR one (all-ones extents), a quarter of those with a red of
 /// an infinity or a NaN.
-fn hdr_seeded_blocks(seed: u64, count: usize) -> Vec<u8> {
+pub(super) fn hdr_seeded_blocks(seed: u64, count: usize) -> Vec<u8> {
     let mut state = seed | 1;
     let mut next = || {
         state ^= state << 13;

@@ -289,7 +289,8 @@ the pass ends (`plane_copies_in`, `plane_copy_in_bytes`, `plane_copies_out` and
 for the bound ones and those that kept the set written last (`buffer_sets_written`,
 `buffer_sets_held`, Bound kernel buffers below); the blit copies between a buffer and a
 multisample texture's samples, each the runtime's own draw or dispatch (`sample_copies`, Blit
-encoders below); the render pipeline states made whose fragment module interpolates an input at
+encoders below); the decodes of ASTC blocks a write of a texture held as their decode is followed
+by (`astc_decodes`, ASTC textures below); the render pipeline states made whose fragment module interpolates an input at
 a sample (`sample_interpolating_states`), counted where a state's compiled content is made, once
 a content, from the translator's pipeline; the render contents' `VkPipeline`s linked from graphics
 pipeline libraries and the libraries made (`pipelines_linked`, `libraries_made`, with the live
@@ -3157,6 +3158,7 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   (`metal2vulkan-degrade-compressed-texel-decode`). Metal accepts `RenderTarget` in the usage of
   a block-compressed texture. The texture keeps that bit, but its image needs no attachment usage.
   A render pass that names it as a colour attachment is refused (`Refusal::AttachmentFormat`).
+  On a device without an ASTC format the texture is made all the same (ASTC textures, below).
 - `Device::pixel_format_info(raw)` is `MTLPixelFormatGetInfoForDevice` (Apple SPI): Metal's
   description of a raw pixel format value, its name, Apple's flags word, cast class and four
   words (a block's bytes and extent for a format of blocks), as an Apple M3 Max answers it under
@@ -3629,6 +3631,8 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   placement is `Gap::HeapTexture`, which the consumer counts. lavapipe, the Radeon 780M and the
   Iris Xe (Mesa 26.2.6) take it. A device without unified memory makes it as an image of its own
   (below), whether or not its images take the Shared type.
+- ASTC textures on a device without their format, the costs and what is not built: ASTC textures,
+  below. An ETC2, EAC or PVRTC texture there is `Gap::TextureFormat`.
 - On a device without unified memory, a Shared heap's texture is an image of its own in device
   memory, and its range in the heap is left unused, where a Mac whose Metal makes Shared heap
   textures has unified memory and the heap's memory is the textures'. So the device memory a
@@ -4065,6 +4069,44 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   `every_device_writes_an_index_s_views_before_its_nulls_in_its_call` (`tests::arrays`) and
   `every_device_writes_a_set_s_buffers_before_its_nulls` with its uniform-view twin
   (`tests::bind_order`), until the driver is fixed.
+
+### ASTC textures
+
+NVIDIA's and AMD's desktop GPUs do not sample ASTC, and no Vulkan format has Apple's 4x2 and 8x4
+footprints. Where the device's format query offers no format for an ASTC texture (LDR, `_sRGB` or
+`_HDR`), the texture holds two images:
+
+- its own, of the texels Metal decodes its blocks to: 8-bit codes (`R8G8B8A8`, `UNORM` or `SRGB`),
+  or an `_HDR` format's halves (`R16G16B16A16_SFLOAT`). Shaders sample and read it as any other
+  texture, filtered by the device, through the texture's elements, views and swizzles;
+- its blocks, in an `RGBA32Uint` 2D array of the runtime's own, a texel a block. Copies in and out,
+  `replace_region` and `get_bytes` are copies of whole blocks there, so the bytes read back are the
+  bytes written.
+
+Each write of blocks is followed at once by the decode of the region written, on the GPU, where
+the write is: in the blit's command buffer, or in the upload that carries the host's bytes. The
+decode is a kernel of the runtime's own (`metal2vulkan::pipeline::OwnKernel::AstcDecode`, the
+translator's `bind::AstcDecode` in integer operations), counted in `Metrics::astc_decodes`. A blit
+between two such textures copies the blocks and decodes them again.
+
+2D textures, 2D arrays, cubes and cube arrays are held so, with every level. A device that samples
+the format takes none of this.
+
+What it costs, which Metal does not pay, and what differs:
+
+- Memory: the texels take 4 bytes each (8 for `_HDR`) beside the blocks' 16 a block, and a decode
+  takes a scratch block of the region's blocks and texels until its command buffer retires.
+- Copies: the region's blocks are copied out to the scratch and its texels into the image.
+- A device's first decode of a format makes its pipeline, on the thread that records the write.
+- A linear channel is the 8-bit code nearest Metal's 12-bit value, at most 1/510 off it. An `_sRGB`
+  format's codes and an `_HDR` format's halves are Metal's. A view of an LDR texture in its sRGB
+  form, or the reverse, reads the codes of the texture's own profile, which widens endpoints apart:
+  at most one code off. An `_HDR` texture is viewed in its own format alone.
+- In a heap, both images are of the runtime's own memory, as a Shared heap's texture is on a device
+  without unified memory: the heap's range is left unused, and the texture does not see what
+  another resource writes over it, nor another resource what is written to it.
+- Texels nothing has written read zero or an error block's magenta (an `_HDR` format's NaN).
+- A 3D texture is `Gap::TextureFormat` of `TextureFormatCause::Conversion`.
 
 ## Sampler states
 

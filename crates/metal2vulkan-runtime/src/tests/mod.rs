@@ -8,6 +8,7 @@ mod announced_overs;
 mod argument_sampling;
 mod argument_tier;
 mod arrays;
+mod astc;
 mod attachment_views;
 mod away_layout;
 mod away_ranges;

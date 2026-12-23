@@ -335,6 +335,7 @@ surface! {
         const COMPILED_STAGE_WEIGHT;
         fn own_kernel;
         struct ExecutionCounts E;
+        struct AstcDecodeBlock E;
         enum OwnKernel N;
         fn own_draw;
         fn own_ycbcr_draw;

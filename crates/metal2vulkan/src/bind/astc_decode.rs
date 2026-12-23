@@ -1,7 +1,8 @@
 //! An ASTC texture's texels as Metal decodes them, from its blocks: the texels a decoded twin of
-//! the texture holds, for a consumer that keeps one on a device without its ASTC block. The
-//! runtime keeps none (it makes no texture of such a format, `Gap::TextureFormat`); the
-//! conformance suite holds Metal's recorded texels to this decode.
+//! the texture holds, which the runtime keeps on a device without its ASTC block and fills by the
+//! GPU's form of the decode (`kernel.rs`,
+//! [`OwnKernel::AstcDecode`](crate::pipeline::OwnKernel::AstcDecode)). The conformance suite holds
+//! Metal's recorded texels to this decode.
 //!
 //! **The decode** is the Khronos Data Format Specification's (its ASTC chapter): the block mode,
 //! the integer sequence encoding of the colour endpoints and the weights, the colour endpoint
@@ -60,6 +61,7 @@ use crate::metal::PixelFormat;
 use crate::vk::Format;
 
 mod hdr;
+pub(crate) mod kernel;
 
 /// How an ASTC format's blocks decode: its footprint, and its profile (LDR, sRGB-encoded LDR, or
 /// HDR).

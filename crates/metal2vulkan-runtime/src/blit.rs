@@ -52,10 +52,12 @@ use crate::fence::Fence;
 use crate::hazard::Access;
 use crate::indirect::{reset_regions, IndirectCommandBuffer};
 use crate::over::Reached;
+use crate::pipeline::PUSH_STAGES;
 use crate::pixel_format_info::pixel_format_info;
 use crate::record::{memory_barrier, Reach};
 use crate::texture::{
-    copy_unit, place, CopyUnit, Placed, Region, Rows, Texture, TextureDescriptor, TextureObject,
+    copy_unit, place, BlockRegion, CopyUnit, Decode, Placed, Region, Rows, Texture,
+    TextureDescriptor, TextureObject,
 };
 use ash::vk;
 use metal2vulkan::metal::format::{self as formats, FormatEmulation};
@@ -298,6 +300,9 @@ impl BlitCommandEncoder {
                 size,
                 (destination, to, destination_texels),
             );
+        }
+        if source.holds_blocks() && destination.holds_blocks() {
+            return self.block_texture_copy((source, from), size, (destination, to));
         }
         let (core, building) = self.parts();
         let same = source.id() == destination.id();
@@ -772,6 +777,9 @@ impl BlitCommandEncoder {
             let way = (option, into_image);
             return self.sample_copy(texture, (at, size), buffer, layout, way);
         }
+        if texture.holds_blocks() {
+            return self.block_buffer_copy(texture, (at, size), buffer, layout, way);
+        }
         // A Managed buffer's GPU side is its device copy, where it has one.
         let (vk_buffer, base) = buffer.device_range();
         let lies = Lies {
@@ -793,6 +801,89 @@ impl BlitCommandEncoder {
             return Err(Error::Unsupported(Gap::OverlappingCopy { pixel_format }));
         }
         self.record_buffer_copies(texture, buffer, &[copy], into_image)
+    }
+
+    /// [`copy_from_texture`](Self::copy_from_texture) between two ASTC textures whose blocks lie
+    /// apart from their images (`crate::texture`'s `astc`): the blocks' copy, then the decode of
+    /// those written.
+    fn block_texture_copy(
+        &mut self,
+        (source, from): (&Texture, TexturePlace),
+        size: [u32; 3],
+        (destination, to): (&Texture, TexturePlace),
+    ) -> Result<(), Error> {
+        let (s, d) = (source.descriptor(), destination.descriptor());
+        let formats = (s.pixel_format, d.pixel_format);
+        if formats.0 != formats.1 {
+            return Err(Error::Refused(Refusal::TextureCopyMismatch {
+                source: formats.0,
+                destination: formats.1,
+            }));
+        }
+        let (Some(from), Some(to)) = (
+            blocks_of(source, from, size)?,
+            blocks_of(destination, to, size)?,
+        ) else {
+            return Ok(());
+        };
+        if from.region.size != to.region.size {
+            return Err(Error::Unsupported(Gap::TextureCopy {
+                source: formats.0,
+                destination: formats.1,
+            }));
+        }
+        let decode = Decode::new(destination, &to)?;
+        let (size, at, onto) = (to.region.size, from.place(), to.place());
+        self.copy_from_texture(&from.store, at, size, &to.store, onto)?;
+        self.decode(&decode)
+    }
+
+    /// [`buffer_copy`](Self::buffer_copy) of an ASTC texture whose blocks lie apart from its image
+    /// (`crate::texture`'s `astc`): the blocks' copy, and into the texture the decode of those
+    /// written.
+    fn block_buffer_copy(
+        &mut self,
+        texture: &Texture,
+        (at, size): (TexturePlace, [u32; 3]),
+        buffer: &Buffer,
+        layout: BufferLayout,
+        way: Way,
+    ) -> Result<(), Error> {
+        let (Way::IntoImage(option) | Way::IntoBuffer(option)) = way;
+        Side::of(texture).with_option(option)?;
+        let Some(at) = blocks_of(texture, at, size)? else {
+            return Ok(());
+        };
+        let decode = match way {
+            Way::IntoImage(_) => Some(Decode::new(texture, &at)?),
+            Way::IntoBuffer(_) => None,
+        };
+        self.buffer_copy(&at.store, at.place(), at.region.size, buffer, layout, way)?;
+        decode.map_or(Ok(()), |decode| self.decode(&decode))
+    }
+
+    /// Records `decode`, of blocks a copy of this encoder wrote.
+    fn decode(&mut self, decode: &Decode<'_>) -> Result<(), Error> {
+        let core = Arc::clone(&self.core);
+        let building = self.building();
+        building.keep_texture(decode.texture());
+        building.keep_block(decode.scratch());
+        let command = building.ordered_command()?;
+        // SAFETY: the command buffer records outside any render pass and keeps the texture, its
+        // blocks (the copy kept them) and the scratch until it retires; the pipeline is the
+        // device's own kernel, of its layout, its push field in the layout's push range.
+        let moves = unsafe {
+            decode.record(&core, command, |pipeline, push| {
+                building.bind_compute(&core, command, pipeline);
+                if building.push_needed(push) {
+                    (core.device).cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
+                }
+            })
+        };
+        building.count(Metric::AstcDecodes);
+        building.count_by(Metric::BlitBarriers, Decode::BARRIERS);
+        building.count_by(Metric::HomeMoves, moves);
+        Ok(())
     }
 
     /// [`buffer_copy`](Self::buffer_copy) of a texture buffer, whose texels are the bytes of
@@ -1517,6 +1608,21 @@ impl Drop for BlitCommandEncoder {
     fn drop(&mut self) {
         self.end();
     }
+}
+
+/// The region of `size` texels at `at` of `texture`, an ASTC texture whose blocks lie apart from
+/// its image, in blocks; a size of 0 on the depth the texture lacks is one texel there, as every
+/// copy takes it.
+fn blocks_of(
+    texture: &Texture,
+    at: TexturePlace,
+    [width, height, depth]: [u32; 3],
+) -> Result<Option<BlockRegion>, Error> {
+    let region = Region {
+        origin: at.origin,
+        size: [width, height, depth.max(1)],
+    };
+    texture.block_region(region, at.level, at.slice)
 }
 
 /// The barrier between two slabs of a copy ([`Slabs`]) or two chunks of a copy between buffers

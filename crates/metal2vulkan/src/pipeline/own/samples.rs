@@ -699,7 +699,7 @@ fn aligned(bytes: u32) -> MemAccess {
 }
 
 /// The block's address, from the push range.
-pub(super) fn block_address(
+pub(crate) fn block_address(
     fb: &mut FunctionBuilder<'_>,
     push: Value,
     member: u32,

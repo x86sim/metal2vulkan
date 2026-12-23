@@ -156,6 +156,7 @@ fn the_runtime_sources_are_the_committed_ones() {
         ("metal2vulkan/src/pipeline/link.rs", "the identity arrays' sizes, which every compiled pipeline's layout carries (the artifact digests it) and device/profile.rs reads to decide whether the device's limits hold the second-plane array; a change to a size is a translation change (SEMANTICS_VERSION) that moves the artifact digests"),
         ("metal2vulkan/src/pipeline/lower_inputs.rs", "the compiled pipeline's value types; the artifact digests their values (the storage image classes)"),
         ("metal2vulkan/src/pipeline/mod.rs", values),
+        ("metal2vulkan/src/pipeline/own.rs", "the interface of the runtime's own kernels, reached only from the ASTC decode's kernel (bind/astc_decode/kernel.rs, an input) for its parameter block's address"),
         ("metal2vulkan/src/pipeline/sym.rs", "the compiled pipeline's value types; the artifact digests their values (slots, push fields, handle classes)"),
         ("metal2vulkan/src/spirv/builder/constructs.rs", spirv),
         ("metal2vulkan/src/spirv/builder/mod.rs", spirv),

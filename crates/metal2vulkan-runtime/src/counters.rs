@@ -444,6 +444,8 @@ pub(crate) enum Metric {
     StencilBitDraws,
     /// [`Metrics::sample_copies`].
     SampleCopies,
+    /// [`Metrics::astc_decodes`].
+    AstcDecodes,
     /// [`Metrics::sample_interpolating_states`].
     SampleInterpolatingStates,
     /// [`Metrics::rendering_interrupts`].
@@ -608,6 +610,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::HeapMoves,
     Metric::StencilBitDraws,
     Metric::SampleCopies,
+    Metric::AstcDecodes,
     Metric::SampleInterpolatingStates,
     Metric::RenderingInterrupts,
     Metric::FetchRestartsSkipped,
@@ -1344,6 +1347,7 @@ struct Atomics {
     heap_moves: AtomicU64,
     stencil_bit_draws: AtomicU64,
     sample_copies: AtomicU64,
+    astc_decodes: AtomicU64,
     sample_interpolating_states: AtomicU64,
     rendering_interrupts: AtomicU64,
     fetch_restarts_skipped: AtomicU64,
@@ -1649,6 +1653,7 @@ impl Counters {
             Metric::HeapMoves => &a.heap_moves,
             Metric::StencilBitDraws => &a.stencil_bit_draws,
             Metric::SampleCopies => &a.sample_copies,
+            Metric::AstcDecodes => &a.astc_decodes,
             Metric::SampleInterpolatingStates => &a.sample_interpolating_states,
             Metric::RenderingInterrupts => &a.rendering_interrupts,
             Metric::FetchRestartsSkipped => &a.fetch_restarts_skipped,
@@ -3208,6 +3213,7 @@ impl Counters {
             heap_moves: a.heap_moves.load(Relaxed),
             stencil_bit_draws: a.stencil_bit_draws.load(Relaxed),
             sample_copies: a.sample_copies.load(Relaxed),
+            astc_decodes: a.astc_decodes.load(Relaxed),
             sample_interpolating_states: a.sample_interpolating_states.load(Relaxed),
             rendering_interrupts: a.rendering_interrupts.load(Relaxed),
             fetch_restarts_skipped: a.fetch_restarts_skipped.load(Relaxed),
@@ -5127,6 +5133,12 @@ pub struct Metrics {
     /// the runtime's own draw into the texture, or one dispatch of its own kernel into the buffer.
     /// No Metal counterpart: Metal's blit copies them.
     pub sample_copies: u64,
+    /// Decodes of an ASTC texture's blocks into its image, one for each region a copy or
+    /// [`Texture::replace_region`](crate::Texture::replace_region) wrote, on a device without the
+    /// texture's format: each a dispatch of the runtime's own kernel between a copy of the blocks
+    /// out and one of the texels in. 0 on a device with the format. No Metal counterpart: Metal's
+    /// GPU samples the blocks.
+    pub astc_decodes: u64,
     /// Render pipeline states made whose fragment module interpolates an input at a sample
     /// (`metal2vulkan::pipeline::GraphicsState::interpolates_at_sample`: Metal's
     /// `interpolate_at_sample`, or a `[[sample_id]]` read of a sample-qualified input), counted

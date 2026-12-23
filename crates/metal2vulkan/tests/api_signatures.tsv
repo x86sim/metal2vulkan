@@ -125,6 +125,11 @@ assoc-const	metal2vulkan::pipeline::AccessSet::READ	pub const READ: AccessSet
 assoc-const	metal2vulkan::pipeline::AccessSet::READ_WRITE	pub const READ_WRITE: AccessSet
 assoc-const	metal2vulkan::pipeline::AccessSet::UNUSED	pub const UNUSED: AccessSet
 assoc-const	metal2vulkan::pipeline::AccessSet::WRITE	pub const WRITE: AccessSet
+assoc-const	metal2vulkan::pipeline::AstcDecodeBlock::BLOCKS_AT	pub const BLOCKS_AT: u32
+assoc-const	metal2vulkan::pipeline::AstcDecodeBlock::HEIGHT_AT	pub const HEIGHT_AT: u32
+assoc-const	metal2vulkan::pipeline::AstcDecodeBlock::TEXELS_AT	pub const TEXELS_AT: u32
+assoc-const	metal2vulkan::pipeline::AstcDecodeBlock::WIDTH_AT	pub const WIDTH_AT: u32
+assoc-const	metal2vulkan::pipeline::AstcDecodeBlock::WORKGROUP	pub const WORKGROUP: u32
 assoc-const	metal2vulkan::pipeline::CommandWrites::ALL_KINDS	pub const ALL_KINDS: u8
 assoc-const	metal2vulkan::pipeline::CommandWrites::ALL_OPERATIONS	pub const ALL_OPERATIONS: u32
 assoc-const	metal2vulkan::pipeline::CommandWrites::ALL_PRIMITIVE_TYPES	pub const ALL_PRIMITIVE_TYPES: u8
@@ -313,6 +318,11 @@ assoc-const-value	metal2vulkan::pipeline::AccessSet::READ	AccessSet
 assoc-const-value	metal2vulkan::pipeline::AccessSet::READ_WRITE	AccessSet
 assoc-const-value	metal2vulkan::pipeline::AccessSet::UNUSED	AccessSet
 assoc-const-value	metal2vulkan::pipeline::AccessSet::WRITE	AccessSet
+assoc-const-value	metal2vulkan::pipeline::AstcDecodeBlock::BLOCKS_AT	16
+assoc-const-value	metal2vulkan::pipeline::AstcDecodeBlock::HEIGHT_AT	4
+assoc-const-value	metal2vulkan::pipeline::AstcDecodeBlock::TEXELS_AT	8
+assoc-const-value	metal2vulkan::pipeline::AstcDecodeBlock::WIDTH_AT	0
+assoc-const-value	metal2vulkan::pipeline::AstcDecodeBlock::WORKGROUP	8
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::ALL_KINDS	CommandWrites::RENDER_COMMANDS | CommandWrites::COMPUTE_COMMANDS
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::ALL_OPERATIONS	(1 <<15) - 1
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::ALL_PRIMITIVE_TYPES	0b1_1111
@@ -1606,6 +1616,7 @@ field	metal2vulkan-runtime::Metrics.allocation_retries_made	pub allocation_retri
 field	metal2vulkan-runtime::Metrics.allocations_freed	pub allocations_freed: u64
 field	metal2vulkan-runtime::Metrics.allocations_mapped	pub allocations_mapped: u64
 field	metal2vulkan-runtime::Metrics.allocations_mapped_on_takes	pub allocations_mapped_on_takes: u64
+field	metal2vulkan-runtime::Metrics.astc_decodes	pub astc_decodes: u64
 field	metal2vulkan-runtime::Metrics.attachment_in_place_reads	pub attachment_in_place_reads: u64
 field	metal2vulkan-runtime::Metrics.attachment_loop_reads	pub attachment_loop_reads: u64
 field	metal2vulkan-runtime::Metrics.attachment_read_copies	pub attachment_read_copies: u64
@@ -6308,6 +6319,7 @@ method	metal2vulkan-runtime::Buffer::contents	pub fn contents(&self) -> Option<N
 method	metal2vulkan-runtime::Buffer::did_modify_range	pub fn did_modify_range(&self, start: u64, length: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::Buffer::gpu_address	pub fn gpu_address(&self) -> u64
 method	metal2vulkan-runtime::Buffer::length	pub fn length(&self) -> u64
+method	metal2vulkan-runtime::Buffer::new_surface_xr10	pub fn new_surface_xr10(&self, descriptor: &TextureDescriptor, index: Option<u32>, planes: [(u64, u64); 2]) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Buffer::new_texture	pub fn new_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Buffer::new_texture_fenced	pub fn new_texture_fenced(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64, fence: &mut dyn RestoreFence) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Buffer::new_texture_in_place	pub fn new_texture_in_place(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
@@ -7488,6 +7500,7 @@ struct	metal2vulkan::pipeline::AccessSet	#[cfg_attr(feature = "serde", derive(se
 struct	metal2vulkan::pipeline::AirUserKey	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct AirUserKey(pub Box<[u8]>)
 struct	metal2vulkan::pipeline::AliasView	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct AliasView
 struct	metal2vulkan::pipeline::AmplificationDraws	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct AmplificationDraws
+struct	metal2vulkan::pipeline::AstcDecodeBlock	#[derive(Clone, Copy, Debug)] pub struct AstcDecodeBlock
 struct	metal2vulkan::pipeline::BlendState	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct BlendState
 struct	metal2vulkan::pipeline::BufferSlot	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct BufferSlot
 struct	metal2vulkan::pipeline::ColorAttachmentDescriptor	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct ColorAttachmentDescriptor
@@ -10558,6 +10571,7 @@ variant	metal2vulkan::pipeline::Mechanism::Variant	Variant
 variant	metal2vulkan::pipeline::NumberedSampler::Constexpr	Constexpr([u64; 2])
 variant	metal2vulkan::pipeline::NumberedSampler::Read	Read
 variant	metal2vulkan::pipeline::NumberedSampler::Write	Write
+variant	metal2vulkan::pipeline::OwnKernel::AstcDecode	AstcDecode(AstcDecode)
 variant	metal2vulkan::pipeline::OwnKernel::ExecutionCounts	ExecutionCounts
 variant	metal2vulkan::pipeline::OwnKernel::SamplesToBytes	SamplesToBytes { aspect: SampleAspect, arrayed: bool }
 variant	metal2vulkan::pipeline::OwnKernel::VisibilityResults	VisibilityResults

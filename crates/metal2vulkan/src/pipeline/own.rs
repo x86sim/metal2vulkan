@@ -17,6 +17,9 @@ pub use samples::{
 };
 pub use visibility::VisibilityResults;
 
+pub(crate) use samples::block_address;
+
+use crate::bind::AstcDecode;
 use crate::device::DeviceProfile;
 use crate::error::Error;
 use crate::pipeline::sym::PushField;
@@ -67,6 +70,32 @@ pub enum OwnKernel {
     /// as that block says. No Metal counterpart: Metal's tile stores the texture's planes itself,
     /// and this dispatch, with the image of floats it reads, is work Metal does not do.
     YCbCrStore(ConvertedPlanes),
+    /// The decode of a region's ASTC blocks into the texels an image of their decode holds, for a
+    /// device without the format: [`AstcDecode::decode`]'s of
+    /// [`AstcTexels::Unorm8`](crate::bind::AstcTexels::Unorm8), or for an `_HDR` format of
+    /// [`AstcTexels::Half`](crate::bind::AstcTexels::Half), bit for bit. Its parameter block is
+    /// [`AstcDecodeBlock`]'s, with the blocks and the texels in the memory after it; it is
+    /// dispatched with `ceil(width / 8) x ceil(height / 8)` workgroups, an invocation a texel. No
+    /// Metal counterpart: Metal's GPU samples the blocks.
+    AstcDecode(AstcDecode),
+}
+
+/// The parameter block of [`OwnKernel::AstcDecode`], 16-byte aligned.
+#[derive(Clone, Copy, Debug)]
+pub struct AstcDecodeBlock;
+
+impl AstcDecodeBlock {
+    /// The region's width in texels (`u32`).
+    pub const WIDTH_AT: u32 = 0;
+    /// The region's height in texels (`u32`).
+    pub const HEIGHT_AT: u32 = 4;
+    /// Where the texels the kernel writes start, in bytes from the parameter block's start
+    /// (`u32`, a multiple of 4): tight rows of the region's width.
+    pub const TEXELS_AT: u32 = 8;
+    /// The region's blocks, tight rows of `ceil(width / w)` for the footprint `w x h`.
+    pub const BLOCKS_AT: u32 = 16;
+    /// The invocations of a workgroup along x, and along y.
+    pub const WORKGROUP: u32 = 8;
 }
 
 /// The parameter block of [`OwnKernel::ExecutionCounts`]: 8-byte aligned, of
@@ -99,6 +128,7 @@ pub fn own_kernel(kernel: OwnKernel, profile: &DeviceProfile) -> Result<Vec<u32>
         }
         OwnKernel::VisibilityResults => visibility::visibility_results()?,
         OwnKernel::YCbCrStore(planes) => converted::ycbcr_store(planes)?,
+        OwnKernel::AstcDecode(decode) => crate::bind::astc_decode::kernel::astc_decode(decode)?,
     };
     samples::verified(module, profile)
 }

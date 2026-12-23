@@ -3,8 +3,12 @@
 
 mod hdr;
 
+use super::kernel::astc_decode;
 use super::{AstcDecode, AstcTexels, Illegal};
 use crate::metal::PixelFormat;
+use crate::pipeline::AstcDecodeBlock;
+use crate::spirv::interp::{run, Buffer, Config, Resources};
+use crate::spirv::testing::{assert_valid, committed_profiles};
 
 /// Every ASTC format decodes, linear, sRGB and HDR, of the fourteen 2D footprints Vulkan's ASTC
 /// formats have and of Apple's 4x2 and 8x4, and no other format does.
@@ -210,4 +214,172 @@ fn the_eight_bit_twin_holds_the_nearest_codes() {
             }
         }
     }
+}
+
+/// The kernel is valid SPIR-V on every committed profile, in each profile of ASTC, at a footprint
+/// of either form of the partition function.
+#[test]
+fn the_astc_kernels_are_valid_on_every_committed_profile() {
+    let profiles = committed_profiles().expect("profiles");
+    for pf in [
+        PixelFormat::ASTC4x4LDR,
+        PixelFormat::ASTC12x12SRGB,
+        PixelFormat::ASTC6x6HDR,
+    ] {
+        let decode = AstcDecode::of(pf).expect("a decode");
+        for (_, p) in &profiles {
+            assert_valid(astc_decode(decode).expect("module"), p);
+        }
+    }
+}
+
+/// The kernel's texels of `blocks` of a region of `size` of `decode`, run on the interpreter: it
+/// writes the region's texels and nothing past them.
+fn kernel_texels(decode: AstcDecode, blocks: &[u8], [width, height]: [u32; 2]) -> Vec<u8> {
+    const BLOCK: u64 = 0x1000_0000;
+    let texels = AstcDecodeBlock::BLOCKS_AT as usize + blocks.len();
+    let length = (width * height * decode.texel_bytes(AstcTexels::Unorm8)) as usize;
+    let mut bytes = [width, height, texels as u32, 0]
+        .map(u32::to_le_bytes)
+        .concat();
+    bytes.extend_from_slice(blocks);
+    bytes.resize(texels + length + 64, 0xcd);
+    let resources = Resources {
+        buffers: vec![Buffer {
+            slot: None,
+            address: Some(BLOCK),
+            bytes,
+        }],
+        push: BLOCK.to_le_bytes().to_vec(),
+        spec: Default::default(),
+    };
+    let groups = |n: u32| n.div_ceil(AstcDecodeBlock::WORKGROUP);
+    let config = Config {
+        workgroups: [groups(width) + 1, groups(height) + 1, 1],
+        ..Config::default()
+    };
+    let module = astc_decode(decode).expect("module");
+    let out = run(&module, &config, resources).expect("run").buffers;
+    let written = &out[0][texels..];
+    assert!(written[length..].iter().all(|&b| b == 0xcd), "{decode:?}");
+    written[..length].to_vec()
+}
+
+/// The colour endpoint modes of the partitions of `block`, a valid block that is no void-extent
+/// block, and whether it has two planes.
+fn modes_of(block: &[u8; 16]) -> (Vec<u32>, bool) {
+    let bits = u128::from_le_bytes(*block);
+    let mode = super::block_mode((bits & 0x7FF) as u32).expect("a valid mode");
+    let count = ((bits >> 11) & 3) as u32 + 1;
+    if count == 1 {
+        return (vec![((bits >> 13) & 15) as u32], mode.dual);
+    }
+    let low = ((bits >> 23) & 63) as u32;
+    if low & 3 == 0 {
+        return (vec![low >> 2; count as usize], mode.dual);
+    }
+    // The configuration's high bits lie just below the weights.
+    let [gw, gh] = mode.grid;
+    let weight_bits = mode.range.ise_bits(gw * gh * (1 + u32::from(mode.dual)));
+    let extra = 3 * count - 4;
+    let config = low | (super::field(bits, 128 - weight_bits - extra, extra) as u32) << 6;
+    let modes = (0..count)
+        .map(|i| {
+            let class = (config & 3) - 1 + ((config >> (2 + i)) & 1);
+            class << 2 | (config >> (2 + count + 2 * i)) & 3
+        })
+        .collect();
+    (modes, mode.dual)
+}
+
+/// Blocks of `decode` that cover its valid blocks' kinds, then an error block: of `seeded`, each
+/// valid one that adds a colour endpoint mode, a partition count, two planes or a void-extent
+/// block (LDR, or HDR) not seen so far. Every kind the profile decodes is among them.
+fn covering_blocks(decode: AstcDecode, seeded: &[u8]) -> Vec<u8> {
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut good, mut bad) = (Vec::new(), None);
+    for block in seeded.as_chunks::<16>().0 {
+        if decode.block_values(block).is_none() {
+            bad.get_or_insert(*block);
+            continue;
+        }
+        let bits = u128::from_le_bytes(*block);
+        let kinds: Vec<(&str, u32)> = if bits & 0x1FF == 0x1FC {
+            vec![("void", (bits >> 9) as u32 & 1)]
+        } else {
+            let (modes, dual) = modes_of(block);
+            (modes.iter().map(|&m| ("mode", m)))
+                .chain([("partitions", modes.len() as u32), ("dual", dual.into())])
+                .collect()
+        };
+        if kinds.into_iter().fold(false, |new, k| seen.insert(k) | new) {
+            good.extend_from_slice(block);
+        }
+    }
+    // 16 modes, 4 partition counts, one plane and two, and the profile's void-extent blocks.
+    assert_eq!(
+        seen.len(),
+        23 + usize::from(decode.hdr),
+        "{decode:?}: {seen:?}"
+    );
+    good.extend(bad.expect("an error block"));
+    good
+}
+
+/// The kernel's decode is the CPU's, bit for bit: every texel of blocks that cover every kind of
+/// block of the profile ([`covering_blocks`]), linear, sRGB and HDR, in a region whose last column
+/// and row of blocks are partial, at a footprint of either form of the partition function; and of
+/// a few seeded blocks at every other footprint.
+fn assert_kernel_decodes(srgb: bool, hdr: bool) {
+    for &pf in PixelFormat::ALL {
+        let decode = AstcDecode::of(pf).filter(|d| (d.srgb, d.hdr) == (srgb, hdr));
+        let Some(decode) = decode else {
+            continue;
+        };
+        let seeded = match hdr {
+            true => self::hdr::hdr_seeded_blocks(222, 32768),
+            false => seeded_blocks(204, 32768),
+        };
+        let mut blocks = covering_blocks(decode, &seeded);
+        if !matches!(decode.block_extent(), [4, 4] | [6, 6]) {
+            blocks.truncate(4 * 16);
+        }
+        let across = 4;
+        let down = (blocks.len() / 16).div_ceil(across);
+        blocks.resize(across * down * 16, 0);
+        let size = [
+            across as u32 * decode.width - 1,
+            down as u32 * decode.height - 1,
+        ];
+        let want = decode.decode(AstcTexels::Unorm8, &blocks, [size[0], size[1], 1]);
+        let got = kernel_texels(decode, &blocks, size);
+        let bytes = decode.texel_bytes(AstcTexels::Unorm8) as usize;
+        let differs = got
+            .chunks(bytes)
+            .zip(want.chunks(bytes))
+            .position(|(g, w)| g != w);
+        if let Some(t) = differs {
+            let (x, y) = (t % size[0] as usize, t / size[0] as usize);
+            panic!(
+                "{pf:?}: texel ({x}, {y}) is {:?} against the CPU's {:?}",
+                &got[t * bytes..][..bytes],
+                &want[t * bytes..][..bytes],
+            );
+        }
+    }
+}
+
+#[test]
+fn the_linear_kernels_are_the_decode_on_every_texel() {
+    assert_kernel_decodes(false, false);
+}
+
+#[test]
+fn the_srgb_kernels_are_the_decode_on_every_texel() {
+    assert_kernel_decodes(true, false);
+}
+
+#[test]
+fn the_hdr_kernels_are_the_decode_on_every_texel() {
+    assert_kernel_decodes(false, true);
 }

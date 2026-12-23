@@ -80,6 +80,10 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod astc;
+
+pub(crate) use astc::{BlockRegion, Decode};
+
 /// `MTLStorageMode` of a texture. Shared, Managed, Private and Memoryless textures are all device
 /// images; Shared and Managed differ from Private only in that [`Texture::replace_region`] and
 /// [`Texture::get_bytes`] take them, and Memoryless from Private only in what Metal refuses of it.
@@ -300,6 +304,9 @@ pub(crate) struct TextureInner {
     /// What a texture over a surface's two planes holds beside its own image
     /// ([`Buffer::new_ycbcr_texture`]); `None` for any other texture.
     planes: Option<Box<Planes>>,
+    /// Its blocks, where it is an ASTC texture whose own image holds their decode (`astc`); `None`
+    /// for any other texture, and for a view, whose parent holds them.
+    blocks: Option<Box<astc::Blocks>>,
     /// Its rows ([`TexelRows`]): a texture over a buffer in an image of its own whose pitch the
     /// device's linear image does not take, which a kernel may read, write and size as rows of
     /// its buffer; `None` for any other texture, and for a view.
@@ -2449,7 +2456,11 @@ impl Device {
         if descriptor.storage_mode == StorageMode::Memoryless {
             return Ok(Source::HeapOwn(block, heap));
         }
-        if block.memory.class == MemoryClass::Shared && !self.core().unified_memory() {
+        // An ASTC texture held as its decode keeps its blocks and its texels in images of its own,
+        // so it reads nothing another resource of the heap wrote (the README's known gaps).
+        let decoded = metal2vulkan::bind::AstcDecode::of(descriptor.pixel_format).is_some()
+            && self.prepare(descriptor)?.1.emulation == FormatEmulation::Decoded;
+        if decoded || block.memory.class == MemoryClass::Shared && !self.core().unified_memory() {
             let fit = self.heap_texture_size_and_align(descriptor)?;
             let (base, block_len) = (block.memory.base(), block.memory.len);
             heap_place(heap, offset, fit, base, block_len)?;
@@ -2671,6 +2682,7 @@ impl Device {
             two_plane: false,
             normalized_color,
             planes: None,
+            blocks: None,
             rows: None,
             transient_fetch: None,
         };
@@ -2755,6 +2767,9 @@ impl Device {
             Reach::TransientFallback(at) => (None, Some(at)),
         };
         let core = self.core();
+        let blocks = (astc::decoded(d.pixel_format, plan.emulation))
+            .map(|decode| astc::Blocks::new(self, &d, decode).map(Box::new))
+            .transpose()?;
         // A texture of a format with a second plane that shaders read or a pass renders holds the
         // plane in an image of its own ([`Image`]'s `plane`), made first, so that it frees itself
         // where the texture's own image fails: none lies over a buffer's bytes, where the plane is
@@ -3256,6 +3271,7 @@ impl Device {
             two_plane,
             normalized_color,
             planes,
+            blocks,
             rows,
             transient_fetch: match borrowed_index {
                 Some(at) => Some(TransientFetch::Fallback(at)),
@@ -5086,20 +5102,22 @@ fn listed(
 /// `float` sample, gather and read map the codes to Metal's values; or the one a function
 /// lowered for the texture makes: a 4:2:2 format held as its bytes (`ChromaPairs`), whose reads,
 /// samples and gathers a function lowered under `LoweringInputs::chroma_pairs` or
-/// `chroma_handles` decodes ([`chroma_pairs_use`] refuses its other uses).
-fn viewed(emulation: FormatEmulation) -> bool {
-    matches!(
-        emulation,
-        FormatEmulation::Direct
-            | FormatEmulation::SwizzledView
-            | FormatEmulation::ExtendedRangeUnorm
-            | FormatEmulation::ChromaPairs
-            | FormatEmulation::AlphaInRed
-            | FormatEmulation::RotatedView
-            | FormatEmulation::XChannel
-            | FormatEmulation::DepthInCombined
-            | FormatEmulation::StencilInCombined
-    )
+/// `chroma_handles` decodes ([`chroma_pairs_use`] refuses its other uses). An ASTC format's
+/// decode is such a form too: the runtime writes it as the blocks are written (`astc`).
+fn viewed(pf: PixelFormat, emulation: FormatEmulation) -> bool {
+    astc::decoded(pf, emulation).is_some()
+        || matches!(
+            emulation,
+            FormatEmulation::Direct
+                | FormatEmulation::SwizzledView
+                | FormatEmulation::ExtendedRangeUnorm
+                | FormatEmulation::ChromaPairs
+                | FormatEmulation::AlphaInRed
+                | FormatEmulation::RotatedView
+                | FormatEmulation::XChannel
+                | FormatEmulation::DepthInCombined
+                | FormatEmulation::StencilInCombined
+        )
 }
 
 /// The formats an image of `plan`, of a texture of `pf` and `usage`, lists for its views, its own
@@ -5128,7 +5146,7 @@ fn view_formats(
         };
         let class = mapping.format.block().map(|block| block.class);
         let format: vk::Format = mapping.format.into();
-        if viewed(mapping.emulation) && class == Some(plan.class) && !list.contains(&format) {
+        if viewed(view, mapping.emulation) && class == Some(plan.class) && !list.contains(&format) {
             list.push(format);
             stored |= stores(profile, &mapping);
         }
@@ -5318,7 +5336,12 @@ fn form(
         if d.swizzle != TextureSwizzleChannels::DEFAULT {
             return Err(gap(TextureFormatCause::Swizzle));
         }
-    } else if !viewed(mapping.emulation) {
+    } else if !viewed(pf, mapping.emulation) {
+        return Err(gap(TextureFormatCause::Conversion));
+    }
+    // The blocks are kept by array layer, which a 3D texture's slices are not.
+    let decoded = astc::decoded(pf, mapping.emulation).is_some();
+    if decoded && d.texture_type == TextureType::Type3D {
         return Err(gap(TextureFormatCause::Conversion));
     }
     let direct = mapping.emulation == FormatEmulation::Direct
@@ -5361,7 +5384,8 @@ fn form(
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         ),
     ] {
-        if supports(use_) {
+        // An image of decoded texels is written by the decode alone.
+        if supports(use_) && (!decoded || use_ == FormatUsage::SampledImage) {
             supported |= flag;
         }
     }
@@ -5402,7 +5426,9 @@ fn form(
     } else {
         vk::ImageAspectFlags::COLOR
     };
-    let unit = copy_unit(pf, format, metal_aspects, block.size, d.sample_count);
+    // No copy of an ASTC texture's bytes moves the image of its decode (`astc`).
+    let unit =
+        (copy_unit(pf, format, metal_aspects, block.size, d.sample_count)).filter(|_| !decoded);
     let natural: vk::ComponentMapping = mapping.components.into();
     let swizzled = !formats::swizzle_reads_unchanged(pf, d.swizzle);
     // A colour render target has a sampled view where shaders read it or a draw may read it as an
@@ -8613,6 +8639,7 @@ impl Texture {
             two_plane,
             normalized_color,
             planes: None,
+            blocks: None,
             rows: None,
             transient_fetch: None,
         };
@@ -8808,7 +8835,8 @@ impl Texture {
 
     /// No Metal counterpart: the static note of a read, sample or gather of its texels, where its
     /// own pixel format is block-compressed ([`PrecisionNote::CompressedTexelDecode`]: a texel is
-    /// the device's decode of its blocks, where Metal interpolates with 6-bit weights), or is
+    /// the device's decode of its blocks, or the runtime's of an ASTC format the device has none
+    /// of, where Metal interpolates with 6-bit weights), or is
     /// `GBGR422` or `BGRG422` ([`PrecisionNote::BicubicFilterArithmetic`]: a linear or bicubic
     /// sample filters the texels the function lowered for the texture decodes from its bytes, in
     /// the shader's arithmetic, where Metal's sampler filters them; reads, nearest samples and
@@ -8904,6 +8932,14 @@ impl Texture {
         bytes_per_image: u64,
     ) -> Result<(), Error> {
         crate::command::not_in_scheduled_handler()?;
+        if self.holds_blocks() {
+            let Some(at) = self.block_region(region, level, slice)? else {
+                return Ok(());
+            };
+            let (region, slice) = (at.region, at.slice);
+            (at.store).replace_region(region, 0, slice, bytes, bytes_per_row, bytes_per_image)?;
+            return self.decode_uploaded(&at);
+        }
         let inner = &self.inner;
         let len = bytes.len() as u64;
         let Some(copy) = inner.copy(region, level, slice, len, bytes_per_row, bytes_per_image)?
@@ -9053,6 +9089,13 @@ impl Texture {
         slice: u32,
     ) -> Result<(), Error> {
         crate::command::not_in_scheduled_handler()?;
+        if self.holds_blocks() {
+            let Some(at) = self.block_region(region, level, slice)? else {
+                return Ok(());
+            };
+            let (region, slice) = (at.region, at.slice);
+            return (at.store).get_bytes(bytes, bytes_per_row, bytes_per_image, region, 0, slice);
+        }
         let inner = &self.inner;
         let len = bytes.len() as u64;
         let Some(copy) = inner.copy(region, level, slice, len, bytes_per_row, bytes_per_image)?
@@ -11986,6 +12029,7 @@ impl Device {
             two_plane: false,
             normalized_color,
             planes: None,
+            blocks: None,
             rows: None,
             transient_fetch: None,
         };
@@ -12307,6 +12351,7 @@ impl Device {
             two_plane: false,
             normalized_color,
             planes: None,
+            blocks: None,
             rows: None,
             transient_fetch: None,
         };

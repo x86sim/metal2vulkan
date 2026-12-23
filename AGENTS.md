@@ -59,7 +59,7 @@ order, and a lower one never overrides a higher one.
    its identity, environment and policy-switch items for `metal2vulkan-runtime`, where the
    driver-bug table is `src/driver_bugs.rs`, made with its first row. One form means one form per
    Vulkan capability: where the floor cannot require a feature, that feature's query may choose a
-   second form, for the twenty-seven below only. A second form chosen by anything else is not allowed.
+   second form, for the twenty-eight below only. A second form chosen by anything else is not allowed.
    Each form's mechanics, its figures and the known gaps it records are in the runtime README's
    sections its row links; its row carries its ruling date.
 
@@ -91,6 +91,7 @@ order, and a lower one never overrides a higher one.
    | The shader's blend for a 32-bit float target without native blending (ruled 12-20, widened 12-21) | `R32_SFLOAT`, `R32G32_SFLOAT` or `R32G32B32A32_SFLOAT` as a colour attachment without `COLOR_ATTACHMENT_BLEND`, with ordered colour input reads within a draw on a device without the attachment feedback loop, or coherent colour reads on a device with it | [Render encoders](crates/metal2vulkan-runtime/README.md#render-encoders) |
    | Memoryless textures on transient memory (ruled 12-20) | a lazily allocated memory type (`VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT`) the texture's transient image can use | [Textures](crates/metal2vulkan-runtime/README.md#textures), [Known gaps of textures](crates/metal2vulkan-runtime/README.md#known-gaps-of-textures) |
    | Vertex attributes the vertex shader fetches (ruled 12-20) | a layout past `maxVertexInputBindingStride` or `maxVertexInputAttributeOffset`, or one the portability subset's vertex rules refuse | [Render pipeline states](crates/metal2vulkan-runtime/README.md#render-pipeline-states) |
+   | ASTC textures held as their decode (asked for 12-23) | the format query: no ASTC format of the footprint and profile is sampled; Apple's 4x2 and 8x4 footprints, which Vulkan has no format of, on every device | [ASTC textures](crates/metal2vulkan-runtime/README.md#astc-textures) |
    | The unswizzled fetch tail of set 1 (ruled 12-20) | the update-after-bind limits holding set 1 with the tail, and the descriptor-set layout support query taking it | [Set 1 and index grants](crates/metal2vulkan-runtime/README.md#set-1-and-index-grants) |
 
 3. **Native-like speed.** Structure decides speed: driver-owned memory, optimal images in real
