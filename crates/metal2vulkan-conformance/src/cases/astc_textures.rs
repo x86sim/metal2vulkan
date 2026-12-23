@@ -3,8 +3,8 @@
 //! No desktop GPU and no lavapipe holds an ASTC texture in its own format. Where a device holds a
 //! format's block, the runtime keeps the blocks in an image of it and a guest's read is the
 //! device's decode, the static note `PrecisionNote::CompressedTexelDecode`
-//! (`compressed-texel-decode`). Where it holds none, the runtime makes no texture of the format
-//! (`Gap::TextureFormat`), and the case reads as the device lacking it.
+//! (`compressed-texel-decode`). Where it holds none, the runtime keeps the blocks beside an image of
+//! their decode, `metal2vulkan::bind::AstcDecode`'s, in 8-bit codes (an `_HDR` format's halves).
 //!
 //! **The recordings hold Metal's own texels**, recorded on this M3 Max.
 //! `metal2vulkan::bind::AstcDecode`, the translator's model of Metal's decode, is a cross-check
@@ -15,7 +15,7 @@
 //!
 //! Forty-two cases: the fourteen 2D footprints in each of ASTC's three profiles. Each compares
 //! Apple's decode against the device's, with nothing of ours in between, on a device whose format
-//! query holds the format's block (for the `_HDR` ones `ASTC_*_SFLOAT_BLOCK`,
+//! query holds the format's block, and elsewhere against the runtime's own decode (for the `_HDR` ones `ASTC_*_SFLOAT_BLOCK`,
 //! `textureCompressionASTC_HDR`, Vulkan 1.3 core or `VK_EXT_texture_compression_astc_hdr`).
 //!
 //! ## Which footprints the sweep can tell apart, measured
@@ -49,7 +49,7 @@
 //!
 //! **Tolerances.** Only a linear (`_LDR`) format has one: its channel is the device's decode of the
 //! block, whose `compressed-texel-decode` catalogue entry (docs/API.md) bounds an ASTC LDR channel
-//! at **1/2048**. The sRGB and `_HDR` forms name none, and a value a device's decode moves there is
+//! at **1/510**. The sRGB and `_HDR` forms name none, and a value a device's decode moves there is
 //! a `known-gaps-rt.tsv` row of its venue.
 //!
 //! Nothing here can fault a GPU: one compute pass a read, one read-only texture, one buffer, one
@@ -86,11 +86,12 @@ const TEXEL_BYTES: usize = 16;
 /// texture of its own, so a diff names which blocks moved.
 const ROUNDS: [&str; 2] = ["zero-blocks", "seeded-blocks"];
 
-/// The most a linear channel of the device's own decode of an ASTC LDR block may be off Metal's
-/// value, as the `compressed-texel-decode` catalogue entry states it (docs/API.md): 1/2048, the
-/// largest difference measured over the fourteen footprints' random blocks, plus the `float`
-/// rounding of both values. It is the entry's number, so a run past it is the note's claim failing.
-const DEVICE_DECODE_BOUND: f64 = 1.0 / 2048.0 + f32::EPSILON as f64 / 2.0;
+/// The most a linear channel may be off Metal's value, as the `compressed-texel-decode` catalogue
+/// entry states it (docs/API.md): 1/510, half a code of the 8-bit image the runtime decodes into
+/// where the device has no format of the block, plus the `float` rounding of both values. A
+/// device's own decode was measured within 1/2048 (Intel's Iris Xe). It is the entry's number, so
+/// a run past it is the note's claim failing.
+pub(super) const DECODE_BOUND: f64 = 1.0 / 510.0 + f32::EPSILON as f64 / 2.0;
 
 /// An LDR void-extent block of red, green, blue and alpha `0x4000`, `0x8000`, `0xc000` and
 /// `0xffff`: every texel of the block that colour. The seeded stream puts its first eight bytes in
@@ -450,12 +451,12 @@ impl Case for AstcTextures {
             Degradation::CompressedTexelDecode.code(),
         )];
         // A linear channel is the device's decode of the block, the static note
-        // `compressed-texel-decode`, whose catalogue entry bounds an ASTC LDR channel at 1/2048.
+        // `compressed-texel-decode`, whose catalogue entry bounds an ASTC LDR channel at 1/510.
         if self.linear() {
             for round in ROUNDS {
                 all.push(Allowance::new(
                     format!("case/{round}/texels"),
-                    Loosening::Absolute(DEVICE_DECODE_BOUND),
+                    Loosening::Absolute(DECODE_BOUND),
                     Justification::notice(Degradation::CompressedTexelDecode),
                 ));
             }
@@ -712,7 +713,7 @@ mod tests {
                 assert!(bounds.is_empty(), "{}: {bounds:?}", format.name);
                 continue;
             }
-            let expected = vec![Loosening::Absolute(DEVICE_DECODE_BOUND); ROUNDS.len()];
+            let expected = vec![Loosening::Absolute(DECODE_BOUND); ROUNDS.len()];
             assert_eq!(bounds, expected, "{}", format.name);
             loosened += 1;
         }

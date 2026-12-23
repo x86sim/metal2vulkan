@@ -43,7 +43,7 @@ Its limits, measured rather than asserted:
 | committed recordings | 1572 |
 | distinct SDK items the Metal leg reaches, of any status | 814 |
 | of those, reached only where this cannot name the family | 3 |
-| ledger rows (a case whose gap is recorded) | 9559 |
+| ledger rows (a case whose gap is recorded) | 9526 |
 | declared crossings of the option space (pairs put to Metal at once) | 26 |
 | declared crossings that are no pair of it (a boolean or numeric field, or one type in two slots) | 30 |
 
@@ -518,7 +518,7 @@ An implemented container no case's Metal leg touches. These are the families of 
 | cases whose Metal answer is `never_returned` | 4 |
 | modules that loosen a measured value | 26 |
 | tolerances in all | 31 |
-| modules declaring a notice (loosening no value) | 61 |
+| modules declaring a notice (loosening no value) | 62 |
 | loosenings used | `Unchecked`, `AnyOf`, `Nonzero`, `Absolute` |
 | justifications named | `AcceptedDifference`, `Degradation`, `WithoutCompression`, `metal_validation` |
 | modules forbidding a re-record | 10 |
@@ -2387,7 +2387,6 @@ A case whose difference from Metal is recorded rather than compared away. The le
 | `compressed-render-target-astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
 | `compressed-render-target-astc-4x4-ldr` | rt has no usage getter; the site reads descriptor().usage, the descriptor as given; rt takes no bits as every usage wherever it acts. |
 | `compressed-render-target-astc-4x4-ldr` | rt has no usage getter; the site reads descriptor().usage, the descriptor as given; rt takes no bits as every usage wherever it acts. |
-| `compressed-render-target-astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
 | `compressed-render-target-astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
 | `compressed-render-target-astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
 | `compressed-render-target-astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
@@ -5127,10 +5126,6 @@ A case whose difference from Metal is recorded rather than compared away. The le
 | `read-write-tier-descriptors` | refused: the consumer's contract (the runtime's README, Textures). Metal's device's `newTextureWithDescriptor:` of a texture buffer's descriptor takes no buffer… |
 | `read-write-tier-descriptors` | refused: the consumer's contract (the runtime's README, Textures). Metal's device's `newTextureWithDescriptor:` of a texture buffer's descriptor takes no buffer… |
 | `read-write-tier-descriptors` | refused: the consumer's contract (the runtime's README, Textures). Metal's device's `newTextureWithDescriptor:` of a texture buffer's descriptor takes no buffer… |
-| `read-write-tier-descriptors` | The device's own answer (rule 2): its format query offers no ASTC 4x4 sRGB image for the usage, so rt makes no texture of the format (`Gap::TextureFormat`). |
-| `read-write-tier-descriptors` | The device's own answer (rule 2): its format query offers no ASTC 4x4 sRGB image for the usage, so rt makes no texture of the format (`Gap::TextureFormat`). |
-| `read-write-tier-descriptors` | The device's own answer (rule 2): its format query offers no ASTC 4x4 sRGB image for the usage, so rt makes no texture of the format (`Gap::TextureFormat`). |
-| `read-write-tier-descriptors` | The device's own answer (rule 2): its format query offers no ASTC 4x4 sRGB image for the usage, so rt makes no texture of the format (`Gap::TextureFormat`). |
 | `read-write-tier-descriptors` | The device's own answer (rule 2): its format query offers no ASTC 4x4 sRGB image for the usage, so rt makes no texture of the format (`Gap::TextureFormat`). |
 | `read-write-tier-descriptors` | The device's own answer (rule 2): its format query offers no ASTC 4x4 sRGB image for the usage, so rt makes no texture of the format (`Gap::TextureFormat`). |
 | `read-write-tier-descriptors` | The device's own answer (rule 2): its format query offers no ASTC 4x4 sRGB image for the usage, so rt makes no texture of the format (`Gap::TextureFormat`). |
@@ -8192,172 +8187,144 @@ A case whose difference from Metal is recorded rather than compared away. The le
 | `argument-encoder-cross-type-sizes` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no argument encoder). The rt side of the suite a… |
 | `astc-10x10-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x10_H… |
 | `astc-10x10-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x10_H… |
-| `astc-10x10-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x10_H… |
-| `astc-10x10-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x10_H… |
-| `astc-10x10-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x10_LDR with the usage the case asks, so rt makes no such … |
 | `astc-10x10-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x10_LDR with the usage the case asks, so rt makes no such … |
 | `astc-10x10-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x10_LDR with the usage the case asks, so rt makes no such … |
 | `astc-10x10-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x10_LDR with the usage the case asks, so rt makes no such … |
 | `astc-10x10-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x10_sRGB with the usage the case asks, so rt makes no such… |
 | `astc-10x10-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x10_sRGB with the usage the case asks, so rt makes no such… |
 | `astc-10x10-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x10_sRGB with the usage the case asks, so rt makes no such… |
-| `astc-10x10-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x10_sRGB with the usage the case asks, so rt makes no such… |
+| `astc-10x10-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-10x10-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-10x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x5_HD… |
 | `astc-10x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x5_HD… |
-| `astc-10x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x5_HD… |
-| `astc-10x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x5_HD… |
-| `astc-10x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x5_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x5_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x5_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x5_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x5_sRGB with the usage the case asks, so rt makes no such … |
 | `astc-10x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x5_sRGB with the usage the case asks, so rt makes no such … |
 | `astc-10x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x5_sRGB with the usage the case asks, so rt makes no such … |
-| `astc-10x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x5_sRGB with the usage the case asks, so rt makes no such … |
+| `astc-10x5-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-10x5-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-10x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x6_HD… |
 | `astc-10x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x6_HD… |
-| `astc-10x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x6_HD… |
-| `astc-10x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x6_HD… |
-| `astc-10x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x6_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x6_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x6_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x6_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x6_sRGB with the usage the case asks, so rt makes no such … |
 | `astc-10x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x6_sRGB with the usage the case asks, so rt makes no such … |
 | `astc-10x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x6_sRGB with the usage the case asks, so rt makes no such … |
-| `astc-10x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x6_sRGB with the usage the case asks, so rt makes no such … |
+| `astc-10x6-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-10x6-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-10x8-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x8_HD… |
 | `astc-10x8-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x8_HD… |
-| `astc-10x8-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x8_HD… |
-| `astc-10x8-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_10x8_HD… |
-| `astc-10x8-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x8_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x8-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x8_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x8-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x8_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x8-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x8_LDR with the usage the case asks, so rt makes no such t… |
 | `astc-10x8-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x8_sRGB with the usage the case asks, so rt makes no such … |
 | `astc-10x8-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x8_sRGB with the usage the case asks, so rt makes no such … |
 | `astc-10x8-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x8_sRGB with the usage the case asks, so rt makes no such … |
-| `astc-10x8-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_10x8_sRGB with the usage the case asks, so rt makes no such … |
+| `astc-10x8-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-10x8-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-12x10-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_12x10_H… |
 | `astc-12x10-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_12x10_H… |
-| `astc-12x10-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_12x10_H… |
-| `astc-12x10-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_12x10_H… |
-| `astc-12x10-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x10_LDR with the usage the case asks, so rt makes no such … |
 | `astc-12x10-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x10_LDR with the usage the case asks, so rt makes no such … |
 | `astc-12x10-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x10_LDR with the usage the case asks, so rt makes no such … |
 | `astc-12x10-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x10_LDR with the usage the case asks, so rt makes no such … |
 | `astc-12x10-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x10_sRGB with the usage the case asks, so rt makes no such… |
 | `astc-12x10-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x10_sRGB with the usage the case asks, so rt makes no such… |
 | `astc-12x10-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x10_sRGB with the usage the case asks, so rt makes no such… |
-| `astc-12x10-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x10_sRGB with the usage the case asks, so rt makes no such… |
+| `astc-12x10-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-12x10-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-12x12-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_12x12_H… |
 | `astc-12x12-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_12x12_H… |
-| `astc-12x12-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_12x12_H… |
-| `astc-12x12-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_12x12_H… |
-| `astc-12x12-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x12_LDR with the usage the case asks, so rt makes no such … |
 | `astc-12x12-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x12_LDR with the usage the case asks, so rt makes no such … |
 | `astc-12x12-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x12_LDR with the usage the case asks, so rt makes no such … |
 | `astc-12x12-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x12_LDR with the usage the case asks, so rt makes no such … |
 | `astc-12x12-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x12_sRGB with the usage the case asks, so rt makes no such… |
 | `astc-12x12-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x12_sRGB with the usage the case asks, so rt makes no such… |
 | `astc-12x12-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x12_sRGB with the usage the case asks, so rt makes no such… |
-| `astc-12x12-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_12x12_sRGB with the usage the case asks, so rt makes no such… |
+| `astc-12x12-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-12x12-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-4x4-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_4x4_HDR… |
 | `astc-4x4-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_4x4_HDR… |
-| `astc-4x4-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_4x4_HDR… |
-| `astc-4x4-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_4x4_HDR… |
-| `astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-4x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-4x4-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-4x4-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-4x4-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_sRGB with the usage the case asks, so rt makes no such t… |
-| `astc-4x4-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_4x4_sRGB with the usage the case asks, so rt makes no such t… |
+| `astc-4x4-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-4x4-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-5x4-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_5x4_HDR… |
 | `astc-5x4-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_5x4_HDR… |
-| `astc-5x4-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_5x4_HDR… |
-| `astc-5x4-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_5x4_HDR… |
-| `astc-5x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x4_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-5x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x4_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-5x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x4_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-5x4-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x4_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-5x4-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x4_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-5x4-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x4_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-5x4-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x4_sRGB with the usage the case asks, so rt makes no such t… |
-| `astc-5x4-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x4_sRGB with the usage the case asks, so rt makes no such t… |
+| `astc-5x4-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-5x4-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-5x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_5x5_HDR… |
 | `astc-5x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_5x5_HDR… |
-| `astc-5x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_5x5_HDR… |
-| `astc-5x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_5x5_HDR… |
-| `astc-5x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-5x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-5x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-5x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-5x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x5_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-5x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x5_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-5x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x5_sRGB with the usage the case asks, so rt makes no such t… |
-| `astc-5x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_5x5_sRGB with the usage the case asks, so rt makes no such t… |
+| `astc-5x5-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-5x5-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-6x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_6x5_HDR… |
 | `astc-6x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_6x5_HDR… |
-| `astc-6x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_6x5_HDR… |
-| `astc-6x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_6x5_HDR… |
-| `astc-6x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-6x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-6x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-6x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-6x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x5_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-6x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x5_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-6x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x5_sRGB with the usage the case asks, so rt makes no such t… |
-| `astc-6x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x5_sRGB with the usage the case asks, so rt makes no such t… |
+| `astc-6x5-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-6x5-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-6x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_6x6_HDR… |
 | `astc-6x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_6x6_HDR… |
-| `astc-6x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_6x6_HDR… |
-| `astc-6x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_6x6_HDR… |
-| `astc-6x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x6_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-6x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x6_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-6x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x6_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-6x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x6_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-6x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x6_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-6x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x6_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-6x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x6_sRGB with the usage the case asks, so rt makes no such t… |
-| `astc-6x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_6x6_sRGB with the usage the case asks, so rt makes no such t… |
+| `astc-6x6-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-6x6-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-8x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x5_HDR… |
 | `astc-8x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x5_HDR… |
-| `astc-8x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x5_HDR… |
-| `astc-8x5-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x5_HDR… |
-| `astc-8x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x5-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x5_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x5_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-8x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x5_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-8x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x5_sRGB with the usage the case asks, so rt makes no such t… |
-| `astc-8x5-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x5_sRGB with the usage the case asks, so rt makes no such t… |
+| `astc-8x5-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-8x5-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-8x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x6_HDR… |
 | `astc-8x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x6_HDR… |
-| `astc-8x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x6_HDR… |
-| `astc-8x6-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x6_HDR… |
-| `astc-8x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x6_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x6_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x6_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x6-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x6_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x6_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-8x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x6_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-8x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x6_sRGB with the usage the case asks, so rt makes no such t… |
-| `astc-8x6-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x6_sRGB with the usage the case asks, so rt makes no such t… |
+| `astc-8x6-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-8x6-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `astc-8x8-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x8_HDR… |
 | `astc-8x8-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x8_HDR… |
-| `astc-8x8-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x8_HDR… |
-| `astc-8x8-hdr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatASTC_8x8_HDR… |
-| `astc-8x8-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x8_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x8-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x8_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x8-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x8_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x8-ldr` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x8_LDR with the usage the case asks, so rt makes no such te… |
 | `astc-8x8-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x8_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-8x8-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x8_sRGB with the usage the case asks, so rt makes no such t… |
 | `astc-8x8-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x8_sRGB with the usage the case asks, so rt makes no such t… |
-| `astc-8x8-srgb` | The device's own answer (rule 2): this device's format queries offer no image of MTLPixelFormatASTC_8x8_sRGB with the usage the case asks, so rt makes no such t… |
+| `astc-8x8-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
+| `astc-8x8-srgb` | The device's own answer (rule 1): the runtime decodes the case's sRGB blocks into Metal's codes (README, ASTC textures), read through the device's sRGB decode (… |
 | `blit-copy-indirect-command-buffer` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, every pipeline descriptor's supportIndirectComma… |
 | `blit-generated-mipmaps-bgr10xr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatBGR10_XR). r… |
 | `blit-generated-mipmaps-bgra10xr` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no texture or view of MTLPixelFormatBGRA10_XR). … |

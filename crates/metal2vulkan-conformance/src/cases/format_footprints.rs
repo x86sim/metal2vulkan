@@ -556,7 +556,7 @@ impl Case for FootprintCase {
     fn allowances(&self) -> Vec<Allowance> {
         // The runtime's answers are the device's own, held by their property and not by
         // Metal's numbers (`texture_query::DEVICE_OWN_SIZES`).
-        self.queries
+        let mut all: Vec<Allowance> = (self.queries)
             .iter()
             .map(|query| {
                 Allowance::new(
@@ -565,7 +565,13 @@ impl Case for FootprintCase {
                     Justification::accepted(crate::texture_query::DEVICE_OWN_SIZES),
                 )
             })
-            .collect()
+            .collect();
+        // Every ASTC texture's static note; the other groups' formats are of no blocks.
+        if self.name() == ASTC_FOOTPRINTS {
+            let note = crate::degradation::Degradation::CompressedTexelDecode;
+            all.push(crate::replay::notice_allowance(note.code()));
+        }
+        all
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
