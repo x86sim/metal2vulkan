@@ -137,6 +137,7 @@ labels! {
     AstcViews = "astc_views",
     AstcWrites = "astc_writes",
     AttachmentClear = "attachment_clear",
+    AttachmentDepth = "attachment_depth",
     AttachmentLevels = "attachment_levels",
     AttachmentPyramid = "attachment_pyramid",
     AttachmentReads = "attachment_reads",

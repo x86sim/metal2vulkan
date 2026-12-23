@@ -2404,8 +2404,8 @@ pub enum AttachmentReadCause {
     /// image of floats: the pass's end stores that image into the planes. Metal's counterpart is a
     /// texture of the two-plane format that the pass renders.
     StoredPlane,
-    /// A depth or stencil attachment's image: a draw reads only a colour attachment through a
-    /// texture. Metal's counterpart is a depth or stencil render target bound as a texture.
+    /// A depth or stencil attachment whose image cannot supply a sampled snapshot.
+    /// Metal's counterpart is a depth or stencil render target bound as a texture.
     DepthStencil,
     /// A colour attachment's image that takes neither the attachment feedback usage nor a shadow:
     /// the device's image format query does not make the image with the feedback usage or the

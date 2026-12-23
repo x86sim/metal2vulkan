@@ -3931,7 +3931,14 @@ impl RenderCommandEncoder {
                         rendered: (a.level, a.layer),
                         layout: target.layout,
                         home: a.home,
-                        texel: target.texture.texel_bytes(),
+                        // Combined formats have no single buffer copy unit. Count
+                        // the two aspects we copy, excluding any texel padding.
+                        texel: match a.format {
+                            vk::Format::D16_UNORM_S8_UINT => 2 + 1,
+                            vk::Format::D24_UNORM_S8_UINT => 3 + 1,
+                            vk::Format::D32_SFLOAT_S8_UINT => 4 + 1,
+                            _ => target.texture.texel_bytes(),
+                        },
                         base_extent: target.texture.shadow_base_extent(),
                         held: Held::default(),
                         cleared,
@@ -4051,9 +4058,19 @@ impl RenderCommandEncoder {
             if copied.is_empty() {
                 continue;
             }
-            let regions: Vec<vk::ImageCopy> = (copied.iter())
-                .map(|area| region(area, s.aspects))
-                .collect();
+            // Layout transitions cover the combined image. Copy its depth and
+            // stencil aspects separately so either sampled view sees the snapshot.
+            let mut regions = Vec::with_capacity(copied.len());
+            for area in &copied {
+                let depth = vk::ImageAspectFlags::DEPTH;
+                let stencil = vk::ImageAspectFlags::STENCIL;
+                if s.aspects == depth | stencil {
+                    regions.push(region(area, depth));
+                    regions.push(region(area, stencil));
+                } else {
+                    regions.push(region(area, s.aspects));
+                }
+            }
             count += copied.len() as u64;
             for copy in plan.iter().filter(left) {
                 copied_bytes.add(copy.area.texels() * s.texel, copy.own_pixel, copy.moment);

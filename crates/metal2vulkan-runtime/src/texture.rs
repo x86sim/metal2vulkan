@@ -4887,7 +4887,19 @@ fn planned(
     // (`crate::render_encoder`): in the feedback layout where the device has the attachment
     // feedback loop, else through a copy into the image's shadow. The image takes the sampled
     // usage for it where shaders do not read the texture.
-    let mut attachment_reads = plan.reads_attachments();
+    // A sampled depth target can use the same lazy snapshot as colour when
+    // feedback layouts are unavailable. Keep multisample and transient targets
+    // on their existing paths. The shadow's format is checked below.
+    let depth_snapshot = !core.feedback_loop
+        && plan.samples == vk::SampleCountFlags::TYPE_1
+        && plan.aspects.contains(vk::ImageAspectFlags::DEPTH)
+        && plan.sampled.is_some()
+        && plan.usage.contains(
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::SAMPLED,
+        );
+    let mut attachment_reads = plan.reads_attachments() || depth_snapshot;
     let looped = attachment_reads && core.feedback_loop;
     let mut image_usage = plan.usage;
     if attachment_reads {

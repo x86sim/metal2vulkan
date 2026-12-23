@@ -4828,6 +4828,155 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         });
     }
 
+    // Read both views at the fragment's pixel. Red carries depth, green the stencil byte.
+    const DEPTH_STENCIL_READ: &str = r#"target triple = "air64_v28-apple-macosx26.0.0"
+
+define <4 x float> @read_both(<4 x float> %pos, ptr addrspace(1) %depth, ptr addrspace(1) %stencil) {
+  %xy = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %pixel = fptoui <2 x float> %xy to <2 x i32>
+  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %d = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %depth, ptr addrspace(2) %s, <2 x i32> %pixel, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %v = call { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) %stencil, ptr addrspace(2) %s, <2 x i32> %pixel, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %color = extractvalue { <4 x float>, i8 } %d, 0
+  %bytes = extractvalue { <4 x i32>, i8 } %v, 0
+  %byte = extractelement <4 x i32> %bytes, i32 0
+  %f = uitofp i32 %byte to float
+  %green = fdiv float %f, 2.550000e+02
+  %out = insertelement <4 x float> %color, float %green, i32 1
+  ret <4 x float> %out
+}
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+!air.fragment = !{!0}
+!0 = !{ptr @read_both, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+!3 = !{!4, !5, !6}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, read>", !"air.arg_name", !"depth"}
+!6 = !{i32 2, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint, read>", !"air.arg_name", !"stencil"}
+!air.version = !{!7}
+!7 = !{i32 2, i32 8, i32 0}
+!air.language_version = !{!8}
+!8 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+    /// Force a shadow even on devices with feedback layouts. Depth and stencil
+    /// views share one snapshot. Check its byte count and each pixel after
+    /// clearing, loading and clearing again to catch stale values.
+    #[test]
+    fn sampled_depth_attachment_uses_the_current_pass() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let bitcode = llvm_assemble_text(DEPTH_STENCIL_READ).expect("depth/stencil fragment");
+        let both = Library::from_air(&bitcode).unwrap();
+        let options = || DeviceOptions {
+            without: &[ash::ext::attachment_feedback_loop_layout::NAME],
+            ..DeviceOptions::default()
+        };
+        crate::tests::command::on_device::each_device_with(
+            Label::AttachmentDepth,
+            options,
+            |name, _, device| {
+                assert!(!device.core().feedback_loop);
+                device.grant_indices(IndexClass::Texture, 4096, 4).unwrap();
+                let mut buffers = Buffers::new(&device);
+                let vertices = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
+                let colors = buffers.of(&device, &floats(&[0.0; 12]));
+                let queue = device.new_command_queue(4).unwrap();
+                let counters = device.counters();
+                let rgba = PixelFormat::RGBA8Unorm;
+                let color = target(&device, rgba, TextureUsage::RENDER_TARGET);
+                for (i, format) in [PixelFormat::Depth32Float, PixelFormat::Depth32FloatStencil8]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut desc = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
+                    desc.storage_mode = StorageMode::Shared;
+                    desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+                    if format == PixelFormat::Depth32FloatStencil8 {
+                        desc.usage |= TextureUsage::PIXEL_FORMAT_VIEW;
+                    }
+                    let depth = device.new_texture(&desc, Some(4096 + i as u32)).unwrap();
+                    let stencil = (format == PixelFormat::Depth32FloatStencil8).then_some(&depth);
+                    let mut pipeline = descriptor(&library, "own_pixel_fragment", rgba);
+                    pipeline.depth_format = Some(format);
+                    pipeline.stencil_format = stencil.map(|_| format);
+                    if stencil.is_some() {
+                        pipeline.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+                            both.function("read_both").unwrap(),
+                        )));
+                    }
+                    let view = stencil.map(|t| {
+                        t.new_texture_view(
+                            PixelFormat::X32Stencil8,
+                            TextureType::Type2D,
+                            0..1,
+                            0..1,
+                            Some(4098),
+                        )
+                        .unwrap()
+                    });
+                    let reading = state(name, &device, &pipeline);
+                    use crate::LoadAction::{Clear, Load};
+                    for (load, clear, red, green) in [
+                        (Clear, 0.25, 64, 0x5a),
+                        (Load, 0.0, 64, 0x5a),
+                        (Clear, 0.75, 191, 0xa5),
+                    ] {
+                        let mut d = pass(&color, stencil);
+                        d.depth_attachment.texture = Some(depth.clone());
+                        d.depth_attachment.load_action = load;
+                        d.depth_attachment.store_action = crate::StoreAction::Store;
+                        d.depth_attachment.clear_depth = clear;
+                        if stencil.is_some() {
+                            d.stencil_attachment.load_action = load;
+                            d.stencil_attachment.store_action = crate::StoreAction::Store;
+                            d.stencil_attachment.clear_stencil =
+                                if load == Clear { u32::from(green) } else { 0 };
+                        }
+                        let before = counters.metrics();
+                        let cb = queue.command_buffer().unwrap();
+                        let mut encoder = cb.render_command_encoder(&d).unwrap();
+                        encoder.set_vertex_buffer(Some(&vertices), 0, 0).unwrap();
+                        encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                        encoder.set_fragment_texture(Some(&depth), 0).unwrap();
+                        if let Some(view) = &view {
+                            encoder.set_fragment_texture(Some(view), 1).unwrap();
+                        }
+                        encoder.set_render_pipeline_state(&reading).unwrap();
+                        encoder
+                            .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                            .unwrap();
+                        encoder.end_encoding();
+                        run(name, &cb);
+                        let after = counters.metrics();
+                        let bytes = u64::from(SIDE * SIDE) * if stencil.is_some() { 5 } else { 4 };
+                        assert_eq!(
+                            (
+                                after.attachment_read_copies - before.attachment_read_copies,
+                                after.attachment_read_copy_bytes
+                                    - before.attachment_read_copy_bytes,
+                                after.bytes_copied - before.bytes_copied,
+                            ),
+                            (1, bytes, bytes),
+                            "{name}: {format:?}, {load:?} {clear}: snapshot copies and bytes"
+                        );
+                        for pixel in read(&color, 4).chunks_exact(4) {
+                            if stencil.is_some() {
+                                assert_eq!(pixel[1], green, "{name}: stencil {load:?}");
+                            }
+                            assert_eq!(pixel[0], red, "{name}: {format:?}, {load:?} {clear}");
+                        }
+                        println!("{name}: {format:?}, {load:?} {clear}, red {red}, {bytes} bytes");
+                    }
+                }
+            },
+        );
+    }
+
     /// The pass's first draw reads the attachment its pass cleared, at its own pixel. Through a
     /// copy, on a device without the feedback loop, a clear of the image's shadow to the pass's
     /// clear colour stands for the copy, which no copy counts, and every pixel reads the clear
