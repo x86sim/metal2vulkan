@@ -7953,10 +7953,25 @@ impl TextureInner {
         self.imaged().storage.is_some()
     }
 
-    /// For the device tests: its image's usage.
-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    /// Its image's usage, or empty if the texture has no Vulkan image.
     pub(crate) fn image_usage(&self) -> vk::ImageUsageFlags {
-        self.imaged().usage
+        self.image_of()
+            .map_or(vk::ImageUsageFlags::empty(), |image| image.usage)
+    }
+
+    /// The backing Vulkan image format used for an explicit `vkCmdResolveImage`:
+    /// the intermediate optimal resolve image's format when `copy_out` is true,
+    /// otherwise the texture's own backing image format.
+    pub(crate) fn resolve_backing_format(&self, copy_out: bool) -> Option<vk::Format> {
+        let image = self.image_of()?;
+        if copy_out {
+            image
+                .resolving
+                .as_deref()
+                .map(|resolving| resolving.made.2.image_format())
+        } else {
+            Some(image.format)
+        }
     }
 
     /// For the device tests: the formats its image lists for views of another format, empty where

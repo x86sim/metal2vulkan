@@ -7405,12 +7405,148 @@ impl RenderCommandEncoder {
         self.end();
     }
 
+    /// Resolves a drawless pass whose only work is resolving existing MSAA colour attachments
+    /// (`Load` + `MultisampleResolve`) using `vkCmdResolveImage` instead of an empty render pass.
+    ///
+    /// Qualcomm Adreno's tile driver can skip a drawless `LOAD_OP_LOAD` render pass entirely and
+    /// drop its hardware MSAA resolve, leaving the resolve target untouched (for example,
+    /// VectorKit's final resolve pass in Apple Maps and Weather when no overlay draws in it).
+    fn resolve_drawless_images(&mut self) -> bool {
+        if self.begun || !self.pass.resolving || self.pass.clears_any() || self.results.open() {
+            return false;
+        }
+        if self.pass.depth.as_ref().is_some_and(|d| d.resolve.is_some())
+            || self
+                .pass
+                .stencil
+                .as_ref()
+                .is_some_and(|s| s.resolve.is_some())
+        {
+            return false;
+        }
+        let mut any = false;
+        for t in self.pass.colors.iter().flatten() {
+            let Some(r) = t.resolve.as_deref() else {
+                continue;
+            };
+            any = true;
+            let src_ok = t.load == vk::AttachmentLoadOp::LOAD
+                && t.stand_in.is_none()
+                && t.ycbcr.is_none()
+                && t.attachment.word.is_none()
+                && !t.attachment.volume
+                && t.attachment.aspects == vk::ImageAspectFlags::COLOR
+                && TextureObject::object(&t.texture)
+                    .image_usage()
+                    .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+            let dst_ok = r.stand_in.is_none()
+                && r.attachment.word.is_none()
+                && !r.attachment.volume
+                && r.attachment.aspects == vk::ImageAspectFlags::COLOR
+                && (r.copy.is_some()
+                    || TextureObject::object(&r.texture)
+                        .image_usage()
+                        .contains(vk::ImageUsageFlags::TRANSFER_DST));
+            let src_fmt = TextureObject::object(&t.texture).resolve_backing_format(false);
+            let dst_fmt = TextureObject::object(&r.texture).resolve_backing_format(r.copy.is_some());
+            if !src_ok
+                || !dst_ok
+                || src_fmt != Some(t.attachment.format)
+                || dst_fmt != Some(r.attachment.format)
+                || t.attachment.format != r.attachment.format
+                || t.attachment.image == r.attachment.image
+            {
+                return false;
+            }
+        }
+        if !any {
+            return false;
+        }
+        let mut to_transfer = InlineBarriers::new();
+        for t in self.pass.colors.iter_mut().flatten() {
+            if t.resolve.is_none() {
+                continue;
+            }
+            let src_layout = if t.layout == vk::ImageLayout::GENERAL {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+            };
+            if t.layout != src_layout {
+                to_transfer.push(t.barrier(t.layout, src_layout));
+                t.layout = src_layout;
+            }
+            let r = t.resolve.as_deref_mut().expect("checked above");
+            let dst_layout = if r.layout == vk::ImageLayout::GENERAL {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            };
+            if r.layout != dst_layout {
+                to_transfer.push(r.barrier(r.layout, dst_layout));
+                r.layout = dst_layout;
+            }
+        }
+        let device = &self.core.device;
+        let pre = [memory_barrier(Reach::Commands)];
+        // SAFETY: the command buffer records outside any rendering and keeps every attachment
+        // and resolve image alive until retirement.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                self.command,
+                &vk::DependencyInfo::default()
+                    .memory_barriers(&pre)
+                    .image_memory_barriers(to_transfer.as_slice()),
+            );
+        }
+        let [width, height] = self.pass.reach;
+        for t in self.pass.colors.iter().flatten() {
+            let Some(r) = t.resolve.as_deref() else {
+                continue;
+            };
+            let region = vk::ImageResolve {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: t.attachment.level,
+                    base_array_layer: t.attachment.layer,
+                    layer_count: t.attachment.layers,
+                },
+                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: r.attachment.level,
+                    base_array_layer: r.attachment.layer,
+                    layer_count: r.attachment.layers,
+                },
+                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            // SAFETY: both images are in transfer-compatible layouts with matching formats and
+            // `reach` fits within both subresources' extents.
+            unsafe {
+                device.cmd_resolve_image(
+                    self.command,
+                    t.attachment.image,
+                    t.layout,
+                    r.attachment.image,
+                    r.layout,
+                    &[region],
+                );
+            }
+        }
+        true
+    }
+
     fn end(&mut self) {
         if self.building.is_none() {
             return;
         }
         let owes = self.pass.clears_any() || self.pass.resolving || self.results.open();
-        if !self.begun && owes {
+        if !self.begun && owes && !self.resolve_drawless_images() {
             if let Err(error) = self.rendering_final() {
                 if let Some(building) = self.building.as_mut() {
                     building.record_deferred_error(error);
