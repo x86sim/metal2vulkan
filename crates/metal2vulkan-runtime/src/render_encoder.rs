@@ -433,7 +433,7 @@ struct Shadowed {
     image: vk::Image,
     shadow: vk::Image,
     aspects: vk::ImageAspectFlags,
-    /// The level and layer its attachment renders, in `layout`; the rest of it is at `home`.
+    /// The rendered level and layer tracked by this entry. Slices share the shadow image.
     rendered: (u32, u32),
     layout: vk::ImageLayout,
     home: vk::ImageLayout,
@@ -3907,12 +3907,16 @@ impl RenderCommandEncoder {
                 return Err(attachment_read(AttachmentReadCause::NoShadowView));
             };
             let hazard = texture.hazard_id();
-            let known = (self.shadowed.iter()).position(|s| s.hazard == hazard);
+            // Slices share the image but have independent clears and dirty regions.
+            let known = (self.shadowed.iter())
+                .position(|s| s.hazard == hazard && texture.reaches(s.rendered.0, s.rendered.1, 1));
             let place = match known {
                 Some(place) => place,
                 None => {
                     let target = (self.pass.targets())
-                        .find(|t| t.texture.hazard_id() == hazard)
+                        .find(|t| {
+                            t.texture.hazard_id() == hazard && !Self::separate_slice(texture, t)
+                        })
                         .expect("an attachment a draw reads is one of its pass's");
                     let a = &target.attachment;
                     let cleared = target.clear_color().filter(|color| {
@@ -3920,6 +3924,11 @@ impl RenderCommandEncoder {
                             shadow_clear_equivalent(shadow_format, a.format, color)
                         })
                     });
+                    let layer = if a.layers == 1 {
+                        a.layer
+                    } else {
+                        texture.base()[1]
+                    };
                     let resolved = self.pass.resolving
                         && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
 
@@ -3928,7 +3937,7 @@ impl RenderCommandEncoder {
                         image: a.image,
                         shadow,
                         aspects: a.aspects,
-                        rendered: (a.level, a.layer),
+                        rendered: (a.level, layer),
                         layout: target.layout,
                         home: a.home,
                         // Combined formats have no single buffer copy unit. Count
@@ -6257,10 +6266,26 @@ impl RenderCommandEncoder {
         Ok(counts)
     }
 
+    // Only the input and shadow paths can isolate one subresource. A feedback move
+    // transitions the entire image and still needs a unique attachment.
+    fn fixed_slice(texture: &Arc<TextureInner>, target: &Target) -> bool {
+        let d = texture.descriptor();
+        d.texture_type == crate::TextureType::Type2D
+            && d.mipmap_level_count == 1
+            && !texture.looped()
+            && !texture.texels()
+            && texture.image() == target.attachment.image
+    }
+
+    fn separate_slice(texture: &Arc<TextureInner>, target: &Target) -> bool {
+        let a = &target.attachment;
+        !texture.reaches(a.level, a.layer, a.layers) && Self::fixed_slice(texture, target)
+    }
+
     /// What a draw of `draws` reads of its pass's attachments through textures. A texture whose
     /// image the pass renders and that reaches the level and layer of one of the image's
     /// attachments reads the attachment: from the vertex or the fragment function, never written,
-    /// of an image a draw may read so that one attachment of the pass renders. Through the
+    /// of an image with one attachment rendering the selected subresource. Through the
     /// feedback loop, one that reaches none reads its image at home, or, once the pass moved the
     /// image, in the feedback layout, never written, and the pass's first draw that reads an
     /// attachment moves its image. Without the loop, one that reaches the attachment reads the
@@ -6323,7 +6348,11 @@ impl RenderCommandEncoder {
             if shared().any(stored) {
                 return Err(attachment_read(AttachmentReadCause::StoredPlane));
             }
-            let rendered = || shared().filter(|t| t.stand_in.is_none() && t.ycbcr.is_none());
+            let rendered = || {
+                shared().filter(|t| {
+                    t.stand_in.is_none() && t.ycbcr.is_none() && !Self::separate_slice(texture, t)
+                })
+            };
             let Some(first) = rendered().next() else {
                 continue;
             };
@@ -6366,7 +6395,7 @@ impl RenderCommandEncoder {
             if !texture.looped() {
                 // A shadow holds what one layer of its attachment rendered, and no depth plane of
                 // a 3D texture's: its copies are of layers at the plane 0 (`region`).
-                if a.layers > 1 {
+                if a.layers > 1 && !Self::fixed_slice(texture, target) {
                     return Err(attachment_read(AttachmentReadCause::LayeredShadow));
                 }
                 if target.texture.descriptor().texture_type == crate::TextureType::Type3D {
@@ -6581,7 +6610,8 @@ impl RenderCommandEncoder {
             return None;
         }
         let hazard = texture.hazard_id();
-        let mut shared = (self.pass.targets()).filter(|t| t.texture.hazard_id() == hazard);
+        let mut shared = (self.pass.targets())
+            .filter(|t| t.texture.hazard_id() == hazard && !Self::separate_slice(texture, t));
         let target = shared.next()?;
         if shared.next().is_some() {
             return None;
@@ -6590,7 +6620,10 @@ impl RenderCommandEncoder {
             .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)))?;
         let a = &target.attachment;
         let d = texture.descriptor();
+        // An input attachment follows the fragment's layer. A 2D view always
+        // reads its own slice, even when the fragment renders another one.
         let same = crate::render_pass::own_input(target)
+            && a.layers == 1
             && !texture.texels()
             && texture.image() == a.image
             && texture.base() == [a.level, a.layer]

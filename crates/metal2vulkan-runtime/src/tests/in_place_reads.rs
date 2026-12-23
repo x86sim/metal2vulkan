@@ -519,4 +519,167 @@ mod on_device {
             );
         });
     }
+
+    fn two_slices(device: &crate::Device) -> (crate::Texture, [crate::Texture; 2]) {
+        let format = PixelFormat::RGBA8Unorm;
+        device.grant_indices(IndexClass::Texture, 4096, 2).unwrap();
+        let mut desc = TextureDescriptor::new(TextureType::Type2DArray, format, SIDE, SIDE);
+        desc.array_length = 2;
+        desc.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        desc.storage_mode = StorageMode::Shared;
+        let root = device.new_texture_for_views(&desc).unwrap();
+        let views = [0u32, 1].map(|layer| {
+            root.new_texture_view(
+                format,
+                TextureType::Type2D,
+                0..1,
+                layer..layer + 1,
+                Some(4096 + layer),
+            )
+            .unwrap()
+        });
+        (root, views)
+    }
+
+    /// The vertex targets the other layer. Both slices must end up with the sampled
+    /// slice's colour, regardless of the layer the fragment renders into.
+    #[test]
+    fn layered_draws_read_the_slice_of_the_bound_view() {
+        use crate::tests::draw::on_device::library;
+        use crate::{FunctionDescriptor, RenderPipelineDescriptor, StageSource};
+        use metal2vulkan_devtools::engine_dir;
+        let Some(v) = library(&engine_dir().join("rt6_layered.ll")) else {
+            return;
+        };
+        let Some(f) = library(&engine_dir().join("tob_renders.ll")) else {
+            return;
+        };
+        let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
+            v.function("rt6_layered_vertex").unwrap(),
+        )));
+        d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+            f.function("tob_read").unwrap(),
+        )));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        each_device(Label::LayerView, |name, _, device| {
+            let (root, [left, right]) = two_slices(&device);
+            let pipeline = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let indices = [0u32, 1].map(|i| buffers.of(&device, &i.to_le_bytes()));
+            let queue = device.new_command_queue(4).unwrap();
+            for (index, source, pixel) in [
+                (&indices[1], &left, [255, 0, 0, 255]),
+                (&indices[0], &right, [0, 0, 255, 255]),
+            ] {
+                let command = queue.command_buffer().unwrap();
+                let mut pass = RenderPassDescriptor::default();
+                for (tex, red, blue) in [(&left, 1., 0.), (&right, 0., 1.)] {
+                    let c = &mut pass.color_attachments[0];
+                    c.texture = Some(tex.clone());
+                    c.load_action = LoadAction::Clear;
+                    c.store_action = StoreAction::Store;
+                    c.clear_color = crate::ClearColor {
+                        red,
+                        green: 0.,
+                        blue,
+                        alpha: 1.,
+                    };
+                    command
+                        .render_command_encoder(&pass)
+                        .unwrap()
+                        .end_encoding();
+                }
+                pass.color_attachments[0].texture = Some(root.clone());
+                pass.color_attachments[0].load_action = LoadAction::Load;
+                pass.render_target_array_length = 2;
+                let mut enc = command.render_command_encoder(&pass).unwrap();
+                enc.set_vertex_buffer(Some(index), 0, 0).unwrap();
+                enc.set_fragment_texture(Some(source), 0).unwrap();
+                enc.set_render_pipeline_state(&pipeline).unwrap();
+                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .unwrap();
+                enc.end_encoding();
+                run(name, &command);
+                for tex in [&left, &right] {
+                    assert_eq!(read(tex, 4), pixel.repeat((SIDE * SIDE) as usize), "{name}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn two_attachment_slices_read_the_addressed_colour() {
+        let Some(library) = examples() else { return };
+        let format = PixelFormat::RGBA8Unorm;
+        let pipelines = ["own_pixel_fragment", "first_texel_fragment"].map(|shader| {
+            let mut d = descriptor(&library, shader, format);
+            let mut c = ColorAttachmentDescriptor::new(format);
+            c.write_mask = ColorWriteMask::NONE;
+            d.color_attachments[1] = Some(c);
+            d
+        });
+        each_device(Label::SliceReads, |name, _, device| {
+            let (_, [left, right]) = two_slices(&device);
+            if left.looped() {
+                eprintln!("{name}: the feedback layout still moves the entire image");
+                return;
+            }
+            let [own, first] = pipelines.each_ref().map(|d| state(name, &device, d));
+            let mut buffers = Buffers::new(&device);
+            let pos = buffers.of(&device, &floats(&[-1., -1., 3., -1., -1., 3.]));
+            let tint = buffers.of(&device, &floats(&[[0., 1., 0., 0.]; 3].concat()));
+            let queue = device.new_command_queue(4).unwrap();
+            let inputs =
+                device.core().render_pass_inputs && left.takes_input() && right.takes_input();
+            let counters = device.counters();
+            for (second, expected) in [(&own, (2, 2)), (&first, (1, 3))] {
+                let before = counters.metrics();
+                let command = queue.command_buffer().unwrap();
+                let mut pass = RenderPassDescriptor::default();
+                for (i, tex, red, blue) in [(0, &left, 1., 0.), (1, &right, 0., 1.)] {
+                    let c = &mut pass.color_attachments[i];
+                    c.texture = Some(tex.clone());
+                    c.load_action = LoadAction::Clear;
+                    c.store_action = StoreAction::Store;
+                    c.clear_color = crate::ClearColor {
+                        red,
+                        green: 0.,
+                        blue,
+                        alpha: 1.,
+                    };
+                }
+                let mut enc = command.render_command_encoder(&pass).unwrap();
+                enc.set_vertex_buffer(Some(&pos), 0, 0).unwrap();
+                enc.set_vertex_buffer(Some(&tint), 0, 1).unwrap();
+                // Cache yellow from slice 0, turn it cyan by reading slice 1, then
+                // read slice 0 again. Reusing the first copy would restore yellow.
+                for (shader, view) in [
+                    (&own, &left),
+                    (&first, &left),
+                    (second, &right),
+                    (&first, &left),
+                ] {
+                    enc.set_fragment_texture(Some(view), 0).unwrap();
+                    enc.set_render_pipeline_state(shader).unwrap();
+                    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                        .unwrap();
+                    enc.memory_barrier().unwrap();
+                }
+                enc.end_encoding();
+                run(name, &command);
+                let after = counters.metrics();
+                let counts = (
+                    after.attachment_in_place_reads - before.attachment_in_place_reads,
+                    after.attachment_read_copies - before.attachment_read_copies,
+                );
+                // Without inputs the first read uses the clear colour without a copy.
+                let want = if inputs { expected } else { (0, 3) };
+                assert_eq!(counts, want, "{name}: in-place reads and shadow copies");
+                println!("slice_reads: {name}: in-place reads and shadow copies {counts:?}");
+                let n = (SIDE * SIDE) as usize;
+                assert_eq!(read(&left, 4), READ_PLUS_GREEN.repeat(n), "{name}");
+                assert_eq!(read(&right, 4), [0, 0, 255, 255].repeat(n), "{name}");
+            }
+        });
+    }
 }
