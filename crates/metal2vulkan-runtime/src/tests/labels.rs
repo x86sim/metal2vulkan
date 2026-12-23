@@ -1118,6 +1118,7 @@ labels! {
     TextureViews = "texture_views",
     TextureViewsOfCubes = "texture_views_of_cubes",
     TextureViewsOfLines = "texture_views_of_lines",
+    TextureViewsOfLinesAsArrays = "texture_views_of_lines_as_arrays",
     TiledAtRun = "tiled_at_run",
     TiledCopies = "tiled_copies",
     TiledGpuLevels = "tiled_gpu_levels",
