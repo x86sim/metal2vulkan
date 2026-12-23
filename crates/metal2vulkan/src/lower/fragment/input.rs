@@ -156,27 +156,15 @@ pub(crate) fn texel(
     fb.read(img, origin, &ops, TexelMemory::PRIVATE)
 }
 
-/// The texel of color `color`, read in place or through the element its word names, as the read of
-/// the function's own `[[color(color)]]` parameter takes it before its conversion
-/// (`StageIoPlan::kept`).
-pub(crate) fn kept_texel<'c>(
-    cx: &mut EmitCx<'c>,
-    fb: &mut FunctionBuilder<'_>,
-    color: u32,
-) -> BResult<SValue> {
-    super::color::input_texel(cx, fb, color)
-}
-
 /// A `[[color(color)]]` read's texel, in place where `word` (its pushed word) says so: color
-/// `color`'s input attachment's texel ([`texel`]), red and blue exchanged back where an XR image
-/// holds them exchanged, remapped to Metal's channel order by `swizzle` (`AlphaInRed` for
-/// `A8Unorm` in `R8_UNORM`), its signed texel's bits as `uint`s where `signed`; else `pushed`'s
-/// texel, the element's read as without it.
+/// `color`'s input attachment's texel ([`texel`]), where `alpha_in_red` as Metal's `(0, 0, 0, a)`
+/// of an `A8Unorm` attachment whose image holds alpha in red, its signed texel's bits as `uint`s
+/// where `signed`; else `pushed`'s texel, the element's read as without it.
 pub(crate) fn color_texel<'c>(
     cx: &mut EmitCx<'c>,
     fb: &mut FunctionBuilder<'_>,
     (color, word): (u32, SValue),
-    (swizzle, signed): (super::InPlaceSwizzle, bool),
+    (alpha_in_red, signed): (bool, bool),
     pushed: ArmFn<'_, EmitCx<'c>>,
 ) -> BResult<SValue> {
     let set = in_place(fb, word)?;
@@ -191,9 +179,8 @@ pub(crate) fn color_texel<'c>(
             .interface
             .extended_unorm_colors
             .get(&color);
-        // `RGB10A8_2P_XR10`'s color plane in its fallback holds them exchanged too
-        // (`ExtendedUnormColor::exchanged`).
         let t = if xr.is_some_and(|e| {
+            // Or `RGB10A8_2P_XR10`'s color plane in its fallback image.
             crate::metal::format::ExtendedRange::of_codes(e.pixel_format).is_some() || e.exchanged
         }) {
             fb.vector_shuffle(t, t, &[2, 1, 0, 3])?
@@ -204,9 +191,8 @@ pub(crate) fn color_texel<'c>(
             true => uint_bits(fb, t)?,
             false => t,
         };
-        let t = match swizzle {
-            super::InPlaceSwizzle::Identity => t,
-            super::InPlaceSwizzle::AlphaInRed => {
+        let t = match alpha_in_red {
+            true => {
                 let f32_ = fb.module().ty(SType::Float { width: 32 })?;
                 let zero = fb.module().constant(Constant::Null { ty: f32_ })?;
                 let zero = fb.module().const_value(zero)?;
@@ -214,6 +200,7 @@ pub(crate) fn color_texel<'c>(
                 let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
                 fb.composite_construct(vec4, &[zero, zero, zero, a])?
             }
+            false => t,
         };
         Ok(ArmEnd::FallThrough(vec![t]))
     });

@@ -3338,6 +3338,49 @@ fn a_site_only_metal_reached_after_a_refusal_is_that_refusal_s() {
     );
 }
 
+/// **A tracked write behind busy work is read whole or not at all.** Metal recorded 0 words behind
+/// one busy command buffer and behind three, and every word with nothing ahead of the writer. The
+/// runtime answers either behind any, by whether the busy work still held the writer as the reader
+/// was committed: both are Metal's answers and neither is a divergence. A count between them, a
+/// copy that ran beside the fill, is one.
+#[test]
+fn a_tracked_write_behind_busy_work_is_read_whole_or_not_at_all() {
+    use crate::cases::fence_orders::{TRACKED, TRACKED_BEHIND_BUSY, TRACKED_BEHIND_ONE};
+    use crate::event_orders::Status;
+    use crate::fence_orders::{FenceOrder, WORDS};
+    let answer = |words| {
+        let order = FenceOrder {
+            waiter_completed_before_the_release: None,
+            updater_before_the_release: None,
+            source_words_when_the_waiter_completed: None,
+            copied_words: Some(words),
+            updater_at_the_end: Status::read("Completed"),
+            waiter_at_the_end: Status::read("Completed"),
+        };
+        Transcript::new(vec![order.node("order")])
+    };
+    // The paths that diverge where Metal recorded `metal` words and ours reads `ours`.
+    let paths = |name: &str, metal: u64, ours: u64| -> Vec<String> {
+        let case = crate::cases::named(name).expect("a fence case");
+        let rt = Offered::notices(&[]);
+        let found = compare(&answer(metal), &answer(ours), &case.allowances(), rt);
+        assert!(found.bad_allowances.is_empty(), "{name}: {found:?}");
+        found.divergences.iter().map(|at| at.path.clone()).collect()
+    };
+    let words = ["case/order/y/words-written"];
+    for name in [TRACKED_BEHIND_ONE, TRACKED_BEHIND_BUSY] {
+        for ours in [0, WORDS] {
+            assert_eq!(paths(name, 0, ours), [""; 0], "{name}: {ours} words");
+        }
+        for ours in [1, WORDS / 2, WORDS - 1] {
+            assert_eq!(paths(name, 0, ours), words, "{name}: {ours} words");
+        }
+    }
+    // With nothing ahead of the writer, every word and no other count.
+    assert_eq!(paths(TRACKED, WORDS, WORDS), [""; 0]);
+    assert_eq!(paths(TRACKED, WORDS, 0), words);
+}
+
 /// **The running-signal case's `MTLEvent` reading may be `Committed`, and its `MTLSharedEvent`
 /// reading `Scheduled`.** The case names the accepted difference that the runtime schedules a
 /// command buffer once its submit thread is free ([`Justification::AcceptedDifference`]): a
@@ -3816,6 +3859,68 @@ fn no_recorded_site_shares_its_name_with_a_sibling() {
     );
     // And the walk really read the recordings there are.
     assert!(sites > 0, "no recording holds a transcript");
+}
+
+/// The lab's cards of one GPU generation family each, by the words a row's venue names them in: the
+/// NVIDIA cards, and the two RDNA3 cards. An RX 550 answers for itself.
+const ALIKE: [&[&str]; 2] = [
+    &["RTX 2080", "RTX 3090", "RTX 5080"],
+    &["780M", "RX 7900 XTX"],
+];
+
+/// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
+/// cards it leaves out.
+fn cards_left_out(rows: &[crate::known_gaps::KnownGap]) -> Vec<String> {
+    let mut left = Vec::new();
+    for family in ALIKE {
+        let mut cases = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for row in rows {
+            let cards = cases.entry(&row.case).or_default();
+            cards.extend(family.iter().filter(|&&card| row.venue.contains(card)));
+        }
+        for (case, cards) in cases {
+            let missing: Vec<&str> = (family.iter().copied())
+                .filter(|card| !cards.contains(card))
+                .collect();
+            if !cards.is_empty() && !missing.is_empty() {
+                left.push(format!(
+                    "{case}: no row for the {}",
+                    missing.join(" or the ")
+                ));
+            }
+        }
+    }
+    left
+}
+
+/// A case that differs from Metal on one card of a family differs on every card of it, so a case
+/// with rows for some of them alone was not replayed on the others, whose next replay would name
+/// its sites as new gaps. The fix is that replay: on the cards left out, and their rows beside the
+/// ones here. Where a card does answer as Metal alone of its family, this test names the case as an
+/// exception, with the job that showed it.
+#[test]
+fn a_case_with_rows_for_one_card_has_rows_for_the_cards_like_it() {
+    let rows = |venues: &[&str]| {
+        let line = |venue: &&str| {
+            format!("a-case\t{venue}\tdivergent\tcase/texel\t1 element differs\tThe device's own")
+        };
+        crate::known_gaps::parse(&venues.iter().map(line).collect::<Vec<_>>().join("\n")).unwrap()
+    };
+    assert_eq!(
+        cards_left_out(&rows(&["RTX 2080", "NVIDIA GeForce RTX 5080 Laptop GPU"])),
+        ["a-case: no row for the RTX 3090"]
+    );
+    assert_eq!(
+        cards_left_out(&rows(&["AMD Radeon 780M", "RX 550", "NVIDIA"])),
+        ["a-case: no row for the RX 7900 XTX"]
+    );
+    assert!(cards_left_out(&rows(&["780M", "RX 7900 XTX", "*", "Iris(R) Xe"])).is_empty());
+    let left = cards_left_out(&crate::known_gaps::ledger().unwrap());
+    assert!(
+        left.is_empty(),
+        "known-gaps-rt.tsv leaves out cards of a family it names; replay these there:\n{}",
+        left.join("\n")
+    );
 }
 
 /// The committed ledger parses, every row names a gap, and each row's case is a real case.

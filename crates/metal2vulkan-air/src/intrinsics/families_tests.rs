@@ -640,6 +640,24 @@ const OBSERVED: &[(&str, &str)] = &[
         "air.atomic.local.store.i32",
         "void (p3, i32, i32, i32, i32, i1)",
     ),
+    // The weak compare-exchange of an `atomic<float>` (`xcrun metal` 32023.928), before and at
+    // AIR 2.9.
+    (
+        "air.atomic.global.cmpxchg.weak.f32",
+        "f32 (p1, p0, f32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.global.cmpxchg.weak.f32",
+        "f32 (p1, p0, f32, i32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.local.cmpxchg.weak.f32",
+        "f32 (p3, p0, f32, i32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.private.cmpxchg.weak.f32",
+        "f32 (p0, p0, f32, i32, i32, i32, i32, i1)",
+    ),
     // MSL 4.1's atomics on thread memory (AIR 2.9 only).
     (
         "air.atomic.private.store.i32",
@@ -762,6 +780,11 @@ const OBSERVED: &[(&str, &str)] = &[
     // Apple's spelling (`xcrun metal` 32023.883): a quad ballot and a simdgroup's active mask.
     ("air.quad_ballot", "i16 (i1)"),
     ("air.simd_active_threads_mask.i64", "i64 ()"),
+    // `simd_vote` and `quad_vote`'s `all()` and `any()` (`xcrun metal` 32023.928, Metal 2.1).
+    ("air.simd_vote_all.i64", "i1 (i64)"),
+    ("air.simd_vote_any.i64", "i1 (i64)"),
+    ("air.quad_vote_all", "i1 (i16)"),
+    ("air.quad_vote_any", "i1 (i16)"),
     ("air.is_uniform.v2i16", "i1 (v2i16)"),
     ("air.is_uniform.i1", "i1 (i1)"),
     // `uniform<half>`, `uniform<float4>`, and `uniform<bfloat2>` (`xcrun metal` 32023.921).
@@ -798,6 +821,16 @@ const OBSERVED: &[(&str, &str)] = &[
     ("air.mad.v3f32", "v3f32 (v3f32, v3f32, v3f32)"),
     ("air.mad.v3f16", "v3f16 (v3f16, v3f16, v3f16)"),
     ("air.mad.v4f16", "v4f16 (v4f16, v4f16, v4f16)"),
+    // `nextafter` (`xcrun metal` 32023.928, Metal 3.1).
+    ("air.nextafter.f32", "f32 (f32, f32)"),
+    ("air.nextafter.v4f32", "v4f32 (v4f32, v4f32)"),
+    ("air.nextafter.f16", "f16 (f16, f16)"),
+    ("air.nextafter.v3f16", "v3f16 (v3f16, v3f16)"),
+    // `ilogb` (`xcrun metal` 32023.928, Metal 4.1).
+    ("air.ilogb.f32", "i32 (f32)"),
+    ("air.ilogb.v3f32", "v3i32 (v3f32)"),
+    ("air.ilogb.f16", "i32 (f16)"),
+    ("air.ilogb.v4f16", "v4i32 (v4f16)"),
     // OpenCL C's vector data functions (the same compilers).
     ("air.vload.global.v3i32", "v3i32 (i64, p1)"),
     ("air.vload.constant.v16i8", "v16i8 (i64, p2)"),
@@ -871,6 +904,9 @@ const OBSERVED: &[(&str, &str)] = &[
         "v2i32 (v2i32, p2, i32)",
     ),
     ("air.get_num_samples.i32", "i32 (i32)"),
+    ("air.get_num_samples.i32", "i32 ()"),
+    // `get_sample_position` (`xcrun metal` 32023.928, Metal 3.0).
+    ("air.get_sample_position.v2f32", "v2f32 (i32, i32)"),
     ("air.quad_is_helper_thread", "i1 ()"),
     ("air.simd_is_helper_thread", "i1 ()"),
     // Pull-model interpolation (`pull_model_interpolants`).
@@ -906,6 +942,11 @@ const OBSERVED: &[(&str, &str)] = &[
         "air.simdgroup_async_copy_2d.p3i8.p1i8",
         "p0 (i64, i64, p3, i64, i64, v2i64, p1, i64, i64, v2i64, v2i64, i32)",
     ),
+    // Metal 2.3's form, without the element's alignment.
+    (
+        "air.simdgroup_async_copy_2d.p3i8.p1i8",
+        "p0 (i64, p3, i64, i64, v2i64, p1, i64, i64, v2i64, v2i64, i32)",
+    ),
     ("air.get_null_simdgroup_event", "p0 ()"),
     ("air.is_null_simdgroup_event", "i1 (p0)"),
     ("air.wait_simdgroup_events", "void (i32, p0)"),
@@ -915,6 +956,7 @@ const OBSERVED: &[(&str, &str)] = &[
     ),
     ("air.get_size_visible_function_table", "i32 (p1)"),
     ("air.is_null_visible_function_table", "i1 (p1)"),
+    ("air.get_null_visible_function_table", "p1 ()"),
     ("air.get_null_intersection_function_table", "p1 ()"),
     (
         "air.set_buffer_intersection_function_table.p1i8",
@@ -954,6 +996,8 @@ const OBSERVED: &[(&str, &str)] = &[
     ("air.clear_barrier_compute_command", "void (p1, i32)"),
     ("air.reset_compute_command", "void (p1, i32)"),
     ("air.copy_compute_command", "void (p1, i32, p1, i32)"),
+    ("air.copy_render_command", "void (p1, i32, p1, i32)"),
+    ("air.get_size_command_buffer", "i32 (p1)"),
     (
         "air.set_stage_in_region_compute_command",
         "void (p1, i32, v3i32, v3i32)",
@@ -2577,10 +2621,10 @@ fn barrier_and_fence_immediates_bind() {
 
 /// AIR 2.9 (deployment target macOS 27) spells `frexp` as the intrinsic `air.frexp.<T>`, where
 /// every earlier emitter outlines it as the runtime routine `___metal_frexp_<T>_pthread<I>`. Both
-/// spellings read to the same `Math`, so one expansion serves them (`canon::routine`), and the
-/// routine's name is still not an `air.*` one.
+/// spellings read to the same `Math` but for a denormal, which only the intrinsic keeps, so one
+/// expansion serves them (`canon::routine`), and the routine's name is still not an `air.*` one.
 #[test]
-fn air_2_9_frexp_reads_as_the_outlined_routine() {
+fn air_2_9_frexp_reads_as_the_outlined_routine_that_keeps_denormals() {
     for (ty, routine_ty) in [
         ("f32", "float_pthreadint32"),
         ("f16", "half_pthreadint32"),
@@ -2590,11 +2634,13 @@ fn air_2_9_frexp_reads_as_the_outlined_routine() {
         let decl = format!("{ty} ({ty}, p0)");
         let intrinsic = declared_air(&format!("air.frexp.{ty}"), &decl);
         let routine = declared_air(&format!("___metal_frexp_{routine_ty}"), &decl);
-        assert_eq!(intrinsic, routine, "{ty}");
-        let AirIntrinsic::Math(m) = intrinsic else {
+        let (AirIntrinsic::Math(intrinsic), AirIntrinsic::Math(routine)) = (intrinsic, routine)
+        else {
             panic!("{ty}: not a math function")
         };
-        assert_eq!(m.f, MathFn::Frexp, "{ty}");
+        assert_eq!(intrinsic.f, MathFn::Frexp { denormals: true }, "{ty}");
+        assert_eq!(routine.f, MathFn::Frexp { denormals: false }, "{ty}");
+        assert_eq!(intrinsic.ty, routine.ty, "{ty}");
     }
     // The operand form is still checked: the exponent pointer is a thread pointer, and no
     // other arity binds.
@@ -2621,7 +2667,10 @@ fn air_2_9_frexp_reads_as_the_outlined_routine() {
     let AirIntrinsic::Math(fast) = declared_air("air.fast_frexp.v4f32", "v4f32 (v4f32, p0)") else {
         panic!("not a math function")
     };
-    assert_eq!((fast.f, fast.precision), (MathFn::Frexp, Precision::Fast));
+    assert_eq!(
+        (fast.f, fast.precision),
+        (MathFn::Frexp { denormals: true }, Precision::Fast)
+    );
 }
 
 /// Before AIR 2.0 (deployment target macOS 10.12 and earlier, iOS 10 and earlier) a texture
@@ -2933,8 +2982,8 @@ fn thread_atomics_have_the_air_2_9_form_alone() {
     ] {
         assert_eq!(declared(name, decl), DeclClass::Mismatch, "{name} {decl}");
     }
-    // Nor the operations Metal's headers have no thread atomic of: 64-bit integers, a `float`
-    // minimum, maximum, or compare-exchange.
+    // Nor the operations Metal's headers have no thread atomic of: 64-bit integers, and a `float`
+    // minimum or maximum.
     for (name, decl) in [
         (
             "air.atomic.private.max.u.i64",
@@ -2947,10 +2996,6 @@ fn thread_atomics_have_the_air_2_9_form_alone() {
         (
             "air.atomic.private.max.f32",
             "f32 (p0, f32, i32, i32, i32, i1)",
-        ),
-        (
-            "air.atomic.private.cmpxchg.weak.f32",
-            "f32 (p0, p0, f32, i32, i32, i32, i32, i1)",
         ),
     ] {
         assert_eq!(declared(name, decl), DeclClass::Unknown, "{name}");
@@ -3405,6 +3450,7 @@ fn known_families_decode_or_are_listed() {
         "air.imageblock_data",
         "air.get_descriptor_size_tensor",
         "air.get_null_intersection_function_table",
+        "air.get_null_visible_function_table",
         "air.get_size_visible_function_table",
         "air.get_function_pointer_visible_function_table",
         "air.is_null_visible_function_table",
@@ -3600,6 +3646,8 @@ fn undecoded_features_are_undecoded_prefixes() {
         // The render commands that decode.
         "air.set_pipeline_state_render_command",
         "air.reset_render_command",
+        "air.copy_render_command",
+        "air.get_size_command_buffer",
         "air.draw_indexed_primitives_render_command.p1i16",
         "air.draw_indexed_primitives_render_command.p2i32",
         "air.draw_patches_render_command.p1i32.p1i8",
@@ -3910,5 +3958,28 @@ fn a_strided_tensor_initialization_has_its_air_2_9_form() {
         ] {
             assert_eq!(declared(name, &decl), DeclClass::Mismatch, "{name} {decl}");
         }
+    }
+}
+
+/// Metal 4.1's block read decodes for the 2D, 2D array and 2D depth textures. The names Apple's
+/// compiler (metal 32023.928) declares for the other texture types decode as nothing, so a call of
+/// one is refused as an unknown intrinsic.
+#[test]
+fn block_reads_decode_for_the_2d_textures_alone() {
+    let decodes = |name: &str| AirIntrinsic::parse(&format!("air.block_read_{name}")).is_some();
+    for name in ["texture_2d.v4f32", "texture_2d_array.v4f32", "depth_2d.f32"] {
+        assert!(decodes(name), "{name}");
+    }
+    for name in [
+        "texture_1d.v4f32",
+        "texture_1d_array.v4f32",
+        "texture_buffer_1d.v4f32",
+        "texture_cube.v4f32",
+        "texture_cube_array.v4f32",
+        "depth_2d_array.f32",
+        "depth_cube.f32",
+        "depth_cube_array.f32",
+    ] {
+        assert!(!decodes(name), "{name}");
     }
 }

@@ -5,10 +5,12 @@
 //! it offers; and that it is made with one queue, which it gets once and presents and submits on,
 //! however many queues its family offers.
 
+use crate::device::replay_gap;
+use crate::floor::DriverBug;
 use crate::{
     BlockId, BlockInfo, BlockMappings, Buffer, CommandBuffer, CommandBufferError,
     CommandBufferStatus, CommandQueue, ConsumerFeature, Counters, Device, DeviceExtension,
-    DeviceOptions, Event, Gauges, Instance, Metrics, PhysicalDevice, SharedEvent,
+    DeviceOptions, Event, Gauges, Instance, Metrics, PhysicalDevice, ReplayGap, SharedEvent,
 };
 
 #[test]
@@ -55,38 +57,32 @@ fn new_counters_read_zero_from_every_clone() {
     assert_eq!(clone.gauges(), Gauges::default());
 }
 
-/// No device takes Vulkan's buffer device address capture and replay: device creation leaves
-/// `bufferDeviceAddressCaptureReplay` off on a device that reports it, and no product source names
-/// a capture-replay allocation or buffer flag or an opaque capture address. With the pool's
-/// memory so flagged, a fill read back other bytes on NVIDIA's 620 driver (the crate's README,
-/// "Known gaps of memory blocks").
+/// Device creation enables `bufferDeviceAddressCaptureReplay` where the device reports it and its
+/// driver is not one of the driver-bug row `DriverBug::CaptureReplay`, and nowhere else; and a
+/// device without it says which of the two it is.
 #[test]
-fn no_device_enables_capture_replay_and_no_allocation_carries_its_flags() {
-    let mut device = super::floor::at_the_floor();
-    device
-        .features
-        .vulkan12
-        .buffer_device_address_capture_replay = ash::vk::TRUE;
-    let capabilities = crate::floor::decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(
-        capabilities
-            .features
-            .vulkan12
-            .buffer_device_address_capture_replay,
-        ash::vk::FALSE,
-        "device creation enables bufferDeviceAddressCaptureReplay"
-    );
-    let named = [
-        "CAPTURE_REPLAY",
-        "capture_replay",
-        "OpaqueCapture",
-        "opaque_capture",
-    ];
-    for (file, text) in super::product_sources() {
-        for name in named {
-            assert!(!text.contains(name), "{file} names {name}");
-        }
-    }
+fn capture_replay_takes_the_reported_feature_and_no_driver_of_its_row() {
+    let answer = |reported: bool, bugs: &[DriverBug]| {
+        let mut device = super::floor::at_the_floor();
+        let feature = &mut device.features.vulkan12;
+        feature.buffer_device_address_capture_replay = reported.into();
+        device.driver_bugs = bugs.to_vec();
+        let capabilities = crate::floor::decide(&device).unwrap_or_else(|below| panic!("{below}"));
+        let enabled = (capabilities.features.vulkan12).buffer_device_address_capture_replay;
+        assert_eq!(
+            enabled == ash::vk::TRUE,
+            capabilities.buffer_device_address_capture_replay,
+            "the feature enabled where the capability holds"
+        );
+        capabilities.buffer_device_address_capture_replay
+    };
+    let row = [DriverBug::CaptureReplay];
+    assert!(answer(true, &[]), "reported, by a driver of no row");
+    assert!(answer(true, &[DriverBug::LinearPlanePitch]), "another row");
+    assert!(!answer(true, &row), "reported, by a driver of the row");
+    assert!(!answer(false, &[]), "not reported");
+    assert_eq!(replay_gap(&row), ReplayGap::DriverBug);
+    assert_eq!(replay_gap(&[]), ReplayGap::Feature);
 }
 
 /// Every device of the cfg's kind the loader lists opens (CPU devices under `m2v_cpu_icd`, the
@@ -658,7 +654,7 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
 
         let mut asked = vec![
             DeviceExtension::new(missing),
-            DeviceExtension::new(floor::DEVICE_EXTENSIONS[0]),
+            DeviceExtension::new(ash::khr::swapchain::NAME),
         ];
         if maintenance {
             asked.push(DeviceExtension::with_features(
@@ -707,7 +703,7 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
             expected.extend(floor::BARYCENTRIC_EXTENSIONS);
         }
         // The indirect commands' pair, where device creation took it.
-        if device.core().indirect.is_some() {
+        if (device.core().indirect.as_ref()).is_some_and(|indirect| !indirect.reads_records()) {
             expected.extend(floor::INDIRECT_COMMANDS);
         }
         // The mesh stages' one, where the device reports all three of their features.

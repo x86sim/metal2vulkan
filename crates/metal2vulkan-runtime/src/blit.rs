@@ -43,6 +43,8 @@
 
 use crate::buffer::{Buffer, BufferObject};
 use crate::command::{Building, CommandBuffer};
+use crate::command_records::CommandRecords;
+use crate::command_states::CommandStates;
 use crate::copy_out;
 use crate::counters::{home_moves, Metric};
 use crate::device::Core;
@@ -50,7 +52,7 @@ use crate::encoder::Resource;
 use crate::error::{ChromaPairsGap, Error, Gap, Refusal, TextureBytesCause, TwoPlaneGap};
 use crate::fence::Fence;
 use crate::hazard::Access;
-use crate::indirect::{reset_regions, IndirectCommandBuffer};
+use crate::indirect::{command_copy, reset_regions, IndirectCommandBuffer};
 use crate::over::Reached;
 use crate::pipeline::PUSH_STAGES;
 use crate::pixel_format_info::pixel_format_info;
@@ -315,25 +317,33 @@ impl BlitCommandEncoder {
             let pixel_format = sides.0.descriptor.pixel_format;
             return Err(Error::Unsupported(Gap::OverlappingCopy { pixel_format }));
         }
+        // Within one texture the copy reads what it holds, so it owes its copy in.
+        let into = match same {
+            true => Reached::Texture(destination.object()),
+            false => destination.copied_into(&copy.to, copy.aspect),
+        };
         // The copy's segment marks what it does, in a new one past a signal.
         building.open_segment()?;
         building.keep_texture(source);
+        if matches!(into, Reached::Whole(_)) {
+            building.cleared_managed(destination);
+        }
         building.keep_texture(destination);
         building.wrote_texture_managed(destination);
         // A heap texture it writes that an alias's write left stale moves from undefined first
         // (`crate::alias`).
         if building.aliased() {
-            building.places(
+            building.places(|| {
                 [
                     (source.object().placement(), Access::Read),
                     (destination.object().placement(), Access::Write),
                 ]
-                .into_iter(),
-            )?;
+                .into_iter()
+            })?;
         }
         let overs = [
             (Reached::Texture(source.object()), Access::Read),
-            (Reached::Texture(destination.object()), Access::ReadWrite),
+            (into, Access::ReadWrite),
         ];
         building.overs_before(overs, false)?;
         let command = building.ordered_command()?;
@@ -342,7 +352,7 @@ impl BlitCommandEncoder {
         if destination.host_reads() {
             building.wrote_host();
         }
-        building.wrote_shared_texture(destination);
+        building.wrote_texture(destination);
         building.overs_after(overs, false);
         let (read, write) = copy.layouts();
         let earlier = [memory_barrier(Reach::Commands)];
@@ -611,17 +621,17 @@ impl BlitCommandEncoder {
     /// [`copy_from_texture_to_buffer`](Self::copy_from_texture_to_buffer), out of the aspect
     /// `option` names, one `vkCmdCopyImageToBuffer` region of that aspect alone, as
     /// [`copy_from_buffer_with_options`](Self::copy_from_buffer_with_options) takes it. Out of a
-    /// multisample texture's stencil or 16-bit depth it is one dispatch of the runtime's own
-    /// kernel, which reads each sample of the region through the texture's element of set 1's
+    /// multisample texture's stencil, 16-bit depth or 32-bit float depth it is one dispatch of the
+    /// runtime's own kernel, which reads each sample of the region through an element of set 1's
     /// sampled-image array and stores it in the layout
-    /// [`copy_from_buffer_with_options`](Self::copy_from_buffer_with_options) reads, a depth as
-    /// the code nearest its value, counted in
+    /// [`copy_from_buffer_with_options`](Self::copy_from_buffer_with_options) reads, a 16-bit
+    /// depth as the code nearest its value, a 32-bit float depth as its four bytes, counted in
     /// [`Metrics::sample_copies`](crate::Metrics::sample_copies).
     ///
     /// Err: as [`copy_from_buffer_with_options`](Self::copy_from_buffer_with_options)'s, but of a
     /// multisample texture [`Gap::TextureBytes`] for one made without `ShaderRead` usage, which
-    /// has no element, and for the stencil of a format of depth and stencil both, whose element
-    /// reads its depth, where a copy in refuses one made without `RenderTarget` usage.
+    /// has no element, where a copy in refuses one made without `RenderTarget` usage and a 32-bit
+    /// float depth.
     pub fn copy_from_texture_to_buffer_with_options(
         &mut self,
         source: &Texture,
@@ -663,7 +673,7 @@ impl BlitCommandEncoder {
         destination_offset: u64,
         size: u64,
     ) -> Result<(), Error> {
-        let (core, building) = self.parts();
+        let core = &self.core;
         if !source.is_of(core) || !destination.is_of(core) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
@@ -683,47 +693,75 @@ impl BlitCommandEncoder {
         else {
             return Ok(());
         };
+        let between = (from.buffer, to.buffer);
+        // SAFETY: each chunk's region lies in each buffer's device range and its source and
+        // destination share no byte (`buffer_to_buffer`).
+        unsafe { self.copy_into(Some(source), destination, between, chunks) }
+    }
+
+    /// Records `chunks` from the first of `buffers` into the second, `destination`'s, between a
+    /// fill's two barriers: from `source`, or, where that is none, from a block the command buffer
+    /// keeps already. It keeps both buffers until it retires.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    ///
+    /// # Safety
+    ///
+    /// Each of the chunks' regions lies in both buffers and shares no byte with its other side.
+    #[inline(always)]
+    unsafe fn copy_into(
+        &mut self,
+        source: Option<&Buffer>,
+        destination: &Buffer,
+        buffers: (vk::Buffer, vk::Buffer),
+        chunks: BufferChunks,
+    ) -> Result<(), Error> {
+        let (core, building) = self.parts();
         // The copy's segment marks what it does and takes the copies back owed to it, in a new
         // one past a signal.
         building.open_segment()?;
-        building.keep(source);
+        if let Some(source) = source {
+            building.keep(source);
+        }
         building.keep(destination);
         // The textures over either device copy go back to it first; the destination's owe their
         // copies in (`crate::over::ManagedOvers`).
         let mut backs = Vec::new();
-        building.managed_reach(source, &mut backs);
+        if let Some(source) = source {
+            building.managed_reach(source, &mut backs);
+        }
         building.managed_reach(destination, &mut backs);
         building.managed_backs(backs)?;
         building.wrote_managed(destination);
         // A write of a heap buffer leaves the textures over its bytes stale (`crate::alias`).
         if building.aliased() {
-            building.places(
-                [
-                    (source.object().placement(), Access::Read),
-                    (destination.object().placement(), Access::Write),
-                ]
-                .into_iter(),
-            )?;
+            building.places(|| {
+                (source
+                    .map(|source| (source.object().placement(), Access::Read))
+                    .into_iter())
+                .chain([(destination.object().placement(), Access::Write)])
+            })?;
         }
-        let overs = [
-            (Reached::Buffer(source.span()), Access::Read),
-            (Reached::Buffer(destination.span()), Access::Write),
-        ];
-        building.overs_before(overs, false)?;
+        let overs = || {
+            (source
+                .map(|source| (Reached::Buffer(source.span()), Access::Read))
+                .into_iter())
+            .chain([(Reached::Buffer(destination.span()), Access::Write)])
+        };
+        building.overs_before(overs(), false)?;
         let command = building.ordered_command()?;
-        building.overs_after(overs, false);
+        building.overs_after(overs(), false);
         // Marked after `ordered_command`, as a copy into a buffer is.
         if destination.is_shared() {
             building.wrote_host();
         }
-        building.wrote_shared_buffer(destination);
+        building.wrote_buffer(destination);
         let earlier = [memory_barrier(Reach::Commands)];
         let between = [between()];
         let written = [written()];
         let device = &core.device;
         // SAFETY: the command buffer records outside any render pass and keeps both buffers until
-        // it retires; each chunk's region lies in each buffer's device range and its source and
-        // destination share no byte (`buffer_to_buffer`).
+        // it retires; the rest is the caller's.
         unsafe {
             device.cmd_pipeline_barrier2(
                 command,
@@ -735,7 +773,7 @@ impl BlitCommandEncoder {
                     device.cmd_pipeline_barrier2(command, &dependency);
                     building.count(Metric::BlitBarriers);
                 }
-                device.cmd_copy_buffer(command, from.buffer, to.buffer, &[region]);
+                device.cmd_copy_buffer(command, buffers.0, buffers.1, &[region]);
             }
             device.cmd_pipeline_barrier2(
                 command,
@@ -946,9 +984,17 @@ impl BlitCommandEncoder {
     ) -> Result<(), Error> {
         let (core, building) = self.parts();
         let vk_buffer = buffer.device_range().0;
+        // One copy into the texture may write it whole; a synchronize's go into the buffer.
+        let reached = match copies {
+            [copy] if into_image => texture.copied_into(&copy.placed, copy.unit.aspect),
+            _ => Reached::Texture(texture.object()),
+        };
         // The copies' segment marks what they do and takes the copies back owed to them, in a new
         // one past a signal.
         building.open_segment()?;
+        if matches!(reached, Reached::Whole(_)) {
+            building.cleared_managed(texture);
+        }
         building.keep_texture(texture);
         building.keep(buffer);
         // The device copy's textures' copies back go first; a copy into the buffer owes them
@@ -967,21 +1013,21 @@ impl BlitCommandEncoder {
             false => (Access::Read, Access::Write),
         };
         if building.aliased() {
-            building.places(
+            building.places(|| {
                 [
                     (texture.object().placement(), into),
                     (buffer.object().placement(), out),
                 ]
-                .into_iter(),
-            )?;
+                .into_iter()
+            })?;
         }
         let overs = match into_image {
             true => [
-                (Reached::Texture(texture.object()), Access::ReadWrite),
+                (reached, Access::ReadWrite),
                 (Reached::Buffer(buffer.span()), Access::Read),
             ],
             false => [
-                (Reached::Texture(texture.object()), Access::Read),
+                (reached, Access::Read),
                 (Reached::Buffer(buffer.span()), Access::ReadWrite),
             ],
         };
@@ -998,8 +1044,8 @@ impl BlitCommandEncoder {
             building.wrote_host();
         }
         match into_image {
-            true => building.wrote_shared_texture(texture),
-            false => building.wrote_shared_buffer(buffer),
+            true => building.wrote_texture(texture),
+            false => building.wrote_buffer(buffer),
         }
         let (layout, access) = match into_image {
             true => (
@@ -1148,7 +1194,7 @@ impl BlitCommandEncoder {
         building.wrote_managed(buffer);
         // A write of a heap buffer leaves the textures over its bytes stale (`crate::alias`).
         if building.aliased() {
-            building.places([(buffer.object().placement(), Access::Write)].into_iter())?;
+            building.places(|| [(buffer.object().placement(), Access::Write)].into_iter())?;
         }
         let overs = [(Reached::Buffer(buffer.span()), Access::Write)];
         building.overs_before(overs, false)?;
@@ -1158,7 +1204,7 @@ impl BlitCommandEncoder {
         if buffer.is_shared() {
             building.wrote_host();
         }
-        building.wrote_shared_buffer(buffer);
+        building.wrote_buffer(buffer);
         let earlier = [memory_barrier(Reach::Commands)];
         let device = &core.device;
         // SAFETY: the command buffer records outside any render pass.
@@ -1216,22 +1262,49 @@ impl BlitCommandEncoder {
         let indirect = (core.indirect.as_ref())
             .expect("a device that made an indirect command buffer enabled the extension");
         let template = indirect.template(core, buffer.layout())?;
-        let (source, destination, regions) =
-            reset_regions(&template, buffer.layout(), buffer.records(), range);
-        building.keep_block(buffer.records());
+        let (source, destination, regions) = reset_regions(&template, buffer, range);
+        building.keep_block(buffer.block());
         building.keep_block(template.block());
+        // SAFETY: the command buffer keeps both blocks until it retires; each region lies in the
+        // template and in the records (`reset_regions`).
+        unsafe { self.write_commands(source, destination, std::iter::once(regions)) }
+    }
+
+    /// Copies `copies` of `source` over an indirect command buffer's records in `destination`:
+    /// one `vkCmdCopyBuffer` each, in order, between a fill's two barriers.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    ///
+    /// # Safety
+    ///
+    /// Both buffers live until the command buffer retires, each region lies in both, and no region
+    /// overlaps another of its copy or a source of its copy.
+    unsafe fn write_commands(
+        &mut self,
+        source: vk::Buffer,
+        destination: vk::Buffer,
+        copies: impl Iterator<Item = Vec<vk::BufferCopy>>,
+    ) -> Result<(), Error> {
+        let (core, building) = self.parts();
         let command = building.ordered_command()?;
         let earlier = [memory_barrier(Reach::Commands)];
+        let between = [between()];
         let written = [written()];
         let device = &core.device;
-        // SAFETY: the command buffer records outside any render pass and keeps both blocks until
-        // it retires; each region lies in the template and in the records (`reset_regions`).
+        // SAFETY: the command buffer records outside any render pass; the rest is the caller's.
         unsafe {
             device.cmd_pipeline_barrier2(
                 command,
                 &vk::DependencyInfo::default().memory_barriers(&earlier),
             );
-            device.cmd_copy_buffer(command, source, destination, &regions);
+            for (n, regions) in copies.enumerate() {
+                if n > 0 {
+                    let dependency = vk::DependencyInfo::default().memory_barriers(&between);
+                    device.cmd_pipeline_barrier2(command, &dependency);
+                    building.count(Metric::BlitBarriers);
+                }
+                device.cmd_copy_buffer(command, source, destination, &regions);
+            }
             device.cmd_pipeline_barrier2(
                 command,
                 &vk::DependencyInfo::default().memory_barriers(&written),
@@ -1240,6 +1313,110 @@ impl BlitCommandEncoder {
         building.count(Metric::BlitBarriers);
         building.count(Metric::BlitBarriers);
         Ok(())
+    }
+
+    /// `copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:`: commands
+    /// `source_range` of `source` copied over commands `destination_index` and up of
+    /// `destination`, each with the buffers it binds, its draw and, where its buffer's commands set
+    /// their own, its pipeline state, and the primitive type and the strides the CPU gave it: one
+    /// `vkCmdCopyBuffer` of their records between a fill's two barriers. A copy within one buffer
+    /// onto commands it reads writes each command as it stood before the copy, as an Apple M3 Max
+    /// does: a `vkCmdCopyBuffer` for each run of as many commands as lie between the two ranges'
+    /// firsts.
+    /// An empty range, or one onto itself, records nothing. The command buffer keeps both buffers'
+    /// records until it retires.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::CommandRange`] for a
+    /// range past either buffer's commands; [`Refusal::CommandSlots`] for two buffers whose
+    /// commands hold different numbers of buffer slots; [`Refusal::CommandStates`] for a buffer
+    /// whose commands inherit the encoder's pipeline state and one whose commands set their own;
+    /// [`Gap::IndirectCommandBuffers`] of
+    /// [`IndirectCommandsKind::StateAfterExecution`](crate::IndirectCommandsKind::StateAfterExecution)
+    /// for a copy of another pipeline state, primitive type or stride over a command that another
+    /// command buffer not yet committed executes or copies, and of
+    /// [`IndirectCommandsKind::WrittenByFunction`](crate::IndirectCommandsKind::WrittenByFunction)
+    /// for one of a primitive type other than triangles, or of a stride, into a buffer a command
+    /// buffer not yet committed declares with a write; [`Error::Vulkan`] where the command buffer
+    /// cannot record.
+    pub fn copy_indirect_command_buffer(
+        &mut self,
+        source: &IndirectCommandBuffer,
+        source_range: Range<u32>,
+        destination: &IndirectCommandBuffer,
+        destination_index: u32,
+    ) -> Result<(), Error> {
+        let (core, building) = self.parts();
+        if !source.is_of(core) || !destination.is_of(core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        let copied = source_range.clone();
+        let copy = command_copy(source, source_range, destination, destination_index)?;
+        let Some(chunks) = copy else {
+            return Ok(());
+        };
+        let by = building.uncommitted();
+        let into = (destination.states(), destination.size());
+        let first = CommandStates::copy(by, source.states(), copied, into, destination_index)?;
+        destination.keeps(first);
+        building.keep_block(source.block());
+        building.keep_block(destination.block());
+        let copies = chunks.regions().map(|region| vec![region]);
+        let (from, to) = (source.records().0, destination.records().0);
+        // SAFETY: the command buffer keeps both blocks until it retires; each chunk's region lies
+        // in both buffers' records and does not overlap its source (`command_copy`).
+        unsafe { self.write_commands(from, to, copies) }
+    }
+
+    /// No Metal counterpart: the records of commands `range` of `commands`, as every command before
+    /// this one left them, copied to `offset` of `destination`, one `vkCmdCopyBuffer` between a
+    /// fill's two barriers. The [`CommandRecords`] it answers reads them there, once the command
+    /// buffer completed, whichever of the CPU, a function and a blit encoded them
+    /// ([`CommandRecords::commands`]); they take
+    /// [`IndirectCommandBuffer::records_length`] bytes, whose layout is this build's own. An empty
+    /// range records nothing.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's object; [`Refusal::CommandRange`] for a
+    /// range past the buffer's commands; [`Refusal::BufferCopyRange`] for records past the end of
+    /// `destination`; [`Error::Vulkan`] where the command buffer cannot record.
+    pub fn copy_indirect_commands_to_buffer(
+        &mut self,
+        commands: &IndirectCommandBuffer,
+        range: Range<u32>,
+        destination: &Buffer,
+        offset: u64,
+    ) -> Result<CommandRecords, Error> {
+        let (core, building) = self.parts();
+        if !commands.is_of(core) || !destination.is_of(core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        if range.start > range.end || range.end > commands.size() {
+            return Err(Error::Refused(Refusal::CommandRange));
+        }
+        let layout = commands.layout();
+        let (records, base) = commands.records();
+        let from = Span {
+            buffer: records,
+            base,
+            len: layout.bytes(commands.size()),
+        };
+        let (reached, at) = destination.device_range();
+        let to = Span {
+            buffer: reached,
+            base: at,
+            len: destination.length(),
+        };
+        let first = layout.command(range.start);
+        let length = commands.records_length(range.end - range.start);
+        let chunks = buffer_to_buffer(from, first, to, offset, length, false)?;
+        let runs = (commands.states()).snapshot(building.uncommitted(), range.clone());
+        let read = CommandRecords::new((layout, commands.draws(), commands.nil()), range, runs);
+        if let Some(chunks) = chunks {
+            building.keep_block(commands.block());
+            // SAFETY: each chunk's region lies in the records and in the buffer's device range and
+            // its source and destination share no byte (`buffer_to_buffer`).
+            unsafe { self.copy_into(None, destination, (records, reached), chunks)? };
+        }
+        Ok(read)
     }
 
     /// `optimizeIndirectCommandBuffer:withRange:`: records nothing, the commands already in the
@@ -1318,7 +1495,7 @@ impl BlitCommandEncoder {
         // Its levels past the first are written: a heap texture an alias's write left stale
         // moves from undefined first (`crate::alias`).
         if building.aliased() {
-            building.places([(texture.object().placement(), Access::ReadWrite)].into_iter())?;
+            building.places(|| [(texture.object().placement(), Access::ReadWrite)].into_iter())?;
         }
         let overs = [(Reached::Texture(texture.object()), Access::ReadWrite)];
         building.overs_before(overs, false)?;
@@ -1326,7 +1503,7 @@ impl BlitCommandEncoder {
         if texture.host_reads() {
             building.wrote_host();
         }
-        building.wrote_shared_texture(texture);
+        building.wrote_texture(texture);
         building.overs_after(overs, false);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -1648,7 +1825,7 @@ fn written() -> vk::MemoryBarrier2<'static> {
         .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
         .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .dst_access_mask(crate::record::EVERY_ACCESS)
 }
 
 /// Records the barrier that ends a blit of an image: `back`, its subresources' moves home, with

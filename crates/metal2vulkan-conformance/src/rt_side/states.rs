@@ -1,13 +1,15 @@
 //! The rt side's state and target calls that the runtime has the counterpart of: a compute state's
 //! limit under its descriptor, a compute state for indirect commands (the runtime's typed refusal),
-//! a compute state of a whole descriptor, a command queue's slots, a fragment fill, an execution
-//! of a kernel-encoded indirect command buffer over a range the GPU writes, and a render target of
-//! the mesh family's format.
+//! a compute state of a whole descriptor, a command queue's slots, a fragment fill, an indirect
+//! command buffer whose commands the CPU encodes, an execution of one over a range the GPU writes,
+//! and a render target of the mesh family's format.
 
 use super::{keep, waited_for, RtSide, QUEUE_COMMAND_BUFFERS, WAIT};
 use crate::case::{
-    Answer, EncodedRange, FragmentFill, FragmentFilled, Handle, RangeWrite, Side, StageInput,
+    Answer, CommandCopier, CommandCopies, CopyState, EncodedRange, FragmentFill, FragmentFilled,
+    Handle, HostCall, RangeWrite, Side, StageInput,
 };
+use crate::indirect_commands::{CommandsMade, EncodedCommand, IcbDescriptor, RenderCommandStep};
 use crate::pipeline_facts::ComputeStateSpec;
 use crate::pipeline_limits::{floored, ComputeLimitsSpec, ComputeStateLimits, Creation};
 use crate::transcript::{Negative, Value};
@@ -16,6 +18,12 @@ use metal2vulkan_runtime as rt;
 /// A typed error of the runtime as the failure it records.
 fn of_rt(error: rt::Error) -> crate::case::Failure {
     crate::case::Failure::of_rt(&error)
+}
+
+/// Commands `first..first + count`, a bound past `u32` its last, which no buffer reaches.
+pub(super) fn command_range(first: u64, count: u64) -> std::ops::Range<u32> {
+    let bound = |at: u64| u32::try_from(at).unwrap_or(u32::MAX);
+    bound(first)..bound(first.saturating_add(count))
 }
 
 /// Whether the runtime's error is Metal's own refusal of the descriptor: its validation's
@@ -211,10 +219,15 @@ impl RtSide<'_> {
                 .new_render_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
                 .map_err(|error| on.failure(&error))
         };
-        let kernel = rt::ComputePipelineDescriptor::new(function(self, run.library, run.kernel)?);
-        let kernel = (on.device)
-            .new_compute_pipeline_state(&kernel, |samplers| Ok(on.sampler_ids(samplers)))
-            .map_err(|error| on.failure(&error))?;
+        let kernel = match run.kernel {
+            None => None,
+            Some(name) => {
+                let kernel = rt::ComputePipelineDescriptor::new(function(self, run.library, name)?);
+                let state = (on.device)
+                    .new_compute_pipeline_state(&kernel, |samplers| Ok(on.sampler_ids(samplers)));
+                Some(state.map_err(|error| on.failure(&error))?)
+            }
+        };
         let state = render_state(
             function(self, run.library, run.vertex)?,
             Some(function(self, run.library, run.fragment)?),
@@ -235,13 +248,71 @@ impl RtSide<'_> {
         descriptor.command_types =
             rt::IndirectCommandType::from_bits(u64::from(run.command_types.as_raw()));
         descriptor.inherit_pipeline_state = true;
+        descriptor.inherit_buffers = run.inherited.is_some();
         descriptor.max_vertex_buffer_bind_count = run.bind_counts[0];
         descriptor.max_fragment_buffer_bind_count = run.bind_counts[1];
         let icb = (on.device)
             .new_indirect_command_buffer(&descriptor, run.commands)
             .map_err(of_rt)?;
+        for call in run.host {
+            match call {
+                HostCall::Command { command, steps } => {
+                    let encoded = icb.indirect_render_command(*command).map_err(of_rt)?;
+                    for step in steps {
+                        self.encode_render_command(&encoded, step)?;
+                    }
+                }
+                HostCall::Reset { first, count } => {
+                    icb.reset(*first..first + count).map_err(of_rt)?;
+                }
+            }
+        }
         let arguments = self.buffer(&icb.gpu_resource_id().to_le_bytes())?;
         let arguments = self.held(arguments)?.clone();
+        // The buffer the pass executes: the encoded one, or the one its commands are copied into.
+        let executed = match run.copied {
+            Some(CommandCopies { within: false, .. }) => (on.device)
+                .new_indirect_command_buffer(&descriptor, run.commands)
+                .map_err(of_rt)?,
+            Some(CommandCopies { within: true, .. }) | None => icb.clone(),
+        };
+        let copier = match run.copied.map(|copied| copied.by) {
+            None | Some(CommandCopier::Blit { .. }) => None,
+            Some(
+                CommandCopier::Kernel {
+                    library,
+                    function: name,
+                    copies,
+                    count,
+                }
+                | CommandCopier::Vertex {
+                    library,
+                    function: name,
+                    copies,
+                    count,
+                },
+            ) => {
+                let mut ids = executed.gpu_resource_id().to_le_bytes().to_vec();
+                ids.extend(icb.gpu_resource_id().to_le_bytes());
+                let ids = self.buffer(&ids)?;
+                let stage = function(self, library, name)?;
+                let state = match run.copied.map(|copied| copied.by) {
+                    Some(CommandCopier::Vertex { .. }) => {
+                        CopyState::Vertex(render_state(stage, None)?)
+                    }
+                    _ => CopyState::Kernel(
+                        (on.device)
+                            .new_compute_pipeline_state(
+                                &rt::ComputePipelineDescriptor::new(stage),
+                                |samplers| Ok(on.sampler_ids(samplers)),
+                            )
+                            .map_err(|error| on.failure(&error))?,
+                    ),
+                };
+                let buffers = [self.held(ids)?.clone(), self.held(copies)?.clone()];
+                Some((state, buffers, count))
+            }
+        };
         let cloned = |side: &Self, handles: &[Handle]| {
             (handles.iter())
                 .map(|&handle| side.held(handle).cloned())
@@ -249,6 +320,10 @@ impl RtSide<'_> {
         };
         let buffers = cloned(self, run.buffers)?;
         let used = cloned(self, run.used)?;
+        let mut inherited = Vec::new();
+        for bound in run.inherited.unwrap_or_default() {
+            inherited.push((bound, self.held(bound.buffer)?.clone()));
+        }
         let range = self.held(run.range)?.clone();
         let [width, height] = run.size;
         let mut target =
@@ -260,21 +335,81 @@ impl RtSide<'_> {
         let command_buffer = self.queue()?.command_buffer().map_err(of_rt)?;
 
         // The kernel encodes the commands, one thread a command.
-        let mut compute =
-            (command_buffer.compute_command_encoder(rt::DispatchType::Serial)).map_err(of_rt)?;
-        let encoded = (|| {
-            compute.set_compute_pipeline_state(&kernel).map_err(of_rt)?;
-            (compute.set_buffer(Some(&arguments), 0, 0)).map_err(of_rt)?;
-            for (index, buffer) in (1..).zip(&buffers) {
-                (compute.set_buffer(Some(buffer), 0, index)).map_err(of_rt)?;
+        if let Some(kernel) = &kernel {
+            let mut compute = (command_buffer.compute_command_encoder(rt::DispatchType::Serial))
+                .map_err(of_rt)?;
+            let encoded = (|| {
+                compute.set_compute_pipeline_state(kernel).map_err(of_rt)?;
+                (compute.set_buffer(Some(&arguments), 0, 0)).map_err(of_rt)?;
+                for (index, buffer) in (1..).zip(&buffers) {
+                    (compute.set_buffer(Some(buffer), 0, index)).map_err(of_rt)?;
+                }
+                let written = rt::Resource::IndirectCommandBuffer(&icb);
+                (compute.use_resource(written, rt::ResourceUsage::WRITE)).map_err(of_rt)?;
+                let threads = [run.commands, 1, 1];
+                (compute.dispatch_threads(threads, [run.commands.min(64), 1, 1])).map_err(of_rt)
+            })();
+            compute.end_encoding();
+            encoded?;
+        }
+
+        if let Some(CommandCopies {
+            by: CommandCopier::Blit { first, count, to },
+            ..
+        }) = run.copied
+        {
+            let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+            let copied =
+                blit.copy_indirect_command_buffer(&icb, first..first + count, &executed, to);
+            blit.end_encoding();
+            copied.map_err(of_rt)?;
+        }
+        let copy_uses = [
+            (&icb, rt::ResourceUsage::READ),
+            (&executed, rt::ResourceUsage::WRITE),
+        ];
+        match &copier {
+            None => {}
+            Some((CopyState::Kernel(kernel), buffers, count)) => {
+                let mut compute = (command_buffer
+                    .compute_command_encoder(rt::DispatchType::Serial))
+                .map_err(of_rt)?;
+                let encoded = (|| {
+                    compute.set_compute_pipeline_state(kernel).map_err(of_rt)?;
+                    for (index, buffer) in (0..).zip(buffers) {
+                        (compute.set_buffer(Some(buffer), 0, index)).map_err(of_rt)?;
+                    }
+                    for (commands, usage) in copy_uses {
+                        let used = rt::Resource::IndirectCommandBuffer(commands);
+                        compute.use_resource(used, usage).map_err(of_rt)?;
+                    }
+                    (compute.dispatch_threads([*count, 1, 1], [(*count).min(64), 1, 1]))
+                        .map_err(of_rt)
+                })();
+                compute.end_encoding();
+                encoded?;
             }
-            let written = rt::Resource::IndirectCommandBuffer(&icb);
-            (compute.use_resource(written, rt::ResourceUsage::WRITE)).map_err(of_rt)?;
-            let threads = [run.commands, 1, 1];
-            (compute.dispatch_threads(threads, [run.commands.min(64), 1, 1])).map_err(of_rt)
-        })();
-        compute.end_encoding();
-        encoded?;
+            Some((CopyState::Vertex(state), buffers, count)) => {
+                let mut pass = rt::RenderPassDescriptor::default();
+                pass.color_attachments[0].texture = Some(target.clone());
+                let mut encoder = (command_buffer.render_command_encoder(&pass)).map_err(of_rt)?;
+                self.encoder_notes.extend(pass.precision_notes());
+                let encoded = (|| {
+                    for (commands, usage) in copy_uses {
+                        let used = rt::Resource::IndirectCommandBuffer(commands);
+                        encoder.use_resource(used, usage).map_err(of_rt)?;
+                    }
+                    encoder.set_render_pipeline_state(state).map_err(of_rt)?;
+                    for (index, buffer) in (0..).zip(buffers) {
+                        (encoder.set_vertex_buffer(Some(buffer), 0, index)).map_err(of_rt)?;
+                    }
+                    (encoder.draw_primitives(rt::PrimitiveType::Point, 0, *count, 1, 0))
+                        .map_err(of_rt)
+                })();
+                encoder.end_encoding();
+                encoded?;
+            }
+        }
 
         if let Some(from) = &from {
             let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
@@ -309,22 +444,237 @@ impl RtSide<'_> {
                 encoder.memory_barrier().map_err(of_rt)?;
             }
             encoder.set_render_pipeline_state(&state).map_err(of_rt)?;
-            (encoder.execute_commands_in_buffer_with_range(&icb, &range, run.offset)).map_err(of_rt)
+            for (bound, buffer) in &inherited {
+                let (offset, index) = (bound.offset, bound.index);
+                match bound.fragment {
+                    true => encoder.set_fragment_buffer(Some(buffer), offset, index),
+                    false => encoder.set_vertex_buffer(Some(buffer), offset, index),
+                }
+                .map_err(of_rt)?;
+            }
+            (encoder.execute_commands_in_buffer_with_range(&executed, &range, run.offset))
+                .map_err(of_rt)
         })();
         encoder.end_encoding();
         encoded?;
         command_buffer.commit().map_err(of_rt)?;
         let status = waited_for(&command_buffer, WAIT)
             .map_or(Value::Nothing(Negative::NeverReturned), Value::unit_variant);
-        let at = keep(&mut self.pipelines, kernel);
-        self.dispatched.insert(at.0 as usize);
-        for state in std::iter::once(state).chain(writer) {
+        let (copy_kernel, copy_state) = match copier {
+            Some((CopyState::Kernel(kernel), ..)) => (Some(kernel), None),
+            Some((CopyState::Vertex(state), ..)) => (None, Some(state)),
+            None => (None, None),
+        };
+        for kernel in kernel.into_iter().chain(copy_kernel) {
+            let at = keep(&mut self.pipelines, kernel);
+            self.dispatched.insert(at.0 as usize);
+        }
+        for state in std::iter::once(state).chain(writer).chain(copy_state) {
             let at = keep(&mut self.render_pipelines, state);
             self.drawn.insert(at.0 as usize);
         }
         let bytes = self.read_level(&target, run.size, run.row_pitch)?;
         keep(&mut self.textures, target);
         Ok(FragmentFilled { status, bytes })
+    }
+
+    /// [`Side::indirect_command_buffer`]: the runtime's indirect command buffer of the descriptor,
+    /// each command encoded by the CPU, and what each step answered.
+    pub(super) fn encoded_commands(
+        &mut self,
+        spec: &IcbDescriptor,
+        commands: &[EncodedCommand],
+    ) -> Answer<CommandsMade> {
+        // What the runtime's descriptor has no field for.
+        if spec.support_color_attachment_mapping {
+            return Err(crate::case::Failure::unavailable(
+                "supportColorAttachmentMapping",
+            ));
+        }
+        let mut descriptor = rt::IndirectCommandBufferDescriptor::new();
+        descriptor.command_types =
+            rt::IndirectCommandType::from_bits(u64::from(spec.command_types.as_raw()));
+        descriptor.inherit_pipeline_state = spec.inherit_pipeline_state;
+        descriptor.inherit_buffers = spec.inherit_buffers;
+        descriptor.max_vertex_buffer_bind_count = spec.max_vertex_buffer_bind_count;
+        descriptor.max_fragment_buffer_bind_count = spec.max_fragment_buffer_bind_count;
+        descriptor.max_kernel_buffer_bind_count = spec.max_kernel_buffer_bind_count;
+        descriptor.support_dynamic_attribute_stride = spec.support_dynamic_attribute_stride;
+        let made = (self.on.device)
+            .new_indirect_command_buffer(&descriptor, commands.len().max(1) as u32)
+            .map_err(of_rt)?;
+        let mut refused = Vec::with_capacity(commands.len());
+        for (at, command) in (0..).zip(commands) {
+            refused.push(match command {
+                EncodedCommand::Render(steps) => {
+                    let encoded = made.indirect_render_command(at).map_err(of_rt)?;
+                    (steps.iter())
+                        .map(|step| self.encode_render_command(&encoded, step).err())
+                        .collect()
+                }
+                EncodedCommand::Compute(steps) => (steps.iter())
+                    .map(|step| Some(crate::case::Failure::unavailable(step.call())))
+                    .collect(),
+            });
+        }
+        Ok(CommandsMade {
+            commands: keep(&mut self.indirect_commands, made),
+            refused,
+        })
+    }
+
+    /// The indirect command buffer of `handle`.
+    pub(super) fn held_commands(&self, handle: Handle) -> Answer<&rt::IndirectCommandBuffer> {
+        (self.indirect_commands.get(handle.0 as usize)).ok_or_else(|| {
+            let what = format!("indirect command buffer {}", handle.0);
+            crate::case::Failure::named("NoSuchHandle", what)
+        })
+    }
+
+    /// One call on `encoder`, a command the CPU encodes; a call the runtime's command does not have
+    /// answers `Unavailable` with its Metal selector.
+    fn encode_render_command(
+        &self,
+        encoder: &rt::IndirectRenderCommand,
+        step: &RenderCommandStep,
+    ) -> Answer<()> {
+        let encoded = match step {
+            RenderCommandStep::VertexBuffer {
+                buffer,
+                offset,
+                index,
+            } => encoder.set_vertex_buffer(Some(self.held(*buffer)?), *offset, *index),
+            RenderCommandStep::VertexBufferWithStride {
+                buffer,
+                offset,
+                stride,
+                index,
+            } => encoder.set_vertex_buffer_with_attribute_stride(
+                Some(self.held(*buffer)?),
+                *offset,
+                *stride,
+                *index,
+            ),
+            RenderCommandStep::FragmentBuffer {
+                buffer,
+                offset,
+                index,
+            } => encoder.set_fragment_buffer(Some(self.held(*buffer)?), *offset, *index),
+            RenderCommandStep::Draw {
+                primitive,
+                first,
+                count,
+                instances,
+                base_instance,
+            } => encoder.draw_primitives(*primitive, *first, *count, *instances, *base_instance),
+            RenderCommandStep::DrawIndexed {
+                primitive,
+                count,
+                index_type,
+                indices,
+                offset,
+                instances,
+                base_vertex,
+                base_instance,
+            } => {
+                let indices = rt::IndexBuffer {
+                    buffer: self.held(*indices)?,
+                    offset: *offset,
+                    index_type: *index_type,
+                };
+                encoder.draw_indexed_primitives(
+                    *primitive,
+                    *count,
+                    indices,
+                    *instances,
+                    *base_vertex,
+                    *base_instance,
+                )
+            }
+            RenderCommandStep::DrawPatches {
+                control_points,
+                first,
+                count,
+                patch_indices,
+                patch_index_offset,
+                instances,
+                base_instance,
+                factors,
+                factor_offset,
+                factor_instance_stride,
+            } => {
+                let patch_indices = match patch_indices {
+                    Some(buffer) => Some((self.held(*buffer)?, *patch_index_offset)),
+                    None => None,
+                };
+                let factors = rt::CommandFactors {
+                    buffer: self.held(*factors)?,
+                    offset: *factor_offset,
+                    instance_stride: *factor_instance_stride,
+                };
+                let patches = rt::CommandPatches {
+                    number_of_patch_control_points: *control_points,
+                    patch_start: *first,
+                    patch_count: *count,
+                    instance_count: *instances,
+                    base_instance: *base_instance,
+                };
+                encoder.draw_patches(patches, patch_indices, factors)
+            }
+            RenderCommandStep::DrawIndexedPatches {
+                control_points,
+                first,
+                count,
+                patch_indices,
+                patch_index_offset,
+                control_point_indices,
+                control_point_index_offset,
+                instances,
+                base_instance,
+                factors,
+                factor_offset,
+                factor_instance_stride,
+            } => {
+                let indices = rt::PatchIndexBuffers {
+                    patches: match patch_indices {
+                        Some(buffer) => Some((self.held(*buffer)?, *patch_index_offset)),
+                        None => None,
+                    },
+                    control_points: (
+                        self.held(*control_point_indices)?,
+                        *control_point_index_offset,
+                    ),
+                };
+                let factors = rt::CommandFactors {
+                    buffer: self.held(*factors)?,
+                    offset: *factor_offset,
+                    instance_stride: *factor_instance_stride,
+                };
+                let patches = rt::CommandPatches {
+                    number_of_patch_control_points: *control_points,
+                    patch_start: *first,
+                    patch_count: *count,
+                    instance_count: *instances,
+                    base_instance: *base_instance,
+                };
+                encoder.draw_indexed_patches(patches, indices, factors)
+            }
+            RenderCommandStep::Pipeline(state) => {
+                let state = (self.render_pipelines.get(state.0 as usize)).ok_or_else(|| {
+                    let what = format!("render pipeline {}", state.0);
+                    crate::case::Failure::named("NoSuchHandle", what)
+                })?;
+                encoder.set_render_pipeline_state(state)
+            }
+            RenderCommandStep::Barrier => encoder.set_barrier(),
+            RenderCommandStep::ClearBarrier => encoder.clear_barrier(),
+            RenderCommandStep::Reset => {
+                encoder.reset();
+                Ok(())
+            }
+            step => return Err(crate::case::Failure::unavailable(step.call())),
+        };
+        encoded.map_err(of_rt)
     }
 
     /// Level 0 of `texture`, `size` texels, blitted into a Shared buffer at `row_pitch` bytes a

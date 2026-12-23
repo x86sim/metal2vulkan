@@ -145,9 +145,10 @@ pub enum FormatEmulation {
     /// over its maximum; under the identity domains a function's `float` sample, gather and read
     /// of a sampled image maps that to Metal's value where the texture's word names `BGR10_XR`,
     /// `BGRA10_XR` or `RGB10A8_2P_XR10` (`lower::texture::extended_unorm`), a sample being the
-    /// device's filter of the codes, which the map keeps (it is increasing and affine). No word
-    /// names `BGR10_XR_sRGB`, which the runtime makes no texture or view of, so no sample site
-    /// decodes its sRGB codes.
+    /// device's filter of the codes, which the map keeps (it is increasing and affine). A
+    /// `BGR10_XR_sRGB` texture's is mapped, and its colours taken through the signed sRGB transfer,
+    /// only in a function lowered for it (`LoweringInputs::xr_srgb_slots`,
+    /// `LoweringInputs::xr_srgb_handles`).
     /// Copies and blits move the bytes unchanged. A fragment function writes an attachment as the
     /// codes Metal stores over their maximum, red and blue exchanged for single-plane XR
     /// (`LoweringInputs::extended_unorm_colors`). A pass clears as codes and can resolve
@@ -197,8 +198,9 @@ pub enum FormatEmulation {
     /// the texture's two planes at the pass's end: an `RGB8_444_2P` or `RGB8_420_2P` texture by
     /// its draws ([`YCbCrDraw`](crate::pipeline::YCbCrDraw)), a `YCBCR8_420_2P`, `YCBCR8_444_2P`
     /// or `YCBCR10_420_2P` texture by its store kernel
-    /// ([`OwnKernel::YCbCrStore`](crate::pipeline::OwnKernel::YCbCrStore)). It holds no other
-    /// format as its planes ([`plane_formats`]), so it makes no texture of the others. Admitted for
+    /// ([`OwnKernel::YCbCrStore`](crate::pipeline::OwnKernel::YCbCrStore)). Of the
+    /// others it holds `RGB10_420_2P` alone as its planes ([`plane_formats`]), whose reads it builds
+    /// and whose pass it refuses at its start, and it makes no texture of the rest. Admitted for
     /// a color attachment and its blend, which Vulkan requires of the format on every device.
     YCbCrRendered,
     /// A pipeline's color attachment of a packed 10-bit two-plane YCbCr format whose pass is
@@ -207,14 +209,6 @@ pub enum FormatEmulation {
     /// [`ycbcr_pass_refused`] states), so the pipeline is made and the runtime refuses the pass
     /// at its start. Admitted for a color attachment only (no blend: the pipeline refuses one).
     YCbCrPassRefused,
-    /// A pipeline's color attachment of one of the two packed 10-bit formats whose texture Metal
-    /// lays out no image storage for (`R10Unorm_PACKED` and
-    /// `RG10Unorm_PACKED`): `R16_SFLOAT` and `R16G16_SFLOAT`, which no pass renders into. Metal
-    /// makes a render pipeline for them while executing a render pass into one hangs the GPU
-    /// (`packed_codes`'s module docs), and `FigMetalTransfer` compiles pipelines over them during
-    /// setup, so the pipeline is made and the runtime refuses any texture of them
-    /// (`Gap::TextureFormat`). Admitted for a color attachment and its blend only.
-    PackedPassRefused,
     /// One of Apple's RGBX formats ([`x_channel`]): the bytes of its RGBA twin, whose fourth
     /// field (Metal's X) Metal reads as alpha 1 and its GPU writes as the green field's bits,
     /// held in the twin's Vulkan format. [`FormatMapping::components`] reads alpha as one for
@@ -244,9 +238,7 @@ pub enum FormatEmulation {
     /// the device through that view, `texel_format::srgb_coded`), an ASTC HDR format's
     /// half-precision values, Metal's exactly (`R16G16B16A16_SFLOAT`), or an EAC 11-bit
     /// format's 16-bit normalized codes nearest Metal's values (`R16_UNORM`, `R16_SNORM` and their
-    /// two-channel forms); for an ASTC or an EAC 11-bit format the consumer may hold Metal's values
-    /// exactly as `float`s instead ([`AstcTexels`](crate::bind::AstcTexels),
-    /// [`EtcTexels`](crate::bind::EtcTexels)), whose views it presents for the candidate's.
+    /// two-channel forms).
     /// Admitted for sampling only: Metal's functions do not write a compressed texture, and no
     /// pass renders into one.
     Decoded,
@@ -317,9 +309,6 @@ impl FormatEmulation {
                 matches!(usage, U::ColorAttachment | U::ColorAttachmentBlend)
             }
             FormatEmulation::YCbCrPassRefused => usage == U::ColorAttachment,
-            FormatEmulation::PackedPassRefused => {
-                matches!(usage, U::ColorAttachment | U::ColorAttachmentBlend)
-            }
             FormatEmulation::XChannel => matches!(
                 usage,
                 U::SampledImage
@@ -581,28 +570,6 @@ impl ExtendedRange {
                 | ExtendedRange::R10X6Srgb
                 | ExtendedRange::Rg10X12Srgb
         )
-    }
-
-    /// The forms an argument buffer's texture is read in (a heap element), in the order their heap
-    /// class indices follow (`metal::texel_format::heap_extended_base`): a function decodes such a
-    /// texture's raw texels, read through the heap's unsigned integer array. That array holds no
-    /// raw `_sRGB` form or two-plane form. Both `BGR10_XR` formats and `BGRA10_XR` use the
-    /// heap's sampled float class
-    /// ([`FormatEmulation::ExtendedRangeUnorm`]).
-    pub const HEAP_READ: [ExtendedRange; 5] = [
-        ExtendedRange::R10X6,
-        ExtendedRange::Rg10X12,
-        ExtendedRange::R16Bfloat,
-        ExtendedRange::Rg16Bfloat,
-        ExtendedRange::Rgba16Bfloat,
-    ];
-
-    /// This form's index in [`HEAP_READ`](Self::HEAP_READ), if a heap reads it.
-    pub fn heap_read(self) -> Option<u32> {
-        Self::HEAP_READ
-            .iter()
-            .position(|&f| f == self)
-            .and_then(|i| u32::try_from(i).ok())
     }
 
     /// Whether the image holds Metal's bytes of each texel, which CPU copies, blits and views
@@ -1053,6 +1020,8 @@ macro_rules! formats_named_not_held {
             | PixelFormat::RGB32Uint
             | PixelFormat::RGB32Sint
             | PixelFormat::RGB32Float
+            | PixelFormat::R10UnormPACKED
+            | PixelFormat::RG10UnormPACKED
             | PixelFormat::RGB10A82P
             | PixelFormat::RGB10A82PSRGB
             | PixelFormat::RGB10A82PPQ
@@ -1561,7 +1530,7 @@ fn make_repr(pf: PixelFormat) -> Repr {
             color(vec![combined(F::R8G8B8A8_SRGB, FormatEmulation::Decoded)])
         }
         // ETC2 and EAC: the block, else the decoded twin's view (`FormatEmulation::Decoded`) of
-        // its codes, or an 11-bit format's compact texels (`bind::EtcTexels`).
+        // its codes, or an 11-bit format's 16-bit normalized ones.
         P::EACR11Unorm => decoded(F::EAC_R11_UNORM_BLOCK, F::R16_UNORM),
         P::EACR11Snorm => decoded(F::EAC_R11_SNORM_BLOCK, F::R16_SNORM),
         P::EACRG11Unorm => decoded(F::EAC_R11G11_UNORM_BLOCK, F::R16G16_UNORM),
@@ -1645,11 +1614,6 @@ fn make_repr(pf: PixelFormat) -> Repr {
             FormatEmulation::Decoded,
         )]),
         formats_named_not_held!() => Repr::NotImplemented,
-        // Packed 10-bit stream formats (`packed_codes`): Metal lays out no image storage and a
-        // render pass hangs the GPU, yet `newRenderPipelineStateWithDescriptor:error:` makes their
-        // pipelines (`FormatEmulation::PackedPassRefused`).
-        P::R10UnormPACKED => color(vec![combined(F::R16_SFLOAT, E::PackedPassRefused)]),
-        P::RG10UnormPACKED => color(vec![combined(F::R16G16_SFLOAT, E::PackedPassRefused)]),
         formats_held_for_copies!() => copies_only_repr(pf),
         P::Depth16Unorm => Repr::Candidates(depth, vec![direct(F::D16_UNORM)]),
         P::Depth32Float => Repr::Candidates(
@@ -1979,18 +1943,12 @@ pub fn bound_texel_format(pf: PixelFormat) -> u32 {
 
 /// The direct Vulkan format of `pf` (its first candidate), independent of any device: `None` for
 /// a format held only through its decoded twin's view ([`FormatEmulation::Decoded`], the PVRTC
-/// RGB formats) or only for render pipeline compilation ([`FormatEmulation::PackedPassRefused`]),
-/// whose blocks or texels no Vulkan image of this runtime holds.
+/// RGB formats), whose blocks no Vulkan format holds.
 pub fn direct_format(pf: PixelFormat) -> Option<vk::Format> {
     match repr(pf) {
         Repr::Candidates(_, c) => c
             .first()
-            .filter(|c| {
-                !matches!(
-                    c.emulation,
-                    FormatEmulation::Decoded | FormatEmulation::PackedPassRefused
-                )
-            })
+            .filter(|c| c.emulation != FormatEmulation::Decoded)
             .map(|c| c.format),
         _ => None,
     }
@@ -2179,7 +2137,7 @@ pub fn second_plane_attachments(formats: &[Option<PixelFormat>]) -> Vec<(u32, u3
 /// binding), and the packed ones, `YCBCR10_444_2P_PACKED` and its `_sRGB` twin among them (the
 /// M3 Max under macOS 27.0.1, our probe `ycw` over `p444` and `pf44` surfaces: every byte of both
 /// planes kept, the command buffer completed; an Apple M4 stores them). A heap's storage class
-/// holds such a texture as its neutral (`bind::heap::fit`, an argument buffer's texture, whose
+/// holds such a texture as its neutral (an argument buffer's texture, whose
 /// writes Metal drops alike: the M3 Max under macOS 27.0.1, `YCBCR8_420_2P`), which the writes
 /// leave as Metal leaves the texture.
 ///
@@ -2375,9 +2333,8 @@ pub(crate) fn color_output_components(pf: PixelFormat) -> Option<u8> {
         | P::R32Float
         | P::R10UnormX6
         | P::R10UnormX6SRGB
-        | P::R10UnormPACKED
         | P::R16Bfloat => 1,
-        P::RG10UnormX12 | P::RG10UnormX12SRGB | P::RG10UnormPACKED | P::RG16Bfloat => 2,
+        P::RG10UnormX12 | P::RG10UnormX12SRGB | P::RG16Bfloat => 2,
         P::RG8Unorm
         | P::RG8UnormSRGB
         | P::RG8Snorm
@@ -2512,7 +2469,7 @@ pub(crate) fn write_conversion(pf: PixelFormat) -> Option<WriteConversion> {
         });
         return Some(WriteConversion::Rules([nearest, nearest, nearest, None]));
     }
-    if ycbcr_pass_refused(pf) || packed_codes(pf) {
+    if ycbcr_pass_refused(pf) {
         return Some(WriteConversion::Exact);
     }
     let rules = match pf {
@@ -2558,26 +2515,32 @@ pub(crate) fn write_conversion(pf: PixelFormat) -> Option<WriteConversion> {
     Some(WriteConversion::Rules(rules))
 }
 
-/// Whether a color attachment of `pf` has a unorm, snorm or sRGB channel (a `Unorm`, `HalfUnorm`,
-/// `Snorm` or `Srgb` [`ChannelWrite`] rule of its color writes): one whose stored code a render
-/// pass's clear takes from the device's conversion of the clear colour's `float`, which Vulkan
-/// lets be either code nearest the value (`convertFloatToUint`, `convertFloatToInt`), and, for an
-/// sRGB channel, the device's own encoding. `false` for a float, integer, extended-range, YCbCr,
-/// depth or stencil format, and for one that is no color attachment.
-pub fn normalized_color(pf: PixelFormat) -> bool {
-    let normalized = |rule: &ChannelWrite| {
+/// Whether a render pass's clear of an attachment of `pf` stores the device's conversion of the
+/// clear value's `float`: a color attachment with a unorm, snorm or sRGB channel, whose code
+/// Vulkan lets be either one nearest the value (`convertFloatToUint`, `convertFloatToInt`), an
+/// sRGB channel's by the device's own encoding; one with a channel of a float narrower than 32
+/// bits (a half float, `RG11B10Float`, `RGB9E5Float`), which the device rounds its own way; and a
+/// depth attachment of a unorm depth (`Depth16Unorm`, `Depth24Unorm_Stencil8`). `false` for a
+/// 32-bit float, whose clear stores the `float`, for an integer, extended-range or YCbCr format,
+/// whose clear's codes are Metal's own, and for a format no pass renders.
+pub fn clear_converted(pf: PixelFormat) -> bool {
+    use PixelFormat as P;
+    let converted = |rule: &ChannelWrite| {
         matches!(
             rule,
             ChannelWrite::Unorm { .. }
                 | ChannelWrite::HalfUnorm { .. }
                 | ChannelWrite::Snorm { .. }
                 | ChannelWrite::Srgb
+                | ChannelWrite::FloatTowardZero { .. }
         )
     };
-    matches!(
-        write_conversion(pf),
-        Some(WriteConversion::Rules(rules)) if rules.iter().flatten().any(normalized)
-    )
+    match write_conversion(pf) {
+        Some(WriteConversion::Rules(rules)) => rules.iter().flatten().any(converted),
+        Some(WriteConversion::Unmeasured) => true,
+        Some(_) => false,
+        None => matches!(pf, P::Depth16Unorm | P::Depth24UnormStencil8),
+    }
 }
 
 /// Whether an out-of-bounds `read` of a texture (or texture buffer) of `pf` reads alpha 1 rather
@@ -2594,11 +2557,8 @@ pub(crate) fn out_of_bounds_alpha_one(pf: PixelFormat) -> Option<bool> {
     use PixelFormat as P;
     Some(match pf {
         P::Invalid | P::Unspecialized => return None,
-        // Formats of which this crate holds no texture (`repr`'s `NotImplemented`, or
-        // `PackedPassRefused` where only pipelines are compiled).
-        P::RGBA16FloatXR | P::AnyDepth | P::AnyStencil | P::R10UnormPACKED | P::RG10UnormPACKED => {
-            return None
-        }
+        // Formats of which this crate holds no texture (`repr`'s `NotImplemented`).
+        P::RGBA16FloatXR | P::AnyDepth | P::AnyStencil => return None,
         formats_named_not_held!() => return None,
         // Nothing reads one (`copies_only`).
         formats_held_for_copies!() => return None,
@@ -3111,16 +3071,12 @@ fn held_storage_choice(
     // into: Metal drops a write-only slot's writes to a 4:2:0 or 4:2:2 format
     // ([`writes_dropped`]); the 4:4:4 formats' writes, which Metal stores into both planes, and a
     // slot that reads and writes any of them, are not modelled.
-    // Nor does a function write a texture held for copies alone ([`copies_only`]), a
-    // packed pass-refused format ([`packed_codes`]), nor, through a
+    // Nor does a function write a texture held for copies alone ([`copies_only`]), nor, through a
     // choice, one held as the UNORM codes of an extended-range format's bits, whose slot reads and
     // writes its raw texels instead ([`ExtendedRange::of_codes`]).
     if matches!(
         candidates[0].emulation,
-        FormatEmulation::YCbCr
-            | FormatEmulation::CopiesOnly
-            | FormatEmulation::ExtendedRangeUnorm
-            | FormatEmulation::PackedPassRefused
+        FormatEmulation::YCbCr | FormatEmulation::CopiesOnly | FormatEmulation::ExtendedRangeUnorm
     ) {
         return Err(Unsupported::not_implemented(Feature::Format).into());
     }

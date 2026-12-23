@@ -23,15 +23,92 @@ pub(crate) const IDLE_MAX: usize = 64;
 /// 28 (Iris Xe), outside the moments a play's work drained; 48 is the most and a third.
 pub(crate) const WARM: usize = 48;
 
-/// A command pool and the command buffers allocated from it so far, the first `used` of them
-/// recording, recorded, or spent by a failed begin ([`next`](Recorder::next)), and the hazard sets of the Metal command buffer recording with it,
-/// recycled with it so their table is not made again for each command buffer.
-pub(crate) struct Recorder {
+/// A command pool and the command buffers of it, one level's. The first `used` are recording,
+/// recorded or spent by a failed begin; the pool's reset recycles them all.
+struct Buffers {
     pool: vk::CommandPool,
     buffers: Vec<vk::CommandBuffer>,
     used: usize,
-    secondary: Vec<vk::CommandBuffer>,
-    secondary_used: usize,
+}
+
+impl Buffers {
+    /// A pool of queue family `family`, whose command buffers live from one reset to the next.
+    fn new(device: &ash::Device, family: u32) -> Result<Buffers, Error> {
+        let info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(family);
+        // SAFETY: the device is live.
+        let pool = unsafe { device.create_command_pool(&info, None) }
+            .map_err(Error::vulkan("vkCreateCommandPool"))?;
+        Ok(Buffers {
+            pool,
+            buffers: Vec::new(),
+            used: 0,
+        })
+    }
+
+    /// The next command buffer, of `level`, begun as `begin` says.
+    fn start(
+        &mut self,
+        device: &ash::Device,
+        level: vk::CommandBufferLevel,
+        begin: &vk::CommandBufferBeginInfo<'_>,
+    ) -> Result<vk::CommandBuffer, Error> {
+        if self.used == self.buffers.len() {
+            let info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool)
+                .level(level)
+                .command_buffer_count(1);
+            // SAFETY: the pool is one recorder's, used by one thread at a time.
+            let buffer = unsafe { device.allocate_command_buffers(&info) }
+                .map_err(Error::vulkan("vkAllocateCommandBuffers"))?[0];
+            self.buffers.push(buffer);
+        }
+        let buffer = self.buffers[self.used];
+        // A failed begin must not reuse an invalid buffer before the pool is reset.
+        self.used += 1;
+        // SAFETY: the buffer is in its initial state: allocated now or reset with its pool.
+        unsafe { device.begin_command_buffer(buffer, begin) }
+            .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
+        Ok(buffer)
+    }
+
+    /// Resets the pool. After a failed reset (a lost device) the pool is only to be destroyed.
+    ///
+    /// # Safety
+    ///
+    /// No command buffer of the pool is pending.
+    unsafe fn reset(
+        &mut self,
+        device: &ash::Device,
+        flags: vk::CommandPoolResetFlags,
+    ) -> Result<(), vk::Result> {
+        self.used = 0;
+        // SAFETY: the caller's.
+        unsafe { device.reset_command_pool(self.pool, flags) }
+    }
+
+    /// Frees the command buffers past the first `keep`.
+    ///
+    /// # Safety
+    ///
+    /// The pool has just been reset.
+    unsafe fn keep(&mut self, device: &ash::Device, keep: usize) {
+        if self.buffers.len() > keep {
+            // SAFETY: the caller's: no recording refers to these.
+            unsafe { device.free_command_buffers(self.pool, &self.buffers[keep..]) };
+            self.buffers.truncate(keep);
+        }
+    }
+}
+
+/// The command buffers of the Metal command buffer recording with it, and its hazard sets. The
+/// secondaries lie in a pool of their own, made with the first of them: a driver's reset of a pool
+/// may walk every command buffer allocated from it, and an upload that takes the recorder next
+/// records no secondary. The box keeps a recorder small, which each take and give-back moves.
+pub(crate) struct Recorder {
+    primaries: Buffers,
+    secondaries: Option<Box<Buffers>>,
     pub(crate) hazards: Hazards,
 }
 
@@ -43,52 +120,34 @@ impl Recorder {
     pub(crate) fn next(&mut self, device: &ash::Device) -> Result<vk::CommandBuffer, Error> {
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        self.start(device, vk::CommandBufferLevel::PRIMARY, &begin)
+        (self.primaries).start(device, vk::CommandBufferLevel::PRIMARY, &begin)
     }
 
-    /// A drawing subpass, allocated and reset with its primary.
+    /// A drawing subpass, of the recorder's pool of secondaries, made of queue family `family`
+    /// where the recorder has none yet.
     pub(crate) fn secondary(
         &mut self,
         device: &ash::Device,
+        family: u32,
         inheritance: &vk::CommandBufferInheritanceInfo<'_>,
     ) -> Result<vk::CommandBuffer, Error> {
+        let secondaries = match &mut self.secondaries {
+            Some(secondaries) => secondaries,
+            none => none.insert(Box::new(Buffers::new(device, family)?)),
+        };
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(
                 vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
                     | vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE,
             )
             .inheritance_info(inheritance);
-        self.start(device, vk::CommandBufferLevel::SECONDARY, &begin)
+        secondaries.start(device, vk::CommandBufferLevel::SECONDARY, &begin)
     }
 
-    fn start(
-        &mut self,
-        device: &ash::Device,
-        level: vk::CommandBufferLevel,
-        begin: &vk::CommandBufferBeginInfo<'_>,
-    ) -> Result<vk::CommandBuffer, Error> {
-        let (buffers, used) = if level == vk::CommandBufferLevel::PRIMARY {
-            (&mut self.buffers, &mut self.used)
-        } else {
-            (&mut self.secondary, &mut self.secondary_used)
-        };
-        if *used == buffers.len() {
-            let info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.pool)
-                .level(level)
-                .command_buffer_count(1);
-            // SAFETY: the pool is this recorder's, used by one thread at a time.
-            let buffer = unsafe { device.allocate_command_buffers(&info) }
-                .map_err(Error::vulkan("vkAllocateCommandBuffers"))?[0];
-            buffers.push(buffer);
-        }
-        let buffer = buffers[*used];
-        // A failed begin must not reuse an invalid buffer before the pool is reset.
-        *used += 1;
-        // SAFETY: the buffer is in its initial state: allocated now or reset with its pool.
-        unsafe { device.begin_command_buffer(buffer, begin) }
-            .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
-        Ok(buffer)
+    /// Its command pools: the primaries', and the secondaries' where it has one.
+    fn pools(&self) -> impl Iterator<Item = vk::CommandPool> + '_ {
+        (std::iter::once(&self.primaries).chain(self.secondaries.as_deref()))
+            .map(|buffers| buffers.pool)
     }
 }
 
@@ -119,6 +178,35 @@ pub(crate) fn end_own(core: &Core, command: vk::CommandBuffer) -> Result<(), vk:
     }
     // SAFETY: the command buffer is recording, and only the submit thread has it.
     unsafe { core.device.end_command_buffer(command) }
+}
+
+/// A secondary command buffer of `recorder` ([`Recorder::secondary`]), begun for a transient
+/// resolve's draws. For the device tests, the begin fails out of device memory in place of the
+/// driver's calls while `Core::fail_secondary_begins` takes one.
+pub(crate) fn next_secondary(
+    core: &Core,
+    recorder: &mut Recorder,
+    inheritance: &vk::CommandBufferInheritanceInfo<'_>,
+) -> Result<vk::CommandBuffer, Error> {
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    if fails(&core.fail_secondary_begins) {
+        return Err(Error::Vulkan {
+            call: "vkBeginCommandBuffer",
+            result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        });
+    }
+    recorder.secondary(&core.device, core.recorders.family, inheritance)
+}
+
+/// Ends `secondary`, recording ([`next_secondary`]). For the device tests, the end fails out of
+/// device memory in place of the driver's call while `Core::fail_secondary_ends` takes one.
+pub(crate) fn end_secondary(core: &Core, secondary: vk::CommandBuffer) -> Result<(), vk::Result> {
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    if fails(&core.fail_secondary_ends) {
+        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+    }
+    // SAFETY: the command buffer is recording, and only its encoder has it, which ends it once.
+    unsafe { core.device.end_command_buffer(secondary) }
 }
 
 /// Runs `record`, a recording of the runtime's own on the submit thread that begins and ends its
@@ -164,26 +252,15 @@ pub(crate) fn fails(left: &std::sync::atomic::AtomicU32) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) enum Reach {
     /// Within a segment: the dispatches after it after the dispatches before it, their shader
-    /// reads and writes seeing the earlier shader writes, and where `indirect` (the dispatch that
-    /// follows it reads its arguments from a buffer), their indirect argument reads too. The
-    /// other commands a segment records that read or write memory, blit copies and render
+    /// reads and writes seeing the earlier shader writes, uniform reads (`Core::constant_views`)
+    /// among them, which Vulkan's shader read access leaves out, and where `indirect` (the
+    /// dispatch that follows it reads its arguments from a buffer), their indirect argument reads
+    /// too. The other commands a segment records that read or write memory, blit copies and render
     /// passes, order themselves against every command before and after them with barriers of
     /// their own, a pass's after it owed where it moves no attachment and recorded as
     /// [`Reach::Commands`] whatever reach pays it (`Building::owe_pass`), so it orders the
-    /// segment's commands as [`Reach::Commands`] would; or, where textures alone were written, as
-    /// [`Reach::Compute`] or [`Reach::Fragments`], after which those that reach a stage it leaves
-    /// out record one that reaches it.
+    /// segment's commands as [`Reach::Commands`] would.
     Dispatches { indirect: bool },
-    /// The dispatches after it after every command before it, seeing the writes of each, their
-    /// indirect argument reads too where `indirect`: a dispatch's after a render pass, where
-    /// textures alone were written since the last barrier that reached every command
-    /// (`crate::unseen`). Later commands of another kind record a barrier of their own.
-    Compute { indirect: bool },
-    /// The fragment shaders and the attachments of the render passes after it after every command
-    /// before it, seeing the writes of each: a render pass's first, where textures alone were
-    /// written since the last barrier that reached every command (`crate::unseen`). The pass's
-    /// vertex stages do not wait for it.
-    Fragments,
     /// Every later command, in this submission and every later one on the queue.
     Commands,
     /// Every later command, and the host once it has waited for the work.
@@ -194,17 +271,22 @@ impl Reach {
     /// Whether the barrier orders indirect argument reads after the writes before it.
     pub(crate) fn reaches_indirect(self) -> bool {
         match self {
-            Reach::Dispatches { indirect } | Reach::Compute { indirect } => indirect,
-            Reach::Fragments => false,
+            Reach::Dispatches { indirect } => indirect,
             Reach::Commands | Reach::Host => true,
         }
     }
-
-    /// Whether the barrier reaches every later command.
-    pub(crate) fn reaches_all(self) -> bool {
-        matches!(self, Reach::Commands | Reach::Host)
-    }
 }
+
+/// What a global barrier that reaches every later command makes the earlier writes visible to.
+/// `MEMORY_READ` holds the indirect argument reads (vkspec 1.4.366, 7.1.3, Access Types); they are
+/// named beside it because ANV (Mesa 26.2.6) generates the draws of several multi-draws in one place
+/// and ends that place at a barrier that names `INDIRECT_COMMAND_READ` alone: past one of
+/// `MEMORY_READ`, a multi-draw reads the arguments and the count from before the writes.
+pub(crate) const EVERY_ACCESS: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::MEMORY_READ.as_raw()
+        | vk::AccessFlags2::MEMORY_WRITE.as_raw()
+        | vk::AccessFlags2::INDIRECT_COMMAND_READ.as_raw(),
+);
 
 /// Records one global memory barrier: the writes earlier in submission order are made visible
 /// to what `reach` names, and the commands it names wait for the earlier ones. It is the only
@@ -225,64 +307,30 @@ pub(crate) fn memory_barrier(reach: Reach) -> vk::MemoryBarrier2<'static> {
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_WRITE,
             vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::UNIFORM_READ
+                | vk::AccessFlags2::SHADER_WRITE,
         ),
         Reach::Dispatches { indirect: true } => (
             vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_WRITE,
             vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT,
             vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::UNIFORM_READ
                 | vk::AccessFlags2::SHADER_WRITE
                 | vk::AccessFlags2::INDIRECT_COMMAND_READ,
-        ),
-        Reach::Compute { indirect } => {
-            let (stages, accesses) = (
-                vk::PipelineStageFlags2::COMPUTE_SHADER,
-                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
-            );
-            let (stages, accesses) = match indirect {
-                false => (stages, accesses),
-                true => (
-                    stages | vk::PipelineStageFlags2::DRAW_INDIRECT,
-                    accesses | vk::AccessFlags2::INDIRECT_COMMAND_READ,
-                ),
-            };
-            (
-                vk::PipelineStageFlags2::ALL_COMMANDS,
-                vk::AccessFlags2::MEMORY_WRITE,
-                stages,
-                accesses,
-            )
-        }
-        Reach::Fragments => (
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_WRITE,
-            vk::PipelineStageFlags2::FRAGMENT_SHADER
-                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
-                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::SHADER_READ
-                | vk::AccessFlags2::SHADER_WRITE
-                | vk::AccessFlags2::INPUT_ATTACHMENT_READ
-                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
         ),
         Reach::Commands => (
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::MEMORY_WRITE,
             vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            EVERY_ACCESS,
         ),
         Reach::Host => (
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::MEMORY_WRITE,
             vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
-            vk::AccessFlags2::MEMORY_READ
-                | vk::AccessFlags2::MEMORY_WRITE
-                | vk::AccessFlags2::HOST_READ
-                | vk::AccessFlags2::HOST_WRITE,
+            EVERY_ACCESS | vk::AccessFlags2::HOST_READ | vk::AccessFlags2::HOST_WRITE,
         ),
     };
     vk::MemoryBarrier2::default()
@@ -339,6 +387,10 @@ pub(crate) struct Recorders {
     /// For the device tests: the command pool resets begun ([`resets`](Self::resets)).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     resets: std::sync::atomic::AtomicU64,
+    /// For the device tests: the resets of a recorder's pool of secondaries
+    /// ([`secondary_resets`](Self::secondary_resets)).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    secondary_resets: std::sync::atomic::AtomicU64,
     /// For the device tests: the recorders made ([`made`](Self::made)).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     made: std::sync::atomic::AtomicU64,
@@ -362,6 +414,8 @@ impl Recorders {
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             resets: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            secondary_resets: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             made: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             taken: std::sync::atomic::AtomicU64::new(0),
@@ -379,20 +433,12 @@ impl Recorders {
         if let Some(recorder) = popped {
             return Ok(recorder);
         }
-        let info = vk::CommandPoolCreateInfo::default()
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-            .queue_family_index(self.family);
-        // SAFETY: the device is live.
-        let pool = unsafe { device.create_command_pool(&info, None) }
-            .map_err(Error::vulkan("vkCreateCommandPool"))?;
+        let primaries = Buffers::new(device, self.family)?;
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (self.made).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Recorder {
-            pool,
-            buffers: Vec::new(),
-            used: 0,
-            secondary: Vec::new(),
-            secondary_used: 0,
+            primaries,
+            secondaries: None,
             hazards: Hazards::default(),
         })
     }
@@ -417,11 +463,24 @@ impl Recorders {
             true => vk::CommandPoolResetFlags::empty(),
             false => vk::CommandPoolResetFlags::RELEASE_RESOURCES,
         };
-        // SAFETY: no command buffer of the pool is pending. A failed reset (a lost device) leaves
-        // the pool to be destroyed.
-        let reset = unsafe { core.device.reset_command_pool(recorder.pool, flags) };
-        recorder.used = 0;
-        recorder.secondary_used = 0;
+        // SAFETY: no command buffer of the recorder is pending.
+        let mut reset = unsafe { recorder.primaries.reset(&core.device, flags) };
+        // The secondaries' pool where one was recorded, or where it is to release its memory.
+        if let Some(secondaries) = &mut recorder.secondaries {
+            if reset.is_ok() && (secondaries.used > 0 || !warm) {
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                (self.secondary_resets).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // SAFETY: as above.
+                reset = unsafe { secondaries.reset(&core.device, flags) };
+                if reset.is_ok() {
+                    // Reuse at most one secondary per cached primary. A single command buffer can
+                    // contain arbitrarily many render encoders. Its burst need not stay in an idle
+                    // pool.
+                    // SAFETY: the pool has just been reset.
+                    unsafe { secondaries.keep(&core.device, recorder.primaries.buffers.len()) };
+                }
+            }
+        }
         match warm {
             true => recorder.hazards.clear(),
             false => recorder.hazards = Hazards::default(),
@@ -429,8 +488,9 @@ impl Recorders {
         let mut idle = lock(&self.idle);
         if reset.is_err() || idle.warm.len() + idle.cold.len() >= IDLE_MAX {
             drop(idle);
-            core.reaper
-                .give(Job::Free(Free::CommandPool(recorder.pool)));
+            for pool in recorder.pools() {
+                core.reaper.give(Job::Free(Free::CommandPool(pool)));
+            }
             return;
         }
         match warm && idle.warm.len() < WARM {
@@ -443,6 +503,13 @@ impl Recorders {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn resets(&self) -> u64 {
         (self.resets).load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// For the device tests: how many times [`give_back`](Self::give_back) reset a recorder's pool
+    /// of secondaries.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn secondary_resets(&self) -> u64 {
+        (self.secondary_resets).load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// For the device tests: how many recorders [`take`](Self::take) made.
@@ -470,6 +537,19 @@ impl Recorders {
         [tables(&idle.warm), tables(&idle.cold)]
     }
 
+    /// For the device tests: the primary and the secondary command buffers each idle recorder
+    /// holds.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn idle_buffers(&self) -> Vec<[usize; 2]> {
+        let idle = lock(&self.idle);
+        (idle.warm.iter().chain(&idle.cold))
+            .map(|recorder| {
+                let secondaries = (recorder.secondaries.as_ref()).map_or(0, |s| s.buffers.len());
+                [recorder.primaries.buffers.len(), secondaries]
+            })
+            .collect()
+    }
+
     /// At teardown: destroys every idle recorder.
     pub(crate) fn destroy_all(&mut self, device: &ash::Device) {
         let idle = self
@@ -477,8 +557,10 @@ impl Recorders {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for recorder in idle.warm.drain(..).chain(idle.cold.drain(..)) {
-            // SAFETY: the device is idle; destroying the pool frees its command buffers.
-            unsafe { device.destroy_command_pool(recorder.pool, None) };
+            for pool in recorder.pools() {
+                // SAFETY: the device is idle; destroying the pool frees its command buffers.
+                unsafe { device.destroy_command_pool(pool, None) };
+            }
         }
     }
 }

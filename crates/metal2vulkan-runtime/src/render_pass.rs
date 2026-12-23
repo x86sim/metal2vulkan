@@ -1,44 +1,48 @@
 //! Render pass objects: how a device without the attachment feedback loop renders a pass.
 //!
 //! Such a device (`Core::feedback_loop` false) renders every pass through a core render pass
-//! object of one subpass (`vkCmdBeginRenderPass2`), with a framebuffer of its views, in place of
+//! object (`vkCmdBeginRenderPass2`), with a framebuffer of its views, in place of
 //! dynamic rendering, and makes every render pipeline against a render pass object of its
 //! attachments' formats and samples ([`RenderPasses::compat`]), in one of two forms:
 //!
-//! - Own inputs: the drawing subpass takes each colour attachment below
-//!   [`IN_PLACE_COLORS`], but a second plane, as the
+//! - Own inputs: the subpass takes each colour attachment below
+//!   [`IN_PLACE_COLORS`], including any second plane, as the
 //!   input attachment of the same index too, in the general layout, the one Vulkan leaves a colour
 //!   and input attachment of one subpass (`VUID-VkSubpassDescription2-layout-02528`), and depends
 //!   on itself, from colour attachment writes to input attachment reads, by region, so a barrier
-//!   may be recorded inside it. A single-sample pass of this form with one or more colour
-//!   attachments prepends an empty subpass 0 that references the pass's attachments and feeds the
-//!   drawing subpass (subpass 1) through a by-region dependency, so attachment loads complete in
-//!   subpass 0 and tile-based renderers stay on their on-chip tile path across load and input
-//!   attachment reads; single-sample passes carry no resolve attachments, so render pass
-//!   compatibility across both subpasses holds (Vulkan 1.4, section 8.3). A pass takes it where
-//!   each colour it attaches below that bound is its own input ([`own_input`]): its view takes the
-//!   input attachment usage and the pass renders it in place. A draw of it reads such a colour at
-//!   its own pixel in place (`crate::render_encoder`).
+//!   may be recorded inside it. A pass takes it where each colour it attaches below that bound is
+//!   its own input ([`own_input`]): its view takes the input attachment usage and the pass renders
+//!   it in place. A draw of it reads such a colour at its own pixel in place
+//!   (`crate::render_encoder`).
 //! - No inputs: the subpass takes no input attachment and has no dependency. Every other pass
 //!   takes it, and a draw of it reads an attachment through the copy form.
 //!
 //! Each render pipeline content makes its `VkPipeline`s against both forms' objects of its
-//! formats (`crate::render`), and a draw takes the one of its pass's form ([`Begun::inputs`]). So
+//! formats (`crate::render`), and a draw takes the one of its current rendering's form. So
 //! the object a pipeline is made against is a function of the attachments' formats and samples and
 //! of the form alone, which the pipeline state knows ([`Form`]): one `VkPipeline` of each form
 //! serves every pass of those formats, by Vulkan's render pass compatibility (Vulkan 1.4, section
 //! 8.3), which compares the attachment references' formats and samples, and ignores the
 //! attachments' layouts, their load and store operations and, of one subpass, its resolves. The
 //! pass's object and the pipeline's lay the colours, the second planes and the depth and stencil
-//! attachment first, in the same order, with the same input references and dependency, so they
+//! attachment first, in the same order, with the same input references and dependencies, so they
 //! are otherwise identical, as that section asks; a pass's resolves come after them, which render
 //! passes of one subpass may differ in. Each input reference names its colour attachment itself,
 //! so the input attachments of both alias the same colour slots.
 //!
-//! A pass's begin names its own render pass object, of its attachments' load and store operations,
-//! layouts and resolves, and, where the encoder ends its rendering early and begins it again, that
-//! object's twin that loads every attachment, made at the first such end ([`Begun::resume`]); a
-//! framebuffer of the pass's views, made with its own object; and the clear values. Each command
+//! Where a single subpass can miss colour writes (`Core::separate_input_stores`), a pass
+//! with single-sample inputs uses them again in a second subpass that records no draws and
+//! preserves its other attachments.
+//! The pipeline and the pass agree on this from their form, formats and samples alone.
+//! Multisample passes keep one subpass, so their resolves may still differ. A pass that
+//! can use its own inputs ([`Begun::inputs`]) may start without them ([`Begun::deferred_inputs`])
+//! and switch to that form at the first draw that needs it.
+//!
+//! A pass has its own object, a framebuffer of its views made with that object, and clear values.
+//! An early end makes a compatible object that loads what the first rendering stored
+//! ([`Begun::resume`]). An uninterrupted resolve of transient colours can instead use a compatible
+//! object that discards the samples ([`Begun::execute`]). In that case a secondary holds the
+//! draws until the stores are known. Both objects can use the same framebuffer. Each command
 //! buffer keeps what its passes began through until it retires. The device keeps the last [`KEPT`]
 //! render pass objects its passes began, and the last [`KEPT`] framebuffers ([`Framed`]): a
 //! framebuffer names its views and was made with an object, and a texture frees its views as it
@@ -63,7 +67,7 @@
 use crate::counters::Gauge;
 use crate::device::{lock, Core};
 use crate::error::Error;
-use crate::pass::{DiscardMask, Pass, RenderPassDescriptor, Target};
+use crate::pass::{Pass, RenderPassDescriptor, StoreAction, Target};
 use crate::reaper::{Free, Job};
 use crate::texture::AttachmentView;
 use ash::vk;
@@ -78,6 +82,21 @@ pub(crate) const KEPT: usize = 256;
 thread_local! {
     /// The framebuffers this thread's passes made (`vkCreateFramebuffer`), which a test reads.
     pub(crate) static FRAMEBUFFERS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Empty final subpasses this thread recorded.
+    #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+    pub(crate) static STORE_SUBPASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The objects this thread passed to `vkCmdBeginRenderPass2` since [`log_begins`], each with
+    /// its subpass contents; `None`, and nothing logged, for a test that reads none.
+    #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+    static BEGINS: std::cell::RefCell<Option<Vec<(vk::RenderPass, vk::SubpassContents)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// For the device tests: logs this thread's render pass begins from now, for
+/// [`RenderPasses::begins`].
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+pub(crate) fn log_begins() {
+    BEGINS.set(Some(Vec::new()));
 }
 
 /// The attachments' formats and samples of a pass, which a render pipeline knows: what a render
@@ -94,6 +113,20 @@ pub(crate) struct Form {
     pub(crate) samples: vk::SampleCountFlags,
 }
 
+impl Form {
+    /// `pass`'s: its colour formats (`Pass::formats`), its depth and stencil attachments' formats,
+    /// `UNDEFINED` without one, and its attachments' samples.
+    pub(crate) fn of(pass: &Pass) -> Form {
+        let format = |t: Option<&Target>| t.map_or(vk::Format::UNDEFINED, |t| t.attachment.format);
+        Form {
+            colors: pass.formats.as_slice().to_vec(),
+            depth: format(pass.depth.as_ref()),
+            stencil: format(pass.stencil.as_ref()),
+            samples: pass.samples,
+        }
+    }
+}
+
 /// An attachment of a render pass object: of `format` and `samples`, loaded and stored by its
 /// operations, in `layout` from its pass's begin to its end, as every reference names it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,7 +141,9 @@ struct Described {
 }
 
 impl Described {
-    /// A colour attachment's.
+    /// A colour attachment's. Its format has no stencil, whose load Vulkan ignores: it is a load,
+    /// as a begin again's is ([`Shape::resumed`]), so a pass that loads its colours begins again
+    /// through its own object.
     fn color(
         format: vk::Format,
         samples: vk::SampleCountFlags,
@@ -120,15 +155,15 @@ impl Described {
             samples,
             load,
             store,
-            stencil_load: vk::AttachmentLoadOp::DONT_CARE,
+            stencil_load: vk::AttachmentLoadOp::LOAD,
             stencil_store: vk::AttachmentStoreOp::DONT_CARE,
             layout,
         }
     }
 }
 
-/// A render pass object of one subpass: its attachments, and the attachments its subpass
-/// references, each by its place in `attachments`.
+/// A render pass object's attachments and the references of its drawing subpass, each by
+/// its place in `attachments`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
     attachments: Vec<Described>,
@@ -192,21 +227,19 @@ impl Shape {
         }
     }
 
-    /// Store operations do not participate in render pass compatibility. Colour slots may
-    /// have holes, whereas attachment descriptions are packed.
-    pub(crate) fn discarding(&self, mask: DiscardMask) -> Shape {
+    /// Discard the transient colours, depth and stencil. An aspect the pass did not attach
+    /// keeps its NONE store. The resolves still store their results.
+    fn discarding_sources(&self) -> Shape {
         let mut shape = self.clone();
-        for (i, at) in self.colors.iter().enumerate() {
-            if let Some(at) = at.filter(|_| mask.color(i)) {
-                shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
-            }
+        for &at in self.colors.iter().flatten() {
+            shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
         }
         if let Some(at) = self.depth_stencil {
-            if mask.depth {
-                shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
-            }
-            if mask.stencil {
-                shape.attachments[at as usize].stencil_store = vk::AttachmentStoreOp::DONT_CARE;
+            let a = &mut shape.attachments[at as usize];
+            for op in [&mut a.store, &mut a.stencil_store] {
+                if *op == vk::AttachmentStoreOp::STORE {
+                    *op = vk::AttachmentStoreOp::DONT_CARE;
+                }
             }
         }
         shape
@@ -229,56 +262,43 @@ impl Shape {
         shape
     }
 
-    /// Whether this render pass object prepends an empty subpass 0 before its drawing subpass:
-    /// a single-sample pass of the own inputs form with one or more colour attachments.
-    ///
-    /// Single-sample passes have no resolve attachments, so a pipeline's compatibility object and
-    /// each pass's object keep identical attachment references across both subpasses (Vulkan 1.4,
-    /// section 8.3). Separating attachment loads (subpass 0) from in-place input attachment reads
-    /// (subpass 1) through a by-region dependency keeps tile-based renderers on their on-chip tile
-    /// path across load and `subpassLoad`.
-    pub(crate) fn two_subpasses(&self) -> bool {
-        self.inputs.is_some()
-            && self.colors.iter().flatten().count() >= 1
+    /// Whether a second subpass can keep the colour inputs in use until their stores.
+    /// A pass with a resolve needs a single subpass for compatibility with the pipeline's
+    /// object, which has no resolves.
+    pub(crate) fn can_separate_stores(&self) -> bool {
+        self.inputs.iter().flatten().any(Option::is_some)
             && self.resolves.is_empty()
             && self.depth_stencil_resolve.is_none()
-            && (self.attachments.iter()).all(|a| a.samples == vk::SampleCountFlags::TYPE_1)
+            && self
+                .attachments
+                .iter()
+                .all(|a| a.samples == vk::SampleCountFlags::TYPE_1)
     }
 
-    /// The drawing subpass's self-dependency (`dstAccessMask`, `dependencyFlags`), identical
-    /// between a pipeline's compatibility render pass ([`Shape::of`]) and every active render pass
-    /// of the same form so Vulkan render pass compatibility (`VUID-vkCmdDraw-renderPass-02684`)
-    /// holds before and after `feedback_moves`.
-    ///
-    /// - When `self.inputs.is_some()`, covers `INPUT_ATTACHMENT_READ` by region.
-    /// - When `feedback_loop` holds on a pass with colour attachments, includes `SHADER_READ` and
-    ///   `VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT` by region on both own-inputs and no-inputs forms.
-    pub(crate) fn self_dependency(
-        &self,
-        feedback_loop: bool,
-    ) -> Option<(vk::AccessFlags, vk::DependencyFlags)> {
-        let feedback = feedback_loop && self.colors.iter().any(Option::is_some);
-        if self.inputs.is_none() && !feedback {
-            return None;
-        }
-        let mut dst_access = vk::AccessFlags::empty();
-        if self.inputs.is_some() {
-            dst_access |= vk::AccessFlags::INPUT_ATTACHMENT_READ;
-        }
-        if feedback {
-            dst_access |= vk::AccessFlags::SHADER_READ;
-        }
-        let mut dep_flags = vk::DependencyFlags::BY_REGION;
-        if feedback {
-            dep_flags |= vk::DependencyFlags::FEEDBACK_LOOP_EXT;
-        }
-        Some((dst_access, dep_flags))
+    /// The attachments the second subpass preserves: each one its inputs do not name, so the
+    /// depth and stencil attachment and the colours at [`IN_PLACE_COLORS`] and past. The contents
+    /// of an attachment an earlier subpass uses "become undefined at the start of a subpass" that
+    /// depends on it, where "the attachment is not used or preserved in subpass S" (vkspec 1.4.366,
+    /// `VkSubpassDescription`), and the pass stores them.
+    pub(crate) fn preserved(&self) -> Vec<u32> {
+        let input = |at| self.inputs.iter().flatten().any(|&input| input == Some(at));
+        (0..self.attachments.len() as u32)
+            .filter(|&at| !input(at))
+            .collect()
     }
 
-    /// Makes the render pass object on `core`'s device.
+    /// Makes the render pass object on `core`'s device. For the device tests, the make fails out of
+    /// device memory in place of the driver's call while `Core::fail_render_passes` takes one.
     ///
     /// Err: [`Error::Vulkan`] where it cannot be made.
     fn make(&self, core: &Arc<Core>) -> Result<Arc<Object>, Error> {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if crate::record::fails(&core.fail_render_passes) {
+            return Err(Error::Vulkan {
+                call: "vkCreateRenderPass2",
+                result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            });
+        }
         let reference = |at: Option<u32>, layout, aspect| {
             vk::AttachmentReference2::default()
                 .attachment(at.unwrap_or(vk::ATTACHMENT_UNUSED))
@@ -345,82 +365,62 @@ impl Shape {
                 .depth_stencil_resolve_attachment(resolved);
             subpass = subpass.push_next(&mut resolve);
         }
-        let two_subpasses = core.adreno_two_subpasses && self.two_subpasses();
-        let active = u32::from(two_subpasses);
-        let mut subpasses = Vec::with_capacity(if two_subpasses { 2 } else { 1 });
-        if two_subpasses {
-            let mut load_subpass = vk::SubpassDescription2::default()
-                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&colors);
-            if let Some(depth_stencil) = &depth_stencil {
-                load_subpass = load_subpass.depth_stencil_attachment(depth_stencil);
-            }
-            subpasses.push(load_subpass);
-        }
-        subpasses.push(subpass);
-        // Self-dependency on the drawing subpass (`Shape::self_dependency`), kept identical between
-        // pipeline compatibility passes and active passes (`VUID-vkCmdDraw-renderPass-02684`), and
-        // kept with the rasterization-order flag too so an in-subpass barrier stays legal
-        // (`VUID-vkCmdPipelineBarrier2-None-07889`).
-        let mut dependencies = match self.self_dependency(core.feedback_loop) {
-            Some((dst_access, dep_flags)) => vec![vk::SubpassDependency2::default()
-                .src_subpass(active)
-                .dst_subpass(active)
-                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .dst_access_mask(dst_access)
-                .dependency_flags(dep_flags)],
-            None => Vec::new(),
+        // The own inputs form's two dependencies, of the subpass on itself, by region
+        // (`VUID-VkSubpassDependency2-srcSubpass-06810`): a barrier recorded inside it orders its
+        // colour attachment writes before its input attachment reads, or a fragment function's
+        // reads before its colour attachment writes, an execution dependency alone. A barrier's
+        // scopes lie in one of them (`VUID-vkCmdPipelineBarrier2-None-07889`).
+        let itself = vk::SubpassDependency2::default()
+            .src_subpass(0)
+            .dst_subpass(0)
+            .dependency_flags(vk::DependencyFlags::BY_REGION);
+        let reads = itself
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ);
+        let writes = itself
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+        // Input references count as uses even with no draws. The colour stores happen in
+        // the last subpass that uses them (Vulkan, Render Pass Store Operations). The
+        // drawing subpass and the pipelines made against it still have index zero.
+        let separate = core.separate_input_stores && self.can_separate_stores();
+        let preserved = match separate {
+            true => self.preserved(),
+            false => Vec::new(),
         };
-        if two_subpasses {
-            let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-            let mut dst_stage = vk::PipelineStageFlags::FRAGMENT_SHADER
-                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-            let mut src_access =
-                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
-            let mut dst_access = vk::AccessFlags::INPUT_ATTACHMENT_READ
-                | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
-            if depth_stencil.is_some() {
-                let ds_stage = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
-                src_stage |= ds_stage;
-                dst_stage |= ds_stage;
-                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
-                dst_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
-            }
-            dependencies.push(
-                vk::SubpassDependency2::default()
-                    .src_subpass(0)
-                    .dst_subpass(1)
-                    .src_stage_mask(src_stage)
-                    .dst_stage_mask(dst_stage)
-                    .src_access_mask(src_access)
-                    .dst_access_mask(dst_access)
-                    .dependency_flags(vk::DependencyFlags::BY_REGION),
-            );
-        }
+        let stores = vk::SubpassDescription2::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .input_attachments(&inputs)
+            .preserve_attachments(&preserved);
+        let subpasses = [subpass, stores];
+        let dependencies = [reads, writes, reads.dst_subpass(1)];
+        let dependency_count = if separate {
+            3
+        } else if self.inputs.is_some() {
+            2
+        } else {
+            0
+        };
         let info = vk::RenderPassCreateInfo2::default()
             .attachments(&attachments)
-            .subpasses(&subpasses)
-            .dependencies(&dependencies);
+            .subpasses(&subpasses[..1 + usize::from(separate)])
+            .dependencies(&dependencies[..dependency_count]);
         // SAFETY: the info is valid: each attachment's layout suits each reference to it, a colour
-        // attachment that is an input attachment too in the general layout, and every dependency
-        // uses framebuffer-space stages by region.
+        // attachment that is an input attachment too in the general layout, and each dependency
+        // is by region in framebuffer-space stages, on the same or an earlier subpass.
         let pass = unsafe { core.device.create_render_pass2(&info, None) }
             .map_err(Error::vulkan("vkCreateRenderPass2"))?;
-        // SAFETY: `pass` is a valid render pass created on `core.device`.
+        // SAFETY: the render pass is the device's, made above.
         let granularity = unsafe { core.device.get_render_area_granularity(pass) };
         core.counters.rise(Gauge::RenderPasses);
         Ok(Arc::new(Object {
             core: Arc::clone(core),
             pass,
-            ordered,
-            subpass: active,
             granularity,
+            separate,
+            ordered,
         }))
     }
 }
@@ -431,22 +431,20 @@ impl Shape {
 pub(crate) struct Object {
     core: Arc<Core>,
     pass: vk::RenderPass,
+    /// `vkGetRenderAreaGranularity`'s: a narrowed render area is rounded outward to it.
+    granularity: vk::Extent2D,
+    /// A second subpass holds the inputs for their stores.
+    separate: bool,
     /// The subpass orders colour input attachment reads within a draw
     /// (`VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT`): a pipeline
     /// made against it that reads input attachments takes the blend flag that orders its reads
     /// (`RenderCompiled::create`), and one that reads none takes none.
     pub(crate) ordered: bool,
-    subpass: u32,
-    granularity: vk::Extent2D,
 }
 
 impl Object {
     pub(crate) fn handle(&self) -> vk::RenderPass {
         self.pass
-    }
-
-    pub(crate) fn subpass(&self) -> u32 {
-        self.subpass
     }
 }
 
@@ -669,6 +667,44 @@ impl RenderPasses {
         }
     }
 
+    /// For the device tests: this thread's begins since [`log_begins`], whose log ends here, while
+    /// the device still keeps their objects. Each reads as its contents, `inline` or `secondary`,
+    /// then each attachment's load and store, in the object's order: the colours by index with the
+    /// holes skipped, then depth and stencil (the two stores in that order), then the resolves.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn begins(&self) -> Vec<String> {
+        let kept = lock(&self.kept);
+        let begun = BEGINS.take().expect("the begins are logged");
+        (begun.into_iter())
+            .map(|(pass, contents)| {
+                let (shape, _, _) = (kept.passes.entries.iter())
+                    .find(|(_, object, _)| object.pass == pass)
+                    .expect("the device keeps the render pass object");
+                let mut text = String::from(match contents {
+                    vk::SubpassContents::SECONDARY_COMMAND_BUFFERS => "secondary",
+                    _ => "inline",
+                });
+                let store = |op| match op {
+                    vk::AttachmentStoreOp::STORE => "/store",
+                    vk::AttachmentStoreOp::DONT_CARE => "/discard",
+                    _ => "/none",
+                };
+                for (at, a) in shape.attachments.iter().enumerate() {
+                    text.push_str(match a.load {
+                        vk::AttachmentLoadOp::LOAD => " load",
+                        vk::AttachmentLoadOp::CLEAR => " clear",
+                        _ => " any",
+                    });
+                    text.push_str(store(a.store));
+                    if shape.depth_stencil == Some(at as u32) {
+                        text.push_str(store(a.stencil_store));
+                    }
+                }
+                text
+            })
+            .collect()
+    }
+
     /// The render pass object a render pipeline of `form` is made against, of the own inputs
     /// form where `inputs`, else of the no inputs form: the one the device holds of them while a
     /// pipeline content holds it, else a new one.
@@ -742,35 +778,6 @@ impl Shape {
         (self.inputs.iter().flatten().enumerate()).all(|(at, input)| self.colors[at] == *input)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_resolve(mut self, color_index: usize) -> Shape {
-        let color_at = self.colors[color_index].expect("a colour attachment to resolve");
-        let color = self.attachments[color_at as usize];
-        let resolve_at = self.attachments.len() as u32;
-        self.attachments.push(Described::color(
-            color.format,
-            vk::SampleCountFlags::TYPE_1,
-            (
-                vk::AttachmentLoadOp::DONT_CARE,
-                vk::AttachmentStoreOp::STORE,
-            ),
-            color.layout,
-        ));
-        if self.resolves.is_empty() {
-            self.resolves = vec![None; self.colors.len()];
-        }
-        self.resolves[color_index] = Some(resolve_at);
-        self
-    }
-
-    pub(crate) fn stores(&self) -> Vec<vk::AttachmentStoreOp> {
-        self.attachments.iter().map(|a| a.store).collect()
-    }
-
-    pub(crate) fn stencil_stores(&self) -> Vec<vk::AttachmentStoreOp> {
-        self.attachments.iter().map(|a| a.stencil_store).collect()
-    }
-
     /// Each attachment's load and its stencil load.
     pub(crate) fn loads(&self) -> Vec<(vk::AttachmentLoadOp, vk::AttachmentLoadOp)> {
         (self.attachments.iter())
@@ -791,35 +798,67 @@ pub(crate) fn own_input(t: &Target) -> bool {
 /// Whether `pass` renders through the own inputs form: each colour attachment (including any
 /// second plane) below [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
 pub(crate) fn own_inputs(pass: &Pass) -> bool {
-    let bound = IN_PLACE_COLORS as usize;
-    let metal = pass.colors.len();
-    let colors_ok = (pass.colors.iter().take(bound)).flatten().all(own_input);
-    let planes_ok = (pass.planes.iter().enumerate())
-        .take_while(|&(j, _)| metal + j < bound)
-        .all(|(_, t)| own_input(t));
-    colors_ok && planes_ok
+    pass.input_colors().flatten().all(own_input)
 }
 
-/// What a pass's begins name: its render pass object, and the twin that loads every attachment,
-/// made at the encoder's first early end of the rendering; its framebuffer; its clear values, by
-/// attachment; and its form. A command buffer keeps what it holds until it retires
-/// ([`Begun::held`]).
+/// Transient multisample colours, each resolved into a persistent texture. A copy out of a
+/// resolve image or a stand-in reads only that single-sample image, which [`resolved`] always
+/// stores. Depth and stencil may accompany the colours where they too are transient and the
+/// pass does not keep them. A rendering which might be resumed still has to keep every sample.
+pub(crate) fn transient_resolve(pass: &Pass, descriptor: &RenderPassDescriptor) -> bool {
+    let transient = |t: &Target| {
+        t.writes_whole(pass.reach)
+            && t.attachment
+                .view_usage
+                .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+    };
+    let scratch = |target: &Option<Target>, action| {
+        target
+            .as_ref()
+            .is_none_or(|t| action == StoreAction::DontCare && t.resolve.is_none() && transient(t))
+    };
+    pass.resolving
+        && pass.objects.is_some()
+        && pass.layers == 1
+        && scratch(&pass.depth, descriptor.depth_attachment.store_action)
+        && scratch(&pass.stencil, descriptor.stencil_attachment.store_action)
+        && pass.planes.is_empty()
+        && descriptor.visibility_result_buffer.is_none()
+        && pass
+            .colors
+            .iter()
+            .zip(&descriptor.color_attachments)
+            .all(|(target, a)| {
+                let Some(t) = target else { return true };
+                a.store_action == StoreAction::MultisampleResolve
+                    && transient(t)
+                    && t.stand_in.is_none()
+                    && t.ycbcr.is_none()
+                    && t.resolve.as_ref().is_some_and(|r| {
+                        r.texture.descriptor().storage_mode != crate::StorageMode::Memoryless
+                    })
+            })
+}
+
+/// A pass's render pass object and its compatible twin, framebuffer, clear values by
+/// attachment and form. A command buffer keeps the objects until it retires ([`Begun::held`]).
 pub(crate) struct Begun {
     held: Arc<BegunHeld>,
     clears: Vec<vk::ClearValue>,
     inputs: bool,
+    /// The pass can read in place but still renders without input attachments.
+    pub(crate) deferred_inputs: bool,
 }
 
 /// The objects of a pass's begins that its command buffer keeps.
 pub(crate) struct BegunHeld {
     begin: Arc<Object>,
-    /// The shape of `begin`, of which the twin is made ([`Begun::resume`]): here, out of the
-    /// render encoder, which holds the pass inline (`tests::command`'s bound on its size).
+    /// Both possible twins come from this shape. Keep it out of the render encoder, which
+    /// holds the pass inline (`tests::command`'s bound on its size).
     shape: Shape,
-    /// The twin that loads every attachment, once the encoder ended the rendering early.
-    resume: OnceLock<Arc<Object>>,
-    /// An uninterrupted pass may omit the final stores of these memoryless attachments.
-    discard: Option<(Arc<Object>, DiscardMask)>,
+    /// A compatible object, either for a resume after an interruption, or for the final
+    /// resolve of an uninterrupted rendering. Only one of the two can be recorded.
+    twin: OnceLock<Arc<Object>>,
     framebuffer: Arc<Framebuffer>,
 }
 
@@ -829,9 +868,8 @@ impl Begun {
         &self.held
     }
 
-    /// Whether the pass renders through the own inputs form ([`own_inputs`]): its draws take
-    /// their contents' `VkPipeline`s of that form, and read its colours below
-    /// [`IN_PLACE_COLORS`] in place; else of the no inputs form, reading by the copy form.
+    /// Whether the pass can read in place ([`own_inputs`]), including where the first
+    /// such read will switch it to the own inputs form.
     pub(crate) fn inputs(&self) -> bool {
         self.inputs
     }
@@ -844,7 +882,7 @@ impl Begun {
     /// Err: [`Error::Vulkan`] where it cannot be made.
     pub(crate) fn resume(&self, core: &Arc<Core>) -> Result<(), Error> {
         let held = &self.held;
-        if held.resume.get().is_some() {
+        if held.twin.get().is_some() {
             return Ok(());
         }
         let resumed = held.shape.resumed();
@@ -853,7 +891,7 @@ impl Begun {
             false => lock(&core.render_passes.kept).pass(core, &resumed)?,
         };
         // Only the pass's encoder sets it, and it found it empty above.
-        held.resume.get_or_init(|| twin);
+        held.twin.get_or_init(|| twin);
         Ok(())
     }
 
@@ -873,125 +911,105 @@ impl Begun {
     ) {
         let held = &self.held;
         let object = match resumed {
-            true => (held.resume.get())
+            true => (held.twin.get())
                 .expect("the twin is made before the rendering ends early (`Begun::resume`)"),
             false => &held.begin,
         };
-        // SAFETY: the caller records inline commands in this rendering.
+        // SAFETY: the caller records inline, with this framebuffer and compatible object.
+        unsafe { self.start(device, command, pass, object, vk::SubpassContents::INLINE) };
+    }
+
+    /// Ends this rendering, including an empty final subpass where the inputs need it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Pass::end`].
+    pub(crate) unsafe fn end(&self, device: &ash::Device, command: vk::CommandBuffer) {
+        let end = vk::SubpassEndInfo::default();
+        if self.held.begin.separate {
+            // SAFETY: the begin and its twin both have the second subpass. Drawing and
+            // its queries have ended in the first.
+            let begin = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
+            unsafe { device.cmd_next_subpass2(command, &begin, &end) };
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            STORE_SUBPASSES.set(STORE_SUBPASSES.get() + 1);
+        }
+        // SAFETY: the caller records in this rendering, now in its last subpass.
+        unsafe { device.cmd_end_render_pass2(command, &end) };
+    }
+
+    /// The first rendering's drawing commands may run under either store operation.
+    pub(crate) fn inheritance(&self) -> vk::CommandBufferInheritanceInfo<'static> {
+        vk::CommandBufferInheritanceInfo::default()
+            .render_pass(self.held.begin.pass)
+            .framebuffer(self.held.framebuffer.framebuffer)
+    }
+
+    /// Begins the first rendering for a transient resolve. Only the uninterrupted final
+    /// rendering can discard the transient samples. If its object cannot be made, store.
+    ///
+    /// # Safety
+    ///
+    /// As for `begin`. The secondary was recorded with this pass's inheritance and has ended.
+    pub(crate) unsafe fn execute(
+        &self,
+        device: &ash::Device,
+        primary: vk::CommandBuffer,
+        pass: &Pass,
+        secondary: vk::CommandBuffer,
+        discard: bool,
+    ) {
+        let held = &self.held;
+        let object = if discard {
+            let core = &held.begin.core;
+            held.twin.get_or_init(|| {
+                let shape = held.shape.discarding_sources();
+                lock(&core.render_passes.kept)
+                    .pass(core, &shape)
+                    .unwrap_or_else(|_| Arc::clone(&held.begin))
+            })
+        } else {
+            &held.begin
+        };
+        // SAFETY: the objects differ only in store operations. The framebuffer and the
+        // secondary's inheritance are compatible with both. Only this primary executes it.
         unsafe {
-            self.begin_with(
+            self.start(
                 device,
-                command,
+                primary,
                 pass,
                 object,
-                DiscardMask::EMPTY,
-                vk::SubpassContents::INLINE,
-            )
+                vk::SubpassContents::SECONDARY_COMMAND_BUFFERS,
+            );
+            device.cmd_execute_commands(primary, &[secondary]);
         }
     }
 
-    /// Record only the drawing subpass. Its pipeline and framebuffer are compatible with
-    /// either set of stores, so the choice can wait until the encoder ends or is interrupted.
-    pub(crate) fn inheritance(&self) -> Option<vk::CommandBufferInheritanceInfo<'static>> {
-        self.held.discard.as_ref()?;
-        Some(
-            vk::CommandBufferInheritanceInfo::default()
-                .render_pass(self.held.begin.pass)
-                .subpass(self.held.begin.subpass)
-                .framebuffer(self.held.framebuffer.framebuffer),
-        )
-    }
-
-    /// Begin the primary inline with the discarding variant when one exists, for a drawless
-    /// final rendering that owes a clear or resolve. Return the omitted store mask.
-    ///
-    /// # Safety
-    /// As for [`begin`](Self::begin).
-    pub(crate) unsafe fn begin_inline_discard(
-        &self,
-        device: &ash::Device,
-        command: vk::CommandBuffer,
-        pass: &Pass,
-    ) -> DiscardMask {
-        let (object, mask) = match &self.held.discard {
-            Some((object, mask)) => (object, *mask),
-            None => (&self.held.begin, DiscardMask::EMPTY),
-        };
-        // SAFETY: the caller records inline commands in this final rendering.
-        unsafe {
-            self.begin_with(
-                device,
-                command,
-                pass,
-                object,
-                mask,
-                vk::SubpassContents::INLINE,
-            )
-        };
-        mask
-    }
-
-    /// Begin the primary for the recorded drawing subpass. Return the omitted store mask.
-    ///
-    /// # Safety
-    /// As for begin. Only execute a secondary recorded with this pass's inheritance.
-    pub(crate) unsafe fn begin_secondary(
-        &self,
-        device: &ash::Device,
-        command: vk::CommandBuffer,
-        pass: &Pass,
-        final_store: bool,
-    ) -> DiscardMask {
-        let (object, mask) = match &self.held.discard {
-            Some((object, mask)) if final_store => (object, *mask),
-            _ => (&self.held.begin, DiscardMask::EMPTY),
-        };
-        // SAFETY: the caller records only the matching secondary in the drawing subpass.
-        unsafe {
-            self.begin_with(
-                device,
-                command,
-                pass,
-                object,
-                mask,
-                vk::SubpassContents::SECONDARY_COMMAND_BUFFERS,
-            )
-        };
-        mask
-    }
-
-    unsafe fn begin_with(
+    unsafe fn start(
         &self,
         device: &ash::Device,
         command: vk::CommandBuffer,
         pass: &Pass,
         object: &Object,
-        discard: DiscardMask,
         contents: vk::SubpassContents,
     ) {
         let held = &self.held;
-        let area = crate::pass::align_render_area(
-            pass.area_for_stores(discard),
-            object.granularity,
-            pass.reach,
-        );
+        let area = crate::pass::align_render_area(pass.render_area, object.granularity, pass.reach);
         let info = vk::RenderPassBeginInfo::default()
             .render_pass(object.pass)
             .framebuffer(held.framebuffer.framebuffer)
             .render_area(area)
             .clear_values(&self.clears);
         let contents = vk::SubpassBeginInfo::default().contents(contents);
-        // SAFETY: as the caller states; the framebuffer was made with a render pass object
-        // compatible with both, of the pass's views; the render area is the framebuffer's.
-        unsafe {
-            if object.subpass == 0 {
-                device.cmd_begin_render_pass2(command, &info, &contents);
-            } else {
-                let empty = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
-                device.cmd_begin_render_pass2(command, &info, &empty);
-                device.cmd_next_subpass2(command, &contents, &vk::SubpassEndInfo::default());
+        // SAFETY: as the caller states; the framebuffer was made with the pass's own object, which
+        // its twin is compatible with, of the pass's views; the render area is the framebuffer's.
+        unsafe { device.cmd_begin_render_pass2(command, &info, &contents) };
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        BEGINS.with_borrow_mut(|begins| {
+            if let Some(begins) = begins {
+                begins.push((object.pass, contents.contents));
             }
-        }
+        });
     }
 }
 
@@ -1061,49 +1079,11 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
     }
 }
 
-/// Whether a pass on `adreno_two_subpasses` may defer choosing the two-subpass `own_inputs` form
-/// until a draw actually reads a colour attachment in place.
-///
-/// Single-sample passes without resolves or visibility buffers (including passes with discardable
-/// memoryless attachments) avoid Adreno's two-subpass GMEM binning penalty whenever no draw uses
-/// framebuffer fetch or own-pixel attachment reads. Passes with a visibility result buffer keep
-/// `own_inputs` upfront so an active query never blocks an upgrade.
-pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDescriptor) -> bool {
-    core.adreno_two_subpasses
-        && !desc.prefer_own_inputs
-        && own_inputs(pass)
-        && pass.samples == vk::SampleCountFlags::TYPE_1
-        && !pass.resolving
-        && pass.colors.iter().flatten().count() >= 1
-        && desc.visibility_result_buffer.is_none()
-}
-
-/// What a pass's begins name, on `core`'s device using render pass input attachments.
+/// What a pass's begins name, on `core`'s device without the feedback loop. With `defer`,
+/// a pass that would need two subpasses may begin without inputs until the first read.
 ///
 /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
-pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
-    begun_form(core, pass, true, own_inputs(pass))
-}
-
-/// What a pass's begins name, in the explicit `inputs` form (`own_inputs` when true, `no_inputs`
-/// when false), with optional memoryless store discards when `allow_discard` is true.
-///
-/// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
-pub(crate) fn begun_for(
-    core: &Arc<Core>,
-    pass: &Pass,
-    inputs: bool,
-    allow_discard: bool,
-) -> Result<Begun, Error> {
-    begun_form(core, pass, allow_discard, inputs)
-}
-
-fn begun_form(
-    core: &Arc<Core>,
-    pass: &Pass,
-    allow_discard: bool,
-    inputs: bool,
-) -> Result<Begun, Error> {
+pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun, Error> {
     let passes = &core.render_passes;
     let mut laid: Vec<Laid> = Vec::new();
     let mut push = |l| {
@@ -1120,19 +1100,17 @@ fn begun_form(
     }
     // One depth and stencil attachment: the depth target's view, which the stencil target's is
     // where both are set (`Pass::check`). An aspect of its format the pass does not attach is
-    // loaded and not stored, so its texels stay.
+    // loaded and not stored, so its texels stay. One its format lacks, whose operations Vulkan
+    // ignores, is a load too (`Described::color`).
     let kept_ops = (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::NONE);
-    let unused = (
-        vk::AttachmentLoadOp::DONT_CARE,
-        vk::AttachmentStoreOp::DONT_CARE,
-    );
+    let unused = (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::DONT_CARE);
     let depth_stencil = match (&pass.depth, &pass.stencil) {
         (None, None) => None,
         (depth, stencil) => {
             let t = depth.as_ref().or(stencil.as_ref()).expect("one is set");
             let a = &t.attachment;
             let aspect = |target: &Option<Target>, flag| match target {
-                Some(t) => (t.load, t.store),
+                Some(t) => t.ops(false),
                 None if a.aspects.contains(flag) => kept_ops,
                 None => unused,
             };
@@ -1183,12 +1161,10 @@ fn begun_form(
         )
     });
     // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
+    let inputs = own_inputs(pass);
     let bound = colors.len().min(IN_PLACE_COLORS as usize);
     let input_refs = inputs.then(|| colors[..bound].to_vec());
-    // Declared before the lock, so they drop after it, on every way out.
-    let mut gone = Vec::new();
-    let mut kept = lock(&passes.kept);
-    let shape = Shape {
+    let mut shape = Shape {
         attachments: laid.iter().map(|l| l.described).collect(),
         colors,
         inputs: input_refs,
@@ -1196,33 +1172,38 @@ fn begun_form(
         depth_stencil,
         depth_stencil_resolve,
     };
+    // On a driver that needs a second subpass for input reads, start an ordinary
+    // pass without inputs. A first draw reading in place can still choose the other
+    // form, or a later one resume in it. Keep transient attachments in one rendering.
+    let deferred_inputs = defer
+        && core.separate_input_stores
+        && shape.can_separate_stores()
+        && pass.planes.is_empty()
+        && !pass.targets().any(|t| {
+            t.attachment
+                .view_usage
+                .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+        });
+    if deferred_inputs {
+        shape.inputs = None;
+    }
+    // Declared before the lock, so they drop after it, on every way out.
+    let mut gone = Vec::new();
+    let mut kept = lock(&passes.kept);
     let begin = kept.pass(core, &shape)?;
     let framebuffer = kept.framebuffer(core, &begin, pass, &laid, &mut gone)?;
-    let mask = if allow_discard {
-        pass.discard
-    } else {
-        DiscardMask::EMPTY
-    };
-    let discard = if !mask.is_empty() {
-        // This variant is optional. The regular pass is still valid if it cannot be made.
-        kept.pass(core, &shape.discarding(mask))
-            .ok()
-            .map(|object| (object, mask))
-    } else {
-        None
-    };
     drop(kept);
     drop(gone);
     Ok(Begun {
         held: Arc::new(BegunHeld {
             begin,
             shape,
-            resume: OnceLock::new(),
-            discard,
+            twin: OnceLock::new(),
             framebuffer,
         }),
         clears: laid.iter().map(|l| l.clear).collect(),
         inputs,
+        deferred_inputs,
     })
 }
 

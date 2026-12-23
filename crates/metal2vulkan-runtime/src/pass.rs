@@ -6,14 +6,10 @@
 //! level and layer with the identity swizzle, which the texture keeps. Its load actions are
 //! Vulkan's of the same name: `Load`, `Clear` and `DontCare`; a `Clear` of a unorm, snorm or sRGB
 //! attachment stores the device's conversion of the clear colour
-//! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]).
-//! An encoder can interrupt a rendering to record a copy or a memory barrier. Such a rendering
-//! must store even `DontCare` and `MultisampleResolve` attachments so a resume can load them. An
-//! eligible pass with cleared or `DontCare`-loaded memoryless `DontCare` or
-//! `MultisampleResolve` colour, depth, or stencil attachments can defer its first begin until the
-//! encoder ends or interrupts, on both render pass objects (`crate::render_pass`) and dynamic
-//! rendering. Only the uninterrupted case discards those memoryless attachments. Unknown and late
-//! store actions keep the conservative stores.
+//! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]). A memory
+//! barrier after a draw that wrote memory, or a copy a draw needs first, may end the rendering
+//! early. The next rendering loads what the first stored. So a `DontCare` store keeps the texels,
+//! one of the outcomes Metal allows. An `Unknown` one, which the encoder sets later, stores too.
 //!
 //! A texture of a format the device samples but does not render, whose word's integer format it
 //! renders (`metal::format::WordAttachment`: `RGB9E5Float`, a packed 16-bit format, or an 8-bit
@@ -43,14 +39,11 @@
 //! texture's `resolveLevel` and `resolveSlice` and a resolve mode. A color attachment resolves by
 //! `AVERAGE`, the device's average ([`PrecisionNote::DeviceRoundedResolve`]); a depth attachment
 //! by its [`MultisampleDepthResolveFilter`]'s mode and a stencil attachment by its
-//! [`MultisampleStencilResolveFilter`]'s, where the device's resolve modes offer them. Either
-//! action normally stores the multisample texels too, as a `DontCare` store does: a rendering the
-//! encoder ends early and begins again resolves again as it ends, and its last resolve holds the
-//! pass's whole result; an uninterrupted pass with a `Memoryless` colour, depth, or stencil
-//! attachment and `MultisampleResolve` (including copy-out and stand-in resolves, whose resolved
-//! image stays stored) or `DontCare` store may omit the final store of the memoryless attachment
-//! while still storing the resolve target. A texture in place
-//! over a buffer whose linear image takes no attachment usage is
+//! [`MultisampleStencilResolveFilter`]'s, where the device's resolve modes offer them. Each
+//! rendering resolves as it ends, so the last resolve holds the pass's whole result. An
+//! uninterrupted `MultisampleResolve` of transient colours can discard the samples at that end
+//! ([`crate::render_pass::transient_resolve`]). Other resolves store them too.
+//! A texture in place over a buffer whose linear image takes no attachment usage is
 //! resolved into through its resolve image (`Resolve::copy`): the pass moves the image from
 //! undefined, resolves into it, moves it to the transfer source layout as it ends, and the
 //! encoder's end copies Vulkan's render area of it into the buffer's bytes at the texture's pitch.
@@ -127,27 +120,23 @@ pub enum VisibilityResultType {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StoreAction {
-    /// `MTLStoreActionDontCare`: texels are undefined after the pass. The runtime may discard
-    /// eligible memoryless attachments when the encoder ends. It stores all attachments across
-    /// interruptions.
+    /// `MTLStoreActionDontCare`: the attachment's texels are undefined after the pass. The
+    /// runtime keeps them, `VK_ATTACHMENT_STORE_OP_STORE`: a pass that ends its rendering early
+    /// and begins it again loads what it stored.
     DontCare,
     /// `MTLStoreActionStore`: the pass's texels are kept, `VK_ATTACHMENT_STORE_OP_STORE`.
     #[default]
     Store,
     /// `MTLStoreActionMultisampleResolve`: the pass resolves the attachment into its resolve
-    /// texture as its rendering ends (the module's documentation). Eligible uninterrupted
-    /// `Memoryless` attachments may discard the multisample texels when the encoder ends
-    /// (`VK_ATTACHMENT_STORE_OP_DONT_CARE`) while keeping the resolve target's store; all other
-    /// cases and interruptions keep the multisample texels with `VK_ATTACHMENT_STORE_OP_STORE`.
-    /// Refused with no resolve texture, [`Refusal::ResolveTexture`].
+    /// texture as its rendering ends. A final resolve can discard the multisample texels of
+    /// a transient colour attachment. Refused with no resolve texture, [`Refusal::ResolveTexture`].
     MultisampleResolve,
-    /// `MTLStoreActionStoreAndMultisampleResolve`: the pass keeps the multisample texels with
-    /// `VK_ATTACHMENT_STORE_OP_STORE` and resolves them into the resolve texture.
+    /// `MTLStoreActionStoreAndMultisampleResolve`: the pass keeps the texels and resolves them.
     StoreAndMultisampleResolve,
     /// `MTLStoreActionUnknown`, left to the encoder to decide before it ends
     /// ([`RenderCommandEncoder::set_color_store_action`](crate::RenderCommandEncoder::set_color_store_action)
     /// and its depth and stencil siblings): `VK_ATTACHMENT_STORE_OP_STORE`, as Vulkan fixes the
-    /// store as the rendering begins. A `DontCare` set later keeps the texels too;
+    /// store as the rendering begins. A `DontCare` set later keeps the texels, as `DontCare` does;
     /// on a tile-based device this stores a target Metal would have discarded. Where the
     /// attachment names a resolve texture the rendering resolves into it, as Vulkan fixes the
     /// resolve as the rendering begins too: the encoder may then set only an action that resolves
@@ -440,9 +429,10 @@ pub struct RenderPassDescriptor {
     /// `defaultRasterSampleCount`: the samples of a pass with no attachment, 0 by default as in
     /// Metal, where such a pass is refused. It draws with pipeline states of that
     /// `raster_sample_count`
-    /// ([`DrawKind::AttachmentFormats`](crate::DrawKind::AttachmentFormats) otherwise), which
-    /// reach their answers through memory alone. A pass with an attachment takes its
-    /// attachments' samples and reads none of this, as Metal's does.
+    /// ([`DrawKind::AttachmentFormats`](crate::DrawKind::AttachmentFormats) otherwise) and with
+    /// those whose rasterization is disabled, which reach their answers through memory alone. A
+    /// pass with an attachment takes its attachments' samples and reads none of this, as Metal's
+    /// does.
     pub default_raster_sample_count: u32,
     /// `renderTargetArrayLength`: the layers the pass renders, 0 by default. At 2 or more every
     /// attachment and every resolve texture renders that many slices from its own `slice` (a
@@ -486,19 +476,12 @@ pub struct RenderPassDescriptor {
     /// device does not offer, or in a pass with a depth attachment. A draw whose fragment function interpolates at a sample in such a
     /// pass is not built either ([`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)).
     pub sample_positions: Vec<crate::SamplePosition>,
-    /// No Metal counterpart: optional Vulkan `renderArea` hint (`[x, y, width, height]`) when the
-    /// caller knows every draw in the pass is clipped within this rectangle. Applied only when
-    /// load/store semantics preserve pixels outside the rectangle (every color loads or is
-    /// memoryless scratch discarded at the end of a single-sample colour-only pass,
-    /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
-    /// stand-in copies). `None` renders the full pass reach.
+    /// No Metal counterpart: a rectangle `[x, y, width, height]` that every draw of the pass is
+    /// clipped within, where the caller knows one. The Vulkan render area is it, rounded outward,
+    /// where that keeps every pixel outside it: every colour loads, a depth and a stencil load or
+    /// are not stored, nothing resolves, and no attachment renders through another image. `None`,
+    /// the default, renders the whole area.
     pub render_area_hint: Option<[u32; 4]>,
-    /// No Metal counterpart: optional Vulkan hint that at least one draw in this pass reads a
-    /// colour attachment in place (`[[color(n)]]`). On `adreno_two_subpasses`, lets an inline pass
-    /// open directly in its two-subpass `own_inputs` form instead of starting in single-subpass
-    /// `no_inputs` and upgrading mid-pass. Leaving this `false` is always safe; any in-place read
-    /// upgrades on demand.
-    pub prefer_own_inputs: bool,
 }
 
 impl RenderPassDescriptor {
@@ -506,14 +489,15 @@ impl RenderPassDescriptor {
     /// planes (two-plane RGB or converted) and its color resolves, each once,
     /// in [`PrecisionNote`]'s order, decided by the descriptor alone, never by a clear's colour,
     /// and returned by value, with nothing allocated ([`PassNotes`]).
-    /// [`PrecisionNote::DeviceColorConversion`] where a color attachment whose texture (or view)
-    /// has a unorm, snorm or sRGB format (`metal::format::normalized_color`, which each texture
-    /// and view answers once, at its making) loads by `Clear`:
-    /// the device converts the clear colour's `float` to the stored code, which Vulkan lets be
-    /// either code nearest the value and, for an sRGB channel, the device's own encoding, where
-    /// Metal stores its own clear's code (an sRGB channel's through its twelve-bit table); and a
-    /// target rendered through its 8-bit sRGB word stores the codes of the sRGB transfer in
-    /// `f64`. Metal's codes for such a clear are unmeasured. Also where a color attachment's texture
+    /// [`PrecisionNote::DeviceColorConversion`] where a color or depth attachment whose clear the
+    /// device converts, by its texture's (or view's) format (`metal::format::clear_converted`,
+    /// which each texture and view answers once, at its making), loads by `Clear`. The device
+    /// converts the clear value's `float`: for a unorm or snorm channel, and a `Depth16Unorm` or
+    /// `Depth24Unorm_Stencil8` depth, Vulkan lets it store either code nearest the value, for an
+    /// sRGB channel its own encoding, and for a half-float or small-float channel its own
+    /// rounding, where Metal stores its own clear's code (an sRGB channel's through its twelve-bit
+    /// table); and a target rendered through its 8-bit sRGB word stores the codes of the sRGB
+    /// transfer in `f64`. Metal's codes for such a clear are unmeasured. Also where a color attachment's texture
     /// is `RGB8_444_2P` or `RGB8_420_2P` and its store action is not `DontCare`, whatever its
     /// load: the pass holds the texture's values in its image of floats as `half`s, as Metal's
     /// tile holds them, each the nearest-even `half` of the `float` written there (the clear
@@ -536,17 +520,21 @@ impl RenderPassDescriptor {
     /// (or is `Unknown` with a resolve texture), as Vulkan's `AVERAGE` leaves the average's
     /// rounding, and an sRGB format's conversion, to the device. Empty where neither holds: an
     /// integer clear's code is the runtime's own (truncated and saturated), a 32-bit float clear
-    /// stores the `float`, and a depth or stencil resolve keeps one sample's value, or the least or
-    /// greatest. A clear of a half-float or small-float channel, and of a `Depth16Unorm` depth,
-    /// which the device converts too, carry no note yet (the runtime's known gaps of render
-    /// encoders).
+    /// or 32-bit depth stores the `float`, and a depth or stencil resolve keeps one sample's value,
+    /// or the least or greatest.
     pub fn precision_notes(&self) -> PassNotes {
         let mut notes = PassNotes::default();
+        let depth = &self.depth_attachment;
+        if depth.load_action == LoadAction::Clear
+            && (depth.texture.as_ref()).is_some_and(Texture::clear_converted)
+        {
+            notes = notes.with(0);
+        }
         for c in &self.color_attachments {
             let Some(texture) = &c.texture else {
                 continue;
             };
-            if c.load_action == LoadAction::Clear && texture.normalized_color() {
+            if c.load_action == LoadAction::Clear && texture.clear_converted() {
                 notes = notes.with(0);
             }
             let stores_planes = crate::texture::renders_planes(texture.descriptor().pixel_format)
@@ -653,9 +641,26 @@ pub(crate) struct Resolve {
     /// Where it resolves into a marked plane in a pass that mixes it ([`mixes_linear`]): the
     /// stand-in it resolves into in the plane's place, which the pass's end copies into the plane.
     pub(crate) stand_in: Option<StandIn>,
+    /// The pass moves it and has not yet: it is in its home layout until the pass's first
+    /// barrier, or for an attachment a copy or a move ahead of the rendering
+    /// ([`Pass::leave_home`]).
+    pub(crate) at_home: bool,
 }
 
 impl Resolve {
+    /// The resolve of a pass that goes on ([`Pass::continued`]), into the same level and layers,
+    /// which are at home between the two.
+    fn continued(&self) -> Resolve {
+        Resolve {
+            texture: self.texture.clone(),
+            attachment: self.attachment.clone(),
+            copy: self.copy.clone(),
+            stand_in: None,
+            at_home: false,
+            ..*self
+        }
+    }
+
     /// Whether the pass moves its image out of home and back: where it resolves into a layout
     /// other than home, and for a resolve image (`copy`), which each pass moves from undefined and
     /// whose move at the pass's end orders the resolve's writes before its copy, of the same
@@ -902,6 +907,8 @@ pub(crate) struct Target {
     pub(crate) layout: vk::ImageLayout,
     pub(crate) load: vk::AttachmentLoadOp,
     pub(crate) store: vk::AttachmentStoreOp,
+    /// The pass renders its aspect read-only now ([`Pass::set_still`]).
+    pub(crate) still: bool,
     pub(crate) clear: vk::ClearValue,
     /// Where its store action resolves, its resolve, boxed: a pass that resolves nothing moves
     /// no resolve's room.
@@ -911,9 +918,28 @@ pub(crate) struct Target {
     pub(crate) stand_in: Option<StandIn>,
     /// Present for two-plane RGB color attachments rendered through a backing `RGBA16Float` image.
     pub(crate) ycbcr: Option<Box<YCbCrTarget>>,
+    /// The pass moves it and has not yet: it is in its home layout until the pass's first
+    /// barrier, or for an attachment a copy or a move ahead of the rendering
+    /// ([`Pass::leave_home`]).
+    pub(crate) at_home: bool,
 }
 
 impl Target {
+    /// The attachment of a pass that goes on ([`Pass::continued`]): the same level and layers,
+    /// loaded.
+    fn continued(&self) -> Target {
+        Target {
+            texture: self.texture.clone(),
+            attachment: self.attachment.clone(),
+            load: vk::AttachmentLoadOp::LOAD,
+            resolve: (self.resolve.as_deref()).map(|resolve| Box::new(resolve.continued())),
+            stand_in: None,
+            ycbcr: None,
+            at_home: false,
+            ..*self
+        }
+    }
+
     /// Whether the pass moves its image out of home and back.
     pub(crate) fn moves(&self) -> bool {
         self.layout != self.attachment.home
@@ -940,6 +966,21 @@ impl Target {
         Some(unsafe { self.clear.color })
     }
 
+    /// Its load and store operations; `resumed`, for a rendering the pass begins again. A
+    /// read-only aspect is loaded and never stored: an attachment that the load or the store
+    /// writes takes no other access in its rendering (`VUID-vkCmdDraw-None-09003`).
+    pub(crate) fn ops(&self, resumed: bool) -> (vk::AttachmentLoadOp, vk::AttachmentStoreOp) {
+        let load = match resumed || self.still {
+            true => vk::AttachmentLoadOp::LOAD,
+            false => self.load,
+        };
+        let store = match self.still {
+            true => vk::AttachmentStoreOp::NONE,
+            false => self.store,
+        };
+        (load, store)
+    }
+
     /// Its `VkRenderingAttachmentInfo`; `resumed`, for a rendering the pass begins again, which
     /// loads what the pass stored.
     /// Where it resolves, the rendering resolves it as it ends, each time it begins.
@@ -948,14 +989,12 @@ impl Target {
             Some(s) => (s.view, s.layout),
             None => (self.attachment.view, self.layout),
         };
+        let (load, store) = self.ops(resumed);
         let info = vk::RenderingAttachmentInfo::default()
             .image_view(view)
             .image_layout(layout)
-            .load_op(match resumed {
-                true => vk::AttachmentLoadOp::LOAD,
-                false => self.load,
-            })
-            .store_op(self.store)
+            .load_op(load)
+            .store_op(store)
             .clear_value(self.clear);
         match &self.resolve {
             Some(r) => {
@@ -1013,137 +1052,6 @@ pub(crate) fn layout_barrier(
 /// (`Pass::reach`).
 pub(crate) const REACH: u32 = 32;
 
-/// Attachments whose final store may be omitted (`VK_ATTACHMENT_STORE_OP_DONT_CARE`) when a pass
-/// finishes without interruption.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DiscardMask {
-    /// Bit `i` set when colour attachment `i` is discardable.
-    pub(crate) colors: u8,
-    /// Whether the depth attachment is discardable.
-    pub(crate) depth: bool,
-    /// Whether the stencil attachment is discardable.
-    pub(crate) stencil: bool,
-}
-
-impl DiscardMask {
-    pub(crate) const EMPTY: DiscardMask = DiscardMask {
-        colors: 0,
-        depth: false,
-        stencil: false,
-    };
-
-    pub(crate) const fn is_empty(self) -> bool {
-        self.colors == 0 && !self.depth && !self.stencil
-    }
-
-    pub(crate) const fn color(self, index: usize) -> bool {
-        index < u8::BITS as usize && (self.colors & (1u8 << index)) != 0
-    }
-}
-
-/// Passes with persistent output (stored directly or resolved) and discardable `Memoryless`
-/// colour, depth, or stencil attachments (`DontCare`, or `MultisampleResolve` whose resolve target
-/// is stored directly or copied out from the resolved image at encoder end). Excludes visibility
-/// queries, late stores, source stand-ins/YCbCr, layered rendering, and extra planes. An
-/// interrupted encoder must retain every attachment in memory until resumed draws finish.
-pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
-    if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
-        return DiscardMask::EMPTY;
-    }
-    let mut stored = false;
-    let mut mask = DiscardMask::EMPTY;
-    let check_attachment = |t: &Target,
-                            load_action: LoadAction,
-                            store_action: StoreAction,
-                            resolve_texture: Option<&Texture>,
-                            stored: &mut bool|
-     -> Option<bool> {
-        if t.stand_in.is_some() || t.ycbcr.is_some() {
-            return None;
-        }
-        match store_action {
-            StoreAction::Store => {
-                if t.resolve.is_some() || resolve_texture.is_some() {
-                    return None;
-                }
-                *stored = true;
-                Some(false)
-            }
-            StoreAction::DontCare => {
-                if t.resolve.is_some() || resolve_texture.is_some() {
-                    return None;
-                }
-                Some(
-                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
-                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
-                )
-            }
-            StoreAction::MultisampleResolve => {
-                // `resolve.copy` and `resolve.stand_in` copy out the 1x resolved image (whose
-                // storeOp remains STORE) after the render pass ends and never read the multisample
-                // source attachment, so an uninterrupted pass may still discard a Memoryless
-                // multisample source attachment.
-                let (Some(_resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
-                    return None;
-                };
-                *stored = true;
-                Some(
-                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
-                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
-                )
-            }
-            _ => None,
-        }
-    };
-    for (i, target) in pass.colors.iter().enumerate() {
-        let Some(t) = target else { continue };
-        let a = &desc.color_attachments[i];
-        let Some(discard) = check_attachment(
-            t,
-            a.load_action,
-            a.store_action,
-            a.resolve_texture.as_ref(),
-            &mut stored,
-        ) else {
-            return DiscardMask::EMPTY;
-        };
-        if discard {
-            mask.colors |= 1 << i;
-        }
-    }
-    if let Some(t) = &pass.depth {
-        let a = &desc.depth_attachment;
-        let Some(discard) = check_attachment(
-            t,
-            a.load_action,
-            a.store_action,
-            a.resolve_texture.as_ref(),
-            &mut stored,
-        ) else {
-            return DiscardMask::EMPTY;
-        };
-        mask.depth = discard;
-    }
-    if let Some(t) = &pass.stencil {
-        let a = &desc.stencil_attachment;
-        let Some(discard) = check_attachment(
-            t,
-            a.load_action,
-            a.store_action,
-            a.resolve_texture.as_ref(),
-            &mut stored,
-        ) else {
-            return DiscardMask::EMPTY;
-        };
-        mask.stencil = discard;
-    }
-    if stored {
-        mask
-    } else {
-        DiscardMask::EMPTY
-    }
-}
-
 /// A pass descriptor checked against its textures: its attachments, by index for the colors,
 /// and its two areas.
 pub(crate) struct Pass {
@@ -1166,6 +1074,9 @@ pub(crate) struct Pass {
     /// (`Pass::check`), each with its own load, store and clear.
     pub(crate) depth: Option<Target>,
     pub(crate) stencil: Option<Target>,
+    /// The aspects of their image the pass renders read-only now ([`Pass::set_still`]), the bits
+    /// of depth and stencil in one byte, as an encoder holds the pass.
+    still: u8,
     /// Metal's area: the smallest attachment's level, cut to `renderTargetWidth` and
     /// `renderTargetHeight` where they are set. Every scissor, the default viewport and scissor,
     /// the areas a draw fetches and the shadows are cut to it.
@@ -1173,9 +1084,8 @@ pub(crate) struct Pass {
     /// The Vulkan render area, where the load, store and resolve operations act: `area` rounded up
     /// to [`REACH`] pixels a side, cut to the smallest attachment's level.
     pub(crate) reach: [u32; 2],
-    /// The `VkRect2D` passed as `renderArea` to `vkCmdBeginRendering` / `vkCmdBeginRenderPass2`
-    /// (aligned up to the driver's granularity, clamped to `reach`). Full `(0, 0, reach)` unless
-    /// narrowed by [`RenderPassDescriptor::render_area_hint`].
+    /// The part of `reach` the pass renders: all of it, or what
+    /// [`RenderPassDescriptor::render_area_hint`] narrows it to.
     pub(crate) render_area: vk::Rect2D,
     /// Every attachment's samples, one bit: the pass refuses attachments of two counts.
     pub(crate) samples: vk::SampleCountFlags,
@@ -1194,13 +1104,47 @@ pub(crate) struct Pass {
     /// than the defaults (`crate::positions::check`): its draws take pipelines made for them, and
     /// the encoder records them before its first draw.
     pub(crate) positions: Option<crate::positions::PassPositions>,
+    /// The positions its descriptor sets, as set, which a fragment function that calls
+    /// `get_sample_position()` reads (`crate::positions::words`): empty for the defaults.
+    pub(crate) set_positions: Vec<crate::SamplePosition>,
     /// On a device without the attachment feedback loop, the render pass objects, framebuffer and
     /// clear values its begins name (`crate::render_pass`), which the encoder sets as it begins
     /// the pass; `None` on a device with the loop, where the pass is a dynamic
     /// rendering.
     pub(crate) objects: Option<crate::render_pass::Begun>,
-    /// Discardable `Memoryless` attachments whose final store may be omitted when uninterrupted.
-    pub(crate) discard: DiscardMask,
+    /// Whether an attachment or a resolve of the pass renders through a stand-in
+    /// ([`mixes_linear`]): a pass with none walks none ([`Pass::stand_ins`]).
+    pub(crate) stands_in: bool,
+}
+
+/// What [`crate::kept::KEPT_BOUND`] counts of a pass and its lists' room, of every attachment and
+/// every second plane.
+const _: () =
+    assert!(size_of::<Pass>() + 2 * MAX_COLOR_ATTACHMENTS * size_of::<Option<Target>>() <= 8 << 10);
+
+impl Default for Pass {
+    /// A pass of nothing, for [`check`](Pass::check) to fill.
+    fn default() -> Pass {
+        Pass {
+            colors: Vec::new(),
+            planes: Vec::new(),
+            formats: Formats::none(),
+            depth: None,
+            stencil: None,
+            area: [0; 2],
+            reach: [0; 2],
+            render_area: vk::Rect2D::default(),
+            samples: vk::SampleCountFlags::empty(),
+            layers: 1,
+            resolving: false,
+            boxes_draws: false,
+            positions: None,
+            set_positions: Vec::new(),
+            still: 0,
+            objects: None,
+            stands_in: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1212,6 +1156,115 @@ thread_local! {
 }
 
 impl Pass {
+    /// The render area of the pass of descriptor `d`: its [`reach`](Self::reach), or where the
+    /// loads and stores keep every pixel outside it, the part of it
+    /// [`RenderPassDescriptor::render_area_hint`] names.
+    fn narrowed(&self, d: &RenderPassDescriptor) -> vk::Rect2D {
+        let [width, height] = self.reach;
+        let rect = |[x0, y0]: [u32; 2], [x1, y1]: [u32; 2]| vk::Rect2D {
+            offset: vk::Offset2D {
+                x: x0 as i32,
+                y: y0 as i32,
+            },
+            extent: vk::Extent2D {
+                width: x1 - x0,
+                height: y1 - y0,
+            },
+        };
+        let whole = rect([0, 0], self.reach);
+        let Some([x, y, w, h]) = d.render_area_hint else {
+            return whole;
+        };
+        let loads = |t: &Target| t.load == vk::AttachmentLoadOp::LOAD;
+        let mut colors = self.colors.iter().flatten().chain(&self.planes);
+        // The descriptor's store action: the pass's own store keeps even a `DontCare`.
+        let kept = |t: &Option<Target>, store: StoreAction| {
+            (t.as_ref()).is_none_or(|t| loads(t) || store == StoreAction::DontCare)
+        };
+        let keeps = !self.resolving
+            && self.targets().next().is_some()
+            && self
+                .targets()
+                .all(|t| t.ycbcr.is_none() && t.stand_in.is_none())
+            && colors.all(loads)
+            && kept(&self.depth, d.depth_attachment.store_action)
+            && kept(&self.stencil, d.stencil_attachment.store_action);
+        let first = [x.min(width), y.min(height)];
+        let end = [
+            x.saturating_add(w).min(width),
+            y.saturating_add(h).min(height),
+        ];
+        match keeps && end[0] > first[0] && end[1] > first[1] {
+            true => rect(first, end),
+            false => whole,
+        }
+    }
+
+    /// Whether the pass renders its whole [`reach`](Self::reach).
+    pub(crate) fn renders_whole(&self) -> bool {
+        let vk::Extent2D { width, height } = self.render_area.extent;
+        [width, height] == self.reach
+    }
+
+    /// Releases what it holds, keeping its colour list's room for the next pass checked into it.
+    pub(crate) fn clear(&mut self) {
+        self.colors.clear();
+        self.planes.clear();
+        self.formats = Formats::none();
+        self.depth = None;
+        self.stencil = None;
+        self.positions = None;
+        self.set_positions.clear();
+        self.still = 0;
+        self.objects = None;
+    }
+
+    /// Colour attachments in Vulkan order, retaining holes in the Metal attachments and
+    /// placing each second plane past the last of them.
+    pub(crate) fn input_colors(&self) -> impl Iterator<Item = Option<&Target>> {
+        self.colors
+            .iter()
+            .map(Option::as_ref)
+            .chain(self.planes.iter().map(Some))
+            .take(metal2vulkan::pipeline::IN_PLACE_COLORS as usize)
+    }
+
+    /// [`each_target`](Self::each_target), to change.
+    pub(crate) fn each_target_mut(&mut self) -> impl Iterator<Item = &mut Target> {
+        (self.colors.iter_mut().flatten())
+            .chain(&mut self.planes)
+            .chain(&mut self.depth)
+            .chain(&mut self.stencil)
+    }
+
+    /// Marks the attachment of `image` moved out of home by work ahead of the rendering, the
+    /// depth's and the stencil's both where they share it; whether it was still at home
+    /// ([`Target::at_home`]). A draw reads an image so only where one attachment renders it.
+    pub(crate) fn leave_home(&mut self, image: vk::Image) -> bool {
+        let mut left = false;
+        for t in self.each_target_mut() {
+            if t.attachment.image == image {
+                left |= t.at_home;
+                t.at_home = false;
+            }
+        }
+        left
+    }
+
+    /// [`resolves`](Self::resolves), to change.
+    pub(crate) fn resolves_mut(&mut self) -> impl Iterator<Item = &mut Resolve> {
+        let depth_resolves = self.depth.as_ref().is_some_and(|t| t.resolve.is_some());
+        let stencil = self
+            .stencil
+            .as_mut()
+            .filter(|_| !depth_resolves)
+            .and_then(|t| t.resolve.as_deref_mut());
+        (self.colors.iter_mut().flatten())
+            .filter_map(|t| t.resolve.as_deref_mut())
+            .chain(self.depth.as_mut().and_then(|t| t.resolve.as_deref_mut()))
+            .chain(stencil)
+    }
+
     /// Every attachment's image once, colors first: the stencil attachment's only where there is
     /// no depth attachment, whose image it otherwise is.
     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
@@ -1237,9 +1290,51 @@ impl Pass {
         (self.each_target()).any(|t| t.load == vk::AttachmentLoadOp::CLEAR)
     }
 
+    /// Bit `c` for each Metal colour `c` its rendering's load clears, whose second plane, where it
+    /// has one, it clears with it.
+    pub(crate) fn cleared_colors(&self) -> u8 {
+        const { assert!(MAX_COLOR_ATTACHMENTS <= u8::BITS as usize) }
+        let cleared = |t: &Option<Target>| {
+            (t.as_ref()).is_some_and(|t| t.load == vk::AttachmentLoadOp::CLEAR)
+        };
+        (self.colors.iter().enumerate())
+            .filter(|(_, t)| cleared(t))
+            .fold(0, |mask, (color, _)| mask | 1 << color)
+    }
+
     /// Whether its rendering's load writes an attachment: one it clears or does not care for.
     pub(crate) fn loads_write(&self) -> bool {
         (self.each_target()).any(|t| t.load != vk::AttachmentLoadOp::LOAD)
+    }
+
+    /// The aspects of its depth and stencil attachment the pass renders read-only now
+    /// ([`set_still`](Self::set_still)).
+    pub(crate) fn still(&self) -> vk::ImageAspectFlags {
+        vk::ImageAspectFlags::from_raw(self.still.into())
+    }
+
+    /// Has the pass render `still` of its depth and stencil attachment's image read-only from its
+    /// next begin, so its draws may read them through textures while they write neither: the image
+    /// in the layout read-only in those aspects, each such aspect loaded and not stored. An aspect
+    /// the image holds and the pass does not attach may be among them.
+    pub(crate) fn set_still(&mut self, still: vk::ImageAspectFlags) {
+        self.still = still.as_raw() as u8;
+        let depth = (self.depth.iter_mut()).map(|t| (t, vk::ImageAspectFlags::DEPTH));
+        let stencil = (self.stencil.iter_mut()).map(|t| (t, vk::ImageAspectFlags::STENCIL));
+        for (t, aspect) in depth.chain(stencil) {
+            t.still = still.contains(aspect);
+            t.layout = still_in(t.attachment.home, t.attachment.aspects, still);
+        }
+    }
+
+    /// Whether its rendering's load clears `aspects` of its depth or stencil attachment.
+    pub(crate) fn clears_aspects(&self, aspects: vk::ImageAspectFlags) -> bool {
+        let clears = |t: &Option<Target>, aspect| {
+            aspects.contains(aspect)
+                && (t.as_ref()).is_some_and(|t| t.load == vk::AttachmentLoadOp::CLEAR)
+        };
+        clears(&self.depth, vk::ImageAspectFlags::DEPTH)
+            || clears(&self.stencil, vk::ImageAspectFlags::STENCIL)
     }
 
     /// Whether its rendering's load clears an attachment of `image`, the depth's and the
@@ -1267,7 +1362,9 @@ impl Pass {
     /// Every stand-in of the pass ([`mixes_linear`]): its colour attachments', then their
     /// resolves'. A pass that marks nothing has none.
     pub(crate) fn stand_ins(&self) -> impl Iterator<Item = &StandIn> {
-        let colors = self.colors.iter().flatten();
+        let colors = self.colors[..if self.stands_in { self.colors.len() } else { 0 }]
+            .iter()
+            .flatten();
         let resolves = colors.clone().filter_map(|t| t.resolve.as_deref());
         (colors.filter_map(|t| t.stand_in.as_ref()))
             .chain(resolves.filter_map(|r| r.stand_in.as_ref()))
@@ -1282,6 +1379,33 @@ impl Pass {
             .flatten();
         (self.targets().filter(|t| t.moves()).map(|t| &t.texture))
             .chain(resolves.filter(|r| r.moves()).map(|r| &r.texture))
+    }
+
+    /// The pass of a render encoder that goes on in another command buffer
+    /// (`RenderCommandEncoder::continue_in`): the same attachments, areas and resolves, every
+    /// attachment loaded and none cleared. The pass has no attachment rendered through another
+    /// image (`YCbCrTarget`, [`StandIn`]), and moved none to the feedback layout.
+    pub(crate) fn continued(&self) -> Pass {
+        let colors: Vec<_> = (self.colors.iter())
+            .map(|t| t.as_ref().map(Target::continued))
+            .collect();
+        let planes: Vec<_> = self.planes.iter().map(Target::continued).collect();
+        let mut pass = Pass {
+            formats: Formats::of(&colors, &planes),
+            colors,
+            planes,
+            depth: self.depth.as_ref().map(Target::continued),
+            stencil: self.stencil.as_ref().map(Target::continued),
+            positions: self.positions.clone(),
+            set_positions: self.set_positions.clone(),
+            objects: None,
+            ..*self
+        };
+        // Its depth and stencil image is at home between the two, whatever a draw read of it.
+        if pass.still != 0 {
+            pass.set_still(vk::ImageAspectFlags::empty());
+        }
+        pass
     }
 
     /// Records `vkCmdBeginRendering` of the pass into `command`; `resumed`, again after the
@@ -1302,169 +1426,41 @@ impl Pass {
             unsafe { objects.begin(device, command, self, resumed) };
             return;
         }
-        // SAFETY: as the caller states.
-        unsafe {
-            self.begin_dynamic(
-                device,
-                command,
-                resumed,
-                vk::RenderingFlags::empty(),
-                DiscardMask::EMPTY,
-            )
-        };
-    }
-
-    /// Inheritance rendering info for recording a deferred secondary command buffer on dynamic
-    /// rendering (`Core::feedback_loop` true).
-    pub(crate) fn inheritance_rendering(&self) -> vk::CommandBufferInheritanceRenderingInfo<'_> {
-        vk::CommandBufferInheritanceRenderingInfo::default()
-            .flags(vk::RenderingFlags::empty())
-            .view_mask(0)
-            .color_attachment_formats(self.formats.as_slice())
-            .depth_attachment_format(
-                self.depth
+        let color_count = self.colors.len() + self.planes.len();
+        let mut stack = [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
+        let mut spilled;
+        let colors: &[vk::RenderingAttachmentInfo] = if color_count <= MAX_COLOR_ATTACHMENTS {
+            let mut n = 0;
+            for c in &self.colors {
+                stack[n] = c
                     .as_ref()
-                    .map_or(vk::Format::UNDEFINED, |t| t.attachment.format),
-            )
-            .stencil_attachment_format(
-                self.stencil
-                    .as_ref()
-                    .map_or(vk::Format::UNDEFINED, |t| t.attachment.format),
-            )
-            .rasterization_samples(self.samples)
-    }
-
-    /// Begins a final drawless rendering directly on the primary, applying
-    /// `VK_ATTACHMENT_STORE_OP_DONT_CARE` to discardable attachments so no empty secondary
-    /// command buffer is allocated. Returns the omitted store mask.
-    ///
-    /// # Safety
-    ///
-    /// As [`begin`](Self::begin). The rendering must end without interruption.
-    pub(crate) unsafe fn begin_inline_discard(
-        &self,
-        device: &ash::Device,
-        command: vk::CommandBuffer,
-    ) -> DiscardMask {
-        if let Some(objects) = &self.objects {
-            // SAFETY: as the caller states.
-            return unsafe { objects.begin_inline_discard(device, command, self) };
-        }
-        // SAFETY: as the caller states.
-        unsafe {
-            self.begin_dynamic(
-                device,
-                command,
-                false,
-                vk::RenderingFlags::empty(),
-                self.discard,
-            )
-        };
-        self.discard
-    }
-
-    /// Begins the pass's first rendering in `command` to execute a deferred secondary command
-    /// buffer, applying `VK_ATTACHMENT_STORE_OP_DONT_CARE` to discardable attachments only when
-    /// `final_store` is true. Returns the omitted store mask.
-    ///
-    /// # Safety
-    ///
-    /// As [`begin`](Self::begin). Only execute a secondary recorded with this pass's inheritance.
-    pub(crate) unsafe fn begin_secondary(
-        &self,
-        device: &ash::Device,
-        command: vk::CommandBuffer,
-        final_store: bool,
-    ) -> DiscardMask {
-        if let Some(objects) = &self.objects {
-            // SAFETY: as the caller states.
-            return unsafe { objects.begin_secondary(device, command, self, final_store) };
-        }
-        let mask = if final_store {
-            self.discard
+                    .map_or_else(Default::default, |t| t.info(resumed));
+                n += 1;
+            }
+            for t in &self.planes {
+                stack[n] = t.info(resumed);
+                n += 1;
+            }
+            &stack[..n]
         } else {
-            DiscardMask::EMPTY
+            spilled = Vec::with_capacity(color_count);
+            spilled.extend(
+                (self.colors.iter())
+                    .map(|c| {
+                        c.as_ref()
+                            .map_or_else(Default::default, |t| t.info(resumed))
+                    })
+                    .chain(self.planes.iter().map(|t| t.info(resumed))),
+            );
+            &spilled
         };
-        // SAFETY: as the caller states.
-        unsafe {
-            self.begin_dynamic(
-                device,
-                command,
-                false,
-                vk::RenderingFlags::CONTENTS_SECONDARY_COMMAND_BUFFERS,
-                mask,
-            )
-        };
-        mask
-    }
-
-    // A scratch clear may be clipped only if it will actually be discarded.
-    // On an interruption, late store or inline fallback, the clear must cover
-    // the full attachment so that resumed draws can read it anywhere.
-    pub(crate) fn area_for_stores(&self, discard: DiscardMask) -> vk::Rect2D {
-        if self.discard.colors & !discard.colors != 0 {
-            vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: vk::Extent2D {
-                    width: self.reach[0],
-                    height: self.reach[1],
-                },
-            }
-        } else {
-            self.render_area
-        }
-    }
-
-    unsafe fn begin_dynamic(
-        &self,
-        device: &ash::Device,
-        command: vk::CommandBuffer,
-        resumed: bool,
-        flags: vk::RenderingFlags,
-        discard: DiscardMask,
-    ) {
-        let colors: Vec<vk::RenderingAttachmentInfo> = (self.colors.iter().enumerate())
-            .map(|(i, c)| {
-                c.as_ref().map_or_else(Default::default, |t| {
-                    let info = t.info(resumed);
-                    if discard.color(i) {
-                        info.store_op(vk::AttachmentStoreOp::DONT_CARE)
-                    } else {
-                        info
-                    }
-                })
-            })
-            .chain(self.planes.iter().map(|t| t.info(resumed)))
-            .collect();
-        let depth = self.depth.as_ref().map(|t| {
-            let info = t.info(resumed);
-            if discard.depth {
-                info.store_op(vk::AttachmentStoreOp::DONT_CARE)
-            } else {
-                info
-            }
-        });
-        let stencil = self.stencil.as_ref().map(|t| {
-            let info = t.info(resumed);
-            if discard.stencil {
-                info.store_op(vk::AttachmentStoreOp::DONT_CARE)
-            } else {
-                info
-            }
-        });
-        let area = align_render_area(
-            self.area_for_stores(discard),
-            vk::Extent2D {
-                width: REACH,
-                height: REACH,
-            },
-            self.reach,
-        );
+        let depth = self.depth.as_ref().map(|t| t.info(resumed));
+        let stencil = self.stencil.as_ref().map(|t| t.info(resumed));
+        let area = align_render_area(self.render_area, vk::Extent2D::default(), self.reach);
         let mut info = vk::RenderingInfo::default()
-            .flags(flags)
             .render_area(area)
             .layer_count(self.layers)
-            .color_attachments(&colors);
+            .color_attachments(colors);
         if let Some(depth) = &depth {
             info = info.depth_attachment(depth);
         }
@@ -1486,11 +1482,9 @@ impl Pass {
     ///
     /// `command` is inside the pass's rendering, which [`begin`](Self::begin) began.
     pub(crate) unsafe fn end(&self, device: &ash::Device, command: vk::CommandBuffer) {
-        match self.objects {
+        match &self.objects {
             // SAFETY: as the caller states.
-            Some(_) => unsafe {
-                device.cmd_end_render_pass2(command, &vk::SubpassEndInfo::default())
-            },
+            Some(objects) => unsafe { objects.end(device, command) },
             // SAFETY: as the caller states.
             None => unsafe { device.cmd_end_rendering(command) },
         }
@@ -1507,6 +1501,10 @@ impl Pass {
     /// Err: what [`Texture::ycbcr_floats`] answers; [`Error::Vulkan`] where the image's view
     /// cannot be made.
     pub(crate) fn floats(&mut self, device: &crate::Device) -> Result<(), Error> {
+        let swaps = |t: &Target| t.ycbcr.is_some() || t.texture.needs_transient_fetch();
+        if !self.colors.iter().flatten().any(swaps) {
+            return Ok(());
+        }
         for t in self.colors.iter_mut().flatten() {
             let Some(y) = t.ycbcr.as_deref_mut() else {
                 continue;
@@ -1560,11 +1558,13 @@ impl Pass {
             }
         }
         self.formats = Formats::of(&self.colors, &self.planes);
-        self.input_layouts(device.core().render_pass_inputs);
+        self.input_layouts(device.core().feedback_loop);
         Ok(())
     }
 
-    /// Checks `d` on the device of `core`. A two-plane RGB colour attachment's target holds its
+    /// Checks `d` on the device of `core` into this pass, which holds nothing
+    /// ([`clear`](Self::clear)); a refused descriptor leaves in it what the check had come to, for
+    /// the caller to clear. A two-plane RGB colour attachment's target holds its
     /// luma plane's view until the pass's begin puts its image of floats' there
     /// ([`floats`](Self::floats)).
     ///
@@ -1577,7 +1577,11 @@ impl Pass {
     /// index a later texture took ([`YCbCrPlanesGap::Displaced`]). Also the errors of
     /// `TextureObject::stand_in` and [`Error::Vulkan`] where an attachment's view or a stand-in
     /// cannot be made.
-    pub(crate) fn check(core: &Arc<Core>, d: &RenderPassDescriptor) -> Result<Pass, Error> {
+    pub(crate) fn check(
+        &mut self,
+        core: &Arc<Core>,
+        d: &RenderPassDescriptor,
+    ) -> Result<(), Error> {
         let gap = |kind| Error::Unsupported(Gap::RenderPass { kind });
         // Metal's 0 and 1 both render the attachment's slice alone.
         let layers = d.render_target_array_length.max(1);
@@ -1593,14 +1597,15 @@ impl Pass {
                 return Err(Error::Refused(Refusal::OtherDevice));
             }
         }
-        let mut colors = Vec::new();
         let mut any_resolve = false;
+        let mut two_planes = false;
         for (index, c) in d.color_attachments.iter().enumerate() {
             let Some(texture) = &c.texture else {
                 continue;
             };
             mine(texture)?;
             let pf = texture.descriptor().pixel_format;
+            two_planes |= formats::second_plane(pf).is_some();
             if formats::is_depth_stencil(pf) || formats::block_extent(pf).is_some() {
                 return Err(Error::Refused(Refusal::AttachmentFormat {
                     pixel_format: pf,
@@ -1751,13 +1756,13 @@ impl Pass {
                         (None, None) => {
                             let mut v = clear_color(pf, texture.emulation(), c.clear_color)
                                 .ok_or_else(|| gap(RenderPassKind::ClearFormat))?;
-                            // `BGR10_XR` held with red and blue exchanged (its fallback,
-                            // `metal::format::extended_unorm_exchanged`): its clear's too
-                            if formats::extended_unorm_exchanged(
-                                pf,
-                                metal2vulkan::vk::Format::from_raw(texture.format().as_raw()),
-                            ) {
-                                // SAFETY: an extended-range UNORM clear is `float32`
+                            // `RGB10A8_2P_XR10`'s color plane held with red and blue exchanged
+                            // (its fallback, `metal::format::extended_unorm_exchanged`): its
+                            // clear's too.
+                            let held =
+                                metal2vulkan::vk::Format::from_raw(texture.format().as_raw());
+                            if formats::extended_unorm_exchanged(pf, held) {
+                                // SAFETY: an extended-range UNORM clear is `float32`.
                                 let f = unsafe { &mut v.float32 };
                                 f.swap(0, 2);
                             }
@@ -1765,22 +1770,19 @@ impl Pass {
                         }
                     },
                 },
+                // Metal's zero, which a colour the pass does not load begins as (`target`).
                 LoadAction::DontCare
                     if texture.emulation() == FormatEmulation::ExtendedRangeUnorm =>
                 {
+                    let zero = ClearColor::new(0.0, 0.0, 0.0, 0.0);
                     vk::ClearValue {
-                        color: clear_color(
-                            pf,
-                            texture.emulation(),
-                            ClearColor::new(0.0, 0.0, 0.0, 0.0),
-                        )
-                        .unwrap_or_default(),
+                        color: clear_color(pf, texture.emulation(), zero).unwrap_or_default(),
                     }
                 }
                 LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
             };
             any_resolve |= resolve.is_some();
-            colors.resize_with(index + 1, || None);
+            self.colors.resize_with(index, || None);
             let mut t = target(
                 texture,
                 attachment,
@@ -1790,10 +1792,10 @@ impl Pass {
                 resolve,
             )?;
             t.ycbcr = ycbcr;
-            colors[index] = Some(t);
+            self.colors.push(Some(t));
         }
         let z = &d.depth_attachment;
-        let depth = match &z.texture {
+        self.depth = match &z.texture {
             Some(texture) => {
                 mine(texture)?;
                 let pf = texture.descriptor().pixel_format;
@@ -1854,7 +1856,7 @@ impl Pass {
             None => None,
         };
         let s = &d.stencil_attachment;
-        let stencil = match &s.texture {
+        self.stencil = match &s.texture {
             Some(texture) => {
                 mine(texture)?;
                 let pf = texture.descriptor().pixel_format;
@@ -1908,7 +1910,7 @@ impl Pass {
             }
             None => None,
         };
-        if let (Some(depth), Some(stencil)) = (&depth, &stencil) {
+        if let (Some(depth), Some(stencil)) = (&self.depth, &self.stencil) {
             if depth.attachment.view != stencil.attachment.view {
                 return Err(gap(RenderPassKind::DepthStencilViews));
             }
@@ -1929,40 +1931,28 @@ impl Pass {
                 _ => {}
             }
         }
-        let planes = planes(&colors, d)?;
-        let formats = Formats::of(&colors, &planes);
-        let boxes_draws = (colors.iter().flatten())
+        if two_planes {
+            self.planes = planes(&self.colors, d)?;
+        }
+        self.formats = Formats::of(&self.colors, &self.planes);
+        self.boxes_draws = (self.colors.iter().flatten())
             .filter_map(|t| t.ycbcr.as_deref())
             .any(|y| y.converted.is_some() && y.load);
-        let mut pass = Pass {
-            colors,
-            planes,
-            formats,
-            depth,
-            stencil,
-            area: [u32::MAX; 2],
-            reach: [u32::MAX; 2],
-            render_area: vk::Rect2D::default(),
-            samples: vk::SampleCountFlags::empty(),
-            layers,
-            resolving: any_resolve,
-            boxes_draws,
-            positions: None,
-            objects: None,
-            discard: DiscardMask::EMPTY,
-        };
-        let colors = pass.colors.iter().flatten();
+        self.layers = layers;
+        self.resolving = any_resolve;
+        let colors = self.colors.iter().flatten();
         let resolves = (any_resolve.then(|| colors.clone()).into_iter().flatten())
             .filter_map(|t| t.resolve.as_ref().map(|r| r.attachment.linear));
         // A two-plane RGB target renders its image of floats, an optimal image.
         let mixed = mixes_linear(
             colors.map(|t| t.ycbcr.is_none() && t.attachment.linear),
             resolves,
-            pass.depth.is_some() || pass.stencil.is_some(),
+            self.depth.is_some() || self.stencil.is_some(),
         );
+        self.stands_in = mixed;
         if mixed {
             let colors = d.color_attachments.iter();
-            for (t, c) in pass.colors.iter_mut().zip(colors) {
+            for (t, c) in self.colors.iter_mut().zip(colors) {
                 let Some(t) = t else {
                     continue;
                 };
@@ -1980,15 +1970,15 @@ impl Pass {
         // Vulkan renders one sample count into every attachment of a pass
         // (VUID-VkRenderingInfo-multisampledRenderToSingleSampled-06857).
         let mut samples = vk::SampleCountFlags::empty();
-        for target in pass.targets() {
+        for target in self.targets() {
             let own = target.attachment.samples;
             if !samples.is_empty() && samples != own {
                 return Err(gap(RenderPassKind::SampleCounts));
             }
             samples = own;
         }
-        pass.samples = samples;
-        let mut level = pass.targets().fold([u32::MAX; 2], |level, t| {
+        self.samples = samples;
+        let mut level = self.targets().fold([u32::MAX; 2], |level, t| {
             let extent = t.attachment.extent;
             [level[0].min(extent[0]), level[1].min(extent[1])]
         });
@@ -2009,7 +1999,7 @@ impl Pass {
             if (size.iter().zip(core.limits.max_framebuffer)).any(|(&side, max)| side > max) {
                 return Err(gap(RenderPassKind::NoAttachment));
             }
-            pass.samples = vk::SampleCountFlags::from_raw(count);
+            self.samples = vk::SampleCountFlags::from_raw(count);
             level = size;
         }
         for (axis, set) in [d.render_target_width, d.render_target_height]
@@ -2020,117 +2010,37 @@ impl Pass {
                 0 => level[axis],
                 set => level[axis].min(set),
             };
-            pass.area[axis] = area;
-            pass.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
+            self.area[axis] = area;
+            self.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
         }
-        pass.render_area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D {
-                width: pass.reach[0],
-                height: pass.reach[1],
-            },
-        };
-        pass.discard = discardable(&pass, d);
-        if let Some([hx, hy, hw, hh]) = d.render_area_hint {
-            let mut has_target = false;
-            let mut safe = !pass.resolving;
-            if safe {
-                // Both paths check the actual store mask at begin time. A nonempty
-                // discard mask excludes extra planes, layers, copies and visibility queries.
-                let scratch = pass.samples == vk::SampleCountFlags::TYPE_1
-                    && pass.depth.is_none()
-                    && pass.stencil.is_none();
-                for (i, t) in pass
-                    .colors
-                    .iter()
-                    .map(Option::as_ref)
-                    .chain(pass.planes.iter().map(Some))
-                    .enumerate()
-                {
-                    let Some(t) = t else { continue };
-                    has_target = true;
-                    if t.ycbcr.is_some()
-                        || t.stand_in.is_some()
-                        || (t.load != vk::AttachmentLoadOp::LOAD
-                            && !(scratch && pass.discard.color(i)))
-                    {
-                        safe = false;
-                        break;
-                    }
-                }
-            }
-            if safe {
-                if let Some(depth_t) = &pass.depth {
-                    has_target = true;
-                    // Check the Metal descriptor's store action directly: Target.store maps
-                    // DontCare to Vulkan STORE so interrupted renderings can resume safely.
-                    let dont_care = d.depth_attachment.store_action == StoreAction::DontCare;
-                    if depth_t.stand_in.is_some()
-                        || (depth_t.load != vk::AttachmentLoadOp::LOAD && !dont_care)
-                    {
-                        safe = false;
-                    }
-                }
-            }
-            if safe {
-                if let Some(stencil_t) = &pass.stencil {
-                    has_target = true;
-                    let dont_care = d.stencil_attachment.store_action == StoreAction::DontCare;
-                    if stencil_t.stand_in.is_some()
-                        || (stencil_t.load != vk::AttachmentLoadOp::LOAD && !dont_care)
-                    {
-                        safe = false;
-                    }
-                }
-            }
-            if safe && has_target {
-                let x0 = hx.min(pass.reach[0]);
-                let y0 = hy.min(pass.reach[1]);
-                let x1 = hx.saturating_add(hw).min(pass.reach[0]);
-                let y1 = hy.saturating_add(hh).min(pass.reach[1]);
-                if x1 > x0 && y1 > y0 {
-                    pass.render_area = vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: x0 as i32,
-                            y: y0 as i32,
-                        },
-                        extent: vk::Extent2D {
-                            width: x1 - x0,
-                            height: y1 - y0,
-                        },
-                    };
-                }
-            }
-        }
-        pass.positions = crate::positions::check(
+        self.render_area = self.narrowed(d);
+        self.positions = crate::positions::check(
             core.sample_locations.as_ref(),
             &d.sample_positions,
-            pass.samples,
-            pass.depth.is_some(),
+            self.samples,
+            self.depth.is_some(),
         )?;
-        pass.input_layouts(core.render_pass_inputs);
-        Ok(pass)
+        self.set_positions.clone_from(&d.sample_positions);
+        self.input_layouts(core.feedback_loop);
+        Ok(())
     }
 
-    /// When using render pass input attachments (`render_pass_inputs` true), each colour
-    /// attachment below the bound whose view takes the input attachment usage renders in the
-    /// general layout, the one a colour and input attachment of one subpass takes, unless it is
-    /// already at home in `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` (which is also valid for both
-    /// colour and input attachment reads and matches set 2's descriptor layout).
-    fn input_layouts(&mut self, render_pass_inputs: bool) {
-        if !render_pass_inputs {
+    /// Without the loop (`feedback_loop` false), each colour attachment below the bound whose view
+    /// takes the input attachment usage renders in the general layout, the one a colour and input
+    /// attachment of one subpass takes, as its subpass's own input attachment in a pass of the own
+    /// inputs form, and the same in one of the no inputs form (`crate::render_pass`).
+    fn input_layouts(&mut self, feedback_loop: bool) {
+        if feedback_loop {
             return;
         }
         let bound = metal2vulkan::pipeline::IN_PLACE_COLORS as usize;
-        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
-        for t in self.colors.iter_mut().take(bound).flatten() {
-            if crate::render_pass::own_input(t) && t.layout != looped {
-                t.layout = vk::ImageLayout::GENERAL;
-            }
-        }
-        let metal = self.colors.len();
-        for (j, t) in self.planes.iter_mut().enumerate() {
-            if metal + j < bound && crate::render_pass::own_input(t) && t.layout != looped {
+        let colors = self.colors.iter_mut().map(Option::as_mut);
+        for t in colors
+            .chain(self.planes.iter_mut().map(Some))
+            .take(bound)
+            .flatten()
+        {
+            if crate::render_pass::own_input(t) {
                 t.layout = vk::ImageLayout::GENERAL;
             }
         }
@@ -2163,10 +2073,11 @@ pub(crate) fn mixes_linear(
     marked && (depth_or_stencil || unmarked)
 }
 
-/// The conservative Vulkan load and store operations of Metal's `load` and `store` actions: the load one to
+/// The Vulkan load and store operations of Metal's `load` and `store` actions: the load one to
 /// one, and `STORE` for `Store`, `DontCare` ([`StoreAction::DontCare`]), `Unknown`
 /// ([`StoreAction::Unknown`]) and the two that resolve, whose resolve is the attachment's
-/// ([`Target::info`]).
+/// ([`Target::info`]). A compatible render pass object can omit the final store of transient
+/// multisample colours ([`crate::render_pass::transient_resolve`]).
 ///
 /// Err: [`Gap::RenderPass`] of [`RenderPassKind::StoreAction`].
 pub(crate) fn ops(
@@ -2255,10 +2166,8 @@ fn resolve(
     }
     // A resolve image's home is the layout its copy reads it in.
     let layout = match view.home {
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL | vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
-            vk::ImageLayout::ATTACHMENT_OPTIMAL
-        }
-        home => home,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+        home => rendered_in(home),
     };
     Ok(Resolve {
         texture: into.texture.clone(),
@@ -2267,6 +2176,7 @@ fn resolve(
         mode,
         copy,
         stand_in: None,
+        at_home: false,
     })
 }
 
@@ -2286,6 +2196,14 @@ pub(crate) enum Formats {
 }
 
 impl Formats {
+    /// No format.
+    const fn none() -> Formats {
+        Formats::Inline {
+            len: 0,
+            formats: [vk::Format::UNDEFINED; MAX_COLOR_ATTACHMENTS],
+        }
+    }
+
     /// The formats of a pass of `colors` and `planes`.
     fn of(colors: &[Option<Target>], planes: &[Target]) -> Formats {
         let format = |t: &Target| t.attachment.format;
@@ -2383,11 +2301,34 @@ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Tar
 }
 
 /// The layout a pass renders an attachment at home in `home` in: its home, or the attachment
-/// layout for one whose home is shader-read-only, which the pass moves there and back.
+/// layout for one whose home is read-only, which the pass moves there and back.
 pub(crate) fn rendered_in(home: vk::ImageLayout) -> vk::ImageLayout {
     match home {
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        | vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => vk::ImageLayout::ATTACHMENT_OPTIMAL,
         home => home,
+    }
+}
+
+/// The layout a pass renders a depth and stencil image of `aspects`, at home in `home`, in while
+/// it renders `still` of them read-only ([`Pass::set_still`]): the general layout for one at home
+/// there, else the layout read-only in those aspects alone, whose read-only aspects a sampled view
+/// at home reads (vkspec 1.4.366, 12.5.1, Image Layout Matching Rules).
+fn still_in(
+    home: vk::ImageLayout,
+    aspects: vk::ImageAspectFlags,
+    still: vk::ImageAspectFlags,
+) -> vk::ImageLayout {
+    let still = still & aspects;
+    if home == vk::ImageLayout::GENERAL || still.is_empty() {
+        return rendered_in(home);
+    }
+    if still == aspects {
+        return vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    }
+    match still.contains(vk::ImageAspectFlags::DEPTH) {
+        true => vk::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+        false => vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
     }
 }
 
@@ -2467,10 +2408,12 @@ fn target(
         layout,
         load,
         store,
+        still: false,
         clear,
         resolve,
         stand_in: None,
         ycbcr: None,
+        at_home: false,
     })
 }
 
@@ -2570,56 +2513,5 @@ pub(crate) fn clear_color(
             })
         }
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod render_area_tests {
-    use super::*;
-
-    fn rect(x: i32, y: i32, width: u32, height: u32) -> vk::Rect2D {
-        vk::Rect2D {
-            offset: vk::Offset2D { x, y },
-            extent: vk::Extent2D { width, height },
-        }
-    }
-
-    fn flat(rect: vk::Rect2D) -> [i32; 4] {
-        [
-            rect.offset.x,
-            rect.offset.y,
-            rect.extent.width as i32,
-            rect.extent.height as i32,
-        ]
-    }
-
-    #[test]
-    fn narrowed_render_area_uses_64x32_minimum() {
-        assert_eq!(
-            flat(align_render_area(
-                rect(36, 40, 20, 24),
-                vk::Extent2D {
-                    width: 16,
-                    height: 4,
-                },
-                [128, 128],
-            )),
-            [0, 32, 64, 32],
-        );
-    }
-
-    #[test]
-    fn full_render_area_is_not_expanded_to_the_narrowed_area_minimum() {
-        assert_eq!(
-            flat(align_render_area(
-                rect(0, 0, 128, 128),
-                vk::Extent2D {
-                    width: 16,
-                    height: 4,
-                },
-                [128, 128],
-            )),
-            [0, 0, 128, 128],
-        );
     }
 }

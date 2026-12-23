@@ -94,8 +94,8 @@ UNREQUIRED_PROPERTIES = {
 # requires of every device (`crates/metal2vulkan-runtime/src/floor.rs`: `DEVICE_EXTENSIONS`,
 # `REQUIRED` and `limits()`), each limit at the value the floor needs. A runtime test
 # (`the_floor_profile_states_exactly_the_floor`) holds the committed block equal to floor.rs. The
-# floor's queue family, timestamp bits, memory types and time domains have no profiles-schema form
-# and are not stated.
+# floor's queue family, timestamp bits and memory types have no profiles-schema form and are not
+# stated.
 RUNTIME_FLOOR_BLOCK = "m2v_runtime_floor"
 # The block a `complete_required` derived profile states the core features its version requires
 # and its base profile omits in.
@@ -376,7 +376,6 @@ FEATURE_LIMITS = {
            ("maxTessellationControlTotalOutputComponents", 2048),
            ("maxTessellationEvaluationInputComponents", 64),
            ("maxTessellationEvaluationOutputComponents", 64))},
-    ("VkPhysicalDeviceProperties", "maxFragmentDualSrcAttachments"): ("dualSrcBlend", 1),
     ("VkPhysicalDeviceProperties", "maxSamplerAnisotropy"): ("samplerAnisotropy", 16),
     ("VkPhysicalDeviceProperties", "minTexelGatherOffset"): ("shaderImageGatherExtended", -8),
     ("VkPhysicalDeviceProperties", "maxTexelGatherOffset"): ("shaderImageGatherExtended", 7),
@@ -384,6 +383,7 @@ FEATURE_LIMITS = {
     ("VkPhysicalDeviceProperties", "maxInterpolationOffset"): ("sampleRateShading", 0.4375),
     ("VkPhysicalDeviceProperties", "subPixelInterpolationOffsetBits"): ("sampleRateShading", 4),
     ("VkPhysicalDeviceProperties", "maxClipDistances"): ("shaderClipDistance", 8),
+    ("VkPhysicalDeviceProperties", "maxFragmentDualSrcAttachments"): ("dualSrcBlend", 1),
     ("VkPhysicalDeviceProperties", "pointSizeRange"): ("largePoints", [1.0, 63.0]),
     ("VkPhysicalDeviceProperties", "pointSizeGranularity"): ("largePoints", 1.0),
 }
@@ -1493,8 +1493,8 @@ def derive(registry, data, source, formats):
         provenance["rule"] += (f"; plus the {RUNTIME_FLOOR_BLOCK} block: the device extensions, "
                                "features and limits metal2vulkan-runtime's floor requires "
                                "(crates/metal2vulkan-runtime/src/floor.rs), each limit at the "
-                               "value the floor needs; its queue family, timestamp bits, memory "
-                               "types and time domains have no profiles-schema form")
+                               "value the floor needs; its queue family, timestamp bits and "
+                               "memory types have no profiles-schema form")
     if source.get("runtime_typical"):
         capabilities[RUNTIME_TYPICAL_BLOCK] = copy.deepcopy(RUNTIME_TYPICAL)
         required.append(RUNTIME_TYPICAL_BLOCK)
@@ -1502,9 +1502,9 @@ def derive(registry, data, source, formats):
                                "features metal2vulkan-runtime enables where reported that every "
                                "Vulkan 1.3 venue reports (floor.rs's LINE_EXTENSIONS, "
                                "VK_KHR_swapchain, VK_EXT_robustness2, ONE_FORM, LOGIC_OPS, "
-                               "DUAL_SOURCE_BLENDS, TESS_POINT_SIZES, MULTI_VIEWPORTS, "
-                               "VIEWPORT_INDEX, CLIP_DISTANCES, VERTEX_STORES, LARGE_POINTS, "
-                               "BRESENHAM_LINES, MAINTENANCE4, CACHE_CONTROL, and the small "
+                               "TESS_POINT_SIZES, MULTI_VIEWPORTS, VIEWPORT_INDEX, "
+                               "CLIP_DISTANCES, VERTEX_STORES, LARGE_POINTS, BRESENHAM_LINES, "
+                               "MAINTENANCE4, CACHE_CONTROL, dualSrcBlend, and the small "
                                "floor's storageBuffer8BitAccess and robustness2 features)")
     # A feature a block requires that fixes a property (FEATURE_EXACT_PROPERTIES) or conditions a
     # limit (FEATURE_LIMITS) states its value where a block states the value without the feature.

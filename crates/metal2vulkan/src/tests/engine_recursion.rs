@@ -6,7 +6,8 @@
 //! `visible_function_table` held in an argument buffer (`rec_sum`; `rec_even` and `rec_odd`, each
 //! calling the other), and one whose 64-word private array lives across its recursive call
 //! (`rec_big`), and one that recurses through a function pointer passed as a value (`prec` passes
-//! its own address to the helper `apply`, which calls through it). Each kernel calls them with a
+//! its own address to the helper `apply`, which calls through it), and one whose switch on its
+//! recursive call's answer sends two cases to one block (`pick`). Each kernel calls them with a
 //! depth read per thread, and so do a vertex function (`v_rec`), a fragment function (`f_rec`),
 //! and a tile function (`t_rec`) through `drec`. The pipeline links the visible functions from
 //! the same module.
@@ -36,10 +37,10 @@
 //!
 //! `llvm-as` assembles the module; a missing tool skips visibly.
 
+use crate::bind::FunctionTableWords;
 use crate::budget::{Budget, SPIRV_WORDS};
 use crate::error::{DescriptorError, Error, Limit};
 use crate::library::{FunctionConstantValues, Library};
-use crate::lower::access::function_table::{directory_symbol, snapshot_symbol};
 use crate::lower::select::LowerInputs;
 use crate::metal::PixelFormat;
 use crate::pipeline::compile::{compile_bitcode_linked, EntryRef, LinkedSource};
@@ -58,6 +59,8 @@ use crate::pipeline::{
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::ir::TypedModule;
 
+use super::engine_word_phases::ZERO_UNMAPPED;
+
 /// `out[tid] = drec(depth[tid])`.
 const DIRECT: &str = "k_direct";
 /// `out[2 tid] = table[0](d, args)`, `out[2 tid + 1] = table[1](d, args)`.
@@ -66,10 +69,13 @@ const TABLE: &str = "rec_kernel";
 const BIG: &str = "big_kernel";
 /// `out[tid] = apply(prec, depth[tid])`: `prec` recurses through the pointer `apply` calls.
 const POINTER: &str = "k_pointer";
+/// `out[tid] = pick(depth[tid])`: `pick` switches on what its recursive call answers, two cases
+/// going to one block.
+const PICK: &str = "k_pick";
 /// The functions [`TABLE`]'s pipeline links, in its table's order.
 const SUMS: [&str; 3] = ["rec_sum", "rec_even", "rec_odd"];
-/// The table's id.
-const T: u64 = 0x10;
+/// The table's resource ID: the device address of its words.
+const T: u64 = 0x5_0000_0100;
 
 /// The owned synthetic module.
 const MODULE: &str = r#"; Owned synthetic AIR, in the form Apple's compiler emits for the MSL
@@ -385,6 +391,48 @@ define void @k_pointer(ptr addrspace(1) noundef "air-buffer-no-alias" %out, ptr 
   ret void
 }
 
+; [[visible]] uint pick(uint n) {
+;   if (n == 0) return 1u;
+;   uint a = n * 3, r = pick(n - 1);
+;   switch (r) { case 1: case 7: return a; case 19: return a + 1000; default: return r + 1; }
+; }
+define i32 @pick(i32 noundef %n) local_unnamed_addr #0 {
+entry:
+  %zero = icmp eq i32 %n, 0
+  br i1 %zero, label %done, label %more
+more:
+  %a = mul i32 %n, 3
+  %m = add i32 %n, -1
+  %r = tail call i32 @pick.MTL_VISIBLE_FN_REF(i32 noundef %m) #1
+  switch i32 %r, label %other [
+    i32 1, label %done
+    i32 7, label %done
+    i32 19, label %far
+  ]
+other:
+  %o = add i32 %r, 1
+  br label %done
+far:
+  %f = add i32 %a, 1000
+  br label %done
+done:
+  %v = phi i32 [ 1, %entry ], [ %a, %more ], [ %a, %more ], [ %o, %other ], [ %f, %far ]
+  ret i32 %v
+}
+
+declare i32 @pick.MTL_VISIBLE_FN_REF(i32) local_unnamed_addr section "air.externally_defined"
+
+; kernel void k_pick(...) { out[tid] = pick(depth[tid]); }, its parameters k_direct's.
+define void @k_pick(ptr addrspace(1) noundef "air-buffer-no-alias" %out, ptr addrspace(1) noundef readonly "air-buffer-no-alias" %depth, i32 noundef %tid) local_unnamed_addr #0 {
+  %i = zext i32 %tid to i64
+  %dp = getelementptr inbounds i32, ptr addrspace(1) %depth, i64 %i
+  %d = load i32, ptr addrspace(1) %dp, align 4
+  %r = tail call i32 @pick.MTL_VISIBLE_FN_REF(i32 noundef %d) #1
+  %op = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %i
+  store i32 %r, ptr addrspace(1) %op, align 4
+  ret void
+}
+
 declare float @air.load.implicit_imageblock.f32(i32, <2 x i16>, i32, i16) local_unnamed_addr #6
 declare void @air.store.implicit_imageblock.f32(float, i32, <2 x i16>, i32, i16) local_unnamed_addr #7
 
@@ -400,12 +448,12 @@ attributes #6 = { mustprogress nofree nounwind willreturn memory(read) }
 attributes #7 = { mustprogress nounwind willreturn memory(write) }
 
 !llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
-!air.visible = !{!9, !14, !15, !16, !17, !41, !42, !43, !44, !45, !62}
-!air.kernel = !{!20, !25, !31, !57, !63}
+!air.visible = !{!9, !14, !15, !16, !17, !41, !42, !43, !44, !45, !62, !65}
+!air.kernel = !{!20, !25, !31, !57, !63, !66}
 !air.vertex = !{!47}
 !air.fragment = !{!52}
 !air.compile_options = !{!35, !36, !37}
-!air.visible_function_references = !{!38, !46, !64}
+!air.visible_function_references = !{!38, !46, !64, !67}
 !air.version = !{!39}
 !air.language_version = !{!40}
 
@@ -474,6 +522,9 @@ attributes #7 = { mustprogress nounwind willreturn memory(write) }
 !62 = !{ptr @prec, !10, !12}
 !63 = !{ptr @k_pointer, !21, !22}
 !64 = !{!"air.visible_function_reference", ptr @prec.MTL_VISIBLE_FN_REF, !"prec"}
+!65 = !{ptr @pick, !10, !12}
+!66 = !{ptr @k_pick, !21, !22}
+!67 = !{!"air.visible_function_reference", ptr @pick.MTL_VISIBLE_FN_REF, !"pick"}
 "#;
 
 /// [`MODULE`] assembled.
@@ -514,6 +565,7 @@ fn linked_names(entry: &str) -> &'static [&'static str] {
         DIRECT => &["drec"],
         TABLE => &SUMS,
         POINTER => &["prec"],
+        PICK => &["pick"],
         _ => &["rec_big"],
     }
 }
@@ -593,13 +645,13 @@ pub(super) fn buffer(slot: ResourceSlot, bytes: Vec<u8>) -> Buffer {
 }
 
 /// Run `m` with one thread per entry of `depths` (buffer 2), `out_words` output words a thread
-/// (buffer 0), and, for a table kernel, `tables`: the directory's bytes and the snapshot of table
-/// [`T`], with [`T`]'s id at buffer 1. The words it writes.
+/// (buffer 0), and, for a table kernel, the resource ID buffer 1 holds with the words of table
+/// [`T`]. The words it writes.
 fn dispatch(
     m: &TypedModule,
     depths: &[u32],
     out_words: usize,
-    tables: Option<&(Vec<u8>, Vec<u8>)>,
+    table: Option<(u64, &FunctionTableWords)>,
 ) -> Vec<u32> {
     let n = depths.len();
     let mut buffers = vec![
@@ -609,11 +661,19 @@ fn dispatch(
             depths.iter().flat_map(|d| d.to_le_bytes()).collect(),
         ),
     ];
-    if let Some((directory, snapshot)) = tables {
+    if let Some((id, words)) = table {
         buffers.extend([
-            buffer(slot(1), T.to_le_bytes().to_vec()),
-            buffer(directory_symbol(Stage::Kernel), directory.clone()),
-            buffer(snapshot_symbol(Stage::Kernel), snapshot.clone()),
+            buffer(slot(1), id.to_le_bytes().to_vec()),
+            Buffer {
+                slot: None,
+                address: Some(T),
+                bytes: words.to_bytes(),
+            },
+            Buffer {
+                slot: None,
+                address: Some(ZERO_UNMAPPED),
+                bytes: vec![0; 16],
+            },
         ]);
     }
     let res = Resources {
@@ -677,6 +737,32 @@ fn direct_recursion_makes_one_call_fewer_than_its_depth() {
     }
 }
 
+/// Recursion through a table an argument buffer holds, each activation reading the table's words at
+/// its resource ID: at depth `k` the stack holds `3k` activations of the three 16-byte functions
+/// it links, and every depth below them answers Metal's sum and parity. The null resource ID is
+/// the null table, whose every call yields zero.
+#[test]
+fn recursion_through_an_argument_buffer_s_table_reads_the_words_at_its_id() {
+    let Some(bitcode) = module() else {
+        return;
+    };
+    let p = profile("moltenvk-m3").expect("profile");
+    for k in [1, 2, 8] {
+        let m = typed(&bitcode, TABLE, k, &p);
+        let mut table = FunctionTableWords::new(3);
+        for (i, handle) in (0..).zip(pipeline(&bitcode, TABLE, k).1) {
+            assert!(table.set(i, Some(handle)));
+        }
+        let ds: Vec<u32> = (0..3 * k).collect();
+        let want: Vec<u32> = (ds.iter())
+            .flat_map(|&d| [sum(d, 3 * k), u32::from(d % 2 == 0)])
+            .collect();
+        assert_eq!(dispatch(&m, &ds, 2, Some((T, &table))), want, "depth {k}");
+        let null = dispatch(&m, &ds, 2, Some((0, &table)));
+        assert_eq!(null, vec![0; 2 * ds.len()], "the null table at depth {k}");
+    }
+}
+
 /// A depth whose stack passes Metal's 261728 bytes a thread is refused as Metal refuses it:
 /// Metal's stack is `k` times the linked functions' frames, each rounded up to 16 bytes. The
 /// probes' refusals (an M4 under macOS 27.0.1): `drec` alone (16 bytes) at 16359; `rec_big` alone
@@ -720,8 +806,6 @@ fn depth_zero_is_depth_one() {
     let one = typed(&bitcode, DIRECT, 1, &p);
     let zero = typed(&bitcode, DIRECT, 0, &p);
     assert_eq!(dispatch(&zero, &ds, 1, None), dispatch(&one, &ds, 1, None));
-    // The kernel that recurses directly: a table read from memory is refused under the identity
-    // domains (`IdentityCause::Descriptor`, its directory's binding).
     let key = |k| pipeline(&bitcode, DIRECT, k).0.key;
     assert_eq!(key(0), key(1));
     assert_ne!(key(1), key(8));
@@ -870,4 +954,30 @@ fn recursion_through_a_pointer_passed_as_a_value_makes_one_call_fewer_than_its_d
             assert_eq!(dispatch(&m, &ds, 1, None), want, "{list:?} at depth {k}");
         }
     }
+}
+
+/// Two cases of one switch go to one block, whose PHI takes from both a value made before the
+/// recursive call and kept in the frame: both edges carry the one load of it.
+#[test]
+fn two_edges_of_a_switch_after_a_recursive_call_carry_one_value() {
+    let Some(bitcode) = module() else {
+        return;
+    };
+    let p = profile("moltenvk-m3").expect("profile");
+    let m = typed(&bitcode, PICK, 16, &p);
+    let ds: Vec<u32> = (0..12).collect();
+    let want: Vec<u32> = ds
+        .iter()
+        .scan(0, |r, &n| {
+            *r = match (n, *r) {
+                (0, _) => 1,
+                (_, 1 | 7) => n * 3,
+                (_, 19) => n * 3 + 1000,
+                (_, r) => r + 1,
+            };
+            Some(*r)
+        })
+        .collect();
+    assert_eq!(want[..9], [1, 3, 4, 5, 6, 7, 18, 19, 1024]);
+    assert_eq!(dispatch(&m, &ds, 1, None), want);
 }

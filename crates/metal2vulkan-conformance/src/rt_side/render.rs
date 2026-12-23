@@ -6,11 +6,12 @@
 //! a pass's other commands, and the command buffer still commits. A range setter is its slots set
 //! one by one, which is what Metal's range call is.
 
+use super::compute::usage;
 use super::{keep, waited_for, RtSide, WAIT};
 use crate::case::{Answer, Failure, Handle, PassOutcome};
 use crate::render::{
     AttachmentPlace, RenderPass, RenderPipelineSpec, RenderStep, RenderWork, ScissorBox,
-    StageFunction, TargetSpec, ViewportRect,
+    StageFunction, StepResource, TargetSpec, ViewportRect,
 };
 use crate::transcript::{Negative, Value};
 use crate::values::{
@@ -129,7 +130,8 @@ impl RtSide<'_> {
     /// `newTextureWithDescriptor:` of a render target: Shared, Managed or Private, multisampled or
     /// of the shape the spec states, at a texture index where a shader reaches it. A target over a
     /// buffer is the buffer's `newTextureWithDescriptor:offset:bytesPerRow:` of one level of 2D,
-    /// whose storage is the buffer's. A target over a surface's plane is framebuffer-only and
+    /// whose storage is the buffer's. A target in a placement heap is the heap's
+    /// `newTextureWithDescriptor:offset:`. A target over a surface's plane is framebuffer-only and
     /// rotated, by Apple's private descriptor setters, which the runtime has no counterpart of:
     /// `setRotation:` where it turns, else `setFramebufferOnly:`.
     pub(super) fn make_target(&mut self, spec: &TargetSpec) -> Answer<Handle> {
@@ -145,7 +147,10 @@ impl RtSide<'_> {
             spec.size[0],
             spec.size[1],
         );
-        let mut usage = rt::TextureUsage::RENDER_TARGET;
+        let mut usage = match spec.rendered {
+            true => rt::TextureUsage::RENDER_TARGET,
+            false => rt::TextureUsage::empty(),
+        };
         if spec.shader_read {
             usage |= rt::TextureUsage::SHADER_READ;
         }
@@ -189,7 +194,15 @@ impl RtSide<'_> {
             descriptor.sample_count = spec.samples;
         }
         let index = self.on.texture_index(spec.format, usage);
-        let texture = (self.on.device.new_texture(&descriptor, index)).map_err(of_rt)?;
+        let device = &self.on.device;
+        let texture = match &spec.heap {
+            Some(place) => {
+                let heap = self.held_heap(place.heap)?.range;
+                device.new_heap_texture(&descriptor, index, heap, place.offset)
+            }
+            None => device.new_texture(&descriptor, index),
+        }
+        .map_err(of_rt)?;
         Ok(self.keep_texture(texture))
     }
 
@@ -250,11 +263,14 @@ impl RtSide<'_> {
                     plane,
                     at,
                 } => (|| {
-                    if *plane != Plane::Whole {
-                        return Err(Failure::unavailable(
-                            "copyFromTexture:toBuffer: with a blit option",
-                        ));
-                    }
+                    let option = match plane {
+                        Plane::Whole => rt::BlitOption::None,
+                        Plane::Depth => rt::BlitOption::DepthFromDepthStencil,
+                        Plane::Stencil => rt::BlitOption::StencilFromDepthStencil,
+                        Plane::RowLinearPvrtc => {
+                            return Err(Failure::unavailable("MTLBlitOptionRowLinearPVRTC"));
+                        }
+                    };
                     let (texture, into) = (self.held_texture(*texture)?, self.held(*into)?);
                     let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
                     let place = rt::TexturePlace {
@@ -267,12 +283,13 @@ impl RtSide<'_> {
                         bytes_per_row: u64::from(*row_pitch),
                         bytes_per_image: u64::from(*row_pitch) * u64::from(size[1]),
                     };
-                    let copied = blit.copy_from_texture_to_buffer(
+                    let copied = blit.copy_from_texture_to_buffer_with_options(
                         texture,
                         place,
                         [size[0], size[1], 1],
                         into,
                         layout,
+                        option,
                     );
                     blit.end_encoding();
                     copied.map_err(of_rt)
@@ -801,6 +818,10 @@ impl RtSide<'_> {
                 (encoder.set_tessellation_factor_buffer(held, *offset, *instance_stride))
                     .map_err(of_rt)
             }
+            RenderStep::TessellationFactorScale { bits } => {
+                encoder.set_tessellation_factor_scale(f32::from_bits(*bits));
+                Ok(())
+            }
             RenderStep::DrawPatches {
                 control_points,
                 first,
@@ -856,6 +877,37 @@ impl RtSide<'_> {
             // The scope and the stages only narrow what Metal orders: the runtime's barrier orders
             // every access of the encoder's draws so far before its later ones.
             RenderStep::BarrierScope { .. } => encoder.memory_barrier().map_err(of_rt),
+            RenderStep::UseResource {
+                resource,
+                usage: bits,
+            } => {
+                let resource = match resource {
+                    StepResource::Buffer(held) => rt::Resource::Buffer(buffer(*held)?),
+                    StepResource::Texture(held) => rt::Resource::Texture(texture(*held)?),
+                };
+                (encoder.use_resource(resource, usage(bits.as_raw() as u64)?)).map_err(of_rt)
+            }
+            // The runtime's call names no stages: it declares the access for every one.
+            RenderStep::UseBuffer {
+                buffer: held,
+                write,
+                ..
+            } => {
+                let usage = match write {
+                    true => rt::ResourceUsage::READ | rt::ResourceUsage::WRITE,
+                    false => rt::ResourceUsage::READ,
+                };
+                (encoder.use_resource(rt::Resource::Buffer(buffer(*held)?), usage)).map_err(of_rt)
+            }
+            RenderStep::ExecuteCommands {
+                commands,
+                first,
+                count,
+            } => {
+                let range = super::states::command_range(*first, *count);
+                (encoder.execute_commands_in_buffer(self.held_commands(*commands)?, range))
+                    .map_err(of_rt)
+            }
             other => Err(Failure::unavailable(&step_name(other))),
         }
     }

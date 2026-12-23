@@ -26,7 +26,6 @@ use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkFeature;
 use crate::library::FunctionArtifact;
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::sym::SpecKey;
 use crate::pipeline::testing::{
     compile, engine_dir, link_and_validate, llvm_assemble, profile, AssembleError,
 };
@@ -159,7 +158,7 @@ fn every_entry_compiles_or_refuses_on_every_profile() {
 }
 
 /// The kernel's clamped LOD query compiles and passes L3: it reads its sampler slot's pushed
-/// resource ID, no specialization, against the texture's last level, and makes no
+/// resource ID against the texture's last level, and makes no
 /// `OpImageQueryLod`.
 #[test]
 fn a_kernels_clamped_lod_query_reads_the_samplers_word() {
@@ -173,11 +172,6 @@ fn a_kernels_clamped_lod_query_reads_the_samplers_word() {
         assert_eq!(count(&a, OP_IMAGE_QUERY_LOD), 0, "{stem}");
         assert_eq!(count(&a, OP_IMAGE_QUERY_LEVELS), 1, "{stem}");
         assert_eq!(glsl(&a, GLSL_FMIN), 1, "{stem}");
-        let keys = a.interface.read_keys();
-        assert!(
-            !(keys.iter()).any(|k| matches!(k, SpecKey::SamplerMinLevel(_))),
-            "{stem}: {keys:?}"
-        );
     }
 }
 
@@ -281,10 +275,10 @@ fn bias_and_clamp_outside_a_fragment_are_explicit_levels() {
     assert_eq!(uses(&a, "sampler.sample_base_level"), 3);
     assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 3);
     assert_eq!(count(&a, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 0);
-    // Two biases (one dynamic, one constant), unclamped, and two minimum-LOD clamps. The one
-    // `FClamp` is the extended-range decode's clamp of its code space, in the routine the three
-    // samples call (`lower::texture::extended_unorm`).
-    assert_eq!(glsl(&a, GLSL_FCLAMP), 1);
+    // Two biases (one dynamic, one constant), unclamped, and two minimum-LOD clamps. Each of the
+    // three samples' one `FClamp` is the extended-range decode's clamp of its code space
+    // (`lower::texture::extended_unorm`).
+    assert_eq!(glsl(&a, GLSL_FCLAMP), 3);
     assert_eq!(glsl(&a, GLSL_FMAX), 2);
     let v = ok(&bc, "vertex_bias", &m3());
     assert_eq!(uses(&v, "sampler.sample_base_level"), 1);

@@ -51,7 +51,7 @@ pub(crate) mod on_device {
     const CHROMA: u64 = PITCH * SIDE as u64;
 
     /// A Shared buffer of both planes, at the start of a block of its own.
-    fn surface(name: &str, device: &Device) -> Buffer {
+    pub(crate) fn surface(name: &str, device: &Device) -> Buffer {
         let len = CHROMA + PITCH * u64::from(SIDE);
         let block = (device.take_block(MemoryClass::Shared, len))
             .unwrap_or_else(|error| panic!("{name}: a block: {error}"));
@@ -60,7 +60,7 @@ pub(crate) mod on_device {
     }
 
     /// A texture of `pf` and `usage` over `surface`'s two planes at index `at`.
-    fn planes(
+    pub(crate) fn planes(
         surface: &Buffer,
         pf: PixelFormat,
         usage: TextureUsage,
@@ -73,7 +73,7 @@ pub(crate) mod on_device {
     }
 
     /// A pass that clears `texture`, attachment 0, and stores it.
-    fn cleared(texture: &Texture) -> RenderPassDescriptor {
+    pub(crate) fn cleared(texture: &Texture) -> RenderPassDescriptor {
         let mut pass = RenderPassDescriptor::default();
         let color = &mut pass.color_attachments[0];
         color.texture = Some(texture.clone());
@@ -1237,12 +1237,13 @@ pub(crate) mod on_device {
         });
     }
 
-    /// An `RGB8_420_2P` texture held as its planes of an odd width or height is refused where it
-    /// may render, of `RenderTarget` usage or of Metal's unknown usage, as Metal makes neither
-    /// (the conformance case `ycbcr-plane-targets-odd-makes`), and made for `ShaderRead` alone; an
-    /// `RGB8_444_2P` render target of an odd size is made.
+    /// An `RGB8_420_2P` or `RGB10_420_2P` texture held as its planes of an odd width or height is
+    /// refused where it may render, of `RenderTarget` usage or of Metal's unknown usage, as Metal
+    /// makes neither (the conformance cases `ycbcr-plane-targets-odd-makes` and
+    /// `ycbcr-plane-targets-odd-makes-codes10`), and made for `ShaderRead` alone; an `RGB8_444_2P`
+    /// render target of an odd size is made.
     #[test]
-    fn every_device_refuses_an_rgb8_420_2p_render_target_of_an_odd_size() {
+    fn every_device_refuses_a_four_two_zero_code_render_target_of_an_odd_size() {
         each_device(Label::YcbcrPlanesOddTarget, |name, _, device| {
             if !device.core().translator.profile().second_planes() {
                 println!("{name}: no second-plane array, no texture held as its planes");
@@ -1260,31 +1261,30 @@ pub(crate) mod on_device {
                 surface.new_ycbcr_texture(&d, Some(first), planes, conversion)
             };
             let renders = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
-            let pf = PixelFormat::RGB84202P;
-            for size in [[7, 5], [7, 4], [8, 5]] {
-                let [width, height] = size;
-                for usage in [renders, TextureUsage::empty()] {
-                    let made = make(pf, size, usage);
-                    assert!(
-                        matches!(
-                            made,
-                            Err(Error::Refused(Refusal::YCbCrTargetExtent {
-                                pixel_format: PixelFormat::RGB84202P,
-                                width: w,
-                                height: h,
-                            })) if [w, h] == size
-                        ),
-                        "{name}: a {width}x{height} RGB8_420_2P texture of {usage:?}: {:?}",
-                        made.err()
-                    );
+            for pf in [PixelFormat::RGB84202P, PixelFormat::RGB104202P] {
+                for size in [[7, 5], [7, 4], [8, 5]] {
+                    let [width, height] = size;
+                    for usage in [renders, TextureUsage::empty()] {
+                        let made = make(pf, size, usage);
+                        let refusal = Refusal::YCbCrTargetExtent {
+                            pixel_format: pf,
+                            width,
+                            height,
+                        };
+                        assert!(
+                            matches!(&made, Err(Error::Refused(r)) if *r == refusal),
+                            "{name}: a {width}x{height} {pf:?} texture of {usage:?}: {:?}",
+                            made.err()
+                        );
+                    }
+                    (make(pf, size, TextureUsage::SHADER_READ)).unwrap_or_else(|error| {
+                        panic!("{name}: a {width}x{height} {pf:?} texture to read: {error}")
+                    });
                 }
-                (make(pf, size, TextureUsage::SHADER_READ)).unwrap_or_else(|error| {
-                    panic!("{name}: a {width}x{height} RGB8_420_2P texture to read: {error}")
-                });
             }
             (make(PixelFormat::RGB84442P, [7, 5], renders))
                 .unwrap_or_else(|error| panic!("{name}: a 7x5 RGB8_444_2P target: {error}"));
-            println!("{name}: odd-size RGB8_420_2P render targets refused, read-only ones made");
+            println!("{name}: odd-size 4:2:0 code render targets refused, read-only ones made");
         });
     }
 
@@ -1302,10 +1302,14 @@ pub(crate) mod on_device {
     /// A converted texture is made of every usage, as Metal makes `YCBCR8_420_2P` over a `420f`
     /// surface for render target alone, for shader write alone and for both beside shader read
     /// (the conformance cases `two-plane-usage-ycbcr8-420-*`, an Apple M3 Max, macOS 27.0.1), and
-    /// answers it; a pass into one of render-target usage, or of Metal's unknown usage, renders,
-    /// and a pass into one of shader write alone fails before it uses a plane.
+    /// answers it. An explicit render target renders even where a plane lacks linear storage.
+    /// There a pass of unknown usage is refused for that loss. Shader write alone always fails
+    /// before the pass uses a plane.
     #[test]
     fn every_device_refuses_a_pass_into_the_planes_of_a_texture_that_does_not_render() {
+        use crate::tests::ycbcr_converted::on_device::lacks_storage;
+        use ash::vk::Format;
+
         each_device(Label::YcbcrPlanesUnrendered, |name, _, device| {
             if !device.core().translator.profile().second_planes() {
                 println!("{name}: no second-plane array, no texture held as its planes");
@@ -1326,8 +1330,11 @@ pub(crate) mod on_device {
             let encoder = command_buffer.render_command_encoder(&cleared(&written));
             let encoder = encoder.map(|encoder| encoder.end_encoding());
             assert!(refused(&encoder), "{name}: a pass: {:?}", encoder.err());
+            let lacks = [Format::R8_UNORM, Format::R8G8_UNORM]
+                .into_iter()
+                .any(|format| lacks_storage(&device, format));
             for (at, usage) in [
-                (first, TextureUsage::empty()),
+                (first, TextureUsage::UNKNOWN),
                 (first + 1, TextureUsage::SHADER_READ | target),
                 (first + 2, target),
                 (first + 3, write | target),
@@ -1336,9 +1343,24 @@ pub(crate) mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {usage:?}: {error}"));
                 assert_eq!(texture.descriptor().usage, usage);
                 let command_buffer = queue.command_buffer().expect("a command buffer");
-                let encoder = (command_buffer.render_command_encoder(&cleared(&texture)))
-                    .unwrap_or_else(|error| panic!("{name}: a pass of {usage:?}: {error}"));
-                encoder.end_encoding();
+                let result = command_buffer
+                    .render_command_encoder(&cleared(&texture))
+                    .map(|encoder| encoder.end_encoding());
+                if usage == TextureUsage::UNKNOWN && lacks {
+                    let gap = Gap::YCbCrPlanes {
+                        pixel_format: pf,
+                        cause: YCbCrPlanesGap::LinearStorage,
+                    };
+                    assert!(
+                        matches!(result, Err(Error::Unsupported(cause)) if cause == gap),
+                        "{name}: a pass of {usage:?}: {result:?}"
+                    );
+                    println!(
+                        "{name}: a pass of unknown usage refused for its planes' linear storage"
+                    );
+                    continue;
+                }
+                result.unwrap_or_else(|error| panic!("{name}: a pass of {usage:?}: {error}"));
                 command_buffer.commit().expect("a commit");
                 finished(name, &command_buffer);
                 assert_eq!(command_buffer.error(), None, "{name}: {usage:?}");

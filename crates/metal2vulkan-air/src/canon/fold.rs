@@ -27,9 +27,23 @@ use crate::intrinsics::LlvmIntOp;
 use crate::ir::{BinOp, CastOp, Const, ConstId, ConstTable, Constant, FloatPredicate};
 use crate::ir::{IntPredicate, Type, TypeId, TypeTable};
 
+use super::const_loads;
+
 /// The most elements a fold expands a `zeroinitializer`/`undef` aggregate into. Larger aggregates
 /// are left unfolded (a precision limit, never a semantic one).
 const EXPAND_LIMIT: u64 = 4096;
+
+/// What an operation that only places parts (`insertelement`, `insertvalue`, `shufflevector`) makes
+/// of constants and undefined values ([`Folder::parts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Parts {
+    /// No part of the result has a value.
+    Undefined,
+    /// The result, each part of an undefined operand in it zero.
+    Known(ConstId),
+    /// Not folded.
+    Unfolded,
+}
 
 /// Folds over one module's types and constants.
 pub(super) struct Folder<'a> {
@@ -134,9 +148,9 @@ impl FloatFormat {
         }
     }
 
-    /// Whether `x` (a value of this format) is finite, nonzero, and normal.
+    /// Whether `x` (a value of this format) is a zero, or finite and normal.
     fn plain(self, x: f64) -> bool {
-        x.is_finite() && x.abs() >= self.min_normal()
+        x == 0.0 || (x.is_finite() && x.abs() >= self.min_normal())
     }
 }
 
@@ -412,10 +426,12 @@ impl Folder<'_> {
     /// or `double` constants, typed `ty`. Only the static-initializer interpreter calls it; SCCP
     /// never folds float arithmetic.
     ///
-    /// Evaluated only where every IEEE 754 evaluation agrees, whatever the operation's fast-math
-    /// flags and the evaluator's denormal mode: each operand is finite, nonzero, and normal, and
-    /// the exact result is either zero (an exact cancellation, `+0` under round to nearest even)
-    /// or finite and above the least normal value before rounding. The result is the exact value
+    /// Evaluated only where every IEEE 754 evaluation agrees, up to the sign of a zero, whatever
+    /// the operation's fast-math flags and the evaluator's denormal mode: each operand is a zero,
+    /// or finite and normal, and no divisor is a zero. The exact result is then a zero (of a zero
+    /// operand, or an exact cancellation, `+0` under round to nearest even), an operand or its
+    /// negation (a sum with a zero), or has to be finite and above the least normal value before
+    /// rounding. A zero has the sign IEEE 754 gives it, which `nsz` allows beside the other. The result is the exact value
     /// rounded to nearest even: `float` and `double` in host IEEE arithmetic, `half` by rounding
     /// the `double` result once more, which is innocuous for these operations (53 ≥ 2·11 + 2
     /// significand bits). Anything else is `None`.
@@ -446,12 +462,19 @@ impl Folder<'_> {
             BinOp::FDiv => x / y,
             _ => return Ok(None),
         };
-        // Only a sum or difference of nonzero operands is exactly zero; a zero product or
-        // quotient is an underflow.
+        // Beside a zero, the result is a zero or the other operand's magnitude, exact, unless it
+        // divides. Of two nonzero operands only a sum or difference is exactly zero; a zero
+        // product or quotient is an underflow.
+        let beside_zero = x == 0.0 || y == 0.0;
         let cancels = matches!(op, BinOp::FAdd | BinOp::FSub);
-        let bits = if exact == 0.0 && cancels {
-            0
-        } else if !exact.is_finite() || exact.abs() <= format.min_normal() {
+        let bits = if op == BinOp::FDiv && y == 0.0 {
+            return Ok(None);
+        } else if exact == 0.0 && (beside_zero || cancels) {
+            match exact.is_sign_negative() {
+                true => format.sign(),
+                false => 0,
+            }
+        } else if !beside_zero && (!exact.is_finite() || exact.abs() <= format.min_normal()) {
             return Ok(None);
         } else {
             match format {
@@ -478,8 +501,8 @@ impl Folder<'_> {
         self.mk(ty, Const::Float(bits), m).map(Some)
     }
 
-    /// A static initializer's `fneg` of a scalar `half`, `float`, or `double` constant that is
-    /// finite, nonzero, and normal: its sign flipped. Anything else is `None`.
+    /// A static initializer's `fneg` of a scalar `half`, `float`, or `double` constant that is a
+    /// zero, or finite and normal: its sign flipped. Anything else is `None`.
     pub fn static_float_neg(
         &mut self,
         ty: TypeId,
@@ -489,13 +512,16 @@ impl Folder<'_> {
         let Some(format) = self.types.get(ty).and_then(FloatFormat::of) else {
             return Ok(None);
         };
-        let (Some(x), Some(Const::Float(bits))) = (self.float(a), self.value(a)) else {
+        let Some(x) = self.float(a) else {
             return Ok(None);
         };
         if self.ty(a) != Some(ty) || !format.plain(x) {
             return Ok(None);
         }
-        let bits = *bits ^ format.sign();
+        let bits = match self.value(a) {
+            Some(Const::Float(bits)) => *bits,
+            _ => 0,
+        } ^ format.sign();
         self.mk(ty, Const::Float(bits), m).map(Some)
     }
 
@@ -736,16 +762,33 @@ impl Folder<'_> {
         }
     }
 
-    /// Whether no part of `c` is `undef` or `poison`. The worklist and visited set are charged
-    /// as they grow and released on return.
+    /// Whether no part of `c` is `undef` or `poison`.
     pub fn fully_defined(&self, c: ConstId, m: &mut Meter) -> Result<bool, Error> {
+        let undefined = |v: &Const| matches!(v, Const::Undef | Const::Poison);
+        self.has(c, undefined, m).map(|found| !found)
+    }
+
+    /// Whether `c` or a constant it is made of is one `wanted` names. The worklist and visited set
+    /// are charged as they grow and released on return.
+    fn has(
+        &self,
+        c: ConstId,
+        wanted: impl Fn(&Const) -> bool,
+        m: &mut Meter,
+    ) -> Result<bool, Error> {
         let mut held = 0usize;
-        let r = self.walk_defined(c, m, &mut held);
+        let r = self.walk(c, wanted, m, &mut held);
         m.release(held);
         r
     }
 
-    fn walk_defined(&self, c: ConstId, m: &mut Meter, held: &mut usize) -> Result<bool, Error> {
+    fn walk(
+        &self,
+        c: ConstId,
+        wanted: impl Fn(&Const) -> bool,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<bool, Error> {
         let mut stack = vec![c];
         let mut seen = std::collections::HashSet::new();
         // Each constant is pushed per parent edge and remembered once.
@@ -755,18 +798,52 @@ impl Folder<'_> {
             if !seen.insert(k) {
                 continue;
             }
-            match self.value(k) {
-                Some(Const::Undef | Const::Poison) | None => return Ok(false),
-                Some(v) => {
-                    let children = v.children();
-                    let bytes = entry.saturating_mul(children.len().max(1));
-                    m.charge(bytes)?;
-                    *held = held.saturating_add(bytes);
-                    stack.extend_from_slice(children);
-                }
+            let Some(v) = self.value(k).filter(|v| !wanted(v)) else {
+                return Ok(true);
+            };
+            let children = v.children();
+            let bytes = entry.saturating_mul(children.len().max(1));
+            m.charge(bytes)?;
+            *held = held.saturating_add(bytes);
+            stack.extend_from_slice(children);
+        }
+        Ok(false)
+    }
+
+    /// `fold` of the operands `ops` of an operation that only places parts, each its constant, or
+    /// its type where it is undefined. An undefined operand leaves only the parts it fills
+    /// undefined, and those are zero where another part has a value; where none has, the result is
+    /// undefined whole. So is one an undefined operand of a type that holds a pointer goes into:
+    /// an undefined value is no address, and a null one would be read through.
+    pub fn parts(
+        &mut self,
+        ops: &[Result<ConstId, TypeId>],
+        m: &mut Meter,
+        fold: impl Fn(&mut Self, &[ConstId], &mut Meter) -> Result<Option<ConstId>, Error>,
+    ) -> Result<Parts, Error> {
+        for &op in ops {
+            if op.is_err_and(|ty| !const_loads::numbers_only(self.types, ty)) {
+                return Ok(Parts::Undefined);
             }
         }
-        Ok(true)
+        let filled = |f: &mut Self, value: Const, m: &mut Meter| {
+            let mut consts = Vec::with_capacity(ops.len());
+            for &op in ops {
+                consts.push(match op {
+                    Ok(c) => c,
+                    Err(ty) => f.mk(ty, value.clone(), m)?,
+                });
+            }
+            fold(f, &consts, m)
+        };
+        let Some(marked) = filled(self, Const::Undef, m)? else {
+            return Ok(Parts::Unfolded);
+        };
+        let defined = |v: &Const| !matches!(v, Const::Undef | Const::Poison | Const::Aggregate(_));
+        if !self.has(marked, defined, m)? {
+            return Ok(Parts::Undefined);
+        }
+        Ok(filled(self, Const::Null, m)?.map_or(Parts::Unfolded, Parts::Known))
     }
 
     /// Run one fold, then return the ledger bytes its temporary lists held.

@@ -8,9 +8,7 @@
 //!   [`ResourceSlot`] order (stage, kind, index), so the layout has no hole and no two Metal
 //!   argument tables collide. Each binding lists exactly the Vulkan stage of the stage that
 //!   declares it (`StageInterface::vk_stage`: a post-tessellation vertex function's is the
-//!   evaluation stage), as does each push constant range. A combined image sampler's, a heap
-//!   sampler's, or a separate sampler's constexpr sampler is its binding's immutable sampler, made
-//!   for its use.
+//!   evaluation stage), as does each push constant range.
 //! - **The heap**. Set 1 exists exactly when some stage declares a heap array
 //!   (`ResourceKind::Heap`): the same layout for every pipeline ([`identity_set`]), the sampled-
 //!   and storage-image arrays, the three sampler arrays and the two texel-buffer arrays, each
@@ -53,9 +51,9 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::budget::Meter;
 use crate::cache::VariantKey;
-use crate::device::requirements::VkFeature;
-use crate::device::requirements::VkLimit;
+use crate::device::requirements::{Requirements, VkLimit};
 use crate::device::DeviceProfile;
 use crate::error::{
     Capability, DescriptorError, Error, Feature, IdentityCause, InternalError, InternalKind,
@@ -63,7 +61,9 @@ use crate::error::{
 };
 use crate::library::FunctionArtifact;
 use crate::metal;
-use crate::pipeline::artifact::{PrecisionNote, SpecConstant, SpecializationLayout};
+use crate::pipeline::artifact::{
+    PrecisionNote, Reconvergence, SpecConstant, SpecializationLayout, StageModule, StrategyCensus,
+};
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, MeshPipelineDescriptor, RenderPipelineDescriptor,
     TessellationDescriptor, VertexDescriptor,
@@ -75,11 +75,15 @@ use crate::pipeline::layout::{
 };
 use crate::pipeline::stage_io::StageBuiltin;
 use crate::pipeline::sym::{
-    HandleClass, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
+    HandleClass, PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
 };
 use crate::pipeline::sym::{Symbol, VaryingKey};
 use crate::pipeline::vertex::VertexInputState;
-use crate::spirv::serialize::SymbolTable;
+use crate::spirv::builder::FunctionBuilder;
+use crate::spirv::error::BResult;
+use crate::spirv::ids::Value;
+use crate::spirv::ir::{ConstBits, Constant, Type, TypedModule};
+use crate::spirv::serialize::{SymbolTable, ENTRY_NAME};
 use crate::vk;
 
 /// What link assigned.
@@ -135,12 +139,14 @@ impl LinkInputs {
     }
 
     /// A render pipeline of `desc`'s fixed-function state under `variant`. Every attribute is
-    /// pulled under the de-indexed and private list forms and for a descriptor made for indirect
-    /// command buffers (`supportIndirectCommandBuffers`), as their vertex stage is compiled.
+    /// pulled under the de-indexed and private list forms, under
+    /// [`VariantKey::pulled_attributes`] and for a descriptor made for indirect command buffers
+    /// (`supportIndirectCommandBuffers`), as their vertex stage is compiled.
     pub fn render_variant(desc: &RenderPipelineDescriptor, variant: &VariantKey) -> LinkInputs {
         let mut r = RenderLinkInputs::from(desc);
         r.pull_every = variant.primitive_id_indices.is_some()
             || variant.private_list
+            || variant.pulled_attributes
             || desc.support_indirect_command_buffers;
         r.line_band = variant.line_band;
         LinkInputs::Render(Box::new(r))
@@ -168,7 +174,8 @@ pub struct RenderLinkInputs {
     pub input_primitive_topology: metal::PrimitiveTopologyClass,
     /// The variant pulls every attribute (`vertex::vertex_fetch_projection_for`'s `pull_every`):
     /// the de-indexed and private list forms (`VariantKey::primitive_id_indices`,
-    /// `VariantKey::private_list`) and a pipeline made for indirect command buffers
+    /// `VariantKey::private_list`), `VariantKey::pulled_attributes` and a pipeline made for
+    /// indirect command buffers
     /// (`RenderPipelineDescriptor::support_indirect_command_buffers`), whose vertex stage is
     /// compiled so.
     pub pull_every: bool,
@@ -204,6 +211,24 @@ impl RenderLinkInputs {
             texture_write_rounding_mode: metal::TextureWriteRoundingMode::TowardZero,
             line_band: None,
         }
+    }
+
+    /// These inputs as link reads them where the fragment function writes color 0's alpha as one
+    /// itself (`color_writes::opaque_color`): Vulkan's alpha to one off, and color 0's blend
+    /// factors those of a source alpha of one. `None` where Vulkan's alpha to one is Metal's, or
+    /// the pipeline has none.
+    pub(crate) fn opaque(&self, p: &DeviceProfile) -> Option<RenderLinkInputs> {
+        if !self.alpha_to_one {
+            return None;
+        }
+        let colors = &self.color_attachments;
+        let color_attachments =
+            crate::pipeline::color_writes::opaque_color(colors, self.alpha_to_coverage, p)?;
+        Some(RenderLinkInputs {
+            color_attachments,
+            alpha_to_one: false,
+            ..self.clone()
+        })
     }
 }
 
@@ -332,9 +357,12 @@ pub fn link(
     let plan = match (inputs, ifaces.first().and_then(|i| i.tessellation)) {
         (LinkInputs::Render(r), Some(stage)) => {
             tessellation::check_fragment(ifaces.get(1).copied())?;
+            let records = (ifaces.first()).is_some_and(|i| {
+                (i.push.fields.iter()).any(|f| f.field == PushField::IndirectRecords)
+            });
             Some(tessellation::control_plan(
                 r.tessellation.as_ref(),
-                stage,
+                (stage, records),
                 r.max_vertex_amplification_count,
                 p,
             )?)
@@ -406,7 +434,8 @@ pub fn link(
     table.locations = varyings::assign(stages, p)?;
     let mut interface = pipeline_interface(&ifaces);
     // The address form's control stage states its push fields as the vertex stage's.
-    if let Some(placement) = control.and_then(|(plan, offset)| plan.placement(offset)) {
+    if let Some((plan, offset)) = control {
+        let placement = plan.placement(offset);
         interface.push.push(placement);
     }
     // The launcher states its field as the object stage's, first.
@@ -434,7 +463,9 @@ pub fn link(
             };
             let ts = control.map(|(plan, offset)| plan.state(offset));
             let fragment = stages.get(1).copied();
-            let mut gs = render_state(r, vs, fragment, &vi, ts, p)?;
+            let opaque = r.opaque(p);
+            let (r, opaque) = (opaque.as_ref().unwrap_or(r), opaque.is_some());
+            let mut gs = render_state((r, opaque), vs, fragment, &vi, ts, p)?;
             fragment_notes = conversion_notes(r, fragment, p);
             // A band variant draws each primitive as a patch of its vertices, which no draw
             // changes.
@@ -462,7 +493,9 @@ pub fn link(
                 .ok_or_else(|| missing_stage(Stage::Mesh))?;
             let vi = VertexInputState::default();
             let fragment = stages.get(at + 1).copied();
-            let gs = render_state(r, ifaces[at], fragment, &vi, None, p)?;
+            let opaque = r.opaque(p);
+            let (r, opaque) = (opaque.as_ref().unwrap_or(r), opaque.is_some());
+            let gs = render_state((r, opaque), ifaces[at], fragment, &vi, None, p)?;
             fragment_notes = conversion_notes(r, fragment, p);
             (vi, Some(gs))
         }
@@ -503,9 +536,10 @@ pub fn link(
 }
 
 /// The graphics state of a render or mesh render pipeline whose geometry stage (its vertex or
-/// mesh stage) is `geometry`, with its fragment stage's.
+/// mesh stage) is `geometry`, with its fragment stage's; `opaque` where the fragment function writes
+/// color 0's alpha as one (`RenderLinkInputs::opaque`, whose inputs `r` then is).
 fn render_state(
-    r: &RenderLinkInputs,
+    (r, opaque): (&RenderLinkInputs, bool),
     geometry: &StageInterface,
     fragment: Option<&FunctionArtifact>,
     vi: &VertexInputState,
@@ -516,7 +550,7 @@ fn render_state(
     let mut gs = graphics::graphics_state(r, (geometry, fs), vi, ts, p)?;
     // The color writes the fragment rounds against this pipeline's attachments, once the
     // descriptor's checks of its outputs passed.
-    crate::pipeline::color_writes::check(fragment, r, p)?;
+    crate::pipeline::color_writes::check(fragment, r, opaque, p)?;
     gs.color_outputs = color_outputs(fs)?;
     gs.interpolates_at_sample =
         fragment.is_some_and(|f| graphics::interpolates_at_sample(&f.module.words));
@@ -746,10 +780,9 @@ fn entry_interface(words: &[u32]) -> BTreeSet<u32> {
     BTreeSet::new()
 }
 
-/// The stages declaring one heap class, and its descriptor type.
+/// One heap class's descriptor type and the slots that declare it.
 struct HeapDecl {
     ty: vk::DescriptorType,
-    stages: vk::ShaderStageFlags,
     slots: Vec<ResourceSlot>,
 }
 
@@ -773,12 +806,6 @@ fn layout(
                     format!("{:?} declares a binding of {:?}", i.stage, d.slot.stage),
                 )));
             }
-            if d.ty == vk::DescriptorType::COMBINED_IMAGE_SAMPLER {
-                return Err(Error::Internal(InternalError::new(
-                    InternalKind::Invariant,
-                    format!("binding {:?} declared as {:?}", d.slot, d.ty),
-                )));
-            }
             if let ResourceKind::Heap(class) = d.slot.kind {
                 // A heap array's count is link's (the contract states 0); the occupancy buffer is
                 // one storage buffer descriptor (count 1).
@@ -791,7 +818,6 @@ fn layout(
                 }
                 let e = heap.entry(class).or_insert(HeapDecl {
                     ty: d.ty,
-                    stages: vk::ShaderStageFlags::empty(),
                     slots: Vec::new(),
                 });
                 if e.ty != d.ty || e.slots.contains(&d.slot) {
@@ -800,7 +826,6 @@ fn layout(
                         format!("heap binding {:?} declared twice or as {:?}", d.slot, d.ty),
                     )));
                 }
-                e.stages |= i.vk_stage().flags();
                 e.slots.push(d.slot);
                 continue;
             }
@@ -948,8 +973,9 @@ const _: () = assert!(IDENTITY_TEXTURES.is_power_of_two());
 /// The sampled images of a layout with the second-plane array, sets 1 and 2
 /// ([`DeviceProfile::second_planes`](crate::device::DeviceProfile::second_planes)): the
 /// sampled-image array's textures and second elements, the uniform texel buffers, which count as
-/// sampled images, and the second planes, [`IDENTITY_TEXTURES`] each.
-pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES;
+/// sampled images, and the second planes, [`IDENTITY_TEXTURES`] each, and 256 elements more, which
+/// a consumer's second-plane array may hold past the textures' for elements of its own.
+pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES + 256;
 
 /// Set 1's storage images: the storage-image array's textures and the level elements past them, and
 /// the storage texel buffers, which count as storage images, [`IDENTITY_TEXTURES`] each.
@@ -1198,77 +1224,49 @@ fn second_plane_set(
     }))
 }
 
-/// The features a set-1 array of descriptor type `ty` needs in its layout that `p` lacks (the
-/// module docs), in the order they are refused: `runtimeDescriptorArray`,
-/// `descriptorBindingPartiallyBound`, then the type's update-after-bind feature. `None` for a type
-/// no heap array has.
-fn heap_layout_lacks(p: &DeviceProfile, ty: vk::DescriptorType) -> Option<Vec<VkFeature>> {
-    let d = &p.fields().descriptors;
-    let typed = match ty {
-        vk::DescriptorType::SAMPLER | vk::DescriptorType::SAMPLED_IMAGE => (
-            d.update_after_bind_sampled_image,
-            VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
-        ),
-        vk::DescriptorType::STORAGE_IMAGE => (
-            d.update_after_bind_storage_image,
-            VkFeature::DescriptorBindingStorageImageUpdateAfterBind,
-        ),
-        vk::DescriptorType::UNIFORM_TEXEL_BUFFER => (
-            d.update_after_bind_uniform_texel_buffer,
-            VkFeature::DescriptorBindingUniformTexelBufferUpdateAfterBind,
-        ),
-        vk::DescriptorType::STORAGE_TEXEL_BUFFER => (
-            d.update_after_bind_storage_texel_buffer,
-            VkFeature::DescriptorBindingStorageTexelBufferUpdateAfterBind,
-        ),
-        _ => return None,
-    };
-    let needs = [
-        (
-            d.runtime_descriptor_array,
-            VkFeature::RuntimeDescriptorArray,
-        ),
-        (
-            d.partially_bound,
-            VkFeature::DescriptorBindingPartiallyBound,
-        ),
-        typed,
-    ];
-    Some(
-        needs
-            .into_iter()
-            .filter(|(has, _)| !has)
-            .map(|(_, f)| f)
-            .collect(),
-    )
+/// A synthesized stage as a final module under link table `table`, with the requirements of its
+/// module `module`: verified by the owned verifier, serialized and relocated, as a compiled
+/// function's module is.
+fn synthesized(
+    module: TypedModule,
+    stage: vk::ShaderStage,
+    table: &impl SymbolTable,
+    p: &DeviceProfile,
+    m: &mut Meter,
+) -> Result<(StageModule, Requirements), Error> {
+    let stats = crate::spirv::verify::verify(&module, p, m)?;
+    let module = crate::spirv::serialize::serialize(module)?;
+    let words = crate::spirv::serialize::relocate(&module, table)?;
+    Ok((
+        StageModule {
+            stage,
+            entry_point: ENTRY_NAME.to_owned(),
+            spirv: words.into(),
+            specialization: SpecializationLayout::default(),
+            required_subgroup_size: None,
+            stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
+            reconvergence: Reconvergence::Guaranteed,
+            precision_notes: Vec::new(),
+            strategies: StrategyCensus::default(),
+            rounded_colors: Vec::new(),
+            own_pixel_textures: Vec::new(),
+            in_place_colors: Vec::new(),
+            in_place_textures: Vec::new(),
+            private_bytes: 0,
+            stats,
+        },
+        module.requirements,
+    ))
 }
 
-/// The most elements a set-1 sampler array has on `p`. Element 0 holds the neutral sampler, so
-/// the array holds at most one sampler state fewer.
-///
-/// It is the heap capacity (the module docs) of a pipeline whose heap is one sampler array and
-/// whose set 0 counts no sampler, which no pipeline's exceeds: the least of the handle table's
-/// reach (`memory::handles::TABLE_CAPACITY`, 65536), `maxDescriptorSetUpdateAfterBindSamplers`
-/// and `maxPerStageDescriptorUpdateAfterBindSamplers`, by the same limits and arithmetic link
-/// sizes every heap array with. A pipeline whose heap has more arrays of a kind, or whose set 0
-/// counts descriptors of a kind its heap has, has fewer elements. 0 where `p` lacks a feature a
-/// function reading a set-1 sampler array needs, so no pipeline has one: the layout's
-/// (`runtimeDescriptorArray`, `descriptorBindingPartiallyBound`,
-/// `descriptorBindingSampledImageUpdateAfterBind`) or the module's, which indexes the array by an
-/// element it loads (`shaderSampledImageArrayNonUniformIndexing`).
-pub fn heap_sampler_capacity(p: &DeviceProfile) -> u32 {
-    let readable = heap_layout_lacks(p, vk::DescriptorType::SAMPLER)
-        .is_some_and(|lacks| lacks.is_empty())
-        && p.fields().descriptors.non_uniform_sampled_image;
-    if !readable {
-        return 0;
-    }
-    let capacity = heap_limits(&p.fields().limits, SAMPLERS)
-        .into_iter()
-        .map(|(_, available)| room(available, 0, 1))
-        .fold(u64::from(crate::memory::handles::TABLE_CAPACITY), u64::min);
-    // At most the table's reach, a `u32`.
-    capacity as u32
+/// A `float` constant.
+fn kf(fb: &mut FunctionBuilder<'_>, v: f32) -> BResult<Value> {
+    let ty = fb.module().ty(Type::Float { width: 32 })?;
+    let c = fb.module().constant(Constant::Scalar {
+        ty,
+        bits: ConstBits(u64::from(v.to_bits())),
+    })?;
+    fb.module().const_value(c)
 }
 
 /// Whether set 1's heap arrays are `UPDATE_UNUSED_WHILE_PENDING` on `p`: where the profile has
@@ -1277,50 +1275,6 @@ pub fn heap_sampler_capacity(p: &DeviceProfile) -> u32 {
 /// a heap array requires the feature there.
 pub fn heap_unused_while_pending(p: &DeviceProfile) -> bool {
     p.fields().descriptors.update_unused_while_pending
-}
-
-/// The update-after-bind limits on `l` of heap arrays of kind `k`: the
-/// set's (`maxDescriptorSetUpdateAfterBind*`), then a stage's
-/// (`maxPerStageDescriptorUpdateAfterBind*`), each with its value.
-fn heap_limits(l: &crate::device::profile::Limits, k: usize) -> [(VkLimit, u32); 2] {
-    match k {
-        SAMPLERS => [
-            (
-                VkLimit::MaxDescriptorSetUpdateAfterBindSamplers,
-                l.max_descriptor_set_update_after_bind_samplers,
-            ),
-            (
-                VkLimit::MaxPerStageDescriptorUpdateAfterBindSamplers,
-                l.max_per_stage_descriptor_update_after_bind_samplers,
-            ),
-        ],
-        SAMPLED => [
-            (
-                VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages,
-                l.max_descriptor_set_update_after_bind_sampled_images,
-            ),
-            (
-                VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages,
-                l.max_per_stage_descriptor_update_after_bind_sampled_images,
-            ),
-        ],
-        _ => [
-            (
-                VkLimit::MaxDescriptorSetUpdateAfterBindStorageImages,
-                l.max_descriptor_set_update_after_bind_storage_images,
-            ),
-            (
-                VkLimit::MaxPerStageDescriptorUpdateAfterBindStorageImages,
-                l.max_per_stage_descriptor_update_after_bind_storage_images,
-            ),
-        ],
-    }
-}
-
-/// The most elements each of `arrays` heap arrays can have under a limit of `available` that
-/// already counts `used` descriptors: `limit` holds `used + arrays · room`.
-fn room(available: u32, used: u64, arrays: u64) -> u64 {
-    u64::from(available).saturating_sub(used) / arrays
 }
 
 fn limit_error(limit: VkLimit, required: u64, available: u64) -> Error {
@@ -1342,8 +1296,7 @@ const SAMPLED: usize = 3;
 const IMAGES: usize = 4;
 
 /// The descriptors of `bindings` per kind (samplers, uniform buffers, storage buffers, sampled
-/// images, storage images), counted as Vulkan counts them: combined image
-/// samplers count as samplers and sampled images, uniform texel buffers as sampled images,
+/// images, storage images), counted as Vulkan counts them: uniform texel buffers as sampled images,
 /// storage texel buffers as storage images.
 fn kind_counts<'a>(
     bindings: impl Iterator<Item = &'a DescriptorBinding>,
@@ -1353,7 +1306,6 @@ fn kind_counts<'a>(
         let c = u64::from(b.count);
         let kinds: &[usize] = match b.ty {
             vk::DescriptorType::SAMPLER => &[SAMPLERS],
-            vk::DescriptorType::COMBINED_IMAGE_SAMPLER => &[SAMPLERS, SAMPLED],
             vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
                 &[SAMPLED]
             }
@@ -1502,6 +1454,7 @@ fn pipeline_interface(ifaces: &[&StageInterface]) -> PipelineInterface {
         out.push.push(i.push.clone());
         out.stage_in.extend(i.io.stage_in.iter().map(|s| s.fetch));
         out.handle_float_images |= i.handle_float_images;
+        out.handle_float_writes |= i.handle_float_writes;
         out.handle_image_writes |= i.handle_image_writes;
     }
     out

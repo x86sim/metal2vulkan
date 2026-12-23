@@ -45,7 +45,7 @@ use crate::render::{
 use crate::transcript::{
     Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
 };
-use metal2vulkan::metal::PixelFormat;
+use metal2vulkan::metal::{BlendOperation, PixelFormat};
 
 /// The fixture whose full-screen triangle and fills every draw here runs.
 pub(super) const FILLS: &str = "rt6_samples";
@@ -270,37 +270,84 @@ pub(super) fn half_bytes() -> Vec<u8> {
 }
 
 /// The notices a pipeline announces that blends `blend` into an attachment of `format`, where the
-/// attachment is `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10`, whose images blend their codes: `extended-range-blend`
+/// attachment holds an extended-range format's codes. A `BGR10_XR`, `BGRA10_XR` or
+/// `RGB10A8_2P_XR10` image blends its codes: `extended-range-blend`
 /// where the blend stores more than its source as it is, and `extended-range-blend-window` beside
 /// it where its corrected source term can leave the code range. This restates the translator's
 /// classification from the blend's factors (`PrecisionNote::ExtendedRangeBlendWindow`) for the
-/// blends this family draws: one and zero, added, stores its source; straight alpha-over holds the
-/// window; an addition of one and one and premultiplied source-over do not. A `BGR10_XR` blend
+/// blends this family draws: one and zero, added, stores its source; straight alpha-over, and zero
+/// and one, added, hold the window; an addition of one and one and premultiplied source-over do not. A `BGR10_XR` blend
 /// whose destination factor is one minus the source's alpha (straight and premultiplied
 /// source-over) reads that alpha from the first output and writes the two top bits as zeros,
-/// `extended-range-documented-padding` ([`padding_apart`]). A blend the family does not draw is a
-/// panic here, so a new one is classified before it is recorded. Every texel still compares
-/// exactly: a difference is the gap the notes describe.
+/// `extended-range-documented-padding` ([`padding_apart`]).
+///
+/// A `BGR10_XR_sRGB` attachment's blend runs in the fragment function, in linear light, so the
+/// notes of a blend's window and padding are not its. Each blend this family draws that stores more
+/// than its source reads the destination, and announces three: `extended-range-blend` and
+/// `extended-range-fetch` on every venue, and `unordered-fetch-within-draw` on every venue but one
+/// that reads a color in place through its tile image (the attachment feedback loop with coherent
+/// `VK_EXT_shader_tile_image` color reads), which announces neither it nor
+/// `undefined-fetch-in-helpers`: the read reaches the color output alone. A venue that orders input attachment reads within a draw
+/// announces `unordered-fetch-within-draw` too: the note is the function's, whatever read a draw
+/// takes. Each draw here is one fullscreen triangle, which overlaps itself nowhere, so no texel
+/// depends on that order.
+///
+/// A `BGRA10_XR` blend that reads the destination's alpha or color in a factor, or subtracts the
+/// source from the destination, runs in the fragment function too, on the destination it reads,
+/// and announces the same three.
+///
+/// A blend the family does not draw is a panic here, so a new one is classified before it is
+/// recorded. Every texel still compares exactly: a difference is the gap the notes describe.
 pub(super) fn blend_notices(format: PixelFormat, blend: Option<&Blend>) -> Vec<Allowance> {
     use metal2vulkan::metal::BlendFactor as F;
+    let reads = |factor| {
+        matches!(
+            factor,
+            F::DestinationAlpha
+                | F::OneMinusDestinationAlpha
+                | F::DestinationColor
+                | F::OneMinusDestinationColor
+                | F::SourceAlphaSaturated
+        )
+    };
+    let destination = |blend: &Blend| {
+        format == PixelFormat::BGRA10XR
+            && (reads(blend.source_rgb)
+                || reads(blend.destination_rgb)
+                || blend.rgb == BlendOperation::ReverseSubtract)
+    };
+    let fetched = format == PixelFormat::BGR10XRSRGB || blend.is_some_and(destination);
     let codes = matches!(
         format,
         PixelFormat::BGR10XR | PixelFormat::BGRA10XR | PixelFormat::RGB10A82PXR10
     );
-    let Some(blend) = blend.filter(|_| codes) else {
+    let Some(blend) = blend.filter(|_| codes || fetched) else {
         return Vec::new();
     };
     let window = match (blend.source_rgb, blend.destination_rgb) {
+        _ if destination(blend) => false,
         (F::One, F::Zero) => return Vec::new(),
-        (F::SourceAlpha, F::OneMinusSourceAlpha) => false,
+        (F::SourceAlpha, F::OneMinusSourceAlpha) | (F::Zero, F::One) => false,
         (F::One, F::One) | (F::One, F::OneMinusSourceAlpha) => true,
+        // `BGR10_XR`'s blends of a destination factor of the source's color: through a second
+        // output, whose factor Vulkan clamps to the unit range, outside the window.
+        (F::One, F::OneMinusSourceColor) | (F::Zero, F::SourceColor)
+            if format == PixelFormat::BGR10XR =>
+        {
+            true
+        }
         // A two-plane target's multiply: the mask's complement leaves the unit range for a mask
         // outside it (`pipeline::extended_blend::plane_multiply`).
         (F::DestinationColor, F::Zero) if format == PixelFormat::RGB10A82PXR10 => true,
         other => panic!("a blend this family does not draw: {other:?}"),
     };
     let mut notes = vec![Degradation::ExtendedRangeBlend];
-    if window {
+    if fetched {
+        notes.extend([
+            Degradation::ExtendedRangeFetch,
+            Degradation::UnorderedFetchWithinDraw,
+        ]);
+    } else if window {
         notes.push(Degradation::ExtendedRangeBlendWindow);
     }
     if padding_apart(format, Some(blend)) {

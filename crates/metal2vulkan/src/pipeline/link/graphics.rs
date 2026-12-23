@@ -157,7 +157,10 @@
 //!   (`VUID-VkPipelineMultisampleStateCreateInfo-alphaToOneEnable-00785`), so the pipeline's
 //!   requirements name the feature (`GraphicsState::multisample_features`) and a device without
 //!   it is refused `Unsupported{AlphaToOne, Feature(AlphaToOne)}`: a device gap, never a refusal
-//!   of the field itself.
+//!   of the field itself. Vulkan replaces the alpha lane the function wrote, so where that lane is
+//!   not Metal's alpha (an extended-range or word attachment at color 0, whose codes the function
+//!   stores, `ARGB8Unorm`, `A8Unorm` held in red) the function writes Metal's alpha as one itself
+//!   (`StageIo::opaque_color`), the state stays off and the pipeline needs no feature.
 //! - **Vertex amplification**: `maxVertexAmplificationCount` above 1 makes a pipeline whose draws
 //!   may be multiview, which needs `multiview`; its draws of more amplifications than the device's
 //!   `maxMultiviewViewCount` are draws of one amplification each. A count of 0 is an invalid
@@ -197,13 +200,27 @@ use crate::pipeline::sym::{PushField, SampledType, Stage};
 use crate::pipeline::vertex::{VertexInputState, VertexStride};
 use crate::vk;
 
+/// The format a pipeline checks its fragment outputs against and names in the
+/// Vulkan state. An Apple M4 Pro makes a pipeline for either packed 10-bit code
+/// stream, with or without blending. Its outputs take the same class and channel
+/// count as R16Float and RG16Float. The runtime holds no image of either stream
+/// (`metal::format::packed_codes`), so a pipeline alone needs a format here.
+fn output_format(pf: metal::PixelFormat) -> metal::PixelFormat {
+    use metal::PixelFormat as P;
+    match pf {
+        P::R10UnormPACKED => P::R16Float,
+        P::RG10UnormPACKED => P::RG16Float,
+        _ => pf,
+    }
+}
+
 /// Whether the fragment stage `fs` reads a color attachment of render inputs `r` through the
 /// sampled-texture array's element the consumer pushes for it (`PushField::FetchedColor`, the
 /// identity domains' form), each such attachment
 /// checked as an input attachment of it is: the pipeline has it, its view holds Metal's channels
 /// or the UNORM codes of a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment's bits, which
-/// the stage decodes (`lower::fragment::color`; no rotated or two-plane YCbCr format, nor an
-/// extended-range one held raw, whose texels the view does not hold as Metal's), and its format's
+/// the stage decodes. A rotated format, a two-plane YCbCr format, a packed 10-bit code stream
+/// or an extended-range format held raw has no such view. Check too that its format's
 /// numeric class is the one the stage reads, else Metal's pipeline error.
 fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result<bool, Error> {
     let mut any = false;
@@ -423,73 +440,12 @@ pub fn graphics_state(
                     // includes its destination (`pipeline::extended_blend`).
                     if metal::format::extended_unorm(a.pixel_format) {
                         use vk::ColorComponentFlags as C;
-                        let color = index as u32;
-                        let written_here = written.contains(&color);
-                        let shader_blend = written_here
-                            && color_writes::extended_unorm_blended(a)
-                            && fs.is_some_and(|f| {
-                                let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
-                                // As lowering chose: a covered blend stays Vulkan's, though
-                                // the function may fetch the color in place itself.
-                                if crate::pipeline::extended_blend::covered_on(a.pixel_format, &b, p)
-                                    || !crate::pipeline::extended_blend::shader_blend_supported(
-                                        a.pixel_format,
-                                        &b,
-                                        p,
-                                    )
-                                    || !f.in_place_colors.contains(&color)
-                                {
-                                    return false;
-                                }
-                                let has_input = |slot: u32| {
-                                    f.descriptors.iter().any(|desc| {
-                                        desc.slot.kind
-                                            == crate::pipeline::sym::ResourceKind::InputAttachment(
-                                                slot,
-                                            )
-                                    })
-                                };
-                                if !has_input(color) {
-                                    // Tile images are addressed by Location, not descriptors.
-                                    // Lowering checked every required plane.
-                                    return p
-                                        .fields()
-                                        .enabled
-                                        .features
-                                        .contains(&VkFeature::ShaderTileImageColorReadAccess);
-                                }
-                                if metal::format::second_plane(a.pixel_format).is_some()
-                                    && crate::pipeline::extended_blend::shader_blend_needs_dst_alpha(
-                                        &b,
-                                    )
-                                {
-                                    let Some(plane) = f
-                                        .io
-                                        .extended_unorm_colors
-                                        .get(&color)
-                                        .and_then(|e| e.plane)
-                                    else {
-                                        return false;
-                                    };
-                                    if !has_input(plane) {
-                                        return false;
-                                    }
-                                }
-                                true
-                            });
-                        let allow_fixed_multiply = !shader_blend
-                            && fs.is_some_and(|f| {
-                                let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
-                                crate::pipeline::extended_blend::plane_multiply(a.pixel_format, &b)
-                                    && !f.in_place_colors.contains(&color)
-                            });
-                        let blend = match written_here && color_writes::extended_unorm_blended(a) {
-                            true if shader_blend => None,
-                            true => crate::pipeline::extended_blend::extended_blend_with(
-                                a,
-                                allow_fixed_multiply,
-                                p,
-                            )?,
+                        let written_here = written.contains(&(index as u32));
+                        let computed =
+                            fs.is_some_and(|f| f.io.shader_blends.contains(&(index as u32)));
+                        let blended = !computed && color_writes::extended_unorm_blended(a, p);
+                        let blend = match written_here && blended {
+                            true => crate::pipeline::extended_blend::extended_blend(a, p)?,
                             false => None,
                         };
                         let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);
@@ -655,12 +611,13 @@ pub fn graphics_state(
                             Some(RotatedBlend::Synthesized(..)) | None => None,
                         },
                     };
+                    let output = output_format(a.pixel_format);
                     let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);
                     if blended
                         && extended.is_none()
-                        && sampled_type(a.pixel_format) == Some(SampledType::Float)
+                        && sampled_type(output) == Some(SampledType::Float)
                     {
-                        if let Ok(base) = vk_format(a.pixel_format, &usages, p) {
+                        if let Ok(base) = vk_format(output, &usages, p) {
                             let format_components = base
                                 .format
                                 .block()
@@ -680,7 +637,7 @@ pub fn graphics_state(
                     if blended {
                         usages.insert(FormatUsage::ColorAttachmentBlend);
                     }
-                    let mapping = vk_format(a.pixel_format, &usages, p)?;
+                    let mapping = vk_format(output, &usages, p)?;
                     // The format holds Metal's alpha in red for these usages exactly where the
                     // function wrote it there (`alpha_in_red`, of the attachment usage alone).
                     if (mapping.emulation == FormatEmulation::AlphaInRed) != alpha_red {
@@ -757,9 +714,7 @@ pub fn graphics_state(
     // for one sample (see the module docs): a stage compiled for the other kind declares an image
     // of the wrong sample count.
     if let Some(fs) = fs {
-        if (textured || reads_input || !fs.in_place_colors.is_empty())
-            && fs.io.multisampled != (r.raster_sample_count > 1)
-        {
+        if (textured || reads_input) && fs.io.multisampled != (r.raster_sample_count > 1) {
             return Err(Error::NeedsInput(RuntimeInput::Multisampled));
         }
     }
@@ -1360,7 +1315,8 @@ fn check_outputs(
         else {
             continue;
         };
-        match (o.ty.numeric, sampled_type(a.pixel_format)) {
+        let output = output_format(a.pixel_format);
+        match (o.ty.numeric, sampled_type(output)) {
             (IoNumeric::Float, Some(SampledType::Float))
             | (IoNumeric::Uint, Some(SampledType::Uint))
             | (IoNumeric::Sint, Some(SampledType::Sint)) => {}
@@ -1368,7 +1324,7 @@ fn check_outputs(
         }
         // Fewer components than the format's channels: Metal's pipeline error, where Vulkan would
         // write undefined values to the missing ones.
-        if color_output_components(a.pixel_format).is_some_and(|n| o.ty.components < n) {
+        if color_output_components(output).is_some_and(|n| o.ty.components < n) {
             return Err(invalid(attachment));
         }
     }

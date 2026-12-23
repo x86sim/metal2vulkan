@@ -1691,10 +1691,8 @@ fn a_dual_source_blend_needs_dual_src_blend() {
             "{factor:?}"
         );
     }
-    // `runtime-floor` without `dualSrcBlend`, which the runtime's floor requires.
-    let floor =
-        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::DualSrcBlend])
-            .expect("profile");
+    // `runtime-floor`, whose floor does not require `dualSrcBlend`.
+    let floor = profile("runtime-floor");
     assert!(!floor.fields().fragment.dual_src_blend);
     assert_eq!(
         link(
@@ -2541,50 +2539,92 @@ fn the_graphics_state_masks_the_colors_the_fragment_function_writes() {
     assert_eq!(outputs(None), 0, "no fragment function");
 }
 
-/// `R10Unorm_PACKED` (588) and `RG10Unorm_PACKED` (589) compile render pipelines as
-/// pass-refused color attachments (`FormatEmulation::PackedPassRefused`, tiann/iDroid#193/#430):
-/// 1-component outputs satisfy `R10Unorm_PACKED`, 2-component outputs satisfy `RG10Unorm_PACKED`
-/// (and 4-component outputs satisfy either), blended or unblended, while a 1-component output to
-/// `RG10Unorm_PACKED` is rejected as an invalid descriptor and `input_attachments` leaves both out.
+/// An Apple M4 Pro makes pipelines for the packed 10-bit code streams. It checks the
+/// numeric class and number of channels as it does for R16Float and RG16Float, with
+/// blending on and off. No texture of either packed format is needed or drawn into.
 #[test]
 fn packed_ten_bit_attachments_link_render_pipelines() {
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
     let p = profile("lavapipe");
     let va = artifact(iface(Stage::Vertex, vec![], vec![]), None);
-    let f1 = io_ty(IoNumeric::Float, 1);
-    let f2 = io_ty(IoNumeric::Float, 2);
-    let f4 = io_ty(IoNumeric::Float, 4);
-
-    for (pf, ok_components) in [
-        (PixelFormat::R10UnormPACKED, vec![1u8, 4]),
-        (PixelFormat::RG10UnormPACKED, vec![2u8, 4]),
+    let mut fetch = iface(Stage::Fragment, vec![], vec![]);
+    let field = PushField::FetchedColor {
+        color: 0,
+        texels: SampledType::Float,
+    };
+    fetch.push = crate::lower::push::place(Stage::Fragment, 0, MOST, &BTreeSet::from([field]));
+    let read = artifact(fetch, None);
+    for (pf, channels, format) in [
+        (PixelFormat::R10UnormPACKED, 1, vk::Format::R16_SFLOAT),
+        (PixelFormat::RG10UnormPACKED, 2, vk::Format::R16G16_SFLOAT),
     ] {
-        let mut att = ColorAttachmentDescriptor::new(pf);
-        att.blending_enabled = true;
-        let mut r = RenderLinkInputs::new();
-        r.color_attachments[0] = Some(att);
-        let inputs = LinkInputs::Render(Box::new(r));
-        for comp in ok_components {
-            let ty = match comp {
-                1 => f1,
-                2 => f2,
-                _ => f4,
-            };
-            let fa = io_stage(Stage::Fragment, stage_io(vec![], vec![color(0, 0, ty)]));
-            let linked = link(&[&va, &fa], &inputs, &p).expect("packed attachment links");
-            let graphics = linked.graphics.expect("graphics");
-            assert_eq!(graphics.color_attachments.len(), 1);
+        for blend in [false, true] {
+            let mut a = ColorAttachmentDescriptor::new(pf);
+            a.blending_enabled = blend;
+            let mut r = RenderLinkInputs::new();
+            r.color_attachments[0] = Some(a);
+            assert!(crate::pipeline::color_writes::input_attachments(
+                &r.color_attachments,
+                false,
+                &p
+            )
+            .is_empty());
+            let inputs = LinkInputs::Render(Box::new(r));
+            // A framebuffer fetch would need a view of the actual packed texture.
+            assert_eq!(
+                link(&[&va, &read], &inputs, &p).map(|_| ()),
+                Err(tied(
+                    Unsupported::not_implemented(Feature::Format),
+                    Attachment::Color(0)
+                ))
+            );
+            for (class, count) in [
+                (IoNumeric::Float, 4),
+                (IoNumeric::Float, 1),
+                (IoNumeric::Float, 2),
+                (IoNumeric::Uint, 4),
+            ] {
+                let ty = io_ty(class, count);
+                let fa = io_stage(Stage::Fragment, stage_io(vec![], vec![color(0, 0, ty)]));
+                let result = link(&[&va, &fa], &inputs, &p).map(|l| {
+                    let a = l.graphics.expect("graphics").color_attachments[0].expect("colour");
+                    (a.format, a.blend.is_some())
+                });
+                let want = if class == IoNumeric::Float && count >= channels {
+                    Ok((format, blend))
+                } else {
+                    Err(Error::InvalidDescriptor(DescriptorError::ColorAttachment {
+                        index: 0,
+                        metal: MetalAnswer::NilWithError,
+                    }))
+                };
+                assert_eq!(result, want, "{pf:?} {class:?} {count} blending {blend}");
+            }
+            // An Apple M3 Max checks the output the same under a write mask of none, and makes the
+            // pipeline of a function with no colour output (`probes/packed10_pipelines.m`).
+            let mut a = ColorAttachmentDescriptor::new(pf);
+            a.blending_enabled = blend;
+            a.write_mask = crate::metal::ColorWriteMask::NONE;
+            let mut r = RenderLinkInputs::new();
+            r.color_attachments[0] = Some(a);
+            let masked = LinkInputs::Render(Box::new(r));
+            for (outputs, inputs, made) in [
+                (vec![color(0, 0, io_ty(IoNumeric::Float, 4))], &masked, true),
+                (vec![color(0, 0, io_ty(IoNumeric::Uint, 4))], &masked, false),
+                (vec![], &masked, true),
+                (vec![], &inputs, true),
+            ] {
+                let fa = io_stage(Stage::Fragment, stage_io(vec![], outputs));
+                let got = link(&[&va, &fa], inputs, &p);
+                assert_eq!(
+                    got.is_ok(),
+                    made,
+                    "{pf:?} blending {blend}: {:?}",
+                    got.err()
+                );
+            }
         }
     }
-
-    let mut r = RenderLinkInputs::new();
-    r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RG10UnormPACKED));
-    let inputs = LinkInputs::Render(Box::new(r));
-    let too_narrow = io_stage(Stage::Fragment, stage_io(vec![], vec![color(0, 0, f1)]));
-    assert!(matches!(
-        link(&[&va, &too_narrow], &inputs, &p),
-        Err(Error::InvalidDescriptor(_))
-    ));
 }
 
 /// Refusal `u` tied to render pipeline attachment `attachment`, as link refuses that

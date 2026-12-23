@@ -25,6 +25,10 @@ pub enum RuntimeFact {
     IndirectGroupCount,
     /// Rasterization sample count.
     SampleCount,
+    /// The fragment function calls `get_sample_position()`: it reads where the pass's samples lie
+    /// from `PushField::SamplePositions`, which the consumer writes per draw. Metal answers the
+    /// positions the pass sets (`setSamplePositions:count:`), else its default ones.
+    SamplePositions,
     /// View shape of the texture bound to the slot (cube-as-2D-array).
     ImageViewShape { slot: SlotRef },
     /// How a vertex attribute is fetched (fixed-function or pulled, and the pulled format).
@@ -143,16 +147,6 @@ pub enum RuntimeFact {
     /// otherwise); a `Function` kernel is compiled under its pipeline's. Nothing on the device
     /// reads it.
     OpenClMode,
-    /// The kernel was compiled under `VariantKey::flat_grid` (`LoweringInputs::flat_grid`): it
-    /// runs any grid in threadgroups of its own size, reading the grid from the 32-byte region
-    /// record at its `PushField::ReplayRegionAddress`, which a preprocess writes beside the
-    /// dispatch's group counts. Its plans state the variant.
-    FlatGrid,
-    /// The kernel was compiled under `VariantKey::call_threadgroups`
-    /// (`LoweringInputs::call_threadgroups`), with `FlatGrid`: it runs a one-row grid in the
-    /// call's threadgroups of one row, its invocations counting their threads in its simdgroups'
-    /// lane order. Its plans state the variant.
-    CallThreadgroups,
     /// The tile function reads its threadgroup argument `index` (`[[threadgroup(index)]]`):
     /// memory of its tile that the render pass keeps across its tile dispatches, at the offset
     /// and in the tile memory the encoder sets (`setThreadgroupMemoryLength:offset:atIndex:` and
@@ -183,13 +177,10 @@ pub enum RuntimeFact {
     /// writes no viewport index of its own (a mapping offsets the viewport). Its plans state the
     /// variant the shape's amplification asks for.
     AmplificationDraws { layered: bool, viewports: bool },
-    /// The kernel was compiled under `VariantKey::folded_groups`
-    /// (`LoweringInputs::folded_groups`): it runs a threadgroup dispatch of its own threadgroup
-    /// size whose group counts it reads from the 32-byte region record at its
-    /// `PushField::ReplayRegionAddress`, which a preprocess writes beside the dispatch's group
-    /// counts, folded within the device's limits. Its plans state the variant. An object function,
-    /// always folded, reads its draw's group counts at its `PushField::GroupCountsAddress` instead,
-    /// and the rest of its region from its own `PushField::DispatchRegion`.
+    /// The object function reads its draw's group counts at its `PushField::GroupCountsAddress` and
+    /// the rest of its region from its own `PushField::DispatchRegion`, and folds the counts: its
+    /// draw's pieces, within the task stage's limits, each run a part of Metal's object grid. Every
+    /// object function has it.
     FoldedGroups,
     /// The fragment function was compiled under `VariantKey::zeroed_colors`
     /// (`LoweringInputs::zeroed_colors`): it writes zero to color attachment `color`, of pixel
@@ -213,13 +204,6 @@ pub enum RuntimeFact {
     /// (`LoweringInputs::rotated_weights`) and reads `[[barycentric_coord]]`: it takes Metal's
     /// weights back from a triangle drawn with Metal's last vertex first.
     RotatedWeights,
-    /// The function reads visible-function tables by their resource ids: the snapshot cannot hold
-    /// a listed table whose words pass `maxStorageBufferRange`, so the plan of a shape whose tables
-    /// may pass it
-    /// (`FunctionTablesShape::bytes_class`) asks for the variant that reads every table's words
-    /// through its device address (`VariantKey::addressed_function_tables`). `addressed` states
-    /// that this compile is that variant.
-    FunctionTableRange { addressed: bool },
     /// The tile function reads a builtin whose answer depends on its pipeline's
     /// `threadgroupSizeMatchesTileSize` (its threads per threadgroup, simdgroups or quadgroups
     /// per threadgroup or their `dispatch_` forms, its position in the grid, the threads per
@@ -251,8 +235,8 @@ pub enum RuntimeFact {
     /// `PushHole::CaptureIndexAddress`, each list position run once.
     PrivateList,
     /// The object function runs a partial threadgroup of a `drawMeshThreads` as Metal does
-    /// (`lower::dispatch`'s partial object threadgroups): where its `DispatchRegion` (or a folded
-    /// variant's region record) carries `lower::dispatch::NONUNIFORM`, it answers its
+    /// (`lower::dispatch`'s partial object threadgroups): where its `DispatchRegion`
+    /// carries `lower::dispatch::NONUNIFORM`, it answers its
     /// threadgroup's threads, `min(L, threads_per_grid − position · L)` per axis, and its
     /// invocations past them run none of the body: they return before it, or, in a body that
     /// holds a workgroup barrier, walk it predicated, never live, to each barrier. Recorded for
@@ -333,6 +317,17 @@ pub enum RuntimeFact {
     /// range past `[0, 1]` maps clip space as Metal maps it: `[[position]].z` reads
     /// `znear + z * (zfar - znear)`, and the depth stored and tested is that clamped to `[0, 1]`.
     DepthRangeFold,
+    /// The vertex function was compiled under `VariantKey::viewport_fold`
+    /// (`LoweringInputs::viewport_fold`) and stores its position: its x and y are the ones it
+    /// returned, scaled and offset by `PushField::ViewportFold`. The consumer draws it through a
+    /// viewport Vulkan takes, and pushes the map that carries Metal's viewport's clip space to
+    /// that one's.
+    ViewportFold,
+    /// The function copies a render command onto another (`render_command::copy_command`): it
+    /// copies the command's record, which holds no pipeline state. A consumer that keeps the
+    /// states of the commands of buffers made without `inheritPipelineState` beside their records
+    /// keeps the destination command's, where Metal copies the source's.
+    CommandCopies,
 }
 
 impl RuntimeFact {
@@ -347,6 +342,7 @@ impl RuntimeFact {
             RuntimeFact::DispatchGrid => "DispatchGrid",
             RuntimeFact::IndirectGroupCount => "IndirectGroupCount",
             RuntimeFact::SampleCount => "SampleCount",
+            RuntimeFact::SamplePositions => "SamplePositions",
             RuntimeFact::ImageViewShape { .. } => "ImageViewShape",
             RuntimeFact::VertexFetch { .. } => "VertexFetch",
             RuntimeFact::VertexBufferStride { .. } => "VertexBufferStride",
@@ -371,8 +367,6 @@ impl RuntimeFact {
             RuntimeFact::AliasedImageblock { .. } => "AliasedImageblock",
             RuntimeFact::CallStackDepth { .. } => "CallStackDepth",
             RuntimeFact::OpenClMode => "OpenClMode",
-            RuntimeFact::FlatGrid => "FlatGrid",
-            RuntimeFact::CallThreadgroups => "CallThreadgroups",
             RuntimeFact::TileThreadgroupMemory { .. } => "TileThreadgroupMemory",
             RuntimeFact::TileImageblock { .. } => "TileImageblock",
             RuntimeFact::AmplificationDraws { .. } => "AmplificationDraws",
@@ -381,7 +375,6 @@ impl RuntimeFact {
             RuntimeFact::DroppedColor { .. } => "DroppedColor",
             RuntimeFact::DepthClampRange => "DepthClampRange",
             RuntimeFact::RotatedWeights => "RotatedWeights",
-            RuntimeFact::FunctionTableRange { .. } => "FunctionTableRange",
             RuntimeFact::TileThreadgroup { .. } => "TileThreadgroup",
             RuntimeFact::ObjectThreadgroupArena { .. } => "ObjectThreadgroupArena",
             RuntimeFact::QuadPrimitiveIds => "QuadPrimitiveIds",
@@ -395,6 +388,8 @@ impl RuntimeFact {
             RuntimeFact::StencilBitDraws => "StencilBitDraws",
             RuntimeFact::RobustStorageBuffers => "RobustStorageBuffers",
             RuntimeFact::DepthRangeFold => "DepthRangeFold",
+            RuntimeFact::ViewportFold => "ViewportFold",
+            RuntimeFact::CommandCopies => "CommandCopies",
         }
     }
 }

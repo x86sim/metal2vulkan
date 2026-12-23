@@ -25,7 +25,7 @@ use crate::memory::{Block, MemoryClass};
 use crate::pipeline::PUSH_STAGES;
 use crate::submit::Held;
 use ash::vk;
-use metal2vulkan::bind::{AstcDecode, AstcTexels};
+use metal2vulkan::bind::AstcDecode;
 use metal2vulkan::metal::format::FormatEmulation;
 use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
 use metal2vulkan::pipeline::{AstcDecodeBlock, OwnKernel};
@@ -226,7 +226,7 @@ impl<'a> Decode<'a> {
         let area = |[width, height, _]: [u32; 3]| u64::from(width) * u64::from(height);
         let blocks = area(at.region.size) * u64::from(AstcDecode::BLOCK_BYTES);
         let texels_at = u64::from(AstcDecodeBlock::BLOCKS_AT) + blocks;
-        let texel = u64::from(at.decode.texel_bytes(AstcTexels::Unorm8));
+        let texel = u64::from(at.decode.texel_bytes());
         let len = texels_at + area(at.placed.size) * texel;
         let memory = core.take_memory(MemoryClass::Private, len, Site::Texture)?;
         Ok(Decode {

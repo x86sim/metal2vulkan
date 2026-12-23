@@ -21,7 +21,7 @@ pub struct Workload {
 }
 
 /// The authored workloads.
-pub const WORKLOADS: [Workload; 63] = [
+pub const WORKLOADS: [Workload; 66] = [
     Workload {
         name: "bandwidth",
         plan: bandwidth,
@@ -253,6 +253,18 @@ pub const WORKLOADS: [Workload; 63] = [
     Workload {
         name: "texel_buffer_r8_read",
         plan: texel_buffer_r8_read,
+    },
+    Workload {
+        name: "texel_buffer_handle_r8_read",
+        plan: texel_buffer_handle_r8_read,
+    },
+    Workload {
+        name: "texel_buffer_heap_r8_read",
+        plan: texel_buffer_heap_r8_read,
+    },
+    Workload {
+        name: "texel_buffer_heap_r8_512",
+        plan: texel_buffer_heap_r8_512,
     },
     Workload {
         name: "texel_buffer_r16_read",
@@ -2420,34 +2432,108 @@ fn texel_buffer_write(name: &str, pixel_format: PixelFormat, stored: Vec<u32>) -
 
 /// [`texel_buffer_read`] of `R8Unorm`.
 fn texel_buffer_r8_read() -> Plan {
-    texel_buffer_read("texel_buffer_r8_read", PixelFormat::R8Unorm)
+    texel_buffer_read("texel_buffer_r8_read", PixelFormat::R8Unorm, Reach::Slot)
+}
+
+/// [`texel_buffer_read`] of `R8Unorm` through an argument buffer.
+fn texel_buffer_handle_r8_read() -> Plan {
+    texel_buffer_read(
+        "texel_buffer_handle_r8_read",
+        PixelFormat::R8Unorm,
+        Reach::Resource,
+    )
+}
+
+/// [`texel_buffer_handle_r8_read`], the heap of the texture buffer's bytes declared, not the
+/// texture buffer.
+fn texel_buffer_heap_r8_read() -> Plan {
+    texel_buffer_read(
+        "texel_buffer_heap_r8_read",
+        PixelFormat::R8Unorm,
+        Reach::Heap,
+    )
+}
+
+/// [`texel_buffer_heap_r8_read`]'s kernel in many tiny dispatches: 512 of one threadgroup of 256
+/// threads, each writing its sums at an offset of its own.
+fn texel_buffer_heap_r8_512() -> Plan {
+    const DISPATCHES: usize = 512;
+    let mut plan = texel_buffer_heap_r8_read();
+    plan.name = "texel_buffer_heap_r8_512".to_owned();
+    if let Values::Floats { values, .. } = &mut plan.expect[0].values {
+        values.truncate(256);
+        *values = values.repeat(DISPATCHES);
+        plan.buffers[1] = unset(4 * values.len() as u64);
+    }
+    let mut first = plan.dispatches.remove(0);
+    first.grid = Grid::groups_of_256(1);
+    plan.dispatches = (0..DISPATCHES)
+        .map(|at| {
+            let mut dispatch = first.clone();
+            let output = Binding::Buffer {
+                index: 0,
+                buffer: 1,
+                offset: 1024 * at as u64,
+            };
+            dispatch.bindings = match at {
+                0 => vec![dispatch.bindings[0].clone(), output],
+                _ => vec![output],
+            };
+            dispatch
+        })
+        .collect();
+    plan
+}
+
+/// How a kernel of [`texel_buffer_read`] reaches its texture buffer.
+#[derive(Clone, Copy)]
+enum Reach {
+    /// Bound at a texture slot.
+    Slot,
+    /// Through an argument buffer, `useResource:usage:` declaring it.
+    Resource,
+    /// Through an argument buffer, `useHeap:` declaring the heap of its bytes.
+    Heap,
 }
 
 /// [`texel_buffer_read`] of `R16Unorm`.
 fn texel_buffer_r16_read() -> Plan {
-    texel_buffer_read("texel_buffer_r16_read", PixelFormat::R16Unorm)
+    texel_buffer_read("texel_buffer_r16_read", PixelFormat::R16Unorm, Reach::Slot)
 }
 
 /// [`texel_buffer_read`] of `RGBA16Unorm`.
 fn texel_buffer_rgba16_read() -> Plan {
-    texel_buffer_read("texel_buffer_rgba16_read", PixelFormat::RGBA16Unorm)
+    texel_buffer_read(
+        "texel_buffer_rgba16_read",
+        PixelFormat::RGBA16Unorm,
+        Reach::Slot,
+    )
 }
 
 /// [`texel_buffer_read`] of `BGRA8Unorm`.
 fn texel_buffer_bgra8_read() -> Plan {
-    texel_buffer_read("texel_buffer_bgra8_read", PixelFormat::BGRA8Unorm)
+    texel_buffer_read(
+        "texel_buffer_bgra8_read",
+        PixelFormat::BGRA8Unorm,
+        Reach::Slot,
+    )
 }
 
 /// [`texel_buffer_read`] of `B5G6R5Unorm`.
 fn texel_buffer_b5g6r5_read() -> Plan {
-    texel_buffer_read("texel_buffer_b5g6r5_read", PixelFormat::B5G6R5Unorm)
+    texel_buffer_read(
+        "texel_buffer_b5g6r5_read",
+        PixelFormat::B5G6R5Unorm,
+        Reach::Slot,
+    )
 }
 
 /// Reads of a texture buffer of `pixel_format` (`R8Unorm`, `R16Unorm`, `RGBA16Unorm`,
-/// `BGRA8Unorm` or `B5G6R5Unorm`), 16 texels a thread (`texel_buffer_sum16`), of seeded bytes: each thread's sum of
-/// its texels' lanes, against the CPU's decode of the bytes (`c / (2^n - 1)` a channel, 1 for a
-/// missing alpha).
-fn texel_buffer_read(name: &str, pixel_format: PixelFormat) -> Plan {
+/// `BGRA8Unorm` or `B5G6R5Unorm`), 16 texels a thread (`texel_buffer_sum16`, or
+/// `texel_buffer_handle_sum16` where `reach` is through an argument buffer), of
+/// seeded bytes: each thread's sum of its texels' lanes, against the CPU's decode of the bytes
+/// (`c / (2^n - 1)` a channel, 1 for a missing alpha).
+fn texel_buffer_read(name: &str, pixel_format: PixelFormat, reach: Reach) -> Plan {
     let bytes = crate::plan::element_bytes(pixel_format).unwrap_or(4) as usize;
     let length = TEXEL_BUFFER_TEXELS as usize * bytes;
     let data: Vec<u8> = (words(29, length / 4).into_iter())
@@ -2478,6 +2564,19 @@ fn texel_buffer_read(name: &str, pixel_format: PixelFormat) -> Plan {
             total as f32
         })
         .collect();
+    let handle = |heap| {
+        let held = Binding::TextureHandle {
+            index: 1,
+            texture: 0,
+            heap,
+        };
+        ("texel_buffer_handle_sum16", held)
+    };
+    let (function, source) = match reach {
+        Reach::Slot => ("texel_buffer_sum16", texture(0, 0)),
+        Reach::Resource => handle(None),
+        Reach::Heap => handle(Some(0)),
+    };
     Plan {
         name: name.to_owned(),
         library: Source::Authored,
@@ -2488,10 +2587,10 @@ fn texel_buffer_read(name: &str, pixel_format: PixelFormat) -> Plan {
         textures: vec![texel_buffer(pixel_format, TextureUsage::SHADER_READ)],
         dispatches: vec![Dispatch {
             blits: Vec::new(),
-            function: "texel_buffer_sum16".to_owned(),
+            function: function.to_owned(),
             linked: Vec::new(),
             constants: Vec::new(),
-            bindings: vec![texture(0, 0), buffer(0, 1)],
+            bindings: vec![source, buffer(0, 1)],
             grid: Grid::groups_of_256(u64::from(TEXEL_BUFFER_TEXELS / 16 / 256)),
         }],
         expect: vec![Expect {

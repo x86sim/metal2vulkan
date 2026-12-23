@@ -188,6 +188,21 @@ fn depth_range_fold(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// The viewport fold of a vertex function compiled under `LoweringInputs::viewport_fold` that
+/// stores its position, whose x and y each return maps by `PushField::ViewportFold`. A function
+/// that stores no position has nothing to fold.
+fn viewport_fold(cx: &mut SelectCx<'_>) {
+    let Some(position) = cx.families.stage_io.invariant else {
+        return;
+    };
+    cx.facts.insert(RuntimeFact::ViewportFold);
+    cx.push.insert(PushField::ViewportFold);
+    // The device's arithmetic, not the rounding of Metal's viewport transform, on every function
+    // compiled under it, whatever the map.
+    cx.precision.insert(PrecisionNote::DeviceArithmetic);
+    cx.families.stage_io.viewport_fold = Some(position);
+}
+
 fn limit(f: Feature, limit: VkLimit, required: u64, available: u32) -> Error {
     Unsupported::needs(
         f,
@@ -1399,6 +1414,7 @@ fn rotated_second(
     cx.descriptors.color_attachments = cx.descriptors.color_attachments.saturating_add(1);
     Ok(RotatedSecond {
         field,
+        opaque: attachment == 0 && cx.inputs.opaque_color,
         link: Link {
             object,
             place: Place::Whole,
@@ -1409,11 +1425,12 @@ fn rotated_second(
 }
 
 /// The output a fragment function writes beside its first output, the returned field `field` of
-/// form `form`, to the alpha plane of the `RGB10A8_2P_XR10` attachment `e`
-/// (`ExtendedUnormColor::plane`): an output variable of four `float`s at the plane's Vulkan color
-/// attachment, which the interface lists as a color output there.
+/// form `form`, to the alpha plane of the `RGB10A8_2P_XR10` attachment `attachment`, whose colors
+/// are `e` (`ExtendedUnormColor::plane`): an output variable of four `float`s at the plane's
+/// Vulkan color attachment, which the interface lists as a color output there.
 fn alpha_plane(
     cx: &mut SelectCx<'_>,
+    attachment: u32,
     (field, form): (u32, Form),
     e: crate::pipeline::lower_inputs::ExtendedUnormColor,
 ) -> Result<AlphaPlane, Error> {
@@ -1452,6 +1469,7 @@ fn alpha_plane(
     cx.descriptors.color_attachments = cx.descriptors.color_attachments.saturating_add(1);
     Ok(AlphaPlane {
         field,
+        opaque: attachment == 0 && cx.inputs.opaque_color,
         form,
         link: Link {
             object,
@@ -2143,10 +2161,15 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 if !f.is_float() || f.lanes != 4 {
                     return Err(alpha_test_refused());
                 }
+                // The alpha's code takes a NaN as 0 by `OpIsNan`; `Never` reads no alpha.
+                if function != crate::metal::CompareFunction::Never {
+                    cx.families.arith.tests_nan();
+                }
                 cx.families.stage_io.alpha_test = Some(super::AlphaTest {
                     field: o.field,
                     function,
                 });
+                cx.families.fragment.alpha_test = true;
             }
         }
         // A `bfloat` color output is not Metal's (its compiler rejects the return type), whether
@@ -2182,6 +2205,33 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 }
             }
         }
+        // The index as written, in the raw varying Metal's fragment function reads, plus the
+        // amplification's offset `field` where the vertex function is amplified.
+        let raw = |cx: &mut SelectCx<'_>, index: RawIndex, field: PushField| {
+            let f = io_form(cx, ty)?;
+            int_scalar(f)?;
+            if amplified.is_some() {
+                cx.push.insert(field);
+            }
+            let sp = &mut cx.families.stage_io;
+            let object = raw_index(sp, index, IoDir::Output)?;
+            sp.outputs.push(PlannedOutput {
+                field: o.field,
+                link: Link {
+                    object,
+                    place: Place::Whole,
+                    form: f,
+                },
+                below: None,
+                color: None,
+                rotated: false,
+                alpha_red: false,
+                opaque: false,
+                offset: offset(field),
+                unwritten,
+            });
+            Ok::<(), Error>(())
+        };
         if matches!(o.role, OutputRole::RenderTargetArrayIndex) && cx.stage == Stage::Vertex {
             // The slice a vertex function chooses selects one only in a pass of at least two
             // layers. Drawn one amplification at a time, a pass of one layer writes no `Layer`. In
@@ -2192,27 +2242,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 layer_dropped: dropped,
             });
             if dropped {
-                let f = io_form(cx, ty)?;
-                int_scalar(f)?;
-                if amplified.is_some() {
-                    cx.push.insert(PushField::AmplificationLayerOffset);
-                }
-                let sp = &mut cx.families.stage_io;
-                let object = raw_index(sp, RawIndex::Layer, IoDir::Output)?;
-                sp.outputs.push(PlannedOutput {
-                    field: o.field,
-                    link: Link {
-                        object,
-                        place: Place::Whole,
-                        form: f,
-                    },
-                    below: None,
-                    color: None,
-                    rotated: false,
-                    alpha_red: false,
-                    offset: offset(PushField::AmplificationLayerOffset),
-                    unwritten,
-                });
+                raw(cx, RawIndex::Layer, PushField::AmplificationLayerOffset)?;
                 continue;
             }
         }
@@ -2298,27 +2328,11 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             && cx.stage == Stage::Vertex
             && index_store(cx, RawIndex::Viewport, false)? == IndexStore::Nowhere
         {
-            let f = io_form(cx, ty)?;
-            int_scalar(f)?;
-            if amplified.is_some() {
-                cx.push.insert(PushField::AmplificationViewportOffset);
-            }
-            let sp = &mut cx.families.stage_io;
-            let object = raw_index(sp, RawIndex::Viewport, IoDir::Output)?;
-            sp.outputs.push(PlannedOutput {
-                field: o.field,
-                link: Link {
-                    object,
-                    place: Place::Whole,
-                    form: f,
-                },
-                below: None,
-                color: None,
-                rotated: false,
-                alpha_red: false,
-                offset: offset(PushField::AmplificationViewportOffset),
-                unwritten,
-            });
+            raw(
+                cx,
+                RawIndex::Viewport,
+                PushField::AmplificationViewportOffset,
+            )?;
             continue;
         }
         // A color output's refusal is tied to its attachment.
@@ -2425,6 +2439,9 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 }
             }
         }
+        // Metal's alpha to one replaces color 0's alpha, in the function's first output there.
+        let opaque = color == Some(0) && cx.inputs.opaque_color;
+        cx.families.stage_io.interface.opaque_color |= opaque;
         let added = raw.and_then(|(_, _, field)| offset(field));
         cx.families.stage_io.outputs.push(PlannedOutput {
             field: o.field,
@@ -2433,6 +2450,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             color,
             rotated,
             alpha_red,
+            opaque,
             offset: added,
             unwritten,
         });
@@ -2450,6 +2468,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 color: None,
                 rotated: false,
                 alpha_red: false,
+                opaque: false,
                 offset: added,
                 unwritten,
             });
@@ -2461,7 +2480,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         cx.families.stage_io.rotated_seconds.push(second);
     }
     for (attachment, field, form, e) in planes {
-        let plane = alpha_plane(cx, (field, form), e)
+        let plane = alpha_plane(cx, attachment, (field, form), e)
             .map_err(|e| e.at_attachment(Attachment::Color(attachment)))?;
         cx.families.stage_io.alpha_planes.push(plane);
     }
@@ -2493,12 +2512,18 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if cx.inputs.depth_range_fold && cx.stage == Stage::Vertex {
         depth_range_fold(cx)?;
     }
+    if cx.inputs.viewport_fold && cx.stage == Stage::Vertex {
+        viewport_fold(cx);
+    }
     // The primitive ID a fragment function reads from its varying.
     if cx.inputs.primitive_id_varying && cx.stage == Stage::Vertex {
         primitive_id_output(cx)?;
     }
     if cx.inputs.indirect_range && cx.stage == Stage::Vertex {
         indirect_range(cx);
+    }
+    if cx.inputs.indirect_records {
+        command_record(cx)?;
     }
     // The pass's colors the pipeline lacks, which plain Metal zeroes where a draw covers them.
     if cx.stage == Stage::Fragment {
@@ -2576,14 +2601,108 @@ fn indices_feature(cx: &SelectCx<'_>) -> Feature {
 
 /// Plan the execution range test of a vertex function compiled under
 /// `LoweringInputs::indirect_range` ([`super::StageIoPlan::indirect_range`]): its range's address
-/// and its command, pushed, and its `Position` output, where it has one. The range is read by
+/// and its command, pushed (the command under `LoweringInputs::indirect_records` is its draw's,
+/// [`command_record`]), and its `Position` output, where it has one. The range is read by
 /// address.
 fn indirect_range(cx: &mut SelectCx<'_>) {
     cx.push.insert(PushField::IndirectRange);
-    cx.push.insert(PushField::IndirectSequence);
-    cx.push.insert(PushField::IndirectBase);
+    if !cx.inputs.indirect_records {
+        cx.push.insert(PushField::IndirectSequence);
+        cx.push.insert(PushField::IndirectBase);
+    }
     let sp = &mut cx.families.stage_io;
     sp.indirect_range = Some(sp.invariant);
+}
+
+/// Plan what a function compiled under `LoweringInputs::indirect_records` reads of its command's
+/// record ([`super::record`]): where its command's index comes from, the varying a vertex function
+/// hands it to its fragment function through, and the record's place and layout, pushed. What it
+/// reads of its draw's vertex and instance follows its parameters ([`command_builtins`]). A device
+/// without `shaderDrawParameters` has no draw index.
+fn command_record(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    use super::record::{CommandIndex, CommandRecord};
+    let patch = matches!(cx.entry.ep.stage, AirStage::Vertex { patch: Some(_) });
+    if !cx.profile.fields().draw_parameters {
+        return Err(Unsupported::needs(
+            Feature::GpuEncodedIndirectCommands,
+            Capability::Feature(VkFeature::ShaderDrawParameters),
+        )
+        .into());
+    }
+    cx.push.insert(PushField::IndirectRecords);
+    cx.push.insert(PushField::IndirectLayout);
+    if patch {
+        crate::lower::tessellation::read_command(cx)?;
+    }
+    let vertex = cx.stage == Stage::Vertex;
+    if vertex && !patch {
+        cx.push.insert(PushField::IndirectBase);
+    }
+    let sp = &mut cx.families.stage_io;
+    let index = match (vertex, patch) {
+        (true, true) => CommandIndex::Patch,
+        (true, false) => CommandIndex::Draw {
+            index: builtin(
+                sp,
+                B::DrawIndex,
+                IoDir::Input,
+                Shape::U32,
+                StageBuiltin::DrawIndex,
+            ),
+        },
+        (false, _) => CommandIndex::Varying {
+            object: indirect_command(sp, IoDir::Input)?,
+        },
+    };
+    let output = match vertex {
+        true => Some(indirect_command(sp, IoDir::Output)?),
+        false => None,
+    };
+    sp.record = Some(CommandRecord {
+        index,
+        output,
+        base_instance: None,
+    });
+    Ok(())
+}
+
+/// Plan, once every parameter and attribute is planned, the base instance a plain vertex function
+/// that reads its command's record finds its command's vertex and instance with, where it reads
+/// one of its draw's. One that reads its draw's indices at an address of its own
+/// ([`captured_index_type`]) is run by no command, and keeps its draw's.
+fn command_builtins(cx: &mut SelectCx<'_>) {
+    let draws = matches!(cx.entry.ep.stage, AirStage::Vertex { patch: None });
+    if !draws || captured_index_type(cx).is_some() {
+        return;
+    }
+    let sp = &mut cx.families.stage_io;
+    let reads = sp.objects.iter().any(|o| {
+        matches!(o, IoObject::Builtin { builtin, dir: IoDir::Input, .. }
+            if super::record::COMMAND_BUILTINS.contains(builtin))
+    });
+    if sp.record.is_none() || !reads {
+        return;
+    }
+    let base = builtin(
+        sp,
+        B::BaseInstance,
+        IoDir::Input,
+        Shape::U32,
+        StageBuiltin::BaseInstance,
+    );
+    if let Some(record) = &mut sp.record {
+        record.base_instance = Some(base);
+    }
+}
+
+/// The command index's flat `uint` variable in direction `dir` (`IoRole::IndirectCommand`).
+fn indirect_command(sp: &mut StageIoPlan, dir: IoDir) -> Result<usize, Error> {
+    flat_uint(
+        sp,
+        VaryingKey::indirect_command(),
+        IoRole::IndirectCommand,
+        dir,
+    )
 }
 
 /// Plan the index read of type `ty` of the de-indexed form or the private list form once
@@ -2949,6 +3068,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if cx.stage == Stage::Fragment {
         kept_outputs(cx)?;
     }
+    command_builtins(cx);
     // Buffer writes and atomics in a vertex or fragment function need the stage's store feature
     // (the requirement derivation adds it for every such store; refuse it here with its name).
     // Vulkan's stage store features name no task or mesh stage, and the emulation runs object
@@ -3031,9 +3151,11 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         }
     }
     // The render pipeline's private alpha test, which each return runs on color 0: Metal's
-    // compiler fails a function that writes no color 0 under the test.
+    // compiler fails a function that writes no color 0 under the test. One that loops over its
+    // covered samples has no return that drops one sample's outputs (`fragment::coverage`).
     if let (Stage::Fragment, Some(function)) = (cx.stage, cx.inputs.alpha_test) {
-        if cx.families.stage_io.alpha_test.is_none() {
+        let looped = crate::lower::fragment::loops_samples(cx);
+        if looped || cx.families.stage_io.alpha_test.is_none() {
             return Err(alpha_test_refused());
         }
         if function != crate::metal::CompareFunction::Never {

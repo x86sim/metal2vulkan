@@ -89,7 +89,7 @@ The guide's examples are quoted from `examples/api_preview.rs`. Its tour device 
 the identity domains, as every device does; the consumer pushes their fields itself (a texture's or sampler's resource ID in
 `PushField::SlotGuestBase`, `PushField::ConstexprSampler`, `PushField::FetchedColor`,
 `PushField::TessellationFactorAddress`, the indirect commands' `PushField::IndirectRange`,
-`IndirectSequence` and `IndirectBase`, and `ZeroAddress`, `BicubicTexels` and
+`IndirectSequence`, `IndirectBase`, `IndirectRecords` and `IndirectLayout`, and `ZeroAddress`, `BicubicTexels` and
 `PrivateArenaAddress`).
 
 ### The forms
@@ -214,12 +214,13 @@ the runtime's, the command line's, the compile worker's and every validation too
   UNORM format of its bits (`FormatEmulation::ExtendedRangeUnorm`): `BGR10_XR` in
   `A2B10G10R10_UNORM_PACK32` with alpha read as one, `BGRA10_XR` in `R16G16B16A16_UNORM`, each
   viewed with red and blue exchanged to keep Metal blue in the low field. The format table holds
-  `BGR10_XR_sRGB` in `BGR10_XR`'s image, but the runtime makes no texture or view of it, so no
-  word names it and no sample, gather or read decodes it. Every
+  `BGR10_XR_sRGB` in `BGR10_XR`'s image, whose colors only a function lowered for the texture
+  decodes (below). Every
   `float` or `half` sample, gather and read of a sampled colour image, at a slot or through an
   argument buffer, keeps the device's value, maps every lane, and selects the mapped lane where
   the texture's word (a slot's pushed ID's; a member's carried in its handle, bit 30 and the
-  word's low bits) names one of those formats and the lane holds a channel's code (by the word's
+  word's low bits) names one of those formats (one range test, raw values 550 to 554, where
+  `BGR10_XR_sRGB` is 555) and the lane holds a channel's code (by the word's
   border texels), with no branch: each lane is mapped from the field's normalized value `u` to
   Metal's value, `(u · m - 384) / 510` (`m` 1023, or `65535 / 64` for a 16-bit field), a read's and
   a gather's code first taken whole, alpha's clamped to `[384, 894]`, and the quotient formed as two
@@ -232,11 +233,52 @@ the runtime's, the command line's, the compile worker's and every validation too
   through a border address mode reads the device's border in code space (opaque white `1.2529`,
   `BGRA10_XR`'s `1.2549`; black `-0.7529`) where Metal's is 0 or 1, and a sample of a
   `BGRA10_XR` texel whose fields' low 6 bits are not zero filters them in (within `63/64` of a
-  code step); both are the runtime's known gaps. For a single-level 2D
+  code step); both are the runtime's known gaps.
+  Where no slot of a function is bound to a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` texture,
+  set `LoweringInputs::no_extended_slots`: its slots' samples, gathers and reads are then the device's
+  texel with no such arithmetic, but at the slots `two_plane_slots` and `xr_srgb_slots` name, and a
+  texture of those formats bound at one of the others would read as its raw UNORM fields. Where a
+  function reaches none of them through a handle, `LoweringInputs::no_extended_handles` says the same
+  of its handles, but under `two_plane_handles` or `xr_srgb_handles`, which map every one. Each input
+  enters the compile key only where set, and a function lowered without them reads every texture as
+  before.
+  A `BGR10_XR_sRGB` texture is decoded by a function lowered for it: name each slot bound to one in
+  `LoweringInputs::xr_srgb_slots`, and set `LoweringInputs::xr_srgb_handles` for a function that may
+  reach one through a handle (`StageInterface::handle_float_images`). There the range test reaches
+  555, and each `float` or `half` sample, gather and read takes its mapped color lanes through the
+  signed sRGB transfer, rounded to the nearest `1 / 8192`, where the word names the format: one
+  routine for each lane count, which the function's sites call and whose division and `Pow` run
+  only for such a texture. Metal filters the decoded values. A function of at most 16 samples
+  that may filter textures named in `xr_srgb_slots` does too, where they are 2D or 2D array: each
+  such site branches to a routine that reads the footprint's texels, decodes each by a polynomial
+  and sums them in `f32`, a border texel a linear 0 or 1, where the word names the format and the
+  sampler filters (a level from derivatives is Vulkan's, `PrecisionNote::DeviceSampleLevel`).
+  `LoweringInputs::xr_srgb_state` states what is bound there, and `XrSrgbState::of` answers it from
+  the resource IDs' words and the textures' level counts: where no bound sampler filters, a sample
+  through a slot holds no filter; where each that does is linear and isotropic, addresses the plane
+  by no border and reads one level, of textures that read a channel in each color lane and 1 in
+  alpha, the routine is a gather a channel; for
+  any other state, which the default says, it is a loop of a fetch a texel. A constexpr sampler's
+  state is the function's own. Every other sample (a handle's, one through an argument
+  buffer's sampler, a 1D, 3D or cube texture's, one through an anisotropic sampler, any in a
+  function of more) takes the transfer after the device's filter of the codes, so one that mixes texels of unlike codes lies far from Metal's
+  (`PrecisionNote::SrgbTexelDecode` gives the size), and a border texel reads the transfer of the
+  border's code. A function lowered without the inputs holds no transfer and
+  reads such a texture's raw UNORM fields. The two inputs enter the compile key only where set, and
+  a function that makes no such access compiles as without them.
+  For a single-level 2D
   `R10Unorm_X6` or `RG10Unorm_X12` texture at a direct slot, supply the slot's
   `LoweringInputs::extended_range` entry and bind its unsigned image.
   `metal::format::ExtendedRange::linear_padded_plane` identifies these formats. Its
   `padded_plane_clear` gives the integer clear values with zero padding.
+  For a function of any stage that may reach one through a handle, set
+  `LoweringInputs::padded_handles` and supply the full texture resource ID, including its word
+  (docs/RESOURCE-ID.md says what an ID without it does).
+  `StageInterface::handle_float_images` says whether the function may read or sample a plain
+  `float` texture so and `StageInterface::handle_float_writes` whether it may write one; one that
+  does neither compiles as without the input. The handle selects the unsigned image at the same
+  index. A write needs storage writes without a format for that view. The runtime sets the input
+  while a plane that shaders may reach lives on the device.
   A texture slot sampled through a runtime sampler slot
   samples set 1's element of the sampler arrays at the index of the sampler's pushed
   `gpuResourceID`, joined to the texture's element by `OpSampledImage`, and reads the sampler's
@@ -268,7 +310,10 @@ the runtime's, the command line's, the compile worker's and every validation too
   `setAlphaTestReferenceValue:`, 1 until the encoder sets it. It is Metal's 8-bit unorm code of the
   reference (a NaN taken as 0, clamped to `[0, 1]`, the exact product with 255 rounded to
   nearest), the form the function converts its alpha to, so a consumer that pushes it compares as
-  Metal does. A fragment function's read of a color attachment (framebuffer fetch, section 4) on a
+  Metal does. A fragment function that calls `get_sample_position()`
+  (`RuntimeFact::SamplePositions`) reads the position from the words the consumer pushes
+  (`PushField::SamplePositions`): the render pass's own positions, or Metal's default ones, in
+  sixteenths of a pixel, 16 bits a sample. A fragment function's read of a color attachment (framebuffer fetch, section 4) on a
   device with neither ordered form takes no input attachment: it reads, at the integer part of
   its position (its own sample where the pass is multisampled), level 0, the sampled-texture
   array's element at the index the consumer pushes for that attachment
@@ -336,19 +381,30 @@ the runtime's, the command line's, the compile worker's and every validation too
   `draw_indexed_primitives` of triangles (a plain draw's arguments where an indexed draw's go),
   its `draw_patches` (a plain draw's arguments of patches, and the factors' and the patch
   indices' addresses in the index token's place), its `draw_indexed_patches` (the same, and the
-  control-point indices' address past that place) and its `reset` write them, each only where the
-  command's index is below the
-  buffer's capacity; any other indirect-command operation is
+  control-point indices' address past that place), its `reset` and its `copy_command` (another
+  command's record, where both buffers' commands hold the same slots) write them, each only where
+  the command's index is below the buffer's capacity (a copy's source too); a function that copies
+  states `RuntimeFact::CommandCopies`, as a record holds no pipeline state; any other
+  indirect-command operation, a compute command's copy among them, is
   `Unsupported{GpuEncodedIndirectCommands}`. A render pipeline state made with
   `support_indirect_command_buffers` compiles its vertex function under
   `LoweringInputs::indirect_range`: it reads the execution's range at `PushField::IndirectRange`
   and its command, `PushField::IndirectSequence` (a part's sequence index) plus
   `PushField::IndirectBase` (the part's first command), a command outside the range draws nothing,
   and the function pulls every vertex attribute it reads.
+  A caller that runs a buffer's commands as the draws of a multi-draw over their records compiles
+  the state's functions under `VariantKey::indirect_records` (`Device::compile_render_variant`):
+  each function reads what its command states in the command's record, found from
+  `PushField::IndirectRecords` (command 0's record) and `PushField::IndirectLayout`
+  (`IndirectDrawLayout::push_word`), and the sequence index is `DrawIndex`, so the device states
+  `shaderDrawParameters`. An indexed command draws its index count without an index buffer, and the
+  vertex function reads the indices. A direct draw pushes the address of 64 zero bytes and a layout
+  of 0, or for patches the address of a record of its own addresses.
   Where the GPU writes the range, the parts' counts come from a kernel built from no Metal
   function, `pipeline::own_kernel(OwnKernel::ExecutionCounts, profile)`: one workgroup a part
-  reads the range and writes the part's count, the commands it runs through the range's last,
-  into the parameter block `pipeline::ExecutionCounts` lays out, where each part's
+  of a run of the buffer's neighbouring commands (all of them, where they inherit the encoder's
+  pipeline state) reads the range and writes the part's count, the commands it runs through the
+  range's last, into the parameter block `pipeline::ExecutionCounts` lays out, where each part's
   `sequenceCountAddress` reads it. Its interface is a compiled function's: the one push range,
   holding the block's device address at offset 0, and no descriptor.
 - **A blit's copy between a buffer and a multisample texture's samples.** No Vulkan copy command
@@ -367,7 +423,14 @@ the runtime's, the command line's, the compile worker's and every validation too
   `FragStencilRefEXT`, or, on a device without stencil export, no output, the invocation demoted
   where the bit `SampleBytes::BIT_AT` names is clear in its unit, for a draw a bit. Both take
   `SampleBytes`' parameter block, its device address the one push field at offset 0
-  (`PushField::ArgumentTableAddress`).
+  (`PushField::ArgumentTableAddress`). Three more units serve a consumer's own work with no Metal
+  counterpart (the runtime's save and restore of a multisample texture's contents): a 24-bit
+  depth's code in the low bits of its word (`SampleAspect::Depth24`), a 32-bit float depth's bits
+  (`SampleAspect::Depth32`, which a blit's copy out of such a depth takes too), and a colour
+  texel's bytes (`SampleAspect::Color` of a `TexelBytes`),
+  which both modules move as the unsigned integers of a view of the format that has them
+  (`R8_UINT`, `R16_UINT`, `R32_UINT`, `R32G32_UINT` or `R32G32B32A32_UINT`), so that no conversion
+  touches a NaN, a signed zero or an sRGB code.
 - **A kernel's bound buffers** (`DeviceProfile::binds_kernel_buffers`). Under the identity
   domains, on a device that answers this query, a kernel reaches each buffer argument through a
   storage buffer of set 0 bound over that buffer, not at its address. The descriptor covers the
@@ -605,52 +668,69 @@ from a constant's default. A required subgroup size needs `subgroupSizeControl` 
 one device pins only what that device can take; `DeviceProfile::check` tells whether another
 device can.
 
-A kernel whose simdgroups run on 32-lane subgroups pins a required size of 32 with full
-subgroups. On a device whose compiler chooses a kernel's SIMD width between a `minSubgroupSize`
-below 32 and a `maxSubgroupSize` of 32 (ANV), that pin compiles the kernel in the device's widest
-mode, where each lane's value takes four times the registers of the narrowest one. A kernel whose
-entry, inlined, holds more than 256 AIR instructions and whose values are estimated to hold more
-than 36 32-bit words at once (live intervals over the body in layout order, a value read in a loop
-held to the loop's end) takes the emulated simdgroup tier there instead: each simdgroup is 32
-consecutive threads, its operations go through workgroup memory and workgroup barriers, and its module pins no subgroup size, so the driver chooses the width. Both
-forms are exact. The runtime counts such kernels (`WorkCounts::widest_pin_kernels_emulated`). A
-kernel the emulated tier refuses (a 64-bit exchange, or a scratch that does not fit beside its
-threadgroup memory) keeps the pin.
+A kernel whose simdgroups run on 32-lane subgroups pins a required size of 32 with full subgroups.
+On a device whose compiler chooses a kernel's SIMD width between a `minSubgroupSize` below 32 and a
+`maxSubgroupSize` of 32 (ANV), that pin compiles the kernel in the device's widest mode, where each
+lane's value takes four times the registers of the narrowest one. A kernel whose entry, inlined,
+holds more than 256 AIR instructions and whose values are estimated to hold more than 36 32-bit
+words at once (live intervals over the body in layout order, a value read in a loop held to the
+loop's end) takes the emulated simdgroup tier there instead: each simdgroup is 32 consecutive
+threads, its operations go through workgroup memory and workgroup barriers, and its module pins no
+subgroup size, so the driver chooses the width. Both forms are exact. The compiled stage's strategy
+census (`StageModule::strategies`) holds `simd.emulated.widest-pin` for such a kernel. A kernel
+the emulated tier refuses (a 64-bit exchange, or a scratch that does not fit beside its threadgroup
+memory) keeps the pin.
 
-The bounds come from an authored kernel measured on an Iris Xe (RPL-P, ANV): `S` steps, each a
-branch on one of `K` live `float` accumulators whose arm stores a device word and loads the next
-(a lockstep pair in divergent flow, so a subgroup barrier there), with `P` 1 the arm's accesses
-going through a pointer it loads from memory (a resident-set search a step), then every
-accumulator updated. Pressure, not size, separates the cases. The driver's compile time
-(`vkCreateComputePipelines`) and the GPU time of a dispatch of 12,288 threads, pinned and
-emulated, one run each (compile times varied up to twice between runs):
+On such a device a kernel of 8x8 products takes that tier too, whatever its size: one whose only
+simdgroup operations, barriers included, are 8x8 matrix or `agx2` multiply-adds that every thread of
+the threadgroup makes together, and whose body and each of its loops hold a product, at most 2 memory
+operations and calls for each beside the matrices' own loads and stores, and at most 128 instructions
+for each. It does so where the device's shared memory holds the products' scratch (512 bytes for each
+32 threads) for the most threads a threadgroup has beside the 32 KiB of threadgroup memory Metal
+allows, 48 KiB in all, so no dispatch the pin runs is refused.
 
-| `P K S`    | AIR instructions | estimated words | compile ms, pinned | emulated | GPU ms, pinned | emulated |
-|------------|-----------------:|----------------:|-------------------:|---------:|---------------:|---------:|
-| `0 16 128` |            7,850 |              24 |                589 |      559 |          0.129 |    0.159 |
-| `1 4 32`   |              874 |              34 |                783 |      766 |          0.010 |    0.018 |
-| `0 32 64`  |            7,050 |              40 |              6,652 |      282 |          1.061 |    0.107 |
-| `1 16 16`  |            1,042 |              46 |                971 |      300 |          0.070 |    0.015 |
-| `1 16 64`  |            4,066 |              46 |             11,987 |    2,585 |          0.319 |    0.074 |
-| `0 48 8`   |            1,362 |              56 |                458 |       38 |          0.168 |    0.021 |
-| `1 48 32`  |            5,186 |              78 |             25,799 |    1,277 |          1.985 |    0.081 |
+The bounds were measured on one card, an Iris Xe (RPL-P, ANV, Mesa 26.2.6), with authored kernels:
+live `float` accumulators over a number of steps, each of which loads a `float` from a bound buffer
+or through one of the pointers the kernel loaded first, applies its operation to one accumulator and
+updates every one. The GPU time of a dispatch of 65,536 threads in threadgroups of 64, the median of
+9 alternating rounds, averaged over two passes:
 
-At 34 estimated words or fewer the two compile alike and the pinned kernel runs as fast or
-faster; from 40 the pinned compile took 1.6 to 24 times the emulated one and its GPU time 1.5 to
-25 times. At or below 256 instructions every pinned compile measured took at most 102 ms. Answers
-were the same bits on both tiers. The estimate costs time linear in the body: 5 ms of a 3.4 s
-release translation of a 162,914-instruction kernel.
+| each step | accumulators | loaded pointers | steps | instructions | words | GPU µs, pinned | emulated | the rule |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| shuffle | 16 | 0 | 32 | 1,284 | 25 | 118 | 92 | pinned |
+| shuffle | 26 | 0 | 32 | 1,944 | 35 | 190 | 135 | pinned |
+| shuffle | 30 | 0 | 32 | 2,208 | 39 | 3,525 | 149 | emulated |
+| sum | 26 | 0 | 32 | 1,944 | 35 | 305 | 349 | pinned |
+| sum | 32 | 0 | 32 | 2,340 | 41 | 2,980 | 368 | emulated |
+| shuffle | 8 | 3 | 32 | 762 | 45 | 108 | 85 | emulated |
+| three maxima | 4 | 3 | 16 | 322 | 43 | 84 | 565 | emulated |
 
-The 32 lanes are needed only by operations that read outside a quad. A kernel whose every
-cross-lane operation is a quad operation (no simdgroup operation, multiply-add, or simdgroup barrier
-or fence) pins nothing where the kernel stage runs full subgroups, can take a size, and has a
-narrowest size below 32 lanes and at least 4 (ANV's 8 to 32, lavapipe's 8): it takes its quads
-from the subgroup at the size the device gives, with full subgroups,
-`ALLOW_VARYING_SUBGROUP_SIZE` and a local size that is a multiple of `maxSubgroupSize`. A quad is
-four lanes of one subgroup at every such size (Vulkan 9.27.9), so its answers do not change, and
-the widest mode is not weighed for it. The pin to 32 stays where 32 is the device's narrowest size
-(NVIDIA's 32, RDNA's 32 to 64); a device whose compute stage takes no size runs the API's
-`subgroupSize`. A kernel with compute derivatives keeps the tier its class takes.
+The pinned form spills from an estimate of about 35 to 39 words. Creation
+(`vkCreateComputePipelines`) took at most 40 ms in either form. The rule weighs neither the kind nor
+the number of the simdgroup operations, so it does not always take the faster form: the last row is
+one it slows, and the runtime's README has the figures (Known gaps of pipeline states). The estimate
+costs time linear in the body.
+
+The bounds of the kernels of products were measured on the same card alone, with 307 cases of
+kernels with `float` and `half` products, each at a threadgroup size of 32 to 1,024 threads. The
+build timed took three memory operations for each product, where one case was level; the 95 cases
+the rule takes at two run 1.11 to 4.6 times as fast emulated as pinned, computed from that run's
+rows: one product 33.2 µs pinned and 12.4 emulated in threadgroups of 64, 33.4 and 25.1 in
+threadgroups of 1,024, and 19 products 561.6 and 143.5 in threadgroups of 64. Past them other work
+outweighs the products: one product and 32 loads take 56.8 µs pinned and 65.6 emulated in
+threadgroups of 1,024.
+
+The 32 lanes are needed only by operations that read outside a quad. A kernel whose every cross-lane
+operation is a quad operation (no simdgroup operation, multiply-add, or simdgroup barrier or fence,
+and no shuffle-and-fill by a constant modulo above 4, which Metal fills past the quad) pins nothing
+where the kernel stage runs full subgroups, can take a size, and has a narrowest size below 32 lanes
+and at least 4 and a widest of at most 32 (ANV's 8 to 32, lavapipe's 8): it takes its quads from the
+subgroup at the size the device gives, with full subgroups, `ALLOW_VARYING_SUBGROUP_SIZE` and a
+local size that is a multiple of `maxSubgroupSize`. A quad is four lanes of one subgroup at every
+such size (Vulkan 9.27.9), so its answers do not change, and the widest mode is not weighed for it.
+The pin to 32 stays where 32 is the device's narrowest size (NVIDIA's 32, RDNA's 32 to 64); a device
+whose compute stage takes no size runs the API's `subgroupSize`. A kernel with compute derivatives
+keeps the tier its class takes.
 
 
 On the emulated tier, a simdgroup operation or barrier in a block whose control flow differs
@@ -686,9 +766,7 @@ assert!(stats.reachable_blocks <= stats.blocks);
 - `functions` -- the entry point and the functions left beside it -- says how far `blocks` stands
   for that program. A driver inlines before it charges, so a module of few functions is one whose
   blocks are the program's, while a module that calls a many-block function from many sites holds
-  a program far larger than its own blocks; the two read alike in `blocks` alone. Lowering emits
-  such functions itself: the handle-table search (unrolled branch-free steps) and the root-table
-  search (a loop), each emitted once and called at every access.
+  a program far larger than its own blocks; the two read alike in `blocks` alone.
 - `entry_weight` is what the stage bound weighs: what a driver compiles once it has inlined every
   call, the entry's instructions with each call counted as its callee's body, after repeated
   regions are rolled into loops, with each subgroup instruction counted as 64 instructions, as a
@@ -989,6 +1067,19 @@ through buffer arguments it reads at any index.
     (the Radeon Pro 5300M's writes the fourth too). The `half` forms widen each `half` read to
     `float` and narrow each lane stored to `half`; a store's rounding is an accepted difference
     (section 10, Conversions).
+- **Block reads.** Metal 4.1's `block_read` and `sparse_block_read` of a `texture2d`,
+  `texture2d_array` or `depth2d` compile. Of any other texture type they are refused
+  (`Unsupported` with `UnknownIntrinsic`). An M3 Max (macOS 27.0.1) answers those so:
+  - `texture1d` and `texture1d_array`: each texel is the read of its coordinate, zero outside the
+    texture, or clamped into it through a `clamp_to_edge` sampler.
+  - `texture_buffer`: the same without a sampler, but through a `clamp_to_edge` one an index past
+    the end reads the first texel.
+  - `depth2d_array`: as a `texture2d_array`'s, a sampler without a mip filter reading level 0
+    whatever the level.
+  - `texturecube`, `texturecube_array`, `depthcube` and `depthcube_array`: a texel past the edge of
+    the face is zero, never another face's, through a `clamp_to_edge` sampler too; a level outside
+    the texture reads zero, where a 2D texture's is clamped; and such a sampler without a mip filter
+    reads level 0 at a coordinate that lies in the level asked for, zero at any other.
 
 ## 4. A render pipeline
 
@@ -1017,12 +1108,14 @@ A `RenderPipeline` holds:
   signed-integer format into an `int` variable and the constant step at vertex rate on a
   binding of stride 0. Where an attribute's offset or static stride exceeds the device's limit
   or breaks the format's alignment or a portability rule, the shader reads it from the buffer's
-  device address. A state made for indirect command buffers pulls every attribute. Link can refuse
+  device address. It also reads an unnormalized 8- or 16-bit integer attribute consumed as a
+  float where the device lacks its `USCALED` or `SSCALED` vertex format. A state made for indirect
+  command buffers pulls every attribute. Link can refuse
   `Unsupported{VertexStepRate}` (a per-instance rate above 1, naming the missing
   `vertexAttributeInstanceRateDivisor` or the `maxVertexAttribDivisor` it passes; a device that
   lacks only `supportsNonZeroFirstInstance` takes the divisor, and the consumer refuses each draw
   through it at a base instance other than 0),
-  `Unsupported{Format}` (a format the device cannot fetch as `VERTEX_BUFFER`,
+  `Unsupported{Format}` (a missing `VERTEX_BUFFER` format other than those scaled forms,
   and `FloatRGB9E5`) or `Unsupported{VertexInputLayout}` (more fixed-function attributes or
   layouts than the device allows, or a fixed-function attribute past a nonzero static stride
   when strides are dynamic state);
@@ -1049,6 +1142,11 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   attachment 0. A layer that answers as Metal does ends the process only for the second.
 - On a device without `independentBlend`, attachments the function does not write copy the blend
   state of those it does; where those differ the pipeline is refused, naming the feature.
+- A pipeline can name `R10Unorm_PACKED` or `RG10Unorm_PACKED` as a color output with or
+  without blending. As on an Apple M4 Pro, the output must be floating point with at least one
+  or two components respectively. For pipeline creation alone, `graphics` gives the attachment
+  `R16_SFLOAT` or `R16G16_SFLOAT`. Neither describes the packed texels. A texture fetch of the
+  attachment is refused and the runtime makes no image of either format.
 - A packed 16-bit attachment (`A1BGR5Unorm`, `ABGR4Unorm`, `BGRA4Unorm`) of a format the device
   samples but does not render (the RTX 5080) renders through an `R16_UINT` view of its texture
   (`metal::format::WordAttachment`, `LoweringInputs::word_colors`; the runtime's texture is an
@@ -1063,8 +1161,8 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   render it): the fragment function writes the bytes of the device's sRGB encode
   (`DevicePackConversion`), and a pass clears it to the codes of the sRGB transfer of the clear's
   channels in `f64`, where Metal's clear encodes through its twelve-bit table
-  (`DeviceColorConversion`, which the runtime's render pass announces for every clear of a unorm,
-  snorm or sRGB attachment). Where the device does not sample the format's
+  (`DeviceColorConversion`, which the runtime's render pass announces for every clear the device
+  converts). Where the device does not sample the format's
   own image (the RTX 5080's `R8G8_SRGB`, lavapipe's `R8_SRGB` and `R8G8_SRGB`), no word serves it:
   the runtime makes no texture of the format (`Gap::TextureFormat`), and a pipeline into such an
   attachment is refused as the device lacking the format. A partial mask, and a blend of one other than one and zero, are refused as the device lacking the
@@ -1089,8 +1187,10 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   (`ChannelWrite::FloatBlend`), over an ordered in-place read of the attachment. The output must
   be `float`, `half`, or a vector of up to four lanes. The attachment stays in its native 32-bit
   float format, the shader blends in 32-bit float (using IEEE 754 `NMin`/`NMax` for `Min`, `Max`,
-  and `SourceAlphaSaturated`), and the pipeline disables fixed-function blending there. Where
-  native blending is available it stays in use.
+  and `SourceAlphaSaturated`), and the pipeline disables fixed-function blending there. The
+  function records `native-min-max` for those, and for a sum `device-denormals`,
+  `native-nan-encoding` and, by a factor other than zero or one, `device-arithmetic`. Where native
+  blending is available it stays in use.
   This path requires a non-arrayed float input at the attachment's index below `IN_PLACE_COLORS`
   and primitive-ordered in-place reads: either `VariantKey::input_attachments` with
   `VK_EXT_rasterization_order_attachment_access` (without the feedback loop) or
@@ -1102,14 +1202,19 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
 - A fragment function that reads a color attachment (framebuffer fetch) reads it as an input
   attachment, and the consumer records a barrier of the subpass's dependency on itself, by region,
   before each draw that reads input attachments after an earlier draw of the subpass, or its load
-  operations, wrote a color, and before each draw that writes a color after an earlier one read
-  them: a fetch reads what every earlier draw stored, Metal's answer. The overlapping fragments of
+  operations, wrote a color, and, from the fragment shader to the color attachment output, before
+  each draw that writes a color an earlier draw read so and wrote no color itself: a fetch reads
+  what every earlier draw stored and nothing a later one does, Metal's answer. A reading draw that
+  writes any color owes the second barrier to none: each fragment's shader runs before its own
+  color writes, which rasterization order puts before a later draw's at the sample. The
+  overlapping fragments of
   one draw are ordered only where the consumer gives the subpass
   `VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT` and the reading
   pipeline `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT`
   (`VK_EXT_rasterization_order_attachment_access`), and the fragment stage records
-  `PrecisionNote::UnorderedFetchWithinDraw` either way (the runtime does all of this itself, the
-  flags where its `floor::Capabilities::raster_order` holds). Under
+  `PrecisionNote::UnorderedFetchWithinDraw` either way, unless the module requires that order (the
+  runtime does all of this itself, the flags where its `floor::Capabilities::raster_order` holds).
+  Under
   `VariantKey::tile_image_attachments` (dynamic rendering on a device with `VK_EXT_shader_tile_image`'s
   colour read) the read is the attachment's tile image instead, coherent, ordered as Metal's with
   no barrier, and undefined in a helper invocation where the device's
@@ -1130,8 +1235,8 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   `RGB10A8_2P_XR10` attachment whose function may use the input's alpha lane takes that lane from
   the attachment's alpha plane at the fragment's pixel, its byte's value rounded to `half`.
   With the attachment feedback loop the consumer pushes the second-plane array's element
-  (`PushField::FetchedPlane`, the texture's own index), which holds the plane at home in the
-  feedback layout. Without it, `LoweringInputs::input_attachments` must name both planes as
+  (`PushField::FetchedPlane`), which holds the plane in the feedback layout: the texture's own
+  index where the plane is at home there, else an element of the consumer's own. Without it, `LoweringInputs::input_attachments` must name both planes as
   float inputs below `IN_PLACE_COLORS` (4). The function reads alpha from the second input's
   red lane. With neither form the read is `Unsupported{FramebufferFetch}` needing
   `VkFeature::AttachmentFeedbackLoopLayout` at the color attachment.
@@ -1146,8 +1251,18 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   (`Unsupported{Format}` at color attachment 0, naming its cause
   `FormatCause::ExtendedRangeCoverage`): the function writes raw texels or codes there, whose alpha
   the device's coverage cannot read.
+  `alphaToOneEnabled` over a color attachment 0 whose image does not hold Metal's alpha as its own
+  alpha (an extended-range format, a word attachment with an alpha field, `ARGB8Unorm`, `A8Unorm`
+  held in red) is the fragment function's: `LoweringInputs::opaque_color` makes it take color 0's
+  alpha as one before it converts, rotates or blends, the attachment's blend factors are those of a
+  source alpha of one, `GraphicsState::alpha_to_one` is false, and the device needs no `alphaToOne`.
   A `BGR10_XR_sRGB` attachment uses the same UNORM image as `BGR10_XR`. Clears and stores
-  encode the signed sRGB color channels. A fetch decodes them before rounding to `half`.
+  encode the signed sRGB color channels. A fetch decodes them and clamps them to
+  `[-0.7529, 1.2510]`, the values of `BGR10_XR`'s codes 0 and 1022, before rounding to `half`: the
+  bounds Metal's tile holds a color to, so codes 947 and up read 1.2510.
+  A blend clamps its source to the same bounds in linear light, a NaN to the lower, before the
+  sRGB encode, so a blend of one and zero, added, stores no code past 947; a sum of source and
+  destination is not clamped again and can store any code.
   Alpha reads as one regardless of the two padding bits. The fragment function performs
   RGB addition, subtraction, reverse subtraction, minimum and maximum in linear light.
   With `alphaToOneEnabled`, only attachment zero takes source alpha as one for both
@@ -1177,7 +1292,7 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   Where the pipeline blends there, the function first clamps the output as Metal's blend clamps its
   source (measured: each color channel to the values of codes 0 and 1022, a NaN to code 0's, alpha
   to `[0, 1]`); a blend of one and zero, added, then stores the clamped output's codes, as Metal's
-  does. Another blend is Vulkan's blend of the codes with a source factor of one, the function
+  does. Where Vulkan can blend the codes it uses a source factor of one, the function
   writing `X = (Fs v + (1 - Fd) 384/510) 510/m` under an addition (`(1 + Fd)` under a
   subtraction, `v` alone under a minimum or a maximum), Metal's source factor folded and its
   destination factor Vulkan's: on `BGR10_XR`, the source's alpha from the first output's alpha lane
@@ -1185,14 +1300,33 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   `BGRA10_XR`'s source alpha, from a second output, which needs dual-source blending at attachment
   0; or a constant (`BGR10_XR`'s destination alpha, 1). It carries
   `PrecisionNote::ExtendedRangeBlend`, and `PrecisionNote::ExtendedRangeBlendWindow` where `X` can
-  leave `[0, 1]` for a source in Metal's range. `BGR10_XR`'s two top bits are padding whose value
+  leave `[0, 1]` for a source in Metal's range.
+  Where this would need a second output and the device lacks `dualSrcBlend`, the fragment
+  function blends instead. This applies to a destination factor of the source's color or one
+  minus it on either linear format, and of the source's alpha or one minus it on `BGRA10_XR`.
+  A `BGRA10_XR` equation that needs the destination color or alpha as a factor, saturated
+  source alpha or reverse subtraction also runs in the function, with or without `dualSrcBlend`.
+  The function blends in `float` with Vulkan blending off. It evaluates color and alpha
+  separately and stores whole codes, 0 to 1023 for color and 384 to 894 for `BGRA10_XR` alpha.
+  The alpha factor of saturated source alpha is one. On `BGR10_XR` the function writes the two
+  top bits as ones.
+  A source-only blend or a fully masked write needs no destination read. Otherwise the
+  function reads the destination as a color input does (above), through the attachment
+  feedback loop where enabled. Without the loop it requires an input attachment ordered
+  within the draw (`VK_EXT_rasterization_order_attachment_access`). The consumer supplies
+  that input in every variant (`NeedsInput(OrderedColorInput)` if missing). Without either
+  feature, or for a color from `IN_PLACE_COLORS` on without the loop, the read is refused
+  (`Unsupported{FramebufferFetch}` at the attachment).
+  A shader blend carries `PrecisionNote::ExtendedRangeBlend`. A read adds
+  `PrecisionNote::ExtendedRangeFetch` and the read's ordering note where applicable.
+  `ExtendedRangeBlendWindow` applies only where Vulkan blends the codes.
+  `BGR10_XR`'s two top bits are padding whose value
   is 0 by Apple's documentation of the format (`MTLPixelFormat.bgr10_xr`), and Metal's store on the
   measured device writes them as ones under every color mask, full or partial: a blend that reads
   the source's alpha from the first output writes them as zeros (alpha factors of zero), with
-  `PrecisionNote::ExtendedRangeDocumentedPadding`; every other store writes ones. A blend whose
-  factors read the destination's colour, `BGRA10_XR`'s destination alpha, the blend colour or a
-  second output of the function's own, or a reverse subtraction, is refused (`Unsupported{Format}`
-  at the color attachment).
+  `PrecisionNote::ExtendedRangeDocumentedPadding`. Every other store writes ones. A blend
+  needing a blend constant or a second output of the function's own is refused. On `BGR10_XR`
+  a destination color factor and reverse subtraction are also refused (`NotImplemented(Format)`).
   An `RGB10A8_2P_XR10` texture's own image is its color plane, `BGR10_XR`'s, and its second plane
   (`metal::format::second_plane`) an `R8_UNORM` image read with its byte in every lane, the element
   of set 2's array at the texture's index. A function lowered for it
@@ -1526,8 +1660,9 @@ for dependency in &pipeline.dependencies {
   texture at resource ID `i` whose format Metal holds in two planes, a null descriptor elsewhere.
   A layout with set 3 (below) and no second plane holds set 2 empty. The consumer allocates
   set 2 only once a texture of a two-plane format lives. Beside set 1 it
-  needs 262,144 update-after-bind sampled images a stage
-  and a set (the runtime's floor holds 196,608), with the per-stage resources and the
+  needs 262,400 update-after-bind sampled images a stage
+  and a set (the runtime's floor holds 196,608), 256 of them elements the consumer's array may hold
+  past the textures' for views of its own, with the per-stage resources and the
   descriptors in all pools that go with them (`DeviceProfile::second_planes`); a device below
   that is refused such a layout and maps no texture of a two-plane format.
 - A layout whose fragment function reads a colour attachment in place has set
@@ -1547,10 +1682,10 @@ for dependency in &pipeline.dependencies {
   subpass need the consumer's barrier of that self-dependency between them, and the overlapping
   fragments of one draw are ordered only under the consumer's rasterization-order color flags on
   the subpass and the reading pipeline (`PrecisionNote::UnorderedFetchWithinDraw`, recorded either
-  way). When an eligible variant reads a colour through a `[[color(n)]]` parameter and returns
-  nothing for it, it stores the colour it read (`StageIo::kept_colors`). The attachment writes every
-  channel without blending so ARM's Mali driver orders the read after earlier writes to that
-  attachment. A variant without the key, and one whose fragment function reads nothing in place, has no set 3, and so
+  way unless the module requires that order). When an eligible variant reads a colour through a
+  `[[color(n)]]` parameter and returns nothing for it, it stores the colour it read
+  (`StageIo::kept_colors`), writing every channel without blending, so that ARM's Mali driver orders
+  the read after earlier writes to that attachment. A variant without the key, and one whose fragment function reads nothing in place, has no set 3, and so
   has a variant made under `VariantKey::tile_image_attachments`, for dynamic rendering: its
   in-place colour reads are the colours' tile images (`TileImageEXT` variables at `Location(c)`,
   which no descriptor holds), read coherently, in rasterization order, with no barrier
@@ -1635,7 +1770,8 @@ for dependency in &pipeline.dependencies {
   retire needs it to know which command buffers may reach what no encoder call named.
 - A texture slot's `rows` (`TextureSlot::rows`) says, provably, that every use of the slot is a
   read, a write or a width or height query of a plain 2D texture: never sampled, gathered,
-  compared, updated by an atomic, read through a sampler or at its level views, of no 4:2:2,
+  compared, updated by an atomic, written an imageblock slice, read through a sampler or at its
+  level views, of no 4:2:2,
   two-plane, extended-range, RGBX or in-place form and no `ulong` texel, on a profile that holds
   the set-1 texel-buffer arrays its rows reach (of run-time length, partially bound and updated
   after bind; for a storage slot, read and written without a format).
@@ -1739,12 +1875,9 @@ note's entry in the precision-note catalogue).
 
 ### Indirect command buffers
 
-An indirect command buffer's commands are records in ordinary buffer storage
-(`bind::indirect_commands`): one format whatever the descriptor, written by the CPU. A function
-writes the render commands section 1 names, into the records `pipeline::IndirectDrawLayout`
-states, and is refused any other encoder operation,
-`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`.
-The translator replays no records.
+An indirect command buffer's commands are records in ordinary buffer storage. A function writes
+the render commands section 1 names, into the records `pipeline::IndirectDrawLayout` states, and is
+refused any other encoder operation, `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`.
 
 ## 7. Caching
 
@@ -1905,8 +2038,8 @@ the translated module, the pixel format, the descriptor or the state, on every d
   opaque-black border;
 - `DepthStencilState::precision_note`: `DepthDenormals` where the state tests or writes depth;
 - `RenderPassDescriptor::precision_notes` (a `PassNotes` value, which allocates nothing):
-  `DeviceColorConversion` where a color attachment of a unorm, snorm or sRGB format loads by
-  `Clear`, or one of `RGB8_444_2P` or `RGB8_420_2P` stores by an action other than `DontCare`, and
+  `DeviceColorConversion` where a color attachment of a unorm, snorm, sRGB, half-float or
+  small-float format, or a depth attachment of a unorm depth, loads by `Clear`, or one of `RGB8_444_2P` or `RGB8_420_2P` stores by an action other than `DontCare`, and
   `DeviceRoundedResolve` where a color attachment resolves;
 - `BlitCommandEncoder::GENERATE_MIPMAPS_NOTE` (`DeviceFilteredMipmaps`, of `generate_mipmaps`, and
   of a tiled texture's levels past the first of a filterable format, `Buffer::new_tiled_texture`),
@@ -1915,7 +2048,9 @@ the translated module, the pixel format, the descriptor or the state, on every d
   `RenderCommandEncoder::DEPTH_BIAS_NOTE` (`DeviceDepthBias`, of a draw of triangles under a depth
   bias), `RenderCommandEncoder::DEPTH_RANGE_NOTE` (`DeviceArithmetic`, of every draw through a depth
   range twin: a draw under a viewport depth range past `[0, 1]` that its depth attachment or
-  fragment function reads), `RenderCommandEncoder::LINE_NOTE` (`DeviceLineRasterization`, of a draw of lines or a line
+  fragment function reads), `RenderCommandEncoder::VIEWPORT_NOTE` (`DeviceArithmetic`, of every draw
+  through a viewport twin: a draw through a viewport of a negative width or past the bounds of 16384
+  a side), `RenderCommandEncoder::LINE_NOTE` (`DeviceLineRasterization`, of a draw of lines or a line
   strip, and of a draw of triangles under the `Lines` fill mode) and
   `RenderCommandEncoder::VISIBILITY_NOTE` (`DeviceOcclusionCount`, of a `Boolean` or `Counting`
   visibility result).
@@ -2033,7 +2168,7 @@ category, and says what makes an operation carry the note and what may differ. E
     computed from them), and no thread skips the block by a `break`, `continue` or `return`.
     A loop whose exit differs between threads is not proven uniform, even where a barrier on
     every path makes every thread run it as often. A kernel compiled for partial threadgroups
-    or a flat grid (`LoweringInputs::flat_grid`) has no such block: its invocations past the
+    has no such block: its invocations past the
     grid return before the body, and SPIR-V states
     reconvergence over all invocations, those that returned included (SPIR-V 1.6 section 2.2.5,
     "Dynamic Instance": "Invocations may only resume executing the same dynamic instances when
@@ -2152,8 +2287,10 @@ category, and says what makes an operation carry the note and what may differ. E
   the divisions and the remainder, the device's maths functions (`fast::fmod`'s fused
   multiply-add, `sign` and `fract` among them), `mix` by `FMix`, `fast::sqrt` by `Sqrt`, `dot` of
   vectors of other than two to four lanes, whose chunks' products the device sums where Metal
-  flushes each one below `2^-126`, and a conversion to or from `double`, where Metal's reading is
-  not measured. The operations that read a denormal on its bits answer Metal on every device:
+  flushes each one below `2^-126`, a conversion to or from `double`, where Metal's reading is
+  not measured, and the sum of a fragment function's own blend into a 32-bit float attachment
+  (`ChannelWrite::FloatBlend`), whose denormal terms and result Metal's blend flushes to the zero of
+  their sign. The operations that read a denormal on its bits answer Metal on every device:
   `copysign` and `atan2`. Where the minimum and maximum
   functions and `saturate` are the device's `NMin`, `NMax` and `NClamp`, their pick of a denormal
   is `NativeMinMax`'s. Off MoltenVK the device's multiply and fused multiply-add, and `ldexp` on
@@ -2194,16 +2331,28 @@ category, and says what makes an operation carry the note and what may differ. E
   compile, whatever the range: its position's z is `znear * w + (zfar - znear) * z`, which the
   device then divides by `w`, where Metal's viewport transform computes
   `znear + z / w * (zfar - znear)`; the two round differently, so the depth a draw of it stores,
-  tests and reads in `[[position]].z` can differ from Metal's in its last bits. In
+  tests and reads in `[[position]].z` can differ from Metal's in its last bits. One compiled under
+  `LoweringInputs::viewport_fold` records it on every such compile too: its position's x and y are
+  scaled and offset into another viewport's clip space, which the device's viewport transform then
+  maps, where Metal's maps them once, so a vertex can land a last bit off Metal's. A fragment function
+  whose own blend into a 32-bit float attachment (`ChannelWrite::FloatBlend`) weighs a term by a
+  factor other than zero or one records it too: it rounds each product and then the sum, where
+  Metal's blend fuses the destination's product into the sum (for a `half` output, computed against
+  an Apple M3 Max's recorded words, at most two units in the last place of a `float` at the largest
+  operand). In
   `metal2vulkan-runtime` every draw through a depth range twin carries it, statically
-  (`RenderCommandEncoder::DEPTH_RANGE_NOTE`).
+  (`RenderCommandEncoder::DEPTH_RANGE_NOTE`), and every draw through a viewport twin
+  (`RenderCommandEncoder::VIEWPORT_NOTE`).
 - `metal2vulkan-degrade-device-signed-zero-inf-nan` (precision).
   `PrecisionNote::DeviceSignedZeroInfNan`: Float operations LLVM requires to keep signed zeros,
-  infinities, and NaNs run without `SignedZeroInfNanPreserve`, which the device does not support at
-  their width. Without the mode the device may answer such a zero with either sign, and Vulkan lets
-  it assume that no operand or result is a NaN or an infinity: a NaN test and a NaN or infinite
-  result are the device's own there. A float `simd_min` or `simd_max` whose active lanes all hold a
-  NaN votes on that test, so on such a device its answer there is the device's too.
+  infinities, and NaNs, or a fragment function's own blend into a 32-bit float attachment, run
+  without `SignedZeroInfNanPreserve`, which the device does not support at their width; or the
+  module holds a `half` at 16 bits with such an operation on a device that does not support it there.
+  Without the
+  mode the device may answer such a zero with either sign, and Vulkan lets it assume that no operand
+  or result is a NaN or an infinity: a NaN test and a NaN or infinite result are the device's own
+  there. A float `simd_min` or `simd_max` whose active lanes all hold a NaN votes on that test, so on
+  such a device its answer there is the device's too.
 - `metal2vulkan-degrade-device-ray-intersection` (precision).
   `PrecisionNote::DeviceRayIntersection`: A ray intersection traversed by the device's ray query.
 - `metal2vulkan-degrade-fast-math-rewrites` (precision). `PrecisionNote::FastMathRewrites`: Float
@@ -2276,15 +2425,18 @@ category, and says what makes an operation carry the note and what may differ. E
   measured. The sample may read another level or filter than Metal's near a boundary.
 - `metal2vulkan-degrade-unordered-fetch-within-draw` (precision).
   `PrecisionNote::UnorderedFetchWithinDraw`: A fragment function reads a color attachment
-  (framebuffer fetch) other than in place through its tile image
+  (framebuffer fetch, or the destination of a blend the function itself makes, as of
+  `BGR10_XR_sRGB`) other than in place through its tile image
   (`LoweringInputs::tile_image_attachments`, ordered as Metal orders it). It reads the attachment
   as an input attachment, and the runtime records a barrier of the draws' subpass's dependency on
   itself, by region, before each draw that reads input attachments after an earlier draw of its
   render pass instance, or its load operations, wrote a color, and before each draw that writes a
-  color after an earlier one read them: a fetch reads what every earlier draw stored at its pixel,
-  Metal's answer. Under the identity domains it reads the attachment's texture at its own pixel
-  instead (`PushField::FetchedColor`), and the consumer orders each fetching draw after the
-  earlier draws of its pass by a barrier between them (the runtime's
+  color an earlier draw read so and wrote no color itself: a fetch reads what every earlier draw
+  stored at its pixel and nothing a later one does, Metal's answer. Under the identity domains it
+  reads the attachment's texture at its own pixel instead (`PushField::FetchedColor`), and the
+  consumer orders each fetching draw after the earlier draws of its pass, and each draw that
+  writes a color after an earlier one that fetched it and wrote no color, by a barrier between
+  them (the runtime's
   `Metrics::attachment_loop_reads`, or its copies into the attachment's shadow on a device without
   the attachment feedback loop). Vulkan orders nothing between the overlapping fragments of one
   draw there, where Metal orders them in primitive order, but for an input attachment read whose
@@ -2293,7 +2445,10 @@ category, and says what makes an operation carry the note and what may differ. E
   `floor::Capabilities::raster_order` holds): elsewhere a fetch may read the texel from before its
   draw, so overlapping read-modify-writes of one draw may leave one application. The note is
   static, since the consumer chooses each draw's read as it records the draw, so it is recorded for
-  the ordered reads too. Exact for a draw
+  the ordered reads too, but not where the module requires the ordering
+  (`rasterizationOrderColorAttachmentAccess` among its requirements). For example, a `BGR10_XR` or
+  `BGRA10_XR` shader blend that needs the destination, on a device without the attachment feedback
+  loop that has that feature, always reads in order. Exact for a draw
   whose primitives do not overlap at a pixel. A consumer may draw a list one primitive at a time
   with the barrier between draws between each two, which orders them as Metal does, where the
   function sees no difference (`GraphicsState::reads_primitive_id`, `reads_base_vertex` and
@@ -2309,8 +2464,8 @@ category, and says what makes an operation carry the note and what may differ. E
   another's. Exact for a draw whose primitives do not overlap at a pixel; draws stay ordered.
   Validation derives no tolerance from it.
 - `metal2vulkan-degrade-undefined-fetch-in-helpers` (precision).
-  `PrecisionNote::UndefinedFetchInHelpers`: A fragment function reads a colour attachment in place
-  through its tile image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`, on
+  `PrecisionNote::UndefinedFetchInHelpers`: A fragment function's color input reads a colour
+  attachment in place through its tile image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`, on
   a device whose attachment feedback loop and coherent tile-image colour reads the runtime takes),
   on every device it is lowered for. Vulkan makes the value the read returns in a helper
   invocation poison where the device's `shaderTileImageReadFromHelperInvocation` is false. Metal's
@@ -2320,7 +2475,9 @@ category, and says what makes an operation carry the note and what may differ. E
   coordinate computed from it, may differ from Metal's at a primitive's edge, where a quad holds a
   helper. The read is coherent, in rasterization order, so it records no
   `unordered-fetch-within-draw`; the read through the attachment's texture or its input
-  attachment, defined in a helper, records no `undefined-fetch-in-helpers`.
+  attachment, defined in a helper, records no `undefined-fetch-in-helpers`. Nor does the read a
+  blend in the function makes of its destination, which reaches the function's color output alone:
+  a helper invocation's output does not reach the framebuffer.
 - `metal2vulkan-degrade-fp8-value` (precision). `PrecisionNote::Fp8Value`: An 8-bit float converts
   to an integer from the format's documented value with Metal's saturating float-to-integer rule,
   where Metal's device here answers otherwise: Metal on Apple M3 compiles these reads but extends
@@ -2344,13 +2501,16 @@ category, and says what makes an operation carry the note and what may differ. E
   where Metal does.
 - `metal2vulkan-degrade-bicubic-filter-arithmetic` (precision).
   `PrecisionNote::BicubicFilterArithmetic`: a filter emulated by fetches (Metal's bicubic filter on
-  every format, an extended-range texture's linear, 3D and linear-mip-filter samples, and a 4:2:2
+  every format, an extended-range texture's linear, 3D and linear-mip-filter samples, a padded
+  10-bit plane's through a handle (`LoweringInputs::padded_handles`), and a 4:2:2
   texture's linear sample of its decoded texels, in a function lowered for it,
   `LoweringInputs::chroma_pairs` or `chroma_handles`) sums its
-  taps in the device's arithmetic: the Catmull-Rom weights computed in `f32` from the fraction, the
+  taps in the device's arithmetic (a `BGR10_XR_sRGB` texture's filter at a slot of
+  `LoweringInputs::xr_srgb_slots` is `PrecisionNote::SrgbTexelDecode`'s): the Catmull-Rom weights computed in `f32` from the fraction, the
   taps summed by the device's multiply and add, a bilinear, trilinear or level blend by its `FMix`
   at the `f32` fractions, and a `half` result the device's narrowing. The footprint, addressing,
-  filter choice, level and clamps are Metal's. Metal's fixed-point weights, exact grid sums, float
+  filter choice, level and clamps are Metal's. Anisotropy is not reproduced: a sampler whose
+  `maxAnisotropy` is above 1 filters as one of 1. Metal's fixed-point weights, exact grid sums, float
   accumulators and sixty-fourth level fractions are not reproduced: a lane may differ by a few grid
   steps (`1/4080` at 8 bits), by up to `2.1e-3` on an extended-range sRGB texture's bicubic sample,
   and by up to `1/64` of the two levels' difference under a linear mip filter. An extended-range
@@ -2376,7 +2536,8 @@ category, and says what makes an operation carry the note and what may differ. E
   bound sampler filters (a linear minification or magnification filter, anisotropy or a linear
   mip filter): a nearest sampler's sample is the decoded texel at Metal's position.
   Through an argument buffer it holds only where the command can name a texture held by its raw
-  texels in a form the function filters (the padded forms; not a bfloat one).
+  texels in a form the function filters (the padded forms; not a bfloat one), and always in a
+  function lowered under `padded_handles` that samples through one with a linear filter.
 - `metal2vulkan-degrade-device-nan-encoding` (precision). `PrecisionNote::DeviceNanEncoding`: A
   `float` NaN result's bit pattern follows the device: Metal answers the canonical `0x7fc00000` for
   the NaN results of its float arithmetic and functions, and Vulkan states no encoding, so a device
@@ -2405,8 +2566,11 @@ category, and says what makes an operation carry the note and what may differ. E
   `PrecisionNote::RestrictedDepthUpload`: An upload into a 32-bit float depth (`Depth32Float`, or
   the depth of `Depth32Float_Stencil8`), the device's copy into the depth aspect
   (`vkCmdCopyBufferToImage`), on every device. On `metal2vulkan-runtime` it is the static note
-  `Texture::FLOAT_DEPTH_UPLOAD_NOTE` of `replace_region` and a blit's `copy_from_buffer` into
-  one, decided by the format, never by the bytes. Metal keeps every
+  `Texture::FLOAT_DEPTH_UPLOAD_NOTE` of `replace_region`, a blit's `copy_from_buffer` and
+  `Texture::import_contents` into one, decided by the format, never by the bytes; an import's
+  samples, where the texture has more than one, go in as a fragment's depth
+  (`SampleWrite::Depth32`) under a viewport depth range of `[0, 1]`, which Vulkan clamps to that
+  range. Metal keeps every
   `float` there bit for bit, and its comparisons compare it unclamped (measured on an Apple M3 Max
   under macOS 27.0.1, and an AMD Radeon Pro 5300M and an Intel UHD Graphics 630 under macOS
   26.7.1: negative values, values above 1, denormals, infinities and NaNs). Vulkan takes no value
@@ -2453,7 +2617,12 @@ category, and says what makes an operation carry the note and what may differ. E
   (`convertFloatToUint`). A device that rounds to nearest, as Vulkan says implementations should,
   or toward zero stores `c`, Metal's code: the `float`'s error is far below a quarter code. Cost:
   a device that rounded up would store `c + 1`, one code above Metal's, which a later depth test
-  or read sees.
+  or read sees. The runtime's save and restore of a multisample texture's contents
+  (`Texture::export_contents`, `Texture::import_contents`) carries it for a 16-bit and a 24-bit
+  depth: a 24-bit depth's samples come out as the `float`s a fetch gives, whose steps past one half
+  are as wide as the codes', so on a device whose fetch is not the `float` nearest `c / 16777215`
+  a code saved may be `c + 1`. llvmpipe's (Mesa 26.3.2) is not: about one code in three of a noise
+  came back one higher.
 - `metal2vulkan-degrade-cube-gradient-footprint` (precision).
   `PrecisionNote::CubeGradientFootprint`: An explicit-gradient sample of a cube texture takes
   Metal's footprint in the form Vulkan's rule reads, in every stage on every device. Cost: the
@@ -2474,8 +2643,26 @@ category, and says what makes an operation carry the note and what may differ. E
   format, or the sRGB form of a BC, PVRTC, ETC2, EAC or ASTC format, through the texture's or its
   decoded twin's sRGB view), so it holds where a command binds such a texture, at an argument
   buffer's texture access, and for a render pipeline that reads an sRGB color attachment as an
-  input attachment, on every device. Where a storage texture holds the format through its UNORM
-  alias (at a slot), the module decodes the codes (or the
+  input attachment, on every device. A `BGR10_XR_sRGB` texture's image holds UNORM codes, and a
+  function lowered for one (`LoweringInputs::xr_srgb_slots`, `LoweringInputs::xr_srgb_handles`)
+  takes the signed sRGB transfer, by the device's division and `Pow` to the nearest `1 / 8192`.
+  Metal filters the decoded values, and so does a function of at most 16 samples that may
+  filter such 2D and 2D array textures at slots: it decodes each texel by a polynomial within 4.3
+  steps of `1 / 8192` of the transfer and 0.43 of the distance to the next code's value (codes 384
+  and 894 give 0 and 1), and sums them in `f32`, each times its weight from fractions in 256ths of
+  a texel. Metal sums whole steps, takes each texel's product with its weight down to `1 / 512` of
+  a step and rounds the sum to a step: a lane of one level is within 5.5 steps of Metal's (the rule
+  each of 9 million lanes on an Apple M3 Max follows). A sample at a texel's centre inside the
+  texture is Metal's value of that texel. A `half` result of any read or gather, or of a sample at
+  such a centre, is the value's nearest, a tie away from zero, as Metal's is; another sample's is
+  the device's narrowing. A draw that samples between texels so takes 1.3 to 2.0 times the GPU time
+  it takes with the device's filter, by the card and the number of samples (the runtime's README,
+  Known gaps of textures, has the figures). A sample through a handle or an argument
+  buffer's sampler, of a 1D, 3D or cube texture or through an anisotropic sampler, and each sample of a function of more, decodes the device's filter
+  of the codes: one that mixes texels of unlike codes lies far from Metal's and can take the other
+  sign (up to 0.45 apart inside a texture of random codes). A read, a gather and a nearest sample
+  inside the texture mix none. Where a storage
+  texture holds the format through its UNORM alias (at a slot), the module decodes the codes (or the
   device's filter of them) by the MSL transfer through the device's `Pow`, at every such access on
   every device. A `float` read of a texture buffer held as words decodes an 8-bit sRGB colour code
   the same way, and records the note where the profile holds an 8-bit sRGB format's texture
@@ -2564,12 +2751,14 @@ category, and says what makes an operation carry the note and what may differ. E
   (Mesa 26.2.6) on the Radeon 780M, 36,884 of 65,536 words apart for a `half` converted from a
   `float` and 31,621 for a `half` the function loads, with fast math and without it; a `float`
   output stores Metal's word at all 65,536.
-  Also a render pass's `Clear` of a color attachment of a unorm, snorm or sRGB format, a view in
-  one included (`metal::format::normalized_color`; the runtime's
-  `RenderPassDescriptor::precision_notes`, decided by the descriptor, never by the colour): the
-  device converts the clear colour's `float`, which Vulkan lets store either code nearest the
-  value (`convertFloatToUint`, `convertFloatToInt`, "Implementations should round to nearest")
-  and treats as linear for an sRGB format, encoding it by the device's own transfer; a target
+  Also a render pass's `Clear` of a color attachment of a unorm, snorm, sRGB, half-float or
+  small-float format, or of a `Depth16Unorm` or `Depth24Unorm_Stencil8` depth, a view in one
+  included (`metal::format::clear_converted`; the runtime's
+  `RenderPassDescriptor::precision_notes`, decided by the descriptor, never by the value): the
+  device converts the clear value's `float`, which Vulkan lets store either code nearest the
+  value (`convertFloatToUint`, `convertFloatToInt`, "Implementations should round to nearest"),
+  treats as linear for an sRGB format, encoding it by the device's own transfer, and lets a
+  half-float or small-float channel round its own way; a target
   rendered through its 8-bit sRGB word stores the codes of the sRGB transfer in `f64`. Metal's
   clear codes are unmeasured: its rule at a tie between two codes, on each of its clear routes (an
   extended-range target's clear stores another code at a tie on one of them,
@@ -2728,12 +2917,22 @@ category, and says what makes an operation carry the note and what may differ. E
   Metal's.
 - `metal2vulkan-degrade-extended-range-blend` (precision). `PrecisionNote::ExtendedRangeBlend`: A
   fragment function blends an XR color attachment by more than storing its source as it is
-  (`LoweringInputs::extended_unorm_colors`). On `BGR10_XR_sRGB` the shader blends in `float`
-  and encodes the result at each draw. A destination read decodes those quantized codes
-  (`ExtendedRangeFetch`) and carries the usual fetch ordering note. Overlapping fragments
+  (`LoweringInputs::extended_unorm_colors`). The shader blends linear values in `float` for
+  `BGR10_XR_sRGB`, for a linear XR blend that would need a second output on a device without
+  `dualSrcBlend`, and for `BGRA10_XR` equations outside Vulkan's blend of codes. It clamps
+  the source and destination colors to `[-0.7529, 1.2510]` and alpha to `[0, 1]` and encodes
+  the result at each draw. A `BGRA10_XR` store writes whole codes with six low bits zero.
+  A destination read decodes the quantized codes (`ExtendedRangeFetch`) and carries the usual
+  fetch ordering note where applicable. On `BGR10_XR_sRGB` Metal rounds
+  the decoded destination to its table's step (`1 / 8192`) and then to `half`, ties away from zero,
+  a factor of one minus the source's alpha to `half`, and the sum to `half`, which together give
+  every texel an Apple M3 Max recorded; the shader rounds the destination alone, to `half` by the
+  device's narrowing. Of the 8,192 texels of the conformance cases `xr-blend-bgr10xr-srgb-add` and
+  `-premul`, 584 and 713 differ on lavapipe, the AMD and Intel GPUs and KosmicKrisp, the largest
+  differences 3 and 4 codes of red, and 682 and 741 on the NVIDIA GPUs. Overlapping fragments
   in a draw can see different results without ordered attachment reads.
-  On `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10` the device blends the image's UNORM
-  codes, with a source term the function corrects so the blend
+  Otherwise on `BGR10_XR` and `BGRA10_XR`, and on `RGB10A8_2P_XR10`, the device blends the image's
+  UNORM codes, with a source term the function corrects so the blend
   is Metal's blend of the values, in its own precision, and rounds the result to the field at every
   draw, where Metal blends `half` values and its tile keeps them through the pass;
   `RGB10A8_2P_XR10`'s alpha plane blends its byte so, uncorrected, rounded to the byte at every
@@ -2743,7 +2942,12 @@ category, and says what makes an operation carry the note and what may differ. E
   destination-in on 1,296 and destination-out on 1,595; a `BGRA10_XR` field's six low bits, which
   Metal writes as zero and reads past, hold the blend's fraction of a code on about 98% of its
   channels. A destination code Metal's blend reads clamped (a color code 1023, an alpha code
-  outside 384 to 894) is read as it is.
+  outside 384 to 894) is read as it is. Either way the function clamps its source by `NClamp`, which
+  takes a NaN to the lower bound, as Metal's blend does (a colour channel to code 0's value, alpha
+  to 0). But Vulkan assumes that no operand of `NClamp` is a NaN, in an entry that declares
+  `SignedZeroInfNanPreserve` too ("Precision and Operation of SPIR-V Instructions" lists the
+  operations the mode reaches, and it is none of them), so a NaN channel, and each channel a NaN
+  alpha weighs, may store any code.
 - `metal2vulkan-degrade-extended-range-blend-window` (precision).
   `PrecisionNote::ExtendedRangeBlendWindow`: A `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` color
   attachment's blend (`RGB10A8_2P_XR10`'s color plane's) whose corrected source term can leave
@@ -2784,7 +2988,8 @@ category, and says what makes an operation carry the note and what may differ. E
   fragment function reads a color input or shader blend destination of a
   `BGR10_XR`, `BGR10_XR_sRGB`, `BGRA10_XR` or
   `RGB10A8_2P_XR10` color attachment. For `BGR10_XR_sRGB` the device also computes the signed
-  sRGB transfer (`PrecisionNote::DevicePackConversion`). The measurements below cover linear XR.
+  sRGB transfer (`PrecisionNote::DevicePackConversion`), whose value is clamped to
+  `[-0.7529, 1.2510]`. The measurements below cover linear XR.
   The read decodes the code the attachment's image holds and rounds its value to
   `half`; an `RGB10A8_2P_XR10` read's alpha is its alpha plane's byte over 255, rounded to `half`.
   Metal's tile holds, through the render pass, the `half` each draw or clear wrote, its color
@@ -2801,20 +3006,22 @@ category, and says what makes an operation carry the note and what may differ. E
   count of differing elements.
 - `metal2vulkan-degrade-plane-sample-conversion` (precision).
   `PrecisionNote::PlaneSampleConversion`: A sample of a texture held as its planes
-  (`YCBCR10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`, `YCBCR8_444_2P`; the runtime's
-  `Buffer::new_ycbcr_texture`) through a sampler that may filter linearly is the device's bilinear
-  sample of its luma plane and of its chroma plane by the program's sampler (a texel offset moves
-  both planes' coordinate by as many luma texels), the sampled codes converted by the surface's
-  range and matrix in `f32` with nothing rounded, or for an `RGB*_2P` format taken as they are.
-  Metal filters its own texels: a 4:2:0 texel's chroma is the `9 / 3 / 3 / 1` filter of the four
-  nearest chroma texels, and a converted texel lies on the grid of `1 / 2048`, clamped to `[0, 1]`,
-  before the filter. The addressing is each format's own, as Metal's on an Apple M3 Max under every
-  mode (`RGB8_420_2P` clamps to its edge under every mode, `RGB8_444_2P` under a border mode,
-  `YCBCR8_444_2P` takes every mode, its border texel the border colour with alpha 1, and
-  `YCBCR8_420_2P` and `YCBCR10_420_2P` take both border modes so and clamp to the edge under every
-  other mode, both mirror modes among them), and a nearest sample, a read and a pixel fetch are
-  Metal's texel exactly and record nothing. The bound is the largest difference from Metal's sample,
-  recorded on an Apple M3 Max, over 12 x 6 texels of noise codes (the conformance suite's
+  (`YCBCR10_420_2P`, `RGB10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`,
+  `YCBCR8_444_2P`, made with `Buffer::new_ycbcr_texture`) through a sampler that may filter
+  linearly is the device's bilinear sample of its luma plane and of its chroma plane by the
+  program's sampler (a texel offset moves both planes' coordinate by as many luma texels), the
+  sampled codes converted by the surface's range and matrix in `f32` with nothing rounded, or for
+  an `RGB*_2P` format taken as they are, an `RGB10_420_2P` one's 16-bit words scaled by
+  `65535 / (64 · 1023)` and held to at most 1 (their low six bits, which Metal's texels do not
+  read, are filtered with the rest). Metal filters its own texels: a 4:2:0 texel's chroma is the
+  `9 / 3 / 3 / 1` filter of the four nearest chroma texels, and a converted texel lies on the grid
+  of `1 / 2048`, clamped to `[0, 1]`, before the filter. The addressing is each format's own, as Metal's on an Apple M3 Max under every
+  mode (`RGB8_420_2P` and `RGB10_420_2P` clamp to their edge under every mode, `RGB8_444_2P`
+  under a border mode, `YCBCR8_444_2P` takes every mode, its border texel the border colour with
+  alpha 1, and `YCBCR8_420_2P` and `YCBCR10_420_2P` take both border modes so and clamp to the edge under every
+  other mode, both mirror modes among them), and a nearest sample, a read inside the texture and a
+  pixel fetch are Metal's texel exactly and record nothing (section 10 states a read outside). The
+  bound is the largest difference from Metal's sample, recorded on an Apple M3 Max, over 12 x 6 texels of noise codes (the conformance suite's
   `ycbcr-plane-samples-*`) under edge, border and repeat addressing, on lavapipe, the RX 7900 XTX,
   RX 550 and 780M, the Iris Xe, the RTX 3090, 2080 and 5080, and KosmicKrisp on the M3:
   `RGB8_420_2P` 0.158 on each, where the device filters the half-size chroma plane on its own grid;
@@ -2848,7 +3055,11 @@ category, and says what makes an operation carry the note and what may differ. E
   on lavapipe, the RX 7900 XTX, RX 550 and 780M, the Iris Xe, the RTX 3090, 2080 and 5080 and
   KosmicKrisp on the M3; over the gradient up to 0.0248 on each. No other range and matrix is
   recorded (video range with BT.601 or BT.709, full range with BT.709 or BT.2020): the cause is the
-  same, and the size is not known. The conformance ledger holds each venue's differences.
+  same, and the size is not known. `RGB10_420_2P`'s bound over 12 x 6 texels of 10-bit noise codes
+  under edge, border and mirror addressing (an `x420` surface, `ycbcr-plane-samples-x420-codes-*`)
+  is up to 0.1424 on the RTX 2080 and 5080, 0.1418 on the RX 7900 XTX, RX 550 and 780M, the Iris
+  Xe and KosmicKrisp on the M3, and 0.1408 on lavapipe; its nearest samples, gathers and reads are
+  Metal's on each of them. The conformance ledger holds each venue's differences.
 - `metal2vulkan-degrade-linked-sampler-numbering` (precision).
   `PrecisionNote::LinkedSamplerNumbering`: The sampler resource IDs a pipeline state takes for the
   constexpr samplers of the visible functions its stage links may be other than Metal's: two or more
@@ -2930,8 +3141,8 @@ category, and says what makes an operation carry the note and what may differ. E
   Native device maths: the module computes a `float` or `half` math-library function by the device's
   own `GLSL.std.450` instruction (`exp`, `log`, `pow`, `sinh`, `cosh` and `tanh` among them; a
   composition of the device's `Exp2` and `Log2` only for `exp10` and `log10`, which no instruction
-  is); `fast::sqrt` the device's `Sqrt`, and a `half` `sqrt` its 16-bit `Sqrt` where the module
-  computes `half` in 16 bits under the 16-bit float controls; the fast `sin`, `cos`, `tan`, `sinh`,
+  is); `fast::sqrt` the device's `Sqrt`, and a `half` `sqrt` its 16-bit `Sqrt` on a device with
+  `shaderFloat16`; the fast `sin`, `cos`, `tan`, `sinh`,
   `cosh`, `tanh` and `atanh` the device's instructions, not MSL's fast-math formulas (`fast::sin` of
   `1e7` is the device's sine, where Metal answers `+0`; `fast::tanh(45)` is `1`, where Metal answers
   NaN); `fabs`, `sign` and `fract` the device's `FAbs`, `FSign` and `Fract`, their special operands
@@ -2957,15 +3168,22 @@ category, and says what makes an operation carry the note and what may differ. E
   maths: a precise `float` or `half` division, or Metal's fast division or reciprocal, is the
   device's `OpFDiv`, on every device: within Vulkan's 2.5 ulp, where
   Metal's precise division is correctly rounded. A `half` one is the `float` quotient rounded to
-  `half`, or, where the module computes `half` in 16 bits under the 16-bit float controls, the
-  device's 16-bit `OpFDiv`: within 2.5 `half` ulp, its divisor scaled by a power of two into
+  `half`, or, on a device with `shaderFloat16`, the device's 16-bit `OpFDiv`: within 2.5 `half` ulp, its divisor scaled by a power of two into
   `[2^-14, 2^14]`.
 - `metal2vulkan-degrade-native-fma` (precision). `PrecisionNote::NativeFma`: Native device maths: a
-  `float` fused multiply-add, or a `half` one outside the 16-bit float controls, is the device's
+  `float` fused multiply-add, or a `half` one on a device without `shaderFloat16`, is the device's
   `GLSL.std.450 Fma` (on the
   `half` operands held in `float`, its result rounded to `half`), where Metal's rounds once. On a
-  device that computes `half` in 16 bits under the 16-bit float controls, a `half` one is the
-  device's 16-bit `Fma` on the `half` operands. Recorded bound: a `half` result
+  device with `shaderFloat16` a `half` one is the device's 16-bit `Fma` on the `half` operands.
+  Metal's `fma` is "Correctly rounded" (Metal Shading Language Specification 4.1, tables 8.1 and
+  8.3); Vulkan's `fma()` is "Inherited from OpFMul followed by OpFAdd", so one rounding is what a
+  driver gives and not what Vulkan promises. Counted: of 15,253,137 triples of finite `half`s, an
+  RTX 2080 (driver 620.85.02), RADV (Mesa 26.3.2) on a Radeon 780M and an RX 7900 XTX, and ANV (Mesa
+  26.2.6) on an Iris Xe answer every one as rounded once, and so does KosmicKrisp (Mesa 26.3.1) on an
+  M3 Max in a kernel of fast math. In a kernel without it KosmicKrisp writes a multiply and an add:
+  1,442,024 answers differ from Metal's, 6,939 of them at an infinity, and of 16,777,216 triples of
+  `float`s it rounds 4,714,612 otherwise than once, where the other four round every one once.
+  Recorded bound: a `half` result
   held in `float` within one `half` ulp of Metal's; a `float` one, and a 16-bit one, within half an
   ulp of the product plus half an ulp of the result, in its own format, but where the unfused
   product overflows: an unfused `half` product can overflow where Metal's fused result is finite,
@@ -3006,10 +3224,11 @@ category, and says what makes an operation carry the note and what may differ. E
   buffer instead (an offset, stride or step fixed-function input cannot fetch, a kernel's
   `[[stage_in]]` attribute) is the module's product of the code and its maximum's reciprocal,
   rounded once, the signed one clamped to -1: within one `f32` ulp of Metal's quotient (some 8-bit
-  unsigned codes one ulp high, some signed, 10-bit and 16-bit codes one ulp toward zero; 0, the
-  maximum and -1 exact). The function records it on every device, read as `float` for every
-  normalized format but `Int1010102Normalized` (Metal's own product), and read as `half` for a
-  16-bit format (one `half` ulp at four codes).
+  unsigned codes one ulp high, some signed and 16-bit codes one ulp toward zero; 0, the maximum and
+  -1 exact). A `UInt1010102Normalized` 10-bit field is Metal's correctly rounded quotient instead.
+  The function records the note on every device, read as `float` for every normalized format but
+  `UInt1010102Normalized` and `Int1010102Normalized` (Metal's own product), and read as `half` for
+  a 16-bit format (one `half` ulp at four codes).
 - `metal2vulkan-degrade-native-half-conversion` (precision). `PrecisionNote::NativeHalfConversion`:
   Native half rounding (a conversion): the module rounds a `half` result it computes in `float` (a
   `half` operation's, a function's, a conversion from `float`'s, a texel's) by the device's
@@ -3027,11 +3246,13 @@ category, and says what makes an operation carry the note and what may differ. E
   `float` addition, subtraction, multiply or fused multiply-add computing the value into the
   narrowing and round its exact result once (RADV's does, one `half` ulp from Metal's where the
   `float` result lies on a `half` midpoint), so a pipeline that rounds through the pair records the
-  note there too, a static note of the rounding. Under those controls a `half` `+`, `-`, `*`, `/`
-  and `sqrt` are the device's 16-bit instructions between exact conversions, Metal's by the Vulkan
-  spec, but a driver's compiler may compute them in `float` and leave them unrounded, so a pipeline
+  note there too, a static note of the rounding. With `shaderFloat16` a `half` `+`, `-`, `*`, `/`
+  and `sqrt` are the device's 16-bit instructions between exact conversions. Under those controls
+  they are Metal's by the Vulkan spec; without `RoundingModeRTE` the spec has the 16-bit `+`, `-`
+  and `*` correctly rounded in a direction the device chooses, as it has the conversion. A driver's
+  compiler may also compute them in `float` and leave them unrounded, so a pipeline
   holding a 16-bit `+`, `-`, `*`, `/` or fused multiply-add records the note too, on every device, a
-  static note of the rounding (a `sqrt` alone does not). Intel's Windows driver 101.2145 on a UHD
+  static note of the rounding (a `sqrt` alone only without those controls). Intel's Windows driver 101.2145 on a UHD
   Graphics 630 does so: a tree of three 16-bit `OpFAdd`s, or `Fma`s of a product, each decorated
   `NoContraction` under all three 16-bit controls, on 4,096 invocations, matched neither the `half`
   tree nor the `float` tree rounded once on 2,284 sums and 4,080 products, each printed one a
@@ -3044,21 +3265,30 @@ category, and says what makes an operation carry the note and what may differ. E
   conversion without them, and `GLSL.std.450 UnpackHalf2x16` and `PackHalf2x16` on every device
   without `shaderFloat16`. A half denormal may read or encode as the zero of its sign.
 - `metal2vulkan-degrade-device-half-denormals` (precision). `PrecisionNote::DeviceHalfDenormals`:
-  half denormals may flush to zero where Metal preserves them. The module computes `half` under
-  the 16-bit float controls on a device that offers `shaderFloat16` with 16-bit `RoundingModeRTE`
-  and `SignedZeroInfNanPreserve` but not 16-bit `DenormPreserve`, so its entry declares
-  those two and no denormal mode: a `half` `+`, `-`, `*`, `/`, `sqrt` and fused multiply-add are
-  the device's 16-bit instructions, its `half` values are held at 16 bits, a `float` rounds to
-  `half` through the conversion and its widening, and a `half` widens from and narrows to its bits
-  by the device's conversion, each Metal's but for a half denormal (a magnitude below `2^-14`),
-  operand or result, which the device may read or answer as the zero of its sign (and but for the
-  rounding `metal2vulkan-degrade-native-half-conversion` records for the 16-bit arithmetic and
-  the conversion pair). Recorded by
-  every module that declares those controls on such a device, and by no other: a device with
-  16-bit `DenormPreserve` declares it too and records nothing, and a device lacking another
-  control computes `half` in `float` (`metal2vulkan-degrade-native-half-conversion`,
-  `metal2vulkan-degrade-native-half-quantize`). Run on lavapipe (Mesa 26.2.4 in the pinned
-  lavapipe image), whose controls have this shape. Turnip on an Adreno GPU before the 8xx series
+  half denormals may flush to zero where Metal preserves them. The module holds a `half` at 16 bits
+  on a device with `shaderFloat16` whose entries declare no 16-bit `DenormPreserve`, so the Vulkan
+  spec leaves a 16-bit denormal to the device: a `half` `+`, `-`, `*`, `/`, `sqrt` and fused
+  multiply-add on the device's 16-bit instructions, a `half` value held at 16 bits, a `float`
+  rounded to `half` through the conversion and its widening, and a `half` widened from its bits or
+  narrowed to them may read or answer a half denormal (a magnitude below `2^-14`), operand or
+  result, as the zero of its sign. An entry that does any of these declares the 16-bit float
+  controls the device offers and Vulkan's independence rules allow, refuses nothing for a missing
+  one, and records a note for it:
+  - `RoundingModeRTE` missing (not offered, or tied by `roundingModeIndependence` to a width it is
+    not offered for: MoltenVK and KosmicKrisp on the M3): the direction of each rounding to `half`
+    is the device's, `metal2vulkan-degrade-native-half-conversion`, which a pipeline of 16-bit
+    arithmetic records on every device;
+  - `DenormPreserve` missing (not offered; tied by `denormBehaviorIndependence` to a 64-bit one not
+    offered; or tied to `float`'s, whose denormals the translation leaves to the device): this note;
+  - `SignedZeroInfNanPreserve` missing under an operation that is not fast: a zero's sign, an
+    infinity and a NaN are the device's, `metal2vulkan-degrade-device-signed-zero-inf-nan`. Where
+    `RoundingModeRTE` is missing, an entry whose every operation is fast does not declare the mode
+    and records nothing for it: fast math leaves them open in Metal too.
+
+  Recorded by every such module, and by no other: a device with 16-bit `DenormPreserve` declares it
+  and records nothing, and a device without `shaderFloat16` computes `half` in `float`
+  (`metal2vulkan-degrade-native-half-quantize`). Run on lavapipe (Mesa 26.2.4 in the pinned
+  lavapipe image). Turnip on an Adreno GPU before the 8xx series
   reports the same controls (Mesa 26.3.1's `tu_device.cc`): not measured on a tile-based phone
   GPU; no such device in the lab.
 - `metal2vulkan-degrade-native-half-quantize` (precision). `PrecisionNote::NativeHalfQuantize`:
@@ -3098,7 +3328,9 @@ category, and says what makes an operation carry the note and what may differ. E
   `0x7fc00321` where Metal stores `0x7f800321`; the other cards in the runs so far kept the bits).
   A `half` constant moves as its bits and records nothing; `double` is not measured. The note
   covers a NaN's payload moved through loads, stores and selects as well as one an operation
-  computes.
+  computes. A fragment function whose own blend into a 32-bit float attachment
+  (`ChannelWrite::FloatBlend`) sums its terms records it too: Metal's blend answers `0x7fc00000`
+  where the sum is a NaN (an Apple M3 Max), and the device's NaN is its own.
 - `metal2vulkan-degrade-native-min-max` (precision). `PrecisionNote::NativeMinMax`: Native device
   maths: Metal's `fmin`, `fmax`, `min3`, `max3`, `clamp` or `saturate` (its `clamp(x, +0, 1)`) on
   `float` or `half` is the device's `GLSL.std.450` `NMin`, `NMax` or `NClamp`, and `median3`
@@ -3120,15 +3352,19 @@ category, and says what makes an operation carry the note and what may differ. E
   makes the device's subgroup reduction poison, so the lanes vote on their NaN operands and each
   lane answers its own NaN; the quad and emulated folds answer the device's pick of two NaNs. Metal
   answers a NaN there, its bits not measured. A call that carries `nnan` takes no vote: MSL leaves
-  its NaN operand undefined.
+  its NaN operand undefined. A fragment function whose own blend into a 32-bit float attachment
+  (`ChannelWrite::FloatBlend`) takes the minimum or the maximum, or weighs by the saturated source
+  alpha, records it on every device: an Apple M3 Max's blend answers the number beside a NaN, as the
+  device does, and the destination at the three ties (`probes/float_blend_runs_and_nans.m` in the
+  conformance crate).
 - `metal2vulkan-degrade-native-dot` (precision). `PrecisionNote::NativeDot`: Native device maths:
   Metal's `dot` on `float` and `half` is the device's `OpDot` (a `half` one summed in `float` and
   rounded once to `half`, or the device's 16-bit `OpDot` where the module computes `half` in 16
-  bits under the 16-bit float controls), not Metal's fused chain of its products, on every device.
+  bits), not Metal's fused chain of its products, on every device.
 - `metal2vulkan-degrade-native-mix` (precision). `PrecisionNote::NativeMix`: Native device maths:
   Metal's `mix(x, y, t)` on `float` and `half` is the device's `FMix` (a `half` one computed in
   `float` and rounded once to `half`, or the device's 16-bit `FMix` where the module computes
-  `half` in 16 bits under the 16-bit float controls), not Metal's `fma(t, y, fma(-t, x, x))`, on
+  `half` in 16 bits), not Metal's `fma(t, y, fma(-t, x, x))`, on
   every device.
 - `metal2vulkan-degrade-native-logic-operation` (precision).
   `PrecisionNote::NativeLogicOperation`: A render pipeline's private logic operation (other than
@@ -3188,7 +3424,9 @@ category, and says what makes an operation carry the note and what may differ. E
   Metal's.
 - `metal2vulkan-degrade-device-pack-conversion` (precision). `PrecisionNote::DevicePackConversion`:
   Native device maths (a conversion): `air.pack` or `air.unpack` of a normalized format is the
-  device's: `GLSL.std.450`'s `Pack`/`Unpack` `Unorm4x8`, `Snorm4x8`, `Unorm2x16` and `Snorm2x16`,
+  device's: `GLSL.std.450`'s `Pack`/`Unpack` `Unorm4x8`, `Snorm4x8`, `Unorm2x16` and `Snorm2x16`
+  (the pixel types of fewer channels of 8 or 16 bits by the same instruction, the other channels 0,
+  and `rgba16unorm` and `rgba16snorm` by two of them),
   their definition by the device's `NClamp`, multiply, `RoundEven` and reciprocal for `rgb10a2` and
   `rgb565`, and the MSL transfer functions by the device's `Pow` for `unorm4x8_srgb`'s colour. Metal
   rounds the exact product and divides correctly rounded (`unorm565` in `float`: the product
@@ -3202,7 +3440,9 @@ category, and says what makes an operation carry the note and what may differ. E
   every device. The same conversions
   serve an implicit imageblock access of a normalized attachment (a `half` load rounding the
   unpacked `float` once more), a fragment function's read and write of an 8-bit sRGB attachment
-  through its word view. So does every conversion of
+  through its word view. So does the code a fragment function stores to a `BGR10_XR`,
+  `BGR10_XR_sRGB`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment held as UNORM codes, but where Vulkan
+  blends those codes (`PrecisionNote::ExtendedRangeBlend`), and every conversion of
   an extended-range, padded 10-bit or bfloat texel (`BGR10_XR`, `BGRA10_XR`, `RGB10A8_2P_XR10`,
   `R10Unorm_X6`, `RG10Unorm_X12`, their sRGB twins, `RGB10A2Unorm_sRGB`, `R16Bfloat`, `RG16Bfloat`,
   `RGBA16Bfloat`), which no Vulkan format holds: a read is `float(c - 384)` (a padded code `c`)
@@ -3216,21 +3456,36 @@ category, and says what makes an operation carry the note and what may differ. E
   two below `0.0031308`, where Metal rounds the value to `2^-13` before its table, a step there
   spanning 1.6 codes), an sRGB twin's decoded value within half a `2^-13` step of Metal's table
   (`R10Unorm_X6_sRGB`'s and `RGB10A2Unorm_sRGB`'s colour 1.64 steps) beyond the `Pow`'s bound, a
-  `half` result within one `half` ulp. A texture buffer held as words converts its
-  extended-range texels the same way, and encodes a write's 8-bit sRGB colour by
-  `unorm4x8_srgb`'s pack; its `float` read and write record the note where the profile holds an
-  extended-range format's texture buffers as words, and its write where it holds an 8-bit sRGB
-  one's so, the routine converting every format the profile holds as words. Its other
-  conversions are exact: a normalized code to its correctly rounded quotient, a value to the exact
-  product's code rounded to nearest even, a half or small float exactly, and a write's half or
-  small float toward zero, as Metal's kernel writes. A fragment function's write in a pipeline of
-  `TextureWriteRoundingMode::NearestEven` rounds a half or small float to nearest even instead (a
-  half-float channel's finite value past the largest to the infinity, an `RG11B10Float` channel's
-  held at the largest finite value) and an `RGB9E5Float` word's mantissas half up, as Metal's
-  texture buffer stores them at that mode (an Apple M3 Max, macOS 27.0.1, by the conformance
-  crate's probe `texture_buffer_write_rounding`: every channel that is not a NaN, 262,112
-  half-float and 196,583 `RG11B10Float` channels of each texel type, and 65,536 `RGB9E5Float`
-  texels).
+  `half` result within one `half` ulp. An extended-range or padded write takes a NaN lane as 0,
+  as Metal does, by `OpIsNan`; in an entry that declares no `SignedZeroInfNanPreserve` for 32 bits
+  Vulkan lets a device assume that no value is a NaN or an infinity, so there a NaN lane's code may
+  be any of the lane's, and a NaN explicit level of an extended-range sample, which Metal reads as
+  0, may read any level. An extended-range output whose blend stores the source, and the alpha
+  plane of `RGB10A8_2P_XR10`, clamp by `NClamp`, whose operands Vulkan assumes are no NaN in any
+  entry (`PrecisionNote::ExtendedRangeBlend`): a NaN channel there may store any code. A function
+  whose entry declares no such mode records this note for the same reason where it takes a NaN as 0
+  in a conversion that is otherwise Metal's: a channel stored to a packed 16-bit attachment rendered
+  through its word view, the alpha of the pipeline's private alpha test, and a depth reference
+  `fragmentDepthCompareClampMask` clamps, whose comparison may then pass or fail. A texture buffer
+  held as words converts its extended-range texels the same way, and encodes a write's 8-bit sRGB
+  colour by `unorm4x8_srgb`'s pack; a `BGR10_XR_sRGB` write there takes the transfer alone, which at
+  32 of the 16,385 steps of Metal's table (a magnitude of 0 to 2 in `1 / 8192`s) stores the code
+  beside Metal's, where a write to an attachment or a texture slot of the format rounds the
+  magnitude to such a step and corrects those 32; its `float` read and write record the note where
+  the profile holds an extended-range format's texture buffers as words, and its write where it
+  holds an 8-bit sRGB one's so, the routine converting every format the profile holds as words. Its
+  other conversions are exact, but that in an entry without that mode a NaN channel of its
+  normalized formats may store any code, and an infinity written to an `RG11B10Float` one under
+  `TextureWriteRoundingMode::NearestEven` the largest finite value: a normalized code to its
+  correctly rounded quotient, a value to the exact product's code rounded to nearest even, a half or
+  small float exactly, and a write's half or small float toward zero, as Metal's kernel writes. A
+  fragment function's write in a pipeline of `TextureWriteRoundingMode::NearestEven` rounds a half
+  or small float to nearest even instead (a half-float channel's finite value past the largest to
+  the infinity, an `RG11B10Float` channel's held at the largest finite value) and an `RGB9E5Float`
+  word's mantissas half up, as Metal's texture buffer stores them at that mode (an Apple M3 Max,
+  macOS 27.0.1, by the conformance crate's probe `texture_buffer_write_rounding`: every channel that
+  is not a NaN, 262,112 half-float and 196,583 `RG11B10Float` channels of each texel type, and
+  65,536 `RGB9E5Float` texels).
 - `metal2vulkan-degrade-device-fragment-runs` (precision). `PrecisionNote::DeviceFragmentRuns`: A
   fragment function that writes memory (`StageInterface::writes_memory`) in a render pipeline of
   more than one sample, which the pipeline's compile records on its fragment stage, decided by the
@@ -3241,11 +3496,13 @@ category, and says what makes an operation carry the note and what may differ. E
   An Apple M3 Max was measured to run such a function once per covered sample: `a2c_report` at
   four samples (the conformance case `a2c-off-4-alpha-50`), which writes memory and reads
   `[[sample_mask]]` with none of section 5.5's attributes, and `multisample_counter` at two and
-  four samples, which also declares a sample-qualified varying it never reads; no measured function
-  writes memory without reading `[[sample_mask]]` or declaring such a varying. Documented Metal
-  names no count (MSL section 5.5 makes a function run per sample only for a
-  sample-qualified input, `[[sample_id]]` or `[[color(m)]]`). Vulkan runs a fragment shader
-  without sample shading at least once per pixel and more where the device chooses (vkspec 35.5).
+  four samples, which also declares a sample-qualified varying it never reads; and at four samples
+  a function that counts its runs and takes no other input, into `R32Float` without a blend and
+  under one of factors one and one (`probes/float_blend_runs_and_nans.m` in the conformance crate),
+  every sample covered. Documented Metal names no count (MSL section 5.5 makes a function run per
+  sample only for a sample-qualified input, `[[sample_id]]` or `[[color(m)]]`). Vulkan runs a
+  fragment shader without sample shading at least once per pixel and more where the device chooses
+  (vkspec 35.5).
 - `metal2vulkan-degrade-device-occlusion-count` (precision). `PrecisionNote::DeviceOcclusionCount`:
   A `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), the static note
   `RenderCommandEncoder::VISIBILITY_NOTE` on every device. The count is the device's precise
@@ -3436,9 +3693,11 @@ named states the rule in full.
   requirements, not Metal's, the size rounded up to and the alignment raised to the device's
   `bufferImageGranularity`, so a buffer placed by the same answers never shares a granularity page
   with the texture. The answers differ by device, so the consumer places by this device's. A texture
-  buffer's are Metal's: its texels' bytes, the width times a texel's, at an alignment of 16, raised
-  to the device's texel-buffer offset alignment for the format where that is larger
-  (`Device::minimum_texture_buffer_alignment`). The conformance suite does not compare the two
+  buffer's size is Metal's, its texels' bytes, the width times a texel's, at Metal's alignment of 16
+  raised to the device's texel-buffer offset alignment for the format where that is larger
+  (`Device::minimum_texture_buffer_alignment`). Every heap texture's alignment is raised to the
+  device's `nonCoherentAtomSize` (64 on every lab card), so no two resources placed by the answers
+  lie in one line of memory. The conformance suite does not compare the two
   numbers with Metal's; it holds each answer to three steps: (1) the alignment is a power of two;
   (2) a Private descriptor's texture is made at offset `align` in a heap of `align + size` bytes;
   (3) there, level 0's first slice written from a buffer reads back unchanged. A Shared descriptor
@@ -3473,17 +3732,22 @@ named states the rule in full.
   at the next commit of any command buffer: the same commit where that one binds the buffer, an
   earlier one where it binds nothing, and never a later one. Only a write made after that earlier
   commit without naming it again can tell them apart, and Metal leaves its bytes undefined for
-  the GPU.
+  the GPU. For a range named, that 5300M uploads the whole buffer while the GPU has not written it;
+  the runtime does so for a buffer of at most `WHOLE_COPY_IN` bytes, and takes the ranges named
+  alone of a longer one (the runtime's README, Memory blocks and buffers).
 
 **Function constants**
 
 - **A function constant the request leaves undefined reads as zero.** A value computed from it
   alone is its type's zero (an `and`, `or` or `mul` with a constant that decides it is that
   constant), and a branch or `select` on one takes its false way; a value it meets with one the
-  run computes is computed with that zero. As Metal's, `is_function_constant_defined` is false for
-  it and an argument gated on it, negated or not, is absent. Metal makes the same pipeline of a
-  specialized function (made with constant values, none among them too, or by
-  `newFunctionWithDescriptor:`), and its reads of the constant vary from read to read: on an M3
+  run computes is computed with that zero. A vector or struct it fills in part keeps every other
+  lane and member: `float4(c, 0, 0, 1)` is `(0, 0, 0, 1)`, as Metal writes the lanes that have a
+  value (an M3 Max under macOS 27.0.1, the probe `undefined_constant_parts.m`). So does a
+  program-scope struct, array or vector: `constant S s = { a, b };` with no value for `b` keeps
+  `s.x`. As Metal's, `is_function_constant_defined` is false for it and an argument gated on it,
+  negated or not, is absent. Metal makes the same pipeline of a specialized function (made with
+  constant values, none among them too, or by `newFunctionWithDescriptor:`), and its reads of the constant vary from read to read: on an M3
   Max under macOS 27.0.1 it read `u + 3` as 0, `u * 7 + 1` as 1, `u == 0 ? 111 : 222` as 222 and
   `b ? 5 : 6` as 5. The compile is the same for a function made by `newFunctionWithName:`, which
   Metal makes no pipeline state of where its function declares a constant: its creation ends the
@@ -3791,6 +4055,14 @@ named states the rule in full.
   others' 1), and another base mapping of a depth view would be a non-identity component mapping,
   whose opaque black border Vulkan defines only with `borderColorSwizzle`, outside the runtime's
   floor.
+- **A `read()` outside a 4:2:2 or two-plane YCbCr texture answers (0, 0, 0, 1)**, past its width or
+  height or at a level it does not have, as MSL 4.1 (section 6.13) states for every read out of
+  bounds. Measured, Metal on an Apple M3 Max answers that for a `YCBCR8_420_2P`, `YCBCR8_422_2P`,
+  `YCBCR8_444_2P` or `YCBCR10_420_2P` texture past its width or height, and otherwise a colour: for
+  `GBGR422`, `BGRG422`, `RGB8_420_2P` and `RGB10_420_2P` the nearest edge's texel, or one fixed
+  texel at a coordinate of `0xffffffff`; and for each of the eight, at level 1 of a texture of one
+  level, a colour at a coordinate inside
+  (`crates/metal2vulkan-conformance/probes/ycbcr_reads_outside.m`).
 - **A copy or `replaceRegion:` of an `RGB10A8_2P_XR10` texture moves the region's color words as
   documented Metal lays out a region.** Metal describes the format at 2 bytes a texel, where its
   color words take 4, and its copies and `replaceRegion:` of a Shared texture of the format, alone
@@ -3908,6 +4180,10 @@ named states the rule in full.
   prevents subsequent commands from running until write operations finish. Metal's 0 words there
   is measured, not documented: on an M3 Max with macOS 27.0.1, the copy on the other queue ran
   before the fill and read none of it in 5 runs of 5, and behind three busy command buffers
-  likewise; Metal's tracking ordered the copy only against work it had already submitted. The
-  runtime's README states what was measured (`crates/metal2vulkan-runtime/README.md`, "Queues,
-  command buffers and events").
+  likewise; Metal's tracking ordered the copy only against work it had already submitted. Behind
+  three (`fence-none-tracked-behind-busy`) the runtime holds the writer until their completions
+  leave its queue room, and the reader reads 0 words too; where that room came before the reader
+  was committed, the queue holds nothing back and the reader reads all 1024, as on Metal with
+  nothing ahead of the writer (`fence-none-tracked`). Both cases take 0 or 1024 and no other
+  count. The runtime's README states what was measured
+  (`crates/metal2vulkan-runtime/README.md`, "Queues, command buffers and events").

@@ -156,6 +156,7 @@ pub(crate) mod extended_color;
 mod extended_unorm_color;
 pub mod fetch;
 mod plan;
+pub mod record;
 pub(crate) mod stage_in;
 pub(crate) mod word_color;
 
@@ -167,6 +168,7 @@ use crate::error::{Error, StageIoCause, Unsupported};
 use crate::lower::arith::{narrow, ops, FloatFmt, Form, Held};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx};
+use crate::memory::leaf::k32;
 use crate::pipeline::stage_io::{IoNumeric, StageIo};
 use crate::pipeline::sym::{PushField, SpecKey, Stage, VaryingKey};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, KillForm};
@@ -324,6 +326,9 @@ pub struct PlannedOutput {
     /// too, not Metal's blue, so alpha to coverage reads Metal's alpha (the image keeps only its
     /// red).
     pub alpha_red: bool,
+    /// A fragment function's first output to color 0, whose alpha Metal's alpha to one replaces
+    /// before the function converts, rotates or blends it (`LoweringInputs::opaque_color`).
+    pub opaque: bool,
     /// The `u32` push field added to the part before `below` holds it: under
     /// `LoweringInputs::amplification_draws`, the amplification's offset added to a vertex
     /// function's viewport and render target slice indices, in their builtins and raw varyings
@@ -390,6 +395,9 @@ pub struct StageIoPlan {
     /// object, where it returns one, which an invocation outside the range stores outside every
     /// clip volume before it returns.
     pub indirect_range: Option<Option<usize>>,
+    /// A function compiled under `LoweringInputs::indirect_records`: what it reads of its command's
+    /// record ([`record`]).
+    pub record: Option<record::CommandRecord>,
     /// The color outputs a fragment function compiled under `LoweringInputs::zeroed_colors`
     /// stores zero to at every return, one per such color.
     pub zeroed: Vec<Link>,
@@ -431,10 +439,13 @@ pub struct StageIoPlan {
     /// output each return stores as the codes' fractions, or the corrected source of their blend
     /// (`extended_unorm_color::encode`).
     pub extended_unorm: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
-    /// The `RGB10A8_2P_XR10`, `BGR10_XR` and `BGRA10_XR` attachments whose blend is computed in
-    /// the fragment shader over in-place input attachment or coherent tile image reads
-    /// (`extended_unorm_color::InPlaceBlend`), leaving Vulkan's color-plane blend off.
-    pub extended_unorm_shader_blends: BTreeMap<u32, extended_unorm_color::InPlaceBlend>,
+    /// The attachments of `extended_unorm` whose blend the function computes on the profile
+    /// (`pipeline::extended_blend::takes_shader_blend`), which `extended_unorm_color::encode`
+    /// stores as the code of the blend's result.
+    pub shader_blends: BTreeMap<u32, crate::pipeline::extended_blend::ShaderBlend>,
+    /// The `RGB10A8_2P_XR10` attachments of `shader_blends` whose blend reads the destination's
+    /// alpha, each with where it reads it (`fragment::alpha_plane`).
+    pub blend_planes: BTreeMap<u32, crate::lower::fragment::AlphaPlane>,
     /// The word attachments whose `float` or `half` output each return stores as the word Metal
     /// stores (`word_color::encode`), with each word's layout.
     pub words_written: BTreeMap<u32, crate::metal::format::WordAttachment>,
@@ -444,6 +455,9 @@ pub struct StageIoPlan {
     /// A vertex function compiled under `LoweringInputs::depth_range_fold` that stores its
     /// position: the fold each return applies to it (`fold_depth_range`).
     pub depth_fold: Option<DepthFold>,
+    /// The `Position` object of a vertex function compiled under `LoweringInputs::viewport_fold`:
+    /// each return stores its x and y through the draw's viewport map (`fold_viewport`).
+    pub viewport_fold: Option<usize>,
     /// Under `LoweringInputs::depth_range_fold`, the function's own `ClipDistance` object and
     /// how many of its elements the function writes, the fold's two following them.
     pub own_clip: Option<(usize, u32)>,
@@ -550,6 +564,8 @@ pub struct CapturedIndex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RotatedSecond {
     pub field: u32,
+    /// The first output's alpha is one ([`PlannedOutput::opaque`]).
+    pub opaque: bool,
     pub link: Link,
     pub lanes: [crate::pipeline::lower_inputs::FactorLane; 4],
 }
@@ -561,6 +577,8 @@ pub struct RotatedSecond {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AlphaPlane {
     pub field: u32,
+    /// The first output's alpha is one ([`PlannedOutput::opaque`]).
+    pub opaque: bool,
     pub form: crate::lower::arith::Form,
     pub link: Link,
     pub e: crate::pipeline::lower_inputs::ExtendedUnormColor,
@@ -1196,11 +1214,13 @@ fn metal_interpolated_constant(
 /// in the execution range, and the de-indexed or private list form's raw index (and the private
 /// list form's base vertex).
 pub fn emit_draw_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    record::store_command(cx, fb)?;
     // An invocation of a command outside the execution range draws nothing, before anything
     // else the function reads or writes.
     if let Some(position) = cx.plan.families.stage_io.indirect_range {
         indirect_range(cx, fb, position)?;
     }
+    record::command_builtins(cx, fb)?;
     // The de-indexed or private list form's raw index, read once in the first block, where it
     // dominates every use, and the private list form's base vertex.
     if let Some(c) = cx.plan.families.stage_io.captured_index {
@@ -1214,7 +1234,8 @@ pub fn emit_draw_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BRe
 
 /// The execution range test of a vertex function compiled under `LoweringInputs::indirect_range`:
 /// the range's location and length, two `u32`s at `PushField::IndirectRange`, and where the
-/// command (`PushField::IndirectSequence` plus `PushField::IndirectBase`) less the location is the
+/// command (`PushField::IndirectSequence` plus `PushField::IndirectBase`, or the one whose record
+/// the function reads, [`record`]) less the location is the
 /// length or more, in `u32`, the
 /// invocation stores `(2, 2, 2, 1)` as its `Position` object `position`, outside every clip volume
 /// (`x > w`), the same at every vertex of the command, and returns. A command outside the range
@@ -1225,9 +1246,14 @@ fn indirect_range(
     position: Option<usize>,
 ) -> BResult<()> {
     let range = cx.push_field(fb, PushField::IndirectRange)?;
-    let sequence = cx.push_field(fb, PushField::IndirectSequence)?;
-    let base = cx.push_field(fb, PushField::IndirectBase)?;
-    let command = fb.binary(BinOp::IAdd, sequence, base)?;
+    let command = match cx.plan.families.stage_io.record {
+        Some(_) => record::command(cx, fb)?,
+        None => {
+            let sequence = cx.push_field(fb, PushField::IndirectSequence)?;
+            let base = cx.push_field(fb, PushField::IndirectBase)?;
+            fb.binary(BinOp::IAdd, sequence, base)?
+        }
+    };
     let u32_ = fb.module().ty(SType::Int {
         width: 32,
         signed: false,
@@ -1340,15 +1366,7 @@ pub fn param_value(
         Some(Source::AtLoopSample(link)) => return at_loop_sample(cx, fb, &link),
         Some(Source::AmplificationCount(form)) => return amplification_count(fb, form),
         Some(Source::Unamplified(_)) => return unamplified_id(fb),
-        Some(Source::Absent(form)) => {
-            return match crate::lower::arith::legal::zero(&form.demote()) {
-                Some(k) => match crate::lower::arith::legal::materialize(fb, &k)? {
-                    Some(x) => Ok(x),
-                    None => Err(cx.fail("an absent input's zero does not materialize")),
-                },
-                None => Err(cx.fail("an absent input of a type without a zero")),
-            };
-        }
+        Some(Source::Absent(form)) => return absent_zero(cx, fb, form, "input"),
         Some(Source::Pushed { field, form }) => {
             let x = cx.push_field(fb, field)?;
             return ops::mask(fb, form, x);
@@ -1385,7 +1403,7 @@ pub fn param_value(
         Some(Source::QuadPrimitive(link)) => {
             let p = pointer(cx, fb, &link)?;
             let x = fb.load(p, MemAccess::default())?;
-            let one = crate::memory::leaf::k32(fb, 1)?;
+            let one = k32(fb, 1)?;
             let x = fb.binary(BinOp::ShiftRightLogical, x, one)?;
             return to_lowered(cx, fb, &link, x);
         }
@@ -1397,6 +1415,9 @@ pub fn param_value(
         }
         None => return Err(cx.fail(format!("parameter {} has no stage-IO value", b.param))),
     };
+    if let Some(x) = record::builtin_value(cx, fb, link.object)? {
+        return to_lowered(cx, fb, &link, x);
+    }
     let x = match link.place {
         Place::Element0 if is_coverage_input(cx, link.object) => coverage_in(cx, fb, link.object)?,
         _ => {
@@ -1512,6 +1533,21 @@ pub struct InterpolantRead {
     pub at: InterpolantAt,
 }
 
+/// The zero of form `form` an absent `what` reads ([`Source::Absent`]).
+fn absent_zero(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    form: Form,
+    what: &str,
+) -> BResult<SValue> {
+    use crate::lower::arith::legal;
+    let Some(k) = legal::zero(&form.demote()) else {
+        return Err(cx.fail(format!("an absent {what} of a type without a zero")));
+    };
+    legal::materialize(fb, &k)?
+        .ok_or_else(|| cx.fail(format!("an absent {what}'s zero does not materialize")))
+}
+
 /// The value interpolation function `read` returns, in its lowered representation (the
 /// interpolant's form): its variable read where the function says, or zero for an interpolant
 /// no vertex output writes ([`Source::Absent`]).
@@ -1532,15 +1568,7 @@ pub fn interpolate(
         .map(|p| p.source);
     let (link, at_pixel) = match planned {
         Some(Source::Interpolant { link, at_pixel }) => (link, at_pixel),
-        Some(Source::Absent(form)) => {
-            return match crate::lower::arith::legal::zero(&form.demote()) {
-                Some(k) => match crate::lower::arith::legal::materialize(fb, &k)? {
-                    Some(x) => Ok(x),
-                    None => Err(cx.fail("an absent interpolant's zero does not materialize")),
-                },
-                None => Err(cx.fail("an absent interpolant of a type without a zero")),
-            };
-        }
+        Some(Source::Absent(form)) => return absent_zero(cx, fb, form, "interpolant"),
         _ => {
             return Err(cx.fail(format!(
                 "parameter {} is interpolated but no interpolant",
@@ -1570,7 +1598,7 @@ pub fn interpolate(
             })?;
             let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
             let count = fb.module().const_value(count)?;
-            let one = crate::memory::leaf::k32(fb, 1)?;
+            let one = k32(fb, 1)?;
             let mask = fb.binary(BinOp::ISub, count, one)?;
             let s = fb.binary(BinOp::BitwiseAnd, i, mask)?;
             let p = pointer(cx, fb, &link)?;
@@ -1637,7 +1665,55 @@ fn at_loop_sample(
     to_lowered(cx, fb, link, x)
 }
 
-/// Read each sample-qualified varying of a function looping over its covered samples into its
+/// The sample count of the pipeline (`SpecKey::SampleCount`), a `u32`.
+fn sample_count(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+    let u32_ = fb.module().ty(SType::Int {
+        width: 32,
+        signed: false,
+    })?;
+    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
+    fb.module().const_value(count)
+}
+
+/// Read input `var` at each sample `k` from 0 to `n` less one into element `k` of `array`, each
+/// `k` but 0 under `count > k`. Where `end_first`, sample 0's read ends its block in an `OpBranch`
+/// to the block of the first test.
+fn store_every_sample(
+    fb: &mut FunctionBuilder<'_>,
+    (var, array): (SValue, SValue),
+    (count, n): (SValue, u32),
+    end_first: bool,
+) -> BResult<()> {
+    for k in 0..n {
+        let at = k32(fb, k)?;
+        let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
+            let x = fb.glsl(crate::spirv::ir::GlslOp::InterpolateAtSample, &[var, at])?;
+            let element = fb.access_chain(array, &[at])?;
+            fb.store(element, x, MemAccess::default())
+        };
+        if k == 0 {
+            read(fb)?;
+            if end_first && n > 1 {
+                fb.branch_to_new_block()?;
+            }
+            continue;
+        }
+        let has = fb.binary(BinOp::UGreaterThan, count, at)?;
+        fb.if_(
+            &mut (),
+            has,
+            Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                read(fb)?;
+                Ok(ArmEnd::FallThrough(Vec::new()))
+            }),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Read each sample-qualified varying of a function looping over its covered samples, and each
+/// interpolant it reads at a sample ([`StageIoPlan::every_sample`]), into its
 /// array ([`Declared::at_samples`]) at every sample before the loop, in the open block of the
 /// entry `fb` builds, on every device: the helper invocations of a partly covered quad leave the
 /// loop at once, and a device's interpolation at a sample may read the quad's other invocations
@@ -1651,7 +1727,6 @@ pub fn read_at_every_sample(
     plan: &Plan,
     decls: &crate::lower::emit::FamilyDecls,
 ) -> Result<(), Error> {
-    use crate::spirv::ir::GlslOp;
     let Some(n) = plan
         .families
         .fragment
@@ -1664,12 +1739,7 @@ pub fn read_at_every_sample(
     if declared.at_samples.is_empty() {
         return Ok(());
     }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
-    let count = fb.module().const_value(count)?;
+    let count = sample_count(fb)?;
     for (&object, &array) in &declared.at_samples {
         let Some(var) = declared.globals.get(object).copied() else {
             return Err(Error::Internal(crate::error::InternalError::new(
@@ -1679,29 +1749,7 @@ pub fn read_at_every_sample(
         };
         let var = fb.module().global_value(var)?;
         let array = fb.module().global_value(array)?;
-        for k in 0..n {
-            let at = fb.u32_const(k)?;
-            let at = fb.module().const_value(at)?;
-            let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
-                let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
-                let element = fb.access_chain(array, &[at])?;
-                fb.store(element, x, MemAccess::default())
-            };
-            if k == 0 {
-                read(fb)?;
-                continue;
-            }
-            let has = fb.binary(BinOp::UGreaterThan, count, at)?;
-            fb.if_(
-                &mut (),
-                has,
-                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
-                    read(fb)?;
-                    Ok(ArmEnd::FallThrough(Vec::new()))
-                }),
-                None,
-            )?;
-        }
+        store_every_sample(fb, (var, array), (count, n), false)?;
     }
     Ok(())
 }
@@ -1719,19 +1767,17 @@ pub fn read_interpolants_at_every_sample(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
 ) -> BResult<()> {
-    use crate::spirv::ir::GlslOp;
+    // A looping function's are read before the loop ([`read_at_every_sample`]).
+    if crate::lower::fragment::loops(cx.plan) {
+        return Ok(());
+    }
     let every: Vec<(usize, u32)> = (cx.plan.families.stage_io.every_sample.iter())
         .map(|(&object, &n)| (object, n))
         .collect();
     if every.is_empty() {
         return Ok(());
     }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
-    let count = fb.module().const_value(count)?;
+    let count = sample_count(fb)?;
     for (object, n) in every {
         let Some(array) = cx.decl.families.stage_io.at_samples.get(&object).copied() else {
             return Err(cx.fail(format!("interpolant {object} has no array of its samples")));
@@ -1739,32 +1785,7 @@ pub fn read_interpolants_at_every_sample(
         let var = global(cx, object)?;
         let var = fb.module().global_value(var)?;
         let array = fb.module().global_value(array)?;
-        for k in 0..n {
-            let at = fb.u32_const(k)?;
-            let at = fb.module().const_value(at)?;
-            let read = move |fb: &mut FunctionBuilder<'_>| -> BResult<()> {
-                let x = fb.glsl(GlslOp::InterpolateAtSample, &[var, at])?;
-                let element = fb.access_chain(array, &[at])?;
-                fb.store(element, x, MemAccess::default())
-            };
-            if k == 0 {
-                read(fb)?;
-                if n > 1 {
-                    fb.branch_to_new_block()?;
-                }
-                continue;
-            }
-            let has = fb.binary(BinOp::UGreaterThan, count, at)?;
-            fb.if_(
-                &mut (),
-                has,
-                Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
-                    read(fb)?;
-                    Ok(ArmEnd::FallThrough(Vec::new()))
-                }),
-                None,
-            )?;
-        }
+        store_every_sample(fb, (var, array), (count, n), true)?;
     }
     Ok(())
 }
@@ -1808,7 +1829,7 @@ pub fn interpolate_at_every_sample(
     })?;
     let count = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
     let count = fb.module().const_value(count)?;
-    let one = crate::memory::leaf::k32(fb, 1)?;
+    let one = k32(fb, 1)?;
     let mask = fb.binary(BinOp::ISub, count, one)?;
     let s = fb.binary(BinOp::BitwiseAnd, i, mask)?;
     let array = fb.module().global_value(array)?;
@@ -1847,19 +1868,6 @@ fn unamplified_id(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
     fb.module().const_value(c)
 }
 
-/// The `u32` constant `x`.
-fn u32_constant(fb: &mut FunctionBuilder<'_>, x: u32) -> BResult<SValue> {
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(u64::from(x)),
-    })?;
-    fb.module().const_value(c)
-}
-
 /// The render pipeline's private masks a fragment function applies itself
 /// (`LoweringInputs::sample_mask`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1882,7 +1890,7 @@ fn private_mask_value(
     m: PrivateMask,
 ) -> BResult<SValue> {
     let Some(coord) = m.coord else {
-        return u32_constant(fb, m.masks[0]);
+        return k32(fb, m.masks[0]);
     };
     if m.masks.iter().any(|&mask| mask > 0xff) {
         return Err(cx.fail("a per-pixel private mask past 8 samples"));
@@ -1905,16 +1913,16 @@ fn private_mask_value(
     let fy = fb.composite_extract(frag, &[1])?;
     let x = fb.convert(ConvOp::ConvertFToU, fx, u32_)?;
     let y = fb.convert(ConvOp::ConvertFToU, fy, u32_)?;
-    let one = u32_constant(fb, 1)?;
+    let one = k32(fb, 1)?;
     let x = fb.binary(BinOp::BitwiseAnd, x, one)?;
     let y = fb.binary(BinOp::BitwiseAnd, y, one)?;
     let y = fb.binary(BinOp::ShiftLeftLogical, y, one)?;
     let place = fb.binary(BinOp::BitwiseOr, x, y)?;
-    let three = u32_constant(fb, 3)?;
+    let three = k32(fb, 3)?;
     let shift = fb.binary(BinOp::ShiftLeftLogical, place, three)?;
-    let packed = u32_constant(fb, packed)?;
+    let packed = k32(fb, packed)?;
     let mask = fb.binary(BinOp::ShiftRightLogical, packed, shift)?;
-    let byte = u32_constant(fb, 0xff)?;
+    let byte = k32(fb, 0xff)?;
     fb.binary(BinOp::BitwiseAnd, mask, byte)
 }
 
@@ -1933,6 +1941,7 @@ pub fn emit_return(
     let planes = plan.alpha_planes.clone();
     let depth_clamp = plan.depth_clamp;
     let depth_fold = plan.depth_fold;
+    let viewport_fold = plan.viewport_fold;
     let stencil_bits = plan.stencil_bits;
     let primitive_id = plan.primitive_id;
     // The private masks: the pixel's ANDed into the function's own `[[sample_mask]]` output
@@ -1982,6 +1991,10 @@ pub fn emit_return(
                     Some(f) => fold_depth_range(cx, fb, part, f)?,
                     None => part,
                 };
+                let part = match viewport_fold == Some(o.link.object) {
+                    true => fold_viewport(cx, fb, part)?,
+                    false => part,
+                };
                 let part = match private_mask.filter(|m| m.object == o.link.object) {
                     Some(m) => {
                         masked = true;
@@ -1997,6 +2010,10 @@ pub fn emit_return(
                     Returned::Struct => fb.composite_extract(x, &[s.field])?,
                     Returned::Value | Returned::Void => x,
                 };
+                let first = match s.opaque {
+                    true => opaque(fb, s.link.form, first)?,
+                    false => first,
+                };
                 let second = rotated_second(fb, s, first)?;
                 store(cx, fb, &s.link, second)?;
             }
@@ -2004,6 +2021,10 @@ pub fn emit_return(
                 let first = match returned {
                     Returned::Struct => fb.composite_extract(x, &[plane.field])?,
                     Returned::Value | Returned::Void => x,
+                };
+                let first = match plane.opaque {
+                    true => opaque(fb, plane.form, first)?,
+                    false => first,
                 };
                 let alpha = extended_unorm_color::plane_value(fb, plane.e, plane.form, first)?;
                 store(cx, fb, &plane.link, alpha)?;
@@ -2039,7 +2060,7 @@ pub fn emit_return(
     }
     // A rate-mapped pass's region drawn among others: its draw's index selects its viewport.
     if let (Some(_), Some(r)) = (v, cx.plan.families.stage_io.region_viewport) {
-        let index = fetch::load_builtin(cx, fb, r.draw_index)?;
+        let index = fetch::load_raw_builtin(cx, fb, r.draw_index)?;
         let link = Link {
             object: r.viewport,
             place: Place::Whole,
@@ -2062,7 +2083,7 @@ pub fn emit_return(
     // The colors it reads in place and returns nothing for, each stored as it is.
     let kept = cx.plan.families.stage_io.kept.clone();
     for (color, link) in &kept {
-        let texel = crate::lower::fragment::input::kept_texel(cx, fb, *color)?;
+        let texel = crate::lower::fragment::input_texel(cx, fb, *color)?;
         store(cx, fb, link, texel)?;
     }
     if let Some(i) = point {
@@ -2153,7 +2174,7 @@ fn store_primitive_id(
         }
     };
     let first = match first {
-        FirstVertex::Builtin { index } => Some(fetch::load_builtin(cx, fb, index)?),
+        FirstVertex::Builtin { index } => Some(fetch::load_raw_builtin(cx, fb, index)?),
         FirstVertex::Push => {
             let bases = cx.push_field(fb, PushField::BaseVertexInstance)?;
             Some(fb.composite_extract(bases, &[0])?)
@@ -2161,7 +2182,7 @@ fn store_primitive_id(
         FirstVertex::Zero => None,
     };
     let per_primitive = cx.push_field(fb, PushField::VerticesPerPrimitive)?;
-    let vertex = fetch::load_builtin(cx, fb, vertex)?;
+    let vertex = fetch::load_raw_builtin(cx, fb, vertex)?;
     let position = match first {
         Some(first) => fb.binary(BinOp::ISub, vertex, first)?,
         None => vertex,
@@ -2198,7 +2219,6 @@ pub(crate) fn read_captured_index(
         })?;
         fb.module().const_value(k)
     };
-    let k32 = |fb: &mut FunctionBuilder<'_>, x: u32| crate::memory::leaf::k32(fb, x);
     let g = global(cx, c.vertex)?;
     let p = fb.module().global_value(g)?;
     let vertex = fb.load(p, MemAccess::default())?;
@@ -2324,12 +2344,12 @@ fn load_first_vertex(
     first: FirstVertex,
 ) -> BResult<SValue> {
     match first {
-        FirstVertex::Builtin { index } => fetch::load_builtin(cx, fb, index),
+        FirstVertex::Builtin { index } => fetch::load_raw_builtin(cx, fb, index),
         FirstVertex::Push => {
             let bases = cx.push_field(fb, PushField::BaseVertexInstance)?;
             fb.composite_extract(bases, &[0])
         }
-        FirstVertex::Zero => crate::memory::leaf::k32(fb, 0),
+        FirstVertex::Zero => k32(fb, 0),
     }
 }
 
@@ -2370,6 +2390,12 @@ fn output_part(
         Some(count) => below_count(cx, fb, part, count)?,
         None => part,
     };
+    // A rotated output's alpha is replaced as its channels rotate, below.
+    let form = o.link.form;
+    let part = match o.opaque && !o.rotated {
+        true => opaque(fb, form, part)?,
+        false => part,
+    };
     let part = match o.color {
         Some(color) => match (
             cx.plan.families.stage_io.words_written.get(&color).copied(),
@@ -2381,23 +2407,46 @@ fn output_part(
                 .get(&color)
                 .copied(),
         ) {
-            (Some(w), _, _) => word_color::encode(fb, w, (o.link.form, part))?,
-            (None, Some(e), _) => extended_color::encode(fb, e, o.link.form, part)?,
-            (None, None, Some(e)) => {
-                extended_unorm_color::encode(cx, fb, color, e, o.link.form, part)?
-            }
-            (None, None, None) => color_write::round(cx, fb, color, o.link.form, part)?,
+            (Some(w), _, _) => word_color::encode(fb, w, (form, part))?,
+            (None, Some(e), _) => extended_color::encode(fb, e, form, part)?,
+            (None, None, Some(e)) => extended_unorm_color::encode(cx, fb, color, e, form, part)?,
+            (None, None, None) => color_write::round(cx, fb, color, form, part)?,
         },
         None => part,
     };
     // Metal's red, green, blue and alpha, held as the image's green, blue, alpha and red; an
-    // image holding Metal's alpha in red takes that alpha in its alpha lane as well.
+    // image holding Metal's alpha in red takes that alpha in its alpha lane as well. Under alpha to
+    // one the image's red takes one, and that alpha lane the function's alpha, which alpha to
+    // coverage reads.
+    let (red, alpha) = match o.opaque {
+        true => (ops::splat(fb, form, one_bits(form))?, 4),
+        false => (part, 3),
+    };
     let part = match (o.rotated, o.alpha_red) {
-        (true, false) => fb.vector_shuffle(part, part, &[3, 0, 1, 2])?,
-        (true, true) => fb.vector_shuffle(part, part, &[3, 0, 1, 3])?,
+        (true, false) => fb.vector_shuffle(part, red, &[alpha, 0, 1, 2])?,
+        (true, true) => fb.vector_shuffle(part, red, &[alpha, 0, 1, 3])?,
         (false, _) => part,
     };
     Ok(part)
+}
+
+/// The bits [`ops::splat`] takes for 1 in a floating-point `form`.
+fn one_bits(form: Form) -> u64 {
+    match form.float_fmt() {
+        Some(crate::lower::arith::FloatFmt::F64) => 1.0f64.to_bits(),
+        _ => u64::from(1.0f32.to_bits()),
+    }
+}
+
+/// The color output `x` of `form` with Metal's alpha to one applied. An output of fewer lanes than
+/// four returns no alpha: the formats that take one fill it with one as they store
+/// (`extended_color::four_lanes`).
+fn opaque(fb: &mut FunctionBuilder<'_>, form: Form, x: SValue) -> BResult<SValue> {
+    if form.lanes != 4 {
+        return Ok(x);
+    }
+    let ones = ops::splat(fb, form, one_bits(form))?;
+    fb.vector_shuffle(x, ones, &[0, 1, 2, 7])
 }
 
 /// The second output `s` holds beside the first output `first`, as the function returns it
@@ -2408,15 +2457,10 @@ fn rotated_second(
     s: &RotatedSecond,
     first: SValue,
 ) -> BResult<SValue> {
-    use crate::lower::arith::FloatFmt;
     use crate::pipeline::lower_inputs::FactorLane;
-    let one = match s.link.form.float_fmt() {
-        Some(FloatFmt::F64) => 1.0f64.to_bits(),
-        _ => u64::from(1.0f32.to_bits()),
-    };
     // `(0, 1, 0, 0)`, whose first two lanes the shuffle below reads as 4 and 5.
     let zero = ops::splat(fb, s.link.form, 0)?;
-    let ones = ops::splat(fb, s.link.form, one)?;
+    let ones = ops::splat(fb, s.link.form, one_bits(s.link.form))?;
     let constants = fb.vector_shuffle(zero, ones, &[0, 4, 0, 0])?;
     let lanes = s.lanes.map(|l| match l {
         FactorLane::Zero => 4,
@@ -2529,14 +2573,14 @@ fn stencil_bit(
         Returned::Value | Returned::Void => x,
     };
     let bit = cx.push_field(fb, PushField::StencilBit)?;
-    let low = u32_constant(fb, 7)?;
+    let low = k32(fb, 7)?;
     let shift = fb.binary(BinOp::BitwiseAnd, bit, low)?;
     let shifted = fb.binary(BinOp::ShiftRightLogical, value, shift)?;
-    let one = u32_constant(fb, 1)?;
+    let one = k32(fb, 1)?;
     let held = fb.binary(BinOp::BitwiseAnd, shifted, one)?;
-    let zero = u32_constant(fb, 0)?;
+    let zero = k32(fb, 0)?;
     let lacks = fb.binary(BinOp::IEqual, held, zero)?;
-    let eight = u32_constant(fb, 8)?;
+    let eight = k32(fb, 8)?;
     let tested = fb.binary(BinOp::ULessThan, bit, eight)?;
     let kill = fb.binary(BinOp::LogicalAnd, tested, lacks)?;
     crate::lower::fragment::kill_if(fb, kill, form)
@@ -2680,6 +2724,34 @@ fn fold_depth_range(
         fb.store(p, distance, MemAccess::default())?;
     }
     fb.composite_insert(folded, position, &[2])
+}
+
+/// The position `position` (a `float4`) of a vertex function compiled under
+/// `LoweringInputs::viewport_fold`, its x and y through the map of the draw's viewport:
+/// `sx * x + tx * w` and `sy * y + ty * w`, `[sx, tx, sy, ty]` the bits of
+/// `PushField::ViewportFold`. The arithmetic is the device's (`PrecisionNote::DeviceArithmetic`).
+fn fold_viewport(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    position: SValue,
+) -> BResult<SValue> {
+    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let map = cx.push_field(fb, PushField::ViewportFold)?;
+    let w = fb.composite_extract(position, &[3])?;
+    let mut folded = position;
+    for axis in 0..2 {
+        let mut word = |i: u32| -> BResult<SValue> {
+            let bits = fb.composite_extract(map, &[0, i])?;
+            fb.convert(ConvOp::Bitcast, bits, f32_)
+        };
+        let (scale, offset) = (word(2 * axis)?, word(2 * axis + 1)?);
+        let at = fb.composite_extract(position, &[axis])?;
+        let scaled = fb.binary(BinOp::FMul, scale, at)?;
+        let moved = fb.binary(BinOp::FMul, offset, w)?;
+        let sum = fb.binary(BinOp::FAdd, scaled, moved)?;
+        folded = fb.composite_insert(sum, folded, &[axis])?;
+    }
+    Ok(folded)
 }
 
 /// A vertex function's index `index` (an integer held zero-extended in its 32-bit container)

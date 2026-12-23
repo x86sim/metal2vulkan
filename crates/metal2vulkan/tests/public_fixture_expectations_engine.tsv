@@ -333,7 +333,7 @@ engine/a8r_targets.air.ll	a8r_read_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	
 engine/a8r_targets.air.ll	a8r_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/a8r_targets.air.ll	a8r_half_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/a8r_targets.air.ll	a8r_fill	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
-engine/a8r_targets.air.ll	a8r_dual	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/a8r_targets.air.ll	a8r_dual	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
 engine/a8r_targets.air.ll	a8r_fetch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/a8r_targets.ll	a8r_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/a8r_targets.ll	a8r_write_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -429,6 +429,24 @@ engine/alv_levels.ll	alv_level2	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/alv_levels.ll	alv_implicit	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ani_cube_grad.air.ll	ani_cube_grad	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ani_cube_grad.ll	ani_cube_grad	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/argument_buffer_elements.air.ll	ab_second_element	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/argument_buffer_elements.air.ll	ab_second_and_picked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/argument_buffer_elements.air.ll	ab_nested_second_element	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/argument_buffer_elements.ll	ab_second_element	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/argument_buffer_elements.ll	ab_second_and_picked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/argument_buffer_elements.ll	ab_nested_second_element	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.air.ll	adr_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.air.ll	adr_depth_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.air.ll	adr_solid	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.air.ll	adr_depth	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.air.ll	adr_stencil	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.air.ll	adr_flat	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.ll	adr_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.ll	adr_depth_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.ll	adr_solid	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.ll	adr_depth	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.ll	adr_stencil	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/attached_depth_reads.ll	adr_flat	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/barrier_memory_scopes.air.ll	barrier_scope_device	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/barrier_memory_scopes.air.ll	barrier_scope_thread	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/barrier_memory_scopes.ll	barrier_scope_device	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -465,6 +483,8 @@ engine/bcx_rules.air.ll	bcx_rules	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/bcx_rules.ll	bcx_rules	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/bcx_table.air.ll	bcx_table	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/bcx_table.ll	bcx_table	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/bits_routines.air.ll	bits_routines	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/bits_routines.ll	bits_routines	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/buffer_end_byte_load.air.ll	buffer_end_byte_load	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/buffer_end_byte_load.ll	buffer_end_byte_load	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/buffer_end_byte_load_constant.air.ll	buffer_end_byte_load_constant	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -473,6 +493,10 @@ engine/buffer_end_byte_store.air.ll	buffer_end_byte_store	ok	ok	ok	ok	ok	ok	ok	o
 engine/buffer_end_byte_store.ll	buffer_end_byte_store	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/buffer_end_half_load.air.ll	buffer_end_half_load	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/buffer_end_half_load.ll	buffer_end_half_load	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/byte_buffer_pointers.air.ll	byte_buffer_pointer_load	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/byte_buffer_pointers.air.ll	byte_buffer_pointer_store	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/byte_buffer_pointers.ll	byte_buffer_pointer_load	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/byte_buffer_pointers.ll	byte_buffer_pointer_store	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ccb_conv_array.air.ll	ccb_conv_array	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ccb_conv_array.ll	ccb_conv_array	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/cfb_depth_never.air.ll	cfb_dn_full	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -892,8 +916,8 @@ engine/fbl_fetch_blend8_safe.ll	fbl8_safe_loaded	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/fbl_fetch_blend8_safe.ll	fbl8_safe_loaded_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fbl_fetch_blend8_safe.ll	fbl8_safe_product	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fbl_fetch_dual.air.ll	fbd_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
-engine/fbl_fetch_dual.air.ll	fbd_dual_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
-engine/fbl_fetch_dual.air.ll	fbd_dual_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/fbl_fetch_dual.air.ll	fbd_dual_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
+engine/fbl_fetch_dual.air.ll	fbd_dual_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
 engine/fbl_fetch_dual.ll	fbd_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fbl_fetch_dual.ll	fbd_dual_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
 engine/fbl_fetch_dual.ll	fbd_dual_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
@@ -915,6 +939,12 @@ engine/fca_vertex_unread_attribute.air.ll	fca_vertex_unread_attribute	ok	ok	ok	o
 engine/fca_vertex_unread_attribute.air.ll	fca_fragment_unread_attribute	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fca_vertex_unread_attribute.ll	fca_vertex_unread_attribute	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fca_vertex_unread_attribute.ll	fca_fragment_unread_attribute	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/float_compare_exchange.air.ll	float_compare_exchange_device	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/float_compare_exchange.air.ll	float_compare_exchange_threadgroup	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/float_compare_exchange.air.ll	float_compare_exchange_thread	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/float_compare_exchange.ll	float_compare_exchange_device	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/float_compare_exchange.ll	float_compare_exchange_threadgroup	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/float_compare_exchange.ll	float_compare_exchange_thread	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fmx2_divide_edges.air.ll	fmx2_divide_edges	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fmx2_divide_edges.ll	fmx2_divide_edges	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fmx2_divide_fast.air.ll	fmx2_divide_fast	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -1209,6 +1239,8 @@ engine/fragment_rog_order.air.ll	rog_order_layers	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	
 engine/fragment_rog_order.air.ll	rog_order_output	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fragment_rog_order.ll	rog_order_layers	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/fragment_rog_order.ll	rog_order_output	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/frexp_metal41.air.ll	frexp_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/frexp_metal41.ll	frexp_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/function_constant_interface.air.ll	fc_kernel_absent_resources	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/function_constant_interface.air.ll	fc_kernel_absent_sampler	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/function_constant_interface.air.ll	fc_kernel_absent_buffer	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -1463,6 +1495,20 @@ engine/ibs_sample_imageblocks.ll	ibs_add_discard	Unsupported{Imageblocks; NotImp
 engine/ibs_sample_imageblocks.ll	ibs_write_masked	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}
 engine/ibs_sample_imageblocks.ll	ibs_read	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}
 engine/ibs_sample_imageblocks.ll	ibs_plain	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_buffer_size.air.ll	icb_sized_copies	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_buffer_size.air.ll	icb_sized_copies_constant	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_buffer_size.air.ll	icb_sizes	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_buffer_size.air.ll	icb_sized_copies_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_buffer_size.ll	icb_sized_copies	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_buffer_size.ll	icb_sized_copies_constant	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_buffer_size.ll	icb_sizes	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_buffer_size.ll	icb_sized_copies_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(VertexPipelineStoresAndAtomics)]]}	ok
+engine/icb_command_copies.air.ll	icb_copies_render	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_copies.air.ll	icb_copies_compute	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}
+engine/icb_command_copies.air.ll	icb_copies_render_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_copies.ll	icb_copies_render	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_command_copies.ll	icb_copies_compute	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}
+engine/icb_command_copies.ll	icb_copies_render_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(VertexPipelineStoresAndAtomics)]]}	ok
 engine/icb_copy_encode.air.ll	icb_copy_encode	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}
 engine/icb_copy_encode.ll	icb_copy_encode	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}
 engine/icb_depth_indexed_encode.air.ll	dio_reset	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -1477,6 +1523,12 @@ engine/icb_encoder_tail.air.ll	tail_count	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/icb_encoder_tail.air.ll	tail_bind	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/icb_encoder_tail.ll	tail_count	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/icb_encoder_tail.ll	tail_bind	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(VertexPipelineStoresAndAtomics)]]}	ok
+engine/icb_encodes_read_buffers.air.ll	icb_reads_drawn_buffers	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_encodes_read_buffers.air.ll	icb_reads_drawn_indices	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_encodes_read_buffers.air.ll	icb_reads_drawn_patches	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_encodes_read_buffers.ll	icb_reads_drawn_buffers	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_encodes_read_buffers.ll	icb_reads_drawn_indices	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_encodes_read_buffers.ll	icb_reads_drawn_patches	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/icb_imageblock_encode.air.ll	icb_imageblock_encode	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}
 engine/icb_imageblock_encode.ll	icb_imageblock_encode	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}
 engine/icb_imageblock_template.air.ll	icb_imageblock_template	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -1495,6 +1547,14 @@ engine/icb_inherited_dispatches.air.ll	cid_encode	Unsupported{GpuEncodedIndirect
 engine/icb_inherited_dispatches.air.ll	cid_count	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/icb_inherited_dispatches.ll	cid_encode	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}	Unsupported{GpuEncodedIndirectCommands; NotImplemented}
 engine/icb_inherited_dispatches.ll	cid_count	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_inherited_draws.air.ll	icb_inherited_plain	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_inherited_draws.air.ll	icb_inherited_indexed	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_inherited_draws.air.ll	icb_inherited_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_inherited_draws.air.ll	icb_inherited_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_inherited_draws.ll	icb_inherited_plain	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_inherited_draws.ll	icb_inherited_indexed	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_inherited_draws.ll	icb_inherited_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/icb_inherited_draws.ll	icb_inherited_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/icb_merged_arguments.air.ll	ica_own	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/icb_merged_arguments.air.ll	ica_inherited	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/icb_merged_arguments.air.ll	ica_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -1637,6 +1697,10 @@ engine/ido_draw_order.ll	ido_samples	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/ido_draw_order.ll	ido_full	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ido_draw_order.ll	ido_triple	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ido_draw_order.ll	ido_quintuple	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/ilogb_metal41.air.ll	ilogb_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/ilogb_metal41.air.ll	ilogb_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/ilogb_metal41.ll	ilogb_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/ilogb_metal41.ll	ilogb_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/int24_products.air.ll	int24_products	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/int24_products.ll	int24_products	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ipo_primitive_order.air.ll	ipo_fan	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -1723,6 +1787,12 @@ engine/kernel_convert_rounding_modes.ll	kernel_convert_rounding_float_to_float	o
 engine/kernel_convert_rounding_modes.ll	kernel_convert_rounding_apple_gpu	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_copy_runtime_ulong_length.air.ll	kernel_copy_runtime_ulong_length	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_copy_runtime_ulong_length.ll	kernel_copy_runtime_ulong_length	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_dispatch_quadgroups.air.ll	dispatch_quadgroups_parameter	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_dispatch_quadgroups.air.ll	dispatch_quadgroups_global	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_dispatch_quadgroups.air.ll	stage_in_region_global	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_dispatch_quadgroups.ll	dispatch_quadgroups_parameter	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_dispatch_quadgroups.ll	dispatch_quadgroups_global	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_dispatch_quadgroups.ll	stage_in_region_global	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_frexp_ilogb.air.ll	frexp_ilogb_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_frexp_ilogb.air.ll	frexp_ilogb_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_frexp_ilogb.ll	frexp_ilogb_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -1749,6 +1819,10 @@ engine/kernel_integer_median3.air.ll	median3_ops	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/kernel_integer_median3.ll	median3_ops	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_nested_loop_constant_weight_walk.air.ll	nested_loop_constant_weight_walk	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_nested_loop_constant_weight_walk.ll	nested_loop_constant_weight_walk	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_pixel_types_narrow_wide.air.ll	pixel_types_unorm	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_pixel_types_narrow_wide.air.ll	pixel_types_snorm	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_pixel_types_narrow_wide.ll	pixel_types_unorm	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/kernel_pixel_types_narrow_wide.ll	pixel_types_snorm	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_program_scope_buffers.air.ll	program_scope_buffers	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_program_scope_buffers.ll	program_scope_buffers	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/kernel_read_through.air.ll	rt_repeat	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -2183,6 +2257,10 @@ engine/ncw_constant_colors.ll	ncw_constant_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/ncw_constant_colors.ll	ncw_constant_nan	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ncw_constant_colors.ll	ncw_constant_pair	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ncw_constant_colors.ll	ncw_computed_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/nextafter_steps.air.ll	nextafter_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/nextafter_steps.air.ll	nextafter_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/nextafter_steps.ll	nextafter_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/nextafter_steps.ll	nextafter_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/nil_slots.air.ll	nil_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/nil_slots.air.ll	nil_post_tess	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}	NeedsInput{VertexDescriptor { attribute: 5 }}
 engine/nil_slots.air.ll	nil_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -2277,6 +2355,18 @@ engine/pooled_cells.ll	pooled_spill	Unsupported{Lowering(Access); NotImplemented
 engine/pooled_cells.ll	pooled_context	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/pow_constant_exponents.air.ll	pow_constant_exponents	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/pow_constant_exponents.ll	pow_constant_exponents	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.air.ll	pph_handle	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.air.ll	pph_slot	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.air.ll	pph_frame	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.air.ll	pph_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.air.ll	pph_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.air.ll	pph_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.ll	pph_handle	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.ll	pph_slot	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.ll	pph_frame	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.ll	pph_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.ll	pph_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/pph_accesses.ll	pph_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/primitive_ids.air.ll	pi_place	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/primitive_ids.air.ll	pi_points	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/primitive_ids.air.ll	pi_attrib	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -2585,6 +2675,14 @@ engine/rfs_async_copy.air.ll	rfs_async_copy_4	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/rfs_async_copy.ll	rfs_async_copy_1	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/rfs_async_copy.ll	rfs_async_copy_2	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/rfs_async_copy.ll	rfs_async_copy_4	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/rfs_async_copy_sized.air.ll	rfs_async_copy_sized_1	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/rfs_async_copy_sized.air.ll	rfs_async_copy_sized_2	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/rfs_async_copy_sized.air.ll	rfs_async_copy_sized_4	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/rfs_async_copy_sized.air.ll	rfs_async_copy_sized_words	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/rfs_async_copy_sized.ll	rfs_async_copy_sized_1	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/rfs_async_copy_sized.ll	rfs_async_copy_sized_2	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/rfs_async_copy_sized.ll	rfs_async_copy_sized_4	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/rfs_async_copy_sized.ll	rfs_async_copy_sized_words	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/rfs_imageblock_cover.air.ll	cover_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/rfs_imageblock_cover.air.ll	cover_masked	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}
 engine/rfs_imageblock_cover.air.ll	cover_two_down	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}
@@ -2855,6 +2953,8 @@ engine/rvc_simd_vertex.air.ll	simd_functions_in_a_vertex_function	ok	ok	ok	Unsup
 engine/rvc_simd_vertex.ll	simd_functions_in_a_vertex_function	ok	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	ok	ok	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	ok	ok	ok	Unsupported{StageStoresAndAtomics; AnyOf[[Feature(VertexPipelineStoresAndAtomics)]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}
 engine/rvc_simd_vertex_fill.air.ll	simd_shuffle_and_fill_down_in_a_vertex_function	ok	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	ok	ok	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	ok	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}
 engine/rvc_simd_vertex_fill.ll	simd_shuffle_and_fill_down_in_a_vertex_function	ok	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	ok	ok	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}	ok	ok	ok	Unsupported{StageStoresAndAtomics; AnyOf[[Feature(VertexPipelineStoresAndAtomics)]]}	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Vertex))]]}
+engine/sample_count_metal20.air.ll	sample_count_metal20	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sample_count_metal20.ll	sample_count_metal20	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_fill.air.ll	sample_read_color	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_fill.air.ll	sample_read_depth	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_fill.air.ll	sample_read_stencil	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -2867,6 +2967,10 @@ engine/sample_fill.ll	sample_read_stencil	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_fill.ll	sample_fill_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_fill.ll	sample_fill_color	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_fill.ll	sample_fill_depth	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sample_position_reads.air.ll	sample_position_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sample_position_reads.air.ll	sample_position_reads	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sample_position_reads.ll	sample_position_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sample_position_reads.ll	sample_position_reads	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_rate.air.ll	sample_rate_num_samples	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_rate.air.ll	sample_rate_mask_in	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sample_rate.air.ll	sample_rate_coverage	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -2925,6 +3029,18 @@ engine/sampling_tail.ll	read_across_blocks	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/sampling_tail.ll	gather_dynamic_offset	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sampling_tail.ll	sample_bicubic	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/sampling_tail.ll	fragment_read_across_blocks	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.air.ll	sas_sample	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.air.ll	sas_gather	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.air.ll	sas_chosen	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.air.ll	sas_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.air.ll	sas_fragment_slot	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.air.ll	sas_fragment_chosen	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.ll	sas_sample	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.ll	sas_gather	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.ll	sas_chosen	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.ll	sas_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.ll	sas_fragment_slot	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/sas_slot_argument_sampler.ll	sas_fragment_chosen	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/selected_member_texture.air.ll	selected_member_texture	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/selected_member_texture.ll	selected_member_texture	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/selected_texture_packs.air.ll	stp_members	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -3119,6 +3235,24 @@ engine/simd_uniform.ll	loop_k	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/simd_uniform.ll	barrier_k	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/simd_uniform.ll	divergent_k	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/simd_uniform.ll	region_k	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/simd_votes.air.ll	simd_votes	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/simd_votes.ll	simd_votes	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.air.ll	slow_whole	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.air.ll	slow_fetch_beside	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.air.ll	slow_fetch_beside_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.air.ll	slow_fetch_stored	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.air.ll	slow_fetch_stored_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.air.ll	slow_fetch_both	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.air.ll	slow_read_beside	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.air.ll	slow_solid	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.ll	slow_whole	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.ll	slow_fetch_beside	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.ll	slow_fetch_beside_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.ll	slow_fetch_stored	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.ll	slow_fetch_stored_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.ll	slow_fetch_both	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.ll	slow_read_beside	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/slow_reads.ll	slow_solid	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/smp_constexpr_array.air.ll	smp_constexpr_array	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/smp_constexpr_array.ll	smp_constexpr_array	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/smp_runtime_array.air.ll	smp_runtime_array	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -3181,7 +3315,7 @@ engine/stage_io.air.ll	stage_io_vertex_invariant	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/stage_io.air.ll	stage_io_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/stage_io.air.ll	stage_io_fragment_point	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/stage_io.air.ll	stage_io_fragment_primitive	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
-engine/stage_io.air.ll	stage_io_fragment_dual_source	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/stage_io.air.ll	stage_io_fragment_dual_source	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
 engine/stage_io.ll	stage_io_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/stage_io.ll	stage_io_vertex_position	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/stage_io.ll	stage_io_vertex_clip	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{ClipDistance; AnyOf[[Feature(ShaderClipDistance)]]}	ok
@@ -3213,6 +3347,14 @@ engine/storage_texture_write.air.ll	storage_texture_write	ok	ok	ok	ok	ok	ok	ok	o
 engine/storage_texture_write.ll	storage_texture_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/store_const.air.ll	store_const	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/store_const.ll	store_const	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/struct_call_caller.air.ll	held_call_dispatch	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}
+engine/struct_call_caller.air.ll	held_table_dispatch	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}
+engine/struct_call_caller.air.ll	no_table_dispatch	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}
+engine/struct_call_caller.ll	held_call_dispatch	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}	NeedsInput{LinkedFunction { symbol: "held_call" }}
+engine/struct_call_caller.ll	held_table_dispatch	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}	NeedsInput{LinkedFunction { symbol: "held_table" }}
+engine/struct_call_caller.ll	no_table_dispatch	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}	NeedsInput{LinkedFunction { symbol: "no_table" }}
+engine/struct_call_functions.air.ll	struct_call_functions	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/struct_call_functions.ll	struct_call_functions	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/stx_stencil.air.ll	stx_stencil_by_pixel	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/stx_stencil.air.ll	stx_stencil_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/stx_stencil.air.ll	stx_stencil_with_depth	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -3459,24 +3601,24 @@ engine/ubt_untyped_buffer_texture.ll	ubt_cast	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/ubt_untyped_buffer_texture.ll	ubt_to_visible	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}	NeedsInput{LinkedFunction { symbol: "ubt_shade" }}
 engine/ubt_visible_material.air.ll	ubt_visible_material	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/ubt_visible_material.ll	ubt_visible_material	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
-engine/unbound_handles.air.ll	uh_sampler	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}
+engine/unbound_handles.air.ll	uh_sampler	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{ArgumentBufferTextures; NotImplemented}
 engine/unbound_handles.air.ll	uh_query	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.air.ll	uh_null	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.air.ll	uh_null_merge	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.air.ll	uh_fence	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.air.ll	uh_lod	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
-engine/unbound_handles.ll	uh_sampler	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}	Unsupported{ArgumentBufferTextures; NotImplemented}
+engine/unbound_handles.ll	uh_sampler	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.ll	uh_query	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.ll	uh_null	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.ll	uh_null_merge	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.ll	uh_fence	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unbound_handles.ll	uh_lod	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{SubgroupOperations; AnyOf[[Property(SubgroupStage(Fragment))]]}	ok
-engine/uni_argument_tables.air.ll	argument_table_dispatch	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}
-engine/uni_argument_tables.air.ll	argument_table_array_dispatch	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}
-engine/uni_argument_tables.air.ll	argument_table_select	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}
-engine/uni_argument_tables.ll	argument_table_dispatch	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}
-engine/uni_argument_tables.ll	argument_table_array_dispatch	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}
-engine/uni_argument_tables.ll	argument_table_select	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}	Unsupported{IdentityDomains; NotImplemented}
+engine/uni_argument_tables.air.ll	argument_table_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{IdentityDomains; NotImplemented}
+engine/uni_argument_tables.air.ll	argument_table_array_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{IdentityDomains; NotImplemented}
+engine/uni_argument_tables.air.ll	argument_table_select	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{IdentityDomains; NotImplemented}
+engine/uni_argument_tables.ll	argument_table_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/uni_argument_tables.ll	argument_table_array_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/uni_argument_tables.ll	argument_table_select	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unit_axes_walk.air.ll	unit_axes_walk	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unit_axes_walk.ll	unit_axes_walk	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/unk_atomic_lanes.air.ll	unk_atomic_lanes	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -3579,6 +3721,10 @@ engine/vertex_amplification.ll	amp_fragment	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	
 engine/vertex_amplification.ll	amp_fragment_layer	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/vertex_fetch_reach.air.ll	vertex_fetch_reach	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/vertex_fetch_reach.ll	vertex_fetch_reach	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{StageStoresAndAtomics; AnyOf[[Feature(VertexPipelineStoresAndAtomics)]]}	ok
+engine/vft_fragment_caller.air.ll	vft_fragment_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/vft_fragment_caller.air.ll	vft_fragment_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/vft_fragment_caller.ll	vft_fragment_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/vft_fragment_caller.ll	vft_fragment_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/vft_tile_caller.air.ll	vft_tile_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/vft_tile_caller.ll	vft_tile_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/vft_vertex_caller.air.ll	vft_vertex_dispatch	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
@@ -3714,8 +3860,8 @@ engine/xrb_computed.air.ll	xrb_computed_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
 engine/xrb_computed.ll	xrb_computed_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/xrb_computed.ll	xrb_computed_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/xrb_dual.air.ll	xrb_dual_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
-engine/xrb_dual.air.ll	xrb_dual_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
-engine/xrb_dual.air.ll	xrb_dual_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+engine/xrb_dual.air.ll	xrb_dual_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
+engine/xrb_dual.air.ll	xrb_dual_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
 engine/xrb_dual.ll	xrb_dual_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
 engine/xrb_dual.ll	xrb_dual_half	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok
 engine/xrb_dual.ll	xrb_dual_float	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DualSourceBlending; AnyOf[[Feature(DualSrcBlend)]]}	ok

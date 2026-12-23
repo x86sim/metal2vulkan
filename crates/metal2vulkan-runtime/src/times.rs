@@ -12,20 +12,22 @@
 //! The GPU times are the two timestamps placed on the host clock by the device's last pairing of a
 //! GPU tick with a host time ([`Calibration`]), the pairing moved earlier where it would place a
 //! command buffer's end after the host time the completion thread saw it complete, and later where
-//! it would place its start before its kernel start. A device with clock calibration
+//! it would place its end before its kernel end, or its start before its kernel start (before its
+//! kernel end too, where all its commands went to the GPU after it). A device with clock calibration
 //! (`VK_KHR_calibrated_timestamps`, else `VK_EXT_calibrated_timestamps`, whose time domains hold
 //! both of [`TIME_DOMAINS`](crate::floor::TIME_DOMAINS)) pairs by reading both clocks together: as
 //! the device starts, then at a completion once [`CALIBRATION_PERIOD`] has passed since the last. A
-//! device without it, or a reading that puts a GPU end a whole period before kernel start, pairs
-//! by the completion itself: the latest end timestamp of the completion thread's round with the
-//! host time the thread saw the round complete, taken at its first completion, then at a
-//! completion once [`CALIBRATION_PERIOD`] has passed since the last. The kernel times are the host
-//! time at commit and when the submit call that passed the last segment returned.
+//! device without it pairs by the completion itself: the latest end timestamp of the completion
+//! thread's round with the host time the thread saw the round complete, taken at its first
+//! completion, then at a completion once [`CALIBRATION_PERIOD`] has passed since the last. The
+//! kernel times are the host time at commit and as its last segment joined a submission, or for one
+//! that presents a drawable, just before the submit calls that passed it.
 
 use crate::counters::{Counters, Gauge, Metric};
 use crate::device::{lock, Core};
 use crate::readback;
 use ash::vk;
+use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 /// No Metal counterpart: the host clock every time of a command buffer counts, its GPU times
@@ -161,6 +163,15 @@ impl Ticks {
             -((from.wrapping_sub(to) & self.mask) as f64 * self.period)
         }
     }
+
+    /// The latest of `stamps`, each less than half the valid bits' range from the others; none of
+    /// none.
+    fn latest(&self, stamps: impl IntoIterator<Item = u64>) -> Option<u64> {
+        (stamps.into_iter()).reduce(|latest, stamp| match self.nanos(latest, stamp) > 0.0 {
+            true => stamp,
+            false => latest,
+        })
+    }
 }
 
 /// For the tests: one pair of timestamps the completion thread read as it retired their command
@@ -243,11 +254,14 @@ impl CalibratedTimestamps {
 pub(crate) struct Calibration {
     pub(crate) tick: u64,
     pub(crate) host: u64,
+    /// The host time it was taken at, which no placement moves: its period runs from here
+    /// ([`due`](Self::due)).
+    pub(crate) taken: u64,
 }
 
 impl Calibration {
-    /// Reads the two clocks in one call, counted ([`Metrics::calibrations`]), or none where the
-    /// device has no clock calibration or the call fails.
+    /// Reads the two clocks in one call, counted ([`Metrics::calibrations`]), a pairing taken as
+    /// the call begins, or none where the device has no clock calibration or the call fails.
     ///
     /// [`Metrics::calibrations`]: crate::Metrics::calibrations
     pub(crate) fn read(core: &Core) -> Option<Calibration> {
@@ -272,62 +286,55 @@ impl Calibration {
         Some(Calibration {
             tick: values[0],
             host,
+            taken: began,
         })
     }
 
     /// The pairing of a device without clock calibration, taken at a completion: the latest of
     /// `ends`, the end timestamps of the command buffers the completion thread's round retires,
     /// with `seen`, the host time the thread saw the round complete, which no end of the round
-    /// passes. Counted ([`Metrics::completion_pairings`]); none where the round holds no end.
+    /// passes, taken at host time `taken`. Counted ([`Metrics::completion_pairings`]); none where
+    /// the round holds no end.
     ///
     /// [`Metrics::completion_pairings`]: crate::Metrics::completion_pairings
     pub(crate) fn seen(
         core: &Core,
         ends: impl IntoIterator<Item = u64>,
         seen: u64,
+        taken: u64,
     ) -> Option<Calibration> {
-        let tick = Self::latest(&core.ticks, ends)?;
+        let tick = core.ticks.latest(ends)?;
         core.counters.count(Metric::CompletionPairings);
-        Some(Calibration { tick, host: seen })
-    }
-
-    fn latest(ticks: &Ticks, ends: impl IntoIterator<Item = u64>) -> Option<u64> {
-        ends.into_iter().reduce(|latest, end| {
-            if ticks.nanos(latest, end) > 0.0 {
-                end
-            } else {
-                latest
-            }
+        Some(Calibration {
+            tick,
+            host: seen,
+            taken,
         })
     }
 
-    /// Check a fresh driver reading before placing any command buffer of the round.
-    /// The calibrated device clock and written queries can have different origins.
-    /// Test the end, not the start: an earlier segment may already have run. Allow a
-    /// whole calibration period of slack for sampling skew. As with a late reading,
-    /// correct the pairing, never the query interval, and retry at the normal cadence.
-    pub(crate) fn check_end(
-        &mut self,
-        ticks: &Ticks,
-        end: u64,
-        earliest: u64,
-        seen: u64,
-        ends: impl IntoIterator<Item = u64>,
-    ) {
-        if earliest <= seen && earliest.saturating_sub(self.at(ticks, end)) > CALIBRATION_PERIOD {
-            if let Some(tick) = Self::latest(ticks, ends) {
-                *self = Calibration { tick, host: seen };
-            }
-        }
+    /// Whether a completion at host time `now` takes another pairing in its place: once
+    /// [`CALIBRATION_PERIOD`] has passed since it was taken, wherever a placement moved it.
+    pub(crate) fn due(&self, now: u64) -> bool {
+        now.saturating_sub(self.taken) >= CALIBRATION_PERIOD
     }
 
-    /// The host time it holds.
-    pub(crate) fn host(&self) -> u64 {
-        self.host
+    /// Before the command buffers of a round of several are placed ([`place`](Self::place)): moves
+    /// the pairing's host time earlier where it would place the latest of `ends`, their end
+    /// timestamps, after `seen`, the host time the completion thread saw them all complete. Every
+    /// end of the round then lies no later than `seen`, so no placement of the round moves the
+    /// pairing earlier again, and its command buffers keep on the host's clock the order and the
+    /// gaps they had on the GPU's.
+    pub(crate) fn bound(&mut self, ticks: &Ticks, ends: impl IntoIterator<Item = u64>, seen: u64) {
+        let Some(latest) = ticks.latest(ends) else {
+            return;
+        };
+        let placed = self.at(ticks, latest);
+        self.host = (self.host + seen.min(placed)).saturating_sub(placed);
     }
 
     /// The host times of a command buffer's two timestamps, apart by the ticks' own span
-    /// ([`Ticks::span`]), between `from`, its kernel start, and `seen`, the host time the
+    /// ([`Ticks::span`]), between `from`, the earliest host time its commands can have begun
+    /// (`complete::Retiree::earliest_start`, by its kernel times), and `seen`, the host time the
     /// completion thread saw it complete. Where its end would fall after `seen`, the pairing's
     /// host time moves earlier by that excess, and where its start would fall before `from`,
     /// later by that deficit, for this placement and every later one, so the two move together.
@@ -335,14 +342,15 @@ impl Calibration {
     /// drivers read the domains in turn, in the order asked, the GPU's first) or where it is a
     /// completion seen after its end ([`seen`](Self::seen)), and each completion bounds it from
     /// above. It is early where the host's clock is read before the GPU's tick, or where the
-    /// GPU's clock runs slow against the host's since the pairing, and each kernel start bounds it
-    /// from below: none of a command buffer's work goes to the GPU before its commit, or before
-    /// its queue's command buffer before it is scheduled. So a move only takes it toward the
-    /// moment of the tick. A command buffer placed before a move keeps its times: one placed
-    /// after a move earlier of more than the gap between the two starts before the earlier one's
-    /// end. A span longer than the host time from `from` to `seen`, which no run between the two
-    /// can take on the host's clock, fits neither bound: its start is `from` and its end `seen`.
-    /// A float-to-integer cast saturates at 0.
+    /// GPU's clock runs slow against the host's since the pairing, and each `from` bounds it from
+    /// below: none of a command buffer's work goes to the GPU before its commit, or before its
+    /// queue's command buffer before it is scheduled, and the last of it goes after its kernel
+    /// end. So a move only takes it toward the moment of the tick. A command buffer placed before
+    /// a move keeps its times: one of a later round placed after a move earlier of more than the
+    /// gap between the two starts before the earlier one's end ([`bound`](Self::bound) makes a
+    /// round's move before any of it is placed). A span longer than the host time from `from` to
+    /// `seen`, which no run between the two can take on the host's clock, fits neither bound: its
+    /// start is `from` and its end `seen`. A float-to-integer cast saturates at 0.
     pub(crate) fn place(
         &mut self,
         ticks: &Ticks,
@@ -370,57 +378,56 @@ impl Calibration {
 pub(crate) const SPANS_KEPT: usize = 128;
 
 /// The completion thread's latest GPU spans on the host clock, of the command buffers it retired
-/// with both timestamps, the program's and the runtime's own: [`SPANS_KEPT`] of them, the oldest
-/// replaced first, in place, with nothing allocated.
-pub(crate) struct Spans {
-    spans: [(u64, u64); SPANS_KEPT],
-    next: usize,
-    kept: usize,
-}
+/// with both timestamps, the program's and the runtime's own, those that meet merged into one: in
+/// order, apart from each other, the latest [`SPANS_KEPT`] of them, in one allocation made with
+/// it.
+pub(crate) struct Spans(VecDeque<(u64, u64)>);
 
 impl Spans {
     pub(crate) fn new() -> Spans {
-        Spans {
-            spans: [(0, 0); SPANS_KEPT],
-            next: 0,
-            kept: 0,
-        }
+        Spans(VecDeque::with_capacity(SPANS_KEPT))
     }
 
-    /// One more span, from `start` to `end`; one of no length is not kept.
-    pub(crate) fn push(&mut self, (start, end): (u64, u64)) {
+    /// One more span, from `start` to `end`, merged with those it meets, which are the last ones
+    /// where spans come in the order they end; one of no length is not kept.
+    pub(crate) fn push(&mut self, (mut start, mut end): (u64, u64)) {
         if end <= start {
             return;
         }
-        self.spans[self.next] = (start, end);
-        self.next = (self.next + 1) % SPANS_KEPT;
-        self.kept = (self.kept + 1).min(SPANS_KEPT);
+        let spans = &mut self.0;
+        let mut after = spans.len();
+        while after > 0 && spans[after - 1].0 > end {
+            after -= 1;
+        }
+        let mut at = after;
+        while at > 0 && spans[at - 1].1 >= start {
+            at -= 1;
+            start = start.min(spans[at].0);
+            end = end.max(spans[at].1);
+        }
+        if at < after {
+            spans[at] = (start, end);
+            spans.drain(at + 1..after);
+            return;
+        }
+        if spans.len() == SPANS_KEPT {
+            if at == 0 {
+                return;
+            }
+            spans.pop_front();
+            at -= 1;
+        }
+        spans.insert(at, (start, end));
     }
 
-    /// The nanoseconds from `from` to `to` that lie under any span kept, the spans merged where
-    /// they overlap (`Metrics::scheduled_to_gpu_start_behind_nanos`): one pass over the spans
-    /// kept, then a sort of those that meet the range, in place.
+    /// The nanoseconds from `from` to `to` that lie under any span kept
+    /// (`Metrics::scheduled_to_gpu_start_behind_nanos`): from the latest span back to the last
+    /// that ends by `from`.
     pub(crate) fn covered(&self, from: u64, to: u64) -> u64 {
-        let mut met = [(0, 0); SPANS_KEPT];
-        let mut count = 0;
-        for &(start, end) in &self.spans[..self.kept] {
-            let (start, end) = (start.max(from), end.min(to));
-            if start < end {
-                met[count] = (start, end);
-                count += 1;
-            }
-        }
-        let met = &mut met[..count];
-        met.sort_unstable();
-        let (mut covered, mut reached) = (0, from);
-        for &(start, end) in met.iter() {
-            let start = start.max(reached);
-            if start < end {
-                covered += end - start;
-                reached = end;
-            }
-        }
-        covered
+        (self.0.iter().rev())
+            .take_while(|&&(_, end)| end > from)
+            .map(|&(start, end)| end.min(to).saturating_sub(start.max(from)))
+            .sum()
     }
 }
 

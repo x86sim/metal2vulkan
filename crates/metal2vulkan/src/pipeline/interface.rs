@@ -83,6 +83,11 @@ pub struct PipelineInterface {
     /// pipeline.
     #[cfg_attr(feature = "serde", serde(default))]
     pub handle_float_images: bool,
+    /// Some stage's function may write a plain 2D texture as `float` or `half` through a handle
+    /// (`StageInterface::handle_float_writes`); `false` is proven of every function of the
+    /// pipeline.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub handle_float_writes: bool,
     /// Some stage's function may write a texture through a handle in a way only the texture's
     /// image serves (`StageInterface::handle_image_writes`); `false` is proven of every function
     /// of the pipeline. An interface that does not state it may.
@@ -466,9 +471,20 @@ pub struct StageInterface {
     /// texels only in the function lowered under
     /// [`LoweringInputs::chroma_handles`](crate::pipeline::LoweringInputs::chroma_handles), and a
     /// texture held as its planes reads its converted texels only in the function lowered under
-    /// [`LoweringInputs::two_plane_handles`](crate::pipeline::LoweringInputs::two_plane_handles).
+    /// [`LoweringInputs::two_plane_handles`](crate::pipeline::LoweringInputs::two_plane_handles), and
+    /// one of `BGR10_XR_sRGB` its decoded colours only in the function lowered under
+    /// [`LoweringInputs::xr_srgb_handles`](crate::pipeline::LoweringInputs::xr_srgb_handles), and
+    /// a linear `R10Unorm_X6` or `RG10Unorm_X12` one its codes' values only in the function lowered
+    /// under [`LoweringInputs::padded_handles`](crate::pipeline::LoweringInputs::padded_handles).
     #[cfg_attr(feature = "serde", serde(default))]
     pub handle_float_images: bool,
+    /// The function may write a plain 2D texture (no array, multisampled or depth one) as `float`
+    /// or `half` through a handle; `false` only where it provably does not. A linear
+    /// `R10Unorm_X6` or `RG10Unorm_X12` texture written so stores its codes only in the function
+    /// lowered under
+    /// [`LoweringInputs::padded_handles`](crate::pipeline::LoweringInputs::padded_handles).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub handle_float_writes: bool,
     /// The function may write a texture through a handle (an argument buffer's texture, a
     /// resource ID) in a way only the texture's image serves, never its rows
     /// (`TextureSlot::rows`): a texture atomic, an imageblock slice write, or a write of a texture
@@ -492,8 +508,9 @@ pub struct StageInterface {
 /// [`TessellationStage::PATCH_INDEX_LOCATION`] and [`TessellationStage::INSTANCE_LOCATION`],
 /// on a profile with `shaderDrawParameters` the base instance at
 /// [`TessellationStage::BASE_INSTANCE_LOCATION`], and, where it writes the primitive ID's
-/// varying, the patch's position at [`TessellationStage::PATCH_POSITION_LOCATION`], which the
-/// control stage writes.
+/// varying, the patch's position at [`TessellationStage::PATCH_POSITION_LOCATION`], and under
+/// `LoweringInputs::indirect_records` the patch's command at
+/// [`TessellationStage::COMMAND_LOCATION`], which the control stage writes.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -521,6 +538,10 @@ impl TessellationStage {
     /// of `ceil(N / 4)` elements, control point `k`'s element in component `k % 4` of element `k /
     /// 4`, from this location on.
     pub const CONTROL_POINT_LOCATION: u32 = 4;
+    /// The patch input holding the indirect command the patch's draw is, its index in its buffer,
+    /// under `LoweringInputs::indirect_records`: past the most control points'
+    /// elements (Metal's 32).
+    pub const COMMAND_LOCATION: u32 = 12;
 
     /// The evaluation stage of a `domain` patch of `control_points` control points.
     pub fn new(domain: PatchDomain, control_points: u32) -> TessellationStage {
@@ -556,12 +577,6 @@ impl StageInterface {
     #[cfg(test)]
     pub fn declares_spec(&self, key: SpecKey) -> bool {
         self.spec.iter().any(|s| s.key == key)
-    }
-
-    /// The keys the function reads: its specialization constants' keys.
-    #[cfg(test)]
-    pub fn read_keys(&self) -> Vec<SpecKey> {
-        self.spec.iter().map(|s| s.key).collect()
     }
 
     /// The function is a vertex function with a `[[point_size]]` output that the module writes

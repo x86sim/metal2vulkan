@@ -10,27 +10,43 @@ A full rewrite: nothing of 0.1.0's API or command line remains.
   plans that turn what a draw or dispatch binds into descriptor writes and push constants. The
   `cli` feature builds a `metal2vulkan` command that compiles one pipeline. Vertex attributes
   whose offsets or static strides do not fit the device's vertex input are read in the shader.
+  The shader can also fetch an integer attribute as a float when the device lacks the
+  corresponding scaled vertex format.
+  Render pipelines can name `R10Unorm_PACKED` and `RG10Unorm_PACKED` as colour outputs,
+  including with blending. Textures of those formats remain unsupported.
 - **Runtime** (`metal2vulkan-runtime`): the Metal API on Vulkan. Devices, command queues and
   buffers, the encoders, buffers, textures, heaps, pipeline states, events and indirect command
   buffers run on a Vulkan device through `ash`. Consecutive render passes reading a mipmapped
-  attachment through a shadow can keep the levels neither pass renders. A render pass into an
+  attachment through a shadow can keep unchanged levels across views of part or all of
+  the mip chain. A render pass into an
   `RGB8_444_2P` or `RGB8_420_2P` texture over a surface's two planes renders through an image of
-  16-bit floats.
+  16-bit floats. An explicit converted YCbCr render target can store through a copy when a
+  plane's linear tiling lacks storage. A texture of `RGB10_420_2P` over `x420` or `xf20`
+  supports reads, samples and gathers of its 10-bit codes. Render passes into it are refused.
   Where `floor::Capabilities::raster_order` holds (or coherent tile-image reads hold), a colour
   input attachment sees writes by earlier primitives of the same draw at the fragment's pixel.
   With that ordering, 32-bit float targets (`R32Float`, `RG32Float`, `RGBA32Float`) that lack
   native blending accept supported float blend equations in the fragment shader through their
   own input attachments.
+  On affected Qualcomm drivers, single-sample passes keep colour input attachments in
+  use through a second subpass so that reads under small scissors see earlier writes.
+  A `BGRA10_XR` attachment can blend in the fragment function when dual-source blending
+  is unavailable or the equation needs decoded values, including destination alpha.
+  A destination read uses the attachment feedback loop or an ordered colour input.
   Without the attachment feedback loop, a fragment function can read an `RGB10A8_2P_XR10`
   colour and its alpha where the subpass takes both planes as inputs below index 4.
+  With the loop, a fragment function reads both of a surface's planes as its own attachment.
+  Views of an `RGB10A8_2P_XR10` surface in its own format read and render both planes.
   A consumer can use `CommandBuffer::add_submitted_handler` to order a read on another
   queue after the last segment of a writer reaches Vulkan.
   Direct texture slots support single-level 2D `R10Unorm_X6` and `RG10Unorm_X12` planes
   with the default swizzle.
+  Converted YCbCr stores work every row in 32-bit integers, with no 64-bit product.
   A 1D texture view can select any one slice of a 1D array.
   `BGR10_XR_sRGB` textures support sampling, storage access, clears and render stores with
-  signed sRGB conversion. The shader blends in linear light, decoding the destination when
-  needed.
+  signed sRGB conversion, sampled by shader variants lowered only where such a texture is bound
+  or may be reached through a handle. The shader blends in linear light, decoding the destination
+  when needed.
 - **AIR front end** (`metal2vulkan-air`): the metallib container, the bitcode reader, a typed IR,
   AIR's metadata ABI and canonicalization, as a crate of its own. It recognizes the `float3`,
   `half3` and `half4` forms of `air.mad` in iOS OpenGL ES shaders.

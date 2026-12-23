@@ -14,6 +14,13 @@
 //!   buffers of each command, no patch index buffer, factors of its own) and its indexed patch
 //!   draws (`engine/icb_merged_ipatches.ll`'s `icb_merged_ipatches`: the same, with 16-bit
 //!   control-point indices of its own) compile and validate on the same profiles.
+//! - A kernel's and a vertex function's copies of render commands (`engine/icb_command_copies.ll`)
+//!   compile and validate on the same profiles; a kernel's copy of compute commands is refused.
+//!   Run on the CPU interpreter, a copy writes the whole of one command and no other byte, and a
+//!   copy past either buffer's commands, or of a command buffer word of 0, writes nothing.
+//! - A kernel's and a vertex function's reads of a command buffer's size
+//!   (`engine/icb_command_buffer_size.ll`) compile and validate on the same profiles. Run on the
+//!   CPU interpreter, the size is the commands the buffer was made to hold, and 0 for a word of 0.
 //! - An access past an argument buffer whose first member is a command buffer, by a signed
 //!   run-time index that may reach the command buffer's field (`engine/icb_encoder_tail.ll`), is a
 //!   plain access of the field's word: it compiles and validates.
@@ -21,6 +28,12 @@
 //!   range's address and its command (`PushField::IndirectRange`, `PushField::IndirectSequence`,
 //!   `PushField::IndirectBase`)
 //!   in its window; the same state made without it pushes neither. Both validate.
+//! - The functions of such a state compiled to read their command's record
+//!   (`VariantKey::indirect_records`) push the records' address and layout
+//!   (`PushField::IndirectRecords`, `PushField::IndirectLayout`) and the first command, and no
+//!   sequence; the vertex function hands the command to the fragment function, whose own record's
+//!   buffers it reads. An indexed triangle state's and an indexed patch state's stages validate on
+//!   the profiles with `shaderDrawParameters`; a device without it is refused.
 //! - A kernel's operation on a command buffer whose word is 0, the `gpuResourceID` of a nil
 //!   command buffer (one the runtime refused to make), reads and writes nothing: run on the CPU
 //!   interpreter, `icb_extras_reset` over a word of 0 reads no byte at address 0 and leaves the
@@ -28,17 +41,25 @@
 //! - A kernel's command that names a nil buffer (an address of 0) writes the address of the nil
 //!   buffer the header names in its place: run on the CPU interpreter, `icb_merged_ipatches` with
 //!   its frame, control-point indices and factors nil.
+//! - A kernel's command that names a buffer the kernel itself reads, at constant offsets past its
+//!   first byte alone, writes the buffer's own address, whichever operand names it
+//!   (`engine/icb_encodes_read_buffers.ll`, run on the CPU interpreter).
 //!
 //! `llvm-as` assembles the fixtures; without it a test skips visibly.
 
 use crate::budget::Budget;
-use crate::device::Device;
+use crate::cache::VariantKey;
+use crate::device::{Device, VkFeature};
 use crate::error::{Error, Feature, Needs};
 use crate::library::Library;
 use crate::lower::select::Plan;
-use crate::metal::PixelFormat;
+use crate::metal::{
+    PixelFormat, TessellationControlPointIndexType, VertexFormat, VertexStepFunction,
+};
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
+    TessellationDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor,
+    VertexDescriptor,
 };
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
@@ -67,14 +88,21 @@ fn assemble(name: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Kernels that bind each command's buffers, draw indexed triangles of either index size, or
-/// reset commands compile and validate under the identity domains on every profile.
+/// Kernels that bind each command's buffers, draw indexed triangles of either index size, reset
+/// commands or copy them, and a vertex function that copies them, compile and validate under the
+/// identity domains on every profile; so do functions that read a command buffer's size.
 #[test]
 fn kernels_encode_indexed_triangle_draws_and_resets_under_the_identity_domains() {
     let kernels = [
         ("icb_merged_indexed", "icb_indexed_16"),
         ("icb_merged_indexed", "icb_indexed_32"),
         ("icb_indexed_extras", "icb_extras_reset"),
+        ("icb_command_copies", "icb_copies_render"),
+        ("icb_command_copies", "icb_copies_render_vertex"),
+        ("icb_command_buffer_size", "icb_sized_copies"),
+        ("icb_command_buffer_size", "icb_sized_copies_constant"),
+        ("icb_command_buffer_size", "icb_sized_copies_vertex"),
+        ("icb_command_buffer_size", "icb_sizes"),
     ];
     for (fixture, entry) in kernels {
         let Some(bc) = assemble(fixture) else {
@@ -204,6 +232,112 @@ fn a_state_for_indirect_command_buffers_pushes_its_execution_range() {
                 );
             }
         }
+    }
+}
+
+/// The states of [`a_state_for_indirect_command_buffers_pushes_its_execution_range`]'s functions
+/// and of an indexed patch draw's (`engine/icb_merged_ipatches.ll`), their functions reading their
+/// command's record: every stage validates, the vertex function pushes the records' address, their
+/// layout, the first command and the execution range and no sequence, and the fragment function
+/// pushes the records' address and layout of the one it reads its own buffer from. A device without
+/// `shaderDrawParameters`, whose vertex function cannot tell a multi-draw's draws apart, refuses
+/// the triangles' variant.
+#[test]
+fn a_state_whose_functions_read_their_commands_record_validates() {
+    let (Some(indexed), Some(patches)) = (
+        assemble("icb_merged_indexed"),
+        assemble("icb_merged_ipatches"),
+    ) else {
+        return;
+    };
+    let mut key = VariantKey::new();
+    key.indirect_records = true;
+    let state = |bc: &[u8], (vertex, fragment): (&str, &str)| {
+        let library = Library::from_air(bc).expect("the library");
+        let function = |name: &str| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let mut d = RenderPipelineDescriptor::new(function(vertex));
+        d.fragment = Some(function(fragment));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
+        d.support_indirect_command_buffers = true;
+        d
+    };
+    let triangles = state(&indexed, ("icb_indexed_vertex", "icb_indexed_fragment"));
+    let mut patch = state(
+        &patches,
+        ("icb_merged_ipatch_vertex", "icb_merged_ipatch_fragment"),
+    );
+    let mut v = VertexDescriptor::new();
+    v.attributes.insert(
+        0,
+        VertexAttributeDescriptor::new(VertexFormat::Float2, 0, 2),
+    );
+    let mut corners = VertexBufferLayoutDescriptor::new(Some(8));
+    corners.step_function = VertexStepFunction::PerPatchControlPoint;
+    v.layouts.insert(2, corners);
+    patch.vertex_descriptor = Some(v);
+    patch.tessellation = Some(TessellationDescriptor {
+        control_point_index_type: TessellationControlPointIndexType::UInt16,
+        ..TessellationDescriptor::default()
+    });
+    for stem in ["lavapipe", "intel-irisxe-rplp-anv"] {
+        let desc = description(stem).unwrap_or_else(|e| panic!("{e}"));
+        let device = Device::from_queries(desc).unwrap_or_else(|e| panic!("{e}"));
+        for (what, d) in [("triangles", &triangles), ("patches", &patch)] {
+            let p = (device.compile_render_variant(d, &key, &Budget::standard()))
+                .unwrap_or_else(|e| panic!("{stem}: {what}: {e:?}"));
+            let pushed = |stage: Stage, field| {
+                (p.interface.push.iter())
+                    .filter(|push| push.stage == stage)
+                    .flat_map(|push| &push.fields)
+                    .any(|f| f.field == field && matches!(f.loc, PushLoc::Push { .. }))
+            };
+            // The patches' fragment function reads no buffer, and so no record.
+            let shades = what == "triangles";
+            for (stage, field, want) in [
+                (Stage::Vertex, PushField::IndirectRecords, true),
+                (Stage::Vertex, PushField::IndirectLayout, true),
+                (Stage::Vertex, PushField::IndirectBase, true),
+                (Stage::Vertex, PushField::IndirectRange, true),
+                (Stage::Vertex, PushField::IndirectSequence, false),
+                (Stage::Fragment, PushField::IndirectRecords, shades),
+                (Stage::Fragment, PushField::IndirectLayout, shades),
+                (Stage::Fragment, PushField::IndirectBase, false),
+            ] {
+                assert_eq!(
+                    pushed(stage, field),
+                    want,
+                    "{stem}: {what}: {stage:?} {field:?}"
+                );
+            }
+            // A triangle's vertex function finds its command's vertex and instance from the draw's
+            // first instance, an indexed command's vertex offset.
+            const DECORATE: u32 = 4 << 16 | crate::spv::Op::Decorate as u32;
+            const BUILTIN: u32 = crate::spv::Decoration::BuiltIn as u32;
+            const BASE: u32 = crate::spv::BuiltIn::BaseInstance as u32;
+            let base = p.stages.iter().any(|stage| {
+                (stage.spirv.windows(4)).any(|w| w[0] == DECORATE && w[2..] == [BUILTIN, BASE])
+            });
+            assert!(base || what == "patches", "{stem}: no base instance");
+            for stage in &p.stages {
+                check_words_valid(&stage.spirv, &p.requirements, device.profile())
+                    .unwrap_or_else(|e| panic!("{stem}: {what}: {:?}: {e}", stage.stage));
+            }
+        }
+    }
+    let mut desc = description("lavapipe").unwrap_or_else(|e| panic!("{e}"));
+    desc.features.remove(&VkFeature::ShaderDrawParameters);
+    let device = Device::from_queries(desc).unwrap_or_else(|e| panic!("{e}"));
+    match device.compile_render_variant(&triangles, &key, &Budget::standard()) {
+        Err(Error::Unsupported(u)) => assert_eq!(
+            u.feature,
+            Feature::GpuEncodedIndirectCommands,
+            "without draw parameters: {u:?}"
+        ),
+        other => panic!("without draw parameters: {:?}", other.err()),
     }
 }
 
@@ -397,5 +531,167 @@ fn a_kernels_command_that_names_a_nil_buffer_writes_the_nil_buffers_address() {
         ];
         let want = [slot_word(NIL), slot_word(guest(4)), NIL, 0, NIL];
         assert_eq!(written, want, "{stem}: the nil buffers' addresses");
+    }
+}
+
+/// A kernel that reads the buffers it names in a command at constant offsets past their first byte
+/// alone writes each buffer's own address, whichever operand names it: a vertex and a fragment
+/// buffer, an indexed draw's indices, and an indexed patch draw's patch indices, control-point
+/// indices and factors. A pointer to the word before a buffer's address writes that word's
+/// address. Run on the CPU interpreter: `engine/icb_encodes_read_buffers.ll`'s kernels encode
+/// command 0.
+#[test]
+fn a_kernels_command_names_a_buffer_the_kernel_reads_past_its_first_byte() {
+    let Some(bc) = assemble("icb_encodes_read_buffers") else {
+        return;
+    };
+    let layout = Records::new(2, 1).expect("a layout");
+    let mut records = vec![0u8; layout.bytes(1) as usize];
+    let header = layout.header(1, ZERO, NIL);
+    records[..header.len()].copy_from_slice(&header);
+    let command = layout.command(0) as usize;
+    let of_slots = [
+        (layout.vertex_slot(0), slot_word(guest(1))),
+        (layout.vertex_slot(1), slot_word(guest(2) - 4)),
+        (layout.fragment_slot(0), slot_word(guest(3))),
+    ];
+    let of_indices = [(layout.index(), guest(1))];
+    let of_patches = [
+        (layout.patch_indices(), guest(1)),
+        (layout.control_point_indices(), guest(2)),
+        (layout.factors(), guest(3)),
+    ];
+    // Each kernel, the buffers it names (`[[buffer(1)]]` on), and where a command keeps them.
+    let kernels: [(&str, usize, &[(u32, u64)]); 3] = [
+        ("icb_reads_drawn_buffers", 3, &of_slots),
+        ("icb_reads_drawn_indices", 1, &of_indices),
+        ("icb_reads_drawn_patches", 3, &of_patches),
+    ];
+    let mut wrong = Vec::new();
+    for stem in ["lavapipe", "moltenvk-m3", "amd-780m-hawkpoint-radv"] {
+        let p = profile(stem).unwrap_or_else(|e| panic!("{e}"));
+        for (entry, named, want) in kernels {
+            let (plan, m) =
+                typed_module(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem}: {entry}: {e:?}"));
+            let slots: Vec<Option<Vec<u8>>> = [Some(RECORDS.to_le_bytes().to_vec())]
+                .into_iter()
+                .chain((0..named).map(|_| Some(vec![0u8; 96])))
+                .collect();
+            let out = run(
+                &m,
+                &Config::default(),
+                thread_resources(&plan, &slots, &records),
+            )
+            .unwrap_or_else(|e| panic!("{stem}: {entry}: {e}"));
+            let after = &out.buffers[slots.len()];
+            for &(at, want) in want {
+                let at = command + at as usize;
+                let wrote = u64::from_le_bytes(after[at..at + 8].try_into().expect("8 bytes"));
+                if wrote != want {
+                    wrong.push(format!(
+                        "{stem}: {entry}: {wrote:#x} at {at}, not {want:#x}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A kernel's copy of a compute command is refused: no indirect command buffer holds one.
+#[test]
+fn a_kernels_copy_of_a_compute_command_is_refused() {
+    let Some(bc) = assemble("icb_command_copies") else {
+        return;
+    };
+    for stem in PROFILES {
+        let p = profile(stem).unwrap_or_else(|e| panic!("{e}"));
+        match compile(&bc, "icb_copies_compute", &p) {
+            Err(Error::Unsupported(u)) => assert_eq!(
+                (u.feature, u.needs),
+                (Feature::GpuEncodedIndirectCommands, Needs::NotImplemented),
+                "{stem}"
+            ),
+            other => panic!("{stem}: {other:?}"),
+        }
+    }
+}
+
+/// A kernel's copy of a render command, run on the CPU interpreter: command 2 of three over
+/// command 0 writes command 0's every byte as command 2's, and no other byte; a copy from or to a
+/// command past the capacity, or of a command buffer whose word is 0 on either side, writes
+/// nothing (the interpreter traps on an address no buffer holds, address 0 among them).
+#[test]
+fn a_kernels_copy_of_a_command_writes_the_whole_command_alone() {
+    let Some(bc) = assemble("icb_command_copies") else {
+        return;
+    };
+    let entry = "icb_copies_render";
+    let layout = Records::new(3, 1).expect("a layout");
+    let mut records: Vec<u8> = (0..layout.bytes(3)).map(|i| (i % 251) as u8).collect();
+    let header = layout.header(3, ZERO, NIL);
+    records[..header.len()].copy_from_slice(&header);
+    let command = |i: u32| {
+        let at = layout.command(i) as usize;
+        at..at + layout.stride() as usize
+    };
+    let mut copied = records.clone();
+    copied.copy_within(command(2), command(0).start);
+    assert_ne!(copied, records);
+    for stem in ["lavapipe", "moltenvk-m3", "amd-780m-hawkpoint-radv"] {
+        let p = profile(stem).unwrap_or_else(|e| panic!("{e}"));
+        let (plan, m) = typed_module(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        for (into, from, [to, of], after) in [
+            (RECORDS, RECORDS, [0u32, 2], &copied),
+            (RECORDS, RECORDS, [3, 2], &records),
+            (RECORDS, RECORDS, [0, 3], &records),
+            (0, RECORDS, [0, 2], &records),
+            (RECORDS, 0, [0, 2], &records),
+        ] {
+            let ids = [into, from].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let copies = [to, of].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let out = run(
+                &m,
+                &Config::default(),
+                thread_resources(&plan, &[Some(ids), Some(copies)], &records),
+            )
+            .unwrap_or_else(|e| panic!("{stem}: {of} of {from:#x} over {to} of {into:#x}: {e}"));
+            assert!(
+                out.buffers[2] == *after,
+                "{stem}: {of} of {from:#x} over {to} of {into:#x}"
+            );
+        }
+    }
+}
+
+/// `command_buffer::size`, run on the CPU interpreter: the commands the buffer was made to hold,
+/// and 0 for a command buffer whose word is 0, whose header is not read (the interpreter traps on
+/// an address no buffer holds, address 0 among them).
+#[test]
+fn a_command_buffers_size_is_the_commands_it_holds() {
+    let Some(bc) = assemble("icb_command_buffer_size") else {
+        return;
+    };
+    let layout = Records::new(3, 1).expect("a layout");
+    let mut records = vec![0xAAu8; layout.bytes(5) as usize];
+    let header = layout.header(5, ZERO, NIL);
+    records[..header.len()].copy_from_slice(&header);
+    for stem in ["lavapipe", "moltenvk-m3", "amd-780m-hawkpoint-radv"] {
+        let p = profile(stem).unwrap_or_else(|e| panic!("{e}"));
+        let (plan, m) =
+            typed_module(&bc, "icb_sizes", &p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        for (into, from, want) in [(RECORDS, 0, [5u32, 0]), (0, RECORDS, [0, 5])] {
+            let ids = [into, from].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let slots = [Some(ids), Some(vec![0xAA; 8])];
+            let out = run(
+                &m,
+                &Config::default(),
+                thread_resources(&plan, &slots, &records),
+            )
+            .unwrap_or_else(|e| panic!("{stem}: {into:#x} and {from:#x}: {e}"));
+            let want: Vec<u8> = want.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(out.buffers[1], want, "{stem}: {into:#x} and {from:#x}");
+            assert_eq!(out.buffers[2], records, "{stem}: a read of a size wrote");
+        }
     }
 }

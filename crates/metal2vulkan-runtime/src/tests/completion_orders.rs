@@ -14,6 +14,8 @@
 //! - **A handler's signal.** A command buffer whose completed handler sets the value a later
 //!   command buffer of its queue waits for completes, its handler runs, and the later one, held
 //!   on the host until then, completes.
+//! - **A handler beside later work.** A command buffer's completed handler runs while a later one
+//!   of another queue, submitted behind it, still runs on the GPU.
 //! - **Handlers before recycling.** A command buffer's completed handlers begin before its command
 //!   pool is reset, and a later command buffer's of its round after the earlier ones' were.
 //! - **A wait before a later command buffer's handlers.** A wait for one of a round's command
@@ -485,7 +487,7 @@ fn a_completed_handler_sets_the_value_a_later_command_buffer_of_its_queue_waits_
                         "{name}: timed out waiting for {what}; the submit thread: {}; the \
                          completion thread: {}",
                         core.work.stall(),
-                        core.done.stall(&core.device)
+                        core.done.stall(core)
                     );
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -511,6 +513,123 @@ fn a_completed_handler_sets_the_value_a_later_command_buffer_of_its_queue_waits_
         assert_eq!(event.signaled_value(), 1, "{name}");
         assert_eq!(holds() - held_before, 1, "{name}: B held once");
         drop((a, b, buffer, block, event, queue, device));
+    });
+}
+
+/// The fills of the short command buffer of [`a_handler_runs_while_later_work_does`]'s rounds:
+/// enough that it still runs as the long one behind it is submitted.
+#[cfg(m2v_gpu)]
+const SHORT_FILLS: u32 = 64;
+
+/// The fills of the long one, which begins as the short one ends.
+#[cfg(m2v_gpu)]
+const LONG_FILLS: u32 = 16 * SHORT_FILLS;
+
+/// The rounds [`a_handler_runs_while_later_work_does`] goes on to see, and the most it runs.
+#[cfg(m2v_gpu)]
+const LATER_SEEN: usize = 3;
+#[cfg(m2v_gpu)]
+const LATER_ROUNDS: u32 = 100;
+
+/// A command buffer's completed handler runs once its own work ended, while a later command buffer
+/// of another queue, submitted behind it, still runs on the GPU: Metal reports a command buffer at
+/// its own end, whatever the device does after it. The completion thread reads a command buffer's
+/// timestamps before its handlers, so a driver whose read of query results waits for the device to
+/// idle would hold the handler for the later work's length (lavapipe's does, a known gap of the
+/// runtime's README, so this runs on GPUs alone).
+///
+/// Each round commits a short command buffer on one queue and one of 16 times its fills on another,
+/// each with a render pass ahead of its fills, so its GPU start time is theirs on every driver.
+/// The short one's handler waits a quarter of the time the round before measured the long one's
+/// fills to take, as the GPU may begin them a little after it reports the short one, and reads the
+/// host's time and how the long one stands. A round shows the order where the long one had begun by
+/// then, by its GPU start time, and is not completed; one whose long one had not begun, on a GPU
+/// other work shares, shows nothing, nor does one whose handler the host ran late. The rounds go on
+/// until [`LATER_SEEN`] of them show it, at most [`LATER_ROUNDS`]: a handler held for the later work
+/// reads it completed in every one. How many it took is printed.
+#[cfg(m2v_gpu)]
+#[test]
+fn a_handler_runs_while_later_work_does() {
+    use crate::tests::draw::on_device::{starts_with_a_pass, target};
+    use crate::{PixelFormat, TextureUsage};
+    each_device(Label::HandlerBeforeLaterWork, |name, _, device| {
+        let (block, buffer) = private(&device, FILL);
+        let color = target(
+            &device,
+            PixelFormat::RGBA8Unorm,
+            TextureUsage::RENDER_TARGET,
+        );
+        let (first, second) = (queue(&device), queue(&device));
+        // What the short one's handler waits, and the rounds by what they show: the long one
+        // running, not begun, completed.
+        let mut wait = 0;
+        let (mut running, mut unbegun, mut completed) = (0, 0, 0);
+        for round in 0..LATER_ROUNDS {
+            let short = first.command_buffer().expect("a command buffer");
+            let long = second.command_buffer().expect("a command buffer");
+            for (command_buffer, fills) in [(&short, SHORT_FILLS), (&long, LONG_FILLS)] {
+                starts_with_a_pass(command_buffer, &color);
+                for fill in 0..fills {
+                    blit_fill(command_buffer, &buffer, (round + fill) as u8);
+                }
+            }
+            let (ended, ends) = mpsc::channel();
+            let (seen, of) = (ended.clone(), long.clone());
+            short
+                .add_completed_handler(move |_| {
+                    let ran = host_time();
+                    std::thread::sleep(Duration::from_nanos(wait));
+                    let _ = seen.send(('a', of.status(), ran, host_time()));
+                })
+                .expect("a completed handler");
+            long.add_completed_handler(move |cb| {
+                let _ = ended.send(('b', cb.status(), host_time(), host_time()));
+            })
+            .expect("a completed handler");
+            let committed = host_time();
+            short.commit().expect("a commit");
+            long.commit().expect("a commit");
+            let next = || ends.recv_timeout(PATIENCE).expect("a completed handler");
+            let ((who, status, short_ran, looked), (_, _, long_ran, _)) = (next(), next());
+            finished(name, &short);
+            finished(name, &long);
+            assert_eq!(
+                who, 'a',
+                "{name}: round {round}: the long one's handler ran first"
+            );
+            let ms = |from: u64, to: u64| to.saturating_sub(from) as f64 / 1e6;
+            let run = |cb: &CommandBuffer| ms(cb.gpu_start_time(), cb.gpu_end_time());
+            println!(
+                "{name}: HANDLER-LATE round {round}: the short one ran {:.2} ms and the long one \
+                 {:.2} ms on the GPU; their handlers ran {:.2} and {:.2} ms after the first commit, \
+                 the long one {status:?} {:.2} ms into the short one's",
+                run(&short),
+                run(&long),
+                ms(committed, short_ran),
+                ms(committed, long_ran),
+                ms(short_ran, looked),
+            );
+            match (long.gpu_start_time() < looked, status) {
+                (true, CommandBufferStatus::Scheduled) => running += 1,
+                (true, CommandBufferStatus::Completed) => completed += 1,
+                (true, status) => panic!("{name}: round {round}: the long one, begun, {status:?}"),
+                (false, _) => unbegun += 1,
+            }
+            if running == LATER_SEEN {
+                break;
+            }
+            wait = long.gpu_end_time().saturating_sub(long.gpu_start_time()) / 4;
+        }
+        println!(
+            "{name}: HANDLER-LATE {running} rounds had the long one running, {unbegun} not begun, \
+             {completed} completed"
+        );
+        assert_eq!(
+            running, LATER_SEEN,
+            "{name}: rounds whose long command buffer ran as the short one's handler did, beside \
+             {unbegun} where it had not begun and {completed} where it had completed"
+        );
+        drop((buffer, block, color, first, second, device));
     });
 }
 

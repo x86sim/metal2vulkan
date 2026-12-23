@@ -159,9 +159,9 @@ pub struct ModuleBuilder {
     /// Whether a `half`'s NaN bits are the device's conversion's under the float controls
     /// ([`ModuleBuilder::native_half_nans`]).
     native_half_nans: bool,
-    /// Whether the module computes `half` under the 16-bit float controls
-    /// ([`ModuleBuilder::half_controls`]).
-    half_controls: bool,
+    /// Whether the module computes `half` on the device's 16-bit instructions
+    /// ([`ModuleBuilder::sixteen_bit_half`]).
+    sixteen_bit_half: bool,
 }
 
 /// How the lowering rounds an `f32` to `half` (`lower::arith::narrow`): the device's own
@@ -269,19 +269,19 @@ impl ModuleBuilder {
         self.native_half_nans
     }
 
-    /// Set whether the module computes `half` under the 16-bit float controls
-    /// (`lower::arith::narrow::half_controls`): a `half` `/` and `sqrt` are then the device's
+    /// Set whether the module computes `half` on the device's 16-bit instructions
+    /// (`lower::arith::narrow::half_in_16_bits`): a `half` `/` and `sqrt` are then the device's
     /// 16-bit instructions. Emission sets it from the profile; a builder that never sets it
     /// computes them in `f32`.
-    pub fn set_half_controls(&mut self, controls: bool) {
-        self.half_controls = controls;
+    pub fn set_sixteen_bit_half(&mut self, sixteen_bits: bool) {
+        self.sixteen_bit_half = sixteen_bits;
     }
 
-    /// Whether the module computes `half` under the 16-bit float controls
-    /// ([`ModuleBuilder::set_half_controls`]), whatever its [`QuantizeForm`]: a driver may fold
+    /// Whether the module computes `half` on the device's 16-bit instructions
+    /// ([`ModuleBuilder::set_sixteen_bit_half`]), whatever its [`QuantizeForm`]: a driver may fold
     /// the conversion's round trip yet keep its 16-bit instructions' rounding.
-    pub fn half_controls(&self) -> bool {
-        self.half_controls
+    pub fn sixteen_bit_half(&self) -> bool {
+        self.sixteen_bit_half
     }
 
     /// The heap bytes the builder holds, for the byte ledger: every input-scaled container's
@@ -985,9 +985,8 @@ impl ModuleBuilder {
     /// Start a kept routine returning `ret`: a function the lowering defines once and calls from
     /// every site that needs it, declared `DontInline` (`OpFunction`'s function control) on every
     /// serialization (`crate::spirv::serialize::serialize`), the standard SPIR-V statement that its
-    /// calls stay calls. A linear filter emulation's sum (a texel routine), one combined binding's
-    /// sample emulation (a sampling routine) and a shape of site's extended-range decode
-    /// (`lower::texture::extended_unorm`) are kept routines. A driver that honours the
+    /// calls stay calls. A linear filter emulation's sum (a texel routine) and one combined
+    /// binding's sample emulation (a sampling routine) are kept routines. A driver that honours the
     /// control (NVIDIA's) compiles it once where it would otherwise compile it again inside every
     /// sample that calls it, which made a fragment of a few hundred emulated samples take tens of
     /// seconds to create on an RTX 3090; one that inlines every function (Mesa's) ignores it. Its

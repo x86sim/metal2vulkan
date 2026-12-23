@@ -406,11 +406,9 @@ impl Plan {
         }
         // A shared routine's words are its callers', once, as are a heap handle's
         // out-of-bounds-alpha masks.
-        let access = access::routine_words(&self.families.access);
         let heap = texture::routine_words(&self.families.texture, &self.families.access);
         let sampler = sampler::routine_words(&self.families.sampler);
         for (name, words) in arith::routine_words(&self.families.arith)
-            .chain(access)
             .chain(heap)
             .chain(sampler)
         {
@@ -751,6 +749,7 @@ fn route_air(cx: &SelectCx<'_>, op: &AirIntrinsic, decl: FuncId) -> Route {
         | A::SimdMatrix(_) => Route::Family(LowerFamily::Simd),
         A::Sync(_) | A::Derivative(_) => Route::Family(LowerFamily::Barrier),
         A::Fragment(_) | A::Interpolate(_) => Route::Family(LowerFamily::Fragment),
+        A::MaskVote(_) => Route::Refuse(invariant("a mask's vote survived canonicalization")),
         // A read of an argument the function constants removed, which specialization made.
         A::FunctionConstant(
             FunctionConstant::AbsentRead(_) | FunctionConstant::AbsentMemory(_),
@@ -1550,8 +1549,7 @@ fn finish(
     sync::memory_model::finish(&mut cx)?;
     arith::finish(&mut cx, m)?;
 
-    // An object function's partial threadgroups read its region, which a folded variant's slot
-    // plan then reads from its record; so do a kernel's under its input.
+    // An object function's partial threadgroups read its region; so do a kernel's under its input.
     mesh::plan_partial_groups(&mut cx)?;
     let slots = access::finish_slots(&mut cx, m)?;
     sync::memory_model::finish_coherent_slots(&mut cx, &slots)?;
@@ -1594,7 +1592,7 @@ fn finish(
     let widest = !variant
         && !quad_free
         && widest_pin == simd::WidestPin::Weighed
-        && simd::widest_pin(&cx, m)?;
+        && simd::widest_pin(&cx, &sel.strategy, uniformity.as_ref(), m)?;
     let mut tier = if variant || widest {
         if variant {
             cx.facts.insert(RuntimeFact::EmulatedSimdgroups);
@@ -1606,17 +1604,6 @@ fn finish(
         subgroup::tier(&cx.simd, stage, model)?
     };
     cx.families.simd.quad_free = quad_free;
-    // A flat grid of the call's threadgroups returns its invocations past the grid before the
-    // body (`dispatch::emit_entry`), so the rest of their workgroup cannot meet a workgroup
-    // synchronization: a module that would hold one (the emulated tier's exchanges, or a
-    // simdgroup barrier emitted at workgroup scope where the subgroup is not the simdgroup) is
-    // refused, and its dispatch runs split instead.
-    if cx.inputs.flat_grid && cx.inputs.call_threadgroups {
-        let set = simd::divergent::SyncSet::WorkgroupBarriers { stage, tier };
-        if tier == Tier::Emulated || sel.strategy.iter().flatten().any(|s| set.holds(s)) {
-            return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
-        }
-    }
     if tier == Tier::Emulated {
         match simd::workgroup::check(
             &mut cx,
@@ -1715,7 +1702,8 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// control points and patches, and a plain vertex function's layouts that the de-indexed and
 /// private list forms and a pipeline made for indirect command buffers pull; the render encoder's alpha test
 /// reference code a fragment function under the private alpha test compares with
-/// (`PushField::AlphaTestReference`); the index of the sampled-texture array's element a
+/// (`PushField::AlphaTestReference`); the positions of the pass's samples
+/// (`PushField::SamplePositions`); the index of the sampled-texture array's element a
 /// fragment function reads a colour attachment through (`PushField::FetchedColor`, framebuffer
 /// fetch on a device with neither ordered form), and the second-plane array's element of its
 /// alpha plane where the attachment holds one (`PushField::FetchedPlane`); the stencil bit a fragment function whose
@@ -1727,18 +1715,43 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// count, at or past which a vertex function that writes `[[viewport_array_index]]` stores
 /// `ViewportIndex` 0 (`PushField::ViewportCount`); the draw's viewport depth range, which a
 /// vertex function under the depth range fold folds into its position
-/// (`PushField::DepthRangeFold`); and a vertex function's indirect command buffer
+/// (`PushField::DepthRangeFold`), and the map of its viewport, which one under the viewport fold
+/// does (`PushField::ViewportFold`); and a vertex function's indirect command buffer
 /// execution range and command (`PushField::IndirectRange`, `PushField::IndirectSequence`,
-/// `PushField::IndirectBase`). Its
+/// `PushField::IndirectBase`), or its commands' records and their layout
+/// (`PushField::IndirectRecords`, `PushField::IndirectLayout`), which a fragment function reads
+/// too. Its
 /// fields past the push window are a parameter block, whose address the window holds. Its refusal
 /// names the first form the plan holds that they do not lower ([`identity_refusal`]).
 fn identity_admits(plan: &Plan) -> Result<(), Error> {
     match identity_refusal(plan) {
         None => Ok(()),
-        Some((cause, form)) => Err(Unsupported::identity(cause)
-            .naming(DiagName::new(form))
-            .into()),
+        Some(form) => Err(identity_unsupported(form)),
     }
+}
+
+/// The identity domains' refusal of a form a plan holds, by its cause and name.
+fn identity_unsupported((cause, form): (IdentityCause, String)) -> Error {
+    Unsupported::identity(cause)
+        .naming(DiagName::new(form))
+        .into()
+}
+
+/// What the identity domains refuse of texture slot `slot`: its type or its bound texture's state.
+fn texture_state(slot: SlotRef) -> (IdentityCause, String) {
+    (
+        IdentityCause::TextureState,
+        format!(
+            "texture argument {slot:?}: a type the identity arrays hold no element of, or state of \
+             the bound texture beyond its resource ID"
+        ),
+    )
+}
+
+/// The refusal of a plan that reads texture slot `slot` in a form the identity arrays hold no
+/// element of ([`identity_admits`]).
+pub(crate) fn refuse_texture_state(slot: SlotRef) -> Error {
+    identity_unsupported(texture_state(slot))
 }
 
 /// Whether the identity domains push encoder value `field`, placed at `loc`, for a plan whose
@@ -1768,6 +1781,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::StageInStride(_)
         | PushField::VertexBufferStride(_)
         | PushField::AlphaTestReference
+        | PushField::SamplePositions
         | PushField::FetchedColor { .. }
         | PushField::FetchedPlane { .. }
         | PushField::StencilBit
@@ -1775,14 +1789,16 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::PrivateArenaAddress
         | PushField::ViewportCount
         | PushField::DepthRangeFold
+        | PushField::ViewportFold
         | PushField::IndirectRange
         | PushField::IndirectSequence
-        | PushField::IndirectBase => true,
+        | PushField::IndirectBase
+        | PushField::IndirectRecords
+        | PushField::IndirectLayout => true,
         PushField::CaptureIndexAddress
         | PushField::AmplificationId
         | PushField::AmplificationLayerOffset
         | PushField::AmplificationViewportOffset
-        | PushField::ReplayRegionAddress
         | PushField::BaseVertexInstance
         | PushField::VerticesPerPrimitive
         | PushField::TessellationFactorOffset
@@ -1826,7 +1842,7 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
     let t = &plan.families.texture;
     // An argument buffer's texture is the element its resource ID's index names in its class's
     // array (`access::handle::emit_identity_handle`), with no other class to read it through and
-    // nothing from a handle-table entry but its word's out-of-bounds alpha.
+    // nothing of its word but the out-of-bounds alpha.
     for h in t.heap.values() {
         if h.decl.as_ref().and_then(texture::identity_class) != h.class {
             return Some((
@@ -1837,37 +1853,24 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
         }
     }
     if let Some(s) = t.slots.values().find(|s| !s.identity_lowered()) {
-        return Some((
-            IdentityCause::TextureState,
-            format!(
-                "texture argument {:?}: a type the identity arrays hold no element of, or state \
-                 of the bound texture beyond its resource ID",
-                s.slot
-            ),
-        ));
+        return Some(texture_state(s.slot));
     }
     // Samples only of a texture slot or an argument buffer's texture through a runtime sampler
-    // slot or a constexpr sampler (`sampler::IdentitySampling`, `SamplerPlan::heap_identity`), of
-    // an argument buffer's texture through an argument buffer's sampler (its resource ID the
-    // handle, `access::handle::emit_identity_sampler`), a runtime sampler's word read from its
+    // slot, a constexpr sampler (`sampler::IdentitySampling`, `SamplerPlan::heap_identity`) or an
+    // argument buffer's sampler (its resource ID the handle,
+    // `access::handle::emit_identity_sampler`), a runtime sampler's word read from its
     // resource ID, and a 1D or 2D texture slot's bicubic sample, the bound format's treatment read
     // from its push field (`PushField::BicubicTexels`): no specialization of a slot's state.
     // Constexpr samplers a lane chooses among beside an argument buffer's texture read the set-1
     // sampler array at the chosen candidate's pushed index (`SamplerPlan::heap_array_identity`) or
     // are a switch over them.
     let sampled = &plan.families.sampler;
-    let refused = [
-        (
-            !(sampled.combined.iter()).all(|k| sampled.identity.contains_key(k)),
-            "a texture argument sampled through a sampler the identity sampling does not take",
-        ),
-        (
-            (sampled.slots.values()).any(|r| r.min_level),
-            "a sampler argument whose minimum level the function specializes",
-        ),
-    ];
-    if let Some((_, form)) = refused.iter().find(|(refused, _)| *refused) {
-        return Some((IdentityCause::SamplerState, (*form).to_owned()));
+    if !(sampled.combined.iter()).all(|k| sampled.identity.contains_key(k)) {
+        return Some((
+            IdentityCause::SamplerState,
+            "a texture argument sampled through a sampler the identity sampling does not take"
+                .to_owned(),
+        ));
     }
     if let Some(f) = plan.facts.iter().find(|f| identity_unsourced(f)) {
         return Some((

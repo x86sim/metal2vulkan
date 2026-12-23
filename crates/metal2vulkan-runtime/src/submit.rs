@@ -78,6 +78,7 @@ use crate::command::{self, CbInner, CommandBufferError, DeviceLoss, Handler, Pen
 use crate::complete;
 use crate::counters::{home_moves, Counters, Gauge, Metric, Part, Site};
 use crate::device::{lock, Core};
+use crate::either;
 use crate::error::Error;
 use crate::event::EventInner;
 use crate::fault::{self, Timed};
@@ -242,6 +243,9 @@ pub(crate) struct Work {
     /// once, held weakly: the next group to go takes those copies ([`WorkState::close`]). A
     /// texture's release adds without the work lock, which its drop may run under.
     owed: Mutex<Vec<Weak<BufferInner>>>,
+    /// The Managed buffers a texture over their device copies in an image of its own was made of,
+    /// each once, held weakly ([`Work::list_over`]).
+    over: Mutex<Vec<Weak<BufferInner>>>,
     /// For the device tests: a commit began its count of the wait for the work lock.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) counting: AtomicBool,
@@ -452,8 +456,8 @@ pub(crate) struct Upload {
     /// ahead of a group's command buffers with uploads that signal no value of their own
     /// (`submit`): the restoring make then waits for the group's first part too.
     restores: Vec<Arc<AtomicBool>>,
-    /// The buffer ranges its zero fills wrote since its last barrier ([`Work::fill`]), at most
-    /// one a call ([`UPLOAD_ENTRIES`]).
+    /// The buffer ranges its zero fills and other ordered writes wrote since its last barrier
+    /// ([`Work::fill`], [`Work::write`]), at most one a call ([`UPLOAD_ENTRIES`]).
     filled: Vec<Filled>,
     /// Where it recorded a barrier between its fills: the ranges its fills wrote before the
     /// first, which a fill of an upload before it in the same submission may meet
@@ -468,7 +472,8 @@ pub(crate) struct Upload {
     waits: Vec<vk::Semaphore>,
 }
 
-/// A zero fill's buffer and its range of bytes.
+/// The buffer and the range of bytes of a zero fill, or of another ordered write
+/// ([`Work::write`]).
 type Filled = (vk::Buffer, u64, u64);
 
 /// For the device tests: submit infos that wait, each as its first command buffer and its waits'
@@ -864,7 +869,9 @@ impl Upload {
     }
 }
 
-/// One queue's group: what one `vkQueueSubmit2` submits of it.
+/// One queue's group: what one `vkQueueSubmit2` submits of it. The empty one ([`Default`]) is a
+/// submission of no command buffer's: an upload alone.
+#[derive(Default)]
 struct Batch {
     /// The place of the first command buffer with a segment in it.
     first: u64,
@@ -1132,6 +1139,7 @@ impl Work {
             wake_at: AtomicU64::new(u64::MAX),
             released: AtomicU64::new(0),
             owed: Mutex::new(Vec::new()),
+            over: Mutex::new(Vec::new()),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             counting: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1354,7 +1362,8 @@ impl Work {
     /// whose command buffers' last was committed after the call. The upload keeps each of `held`
     /// until it retires, and `stage`, the staging of a copy [`stage`](Self::stage) gave, its span
     /// of a region until the submission completes. A texture of `held` not yet in its home
-    /// layout is moved there first.
+    /// layout is moved there first, in the upload that goes ahead of every command buffer
+    /// committed since it was made ([`WorkState::current_holding`]).
     ///
     /// Where the uploads not yet submitted are full ([`UPLOAD_ENTRIES`], [`UPLOAD_BYTES`]),
     /// they are submitted and the call waits for them to complete first, without the lock. Where
@@ -1407,7 +1416,8 @@ impl Work {
     }
 
     /// `didModifyRange:` of a Managed buffer with a device copy: the consumer's bytes
-    /// `start..end` of `buffer` changed. The range is only named, merged with the buffer's others
+    /// `start..end` of `buffer` changed, `whole` where the copy-in may take all of it in their
+    /// place ([`crate::ModifiedRange`]). The range is only named, merged with the buffer's others
     /// where they overlap or touch, holding the buffer weakly; the first commit whose encoders name
     /// the buffer copies it in ([`capture`](Self::capture)) where the buffer still lives. It
     /// allocates nothing.
@@ -1418,12 +1428,13 @@ impl Work {
         buffer: &Arc<BufferInner>,
         start: u64,
         end: u64,
+        whole: bool,
     ) -> Result<(), Error> {
         let mut state = self.lock();
         if state.closed {
             return Err(Error::Quiesced);
         }
-        state.changes.add(buffer, start, end);
+        state.changes.add(buffer, start, end, whole);
         Ok(())
     }
 
@@ -1506,13 +1517,7 @@ impl Work {
     ) -> Result<(), Error> {
         let mut state = self.room(core)?;
         let device = &core.device;
-        let upload = state.current(core)?;
-        let homes: Vec<Homing> = (held.iter())
-            .filter_map(|item| match item {
-                Held::Texture(image) => image.homing(),
-                _ => None,
-            })
-            .collect();
+        let (upload, homes) = state.current_holding(core, &held)?;
         upload.home(core, &homes);
         record(device, upload);
         upload.entries += 1;
@@ -1875,6 +1880,34 @@ impl Work {
         }
     }
 
+    /// A texture over `buffer`'s device copy in an image of its own is made: the device lists the
+    /// buffer, once in its life, for [`Work::managed_owing`]. Buffers gone leave the list where it
+    /// would grow, so it never exceeds twice the live ones it lists.
+    pub(crate) fn list_over(&self, buffer: &Arc<BufferInner>) {
+        if buffer.over_entries().listed() {
+            return;
+        }
+        let mut over = lock(&self.over);
+        if over.len() == over.capacity() {
+            over.retain(|buffer| buffer.strong_count() > 0);
+            let live = over.len();
+            over.reserve_exact(live.max(capture::SWEEP_FLOOR));
+        }
+        over.push(Arc::downgrade(buffer));
+    }
+
+    /// The Managed buffers whose device copies are behind what a commit that names them would
+    /// make them: with ranges named and not taken, or made since the last commit
+    /// (`crate::capture`), or with a copy back owed by a texture over them, live or released
+    /// (`crate::over::ManagedOvers`). A buffer may be named more than once.
+    pub(crate) fn managed_owing(&self) -> Vec<Arc<BufferInner>> {
+        let mut owing: Vec<Arc<BufferInner>> = self.lock().changes.owing().collect();
+        let over: Vec<Arc<BufferInner>> =
+            lock(&self.over).iter().filter_map(Weak::upgrade).collect();
+        owing.extend((over.into_iter()).filter(|buffer| buffer.over_entries().owes_back()));
+        owing
+    }
+
     /// The consumer released `block`: where an upload not yet submitted holds it, the release is
     /// a held one ([`release`](Self::release)), and its length counts against their
     /// [`UPLOAD_BYTES`].
@@ -2011,7 +2044,46 @@ impl Work {
         end: u64,
     ) -> Result<(), Error> {
         let zeros = fill::zeros_for(core, start, end)?;
-        self.record_upload(core, None, [held], |device, upload| {
+        self.ordered(core, [held], (buffer, start, end), |device, upload| {
+            // SAFETY: the upload's command buffer is recording, under the lock; `held` holds the
+            // buffer, which has every usage, `start..end` lies in it, and `zeros` is what
+            // `zeros_for` answered for it.
+            unsafe { fill::record(device, upload, zeros, buffer, (start, end), 0) }
+        })
+    }
+
+    /// Records with `record`, given the device and the upload's command buffer, writes of bytes
+    /// `start..end` of `block`, a Private block the consumer may have placed other things in, into
+    /// the upload, ordered after its earlier writes of those bytes as a fill is
+    /// ([`fill`](Self::fill)). The upload keeps each of `held`, `block` among them, until it
+    /// retires.
+    ///
+    /// Err: as [`upload`](Self::upload).
+    pub(crate) fn write<const N: usize>(
+        &self,
+        core: &Core,
+        (block, start, end): (&Block, u64, u64),
+        held: [Held; N],
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(), Error> {
+        let (buffer, base) = block.memory.range(0);
+        self.ordered(core, held, (buffer, base + start, base + end), record)?;
+        if block.memory.host_unwritten() {
+            self.private_changed(block.memory.id, (start, end));
+        }
+        Ok(())
+    }
+
+    /// [`upload`](Self::upload) of commands that write bytes `start..end` of `buffer`, after a
+    /// barrier where they meet bytes an earlier such call of the upload wrote.
+    fn ordered<const N: usize>(
+        &self,
+        core: &Core,
+        held: [Held; N],
+        (buffer, start, end): Filled,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(), Error> {
+        self.record_upload(core, None, held, |device, upload| {
             let meets = |&(filled, from, to): &Filled| filled == buffer && from < end && start < to;
             if upload.filled.iter().any(meets) {
                 record::barrier(device, upload.command, Reach::Commands);
@@ -2022,10 +2094,7 @@ impl Work {
                 upload.filled.clear();
             }
             upload.filled.push((buffer, start, end));
-            // SAFETY: the upload's command buffer is recording, under the lock; `held` holds the
-            // buffer, which has every usage, `start..end` lies in it, and `zeros` is what
-            // `zeros_for` answered for it.
-            unsafe { fill::record(device, upload.command, zeros, buffer, (start, end), 0) }
+            record(device, upload.command);
         })
     }
 
@@ -2298,6 +2367,48 @@ impl WorkState {
             None => Upload::begin(core, number)?,
         };
         Ok(self.upload.insert(upload))
+    }
+
+    /// The upload a call made now that holds `held` records into ([`current`](Self::current)), and
+    /// the moves home it records ahead of the call: those of the images of `held` made since the
+    /// last commit. An image made before it moves in the upload sealed at that commit, which lists
+    /// it ([`Upload::homes`]) and goes ahead of the committed command buffers: the move and its
+    /// zeroing may discard every byte of the image, those a command buffer committed since writes
+    /// among them, so it never waits for a later upload. An upload sealed by a flush alone, with no
+    /// commit since, takes none: the move goes with the call, ahead of the next commit still.
+    ///
+    /// Err: as [`current`](Self::current).
+    fn current_holding(
+        &mut self,
+        core: &Core,
+        held: &[Held],
+    ) -> Result<(&mut Upload, Vec<Homing>), Error> {
+        let number = self.current(core)?.number;
+        let mut homes = Vec::new();
+        for item in held {
+            let Held::Texture(image) = item else {
+                continue;
+            };
+            let Some(homing) = image.homing() else {
+                continue;
+            };
+            let listed = Arc::as_ptr(image);
+            // The newest, as a drawable's image is listed once for each acquire. An upload in
+            // `sealed` still records: only the submission that takes it from there, under this
+            // lock, ends its command buffer (`submit`).
+            let sealed = (self.sealed.iter_mut().rev())
+                .filter(|upload| upload.number < number)
+                .find(|upload| (upload.homes.iter()).any(|home| home.as_ptr() == listed));
+            match sealed {
+                Some(upload) => {
+                    upload.home(core, &[homing]);
+                    upload.entries += 1;
+                    upload.held.push(Held::Texture(Arc::clone(image)));
+                }
+                None => homes.push(homing),
+            }
+        }
+        Ok((self.current(core)?, homes))
     }
 
     /// The uploads not yet submitted, oldest first.
@@ -2701,8 +2812,6 @@ impl WorkState {
                 ..
             }) = fifo.entries.pop_front()
             {
-                // Nothing of it goes to the GPU, so nothing of it is left to submit: its submitted
-                // handlers run after its scheduled ones.
                 let scheduled = std::mem::take(&mut pending.handlers.scheduled);
                 cb.scheduled(now, !scheduled.is_empty());
                 if !scheduled.is_empty() {
@@ -2751,30 +2860,7 @@ impl WorkState {
         let place = entry.place;
         let group = fifo.group.get_or_insert_with(|| Batch {
             first: place,
-            segments: Vec::new(),
-            finished: Vec::new(),
-            parts_of: Vec::new(),
-            count: 0,
-            partial: false,
-            run: 0,
-            starts: Vec::new(),
-            leads: Vec::new(),
-            copy_ins: Vec::new(),
-            seen: 0,
-            unseen: 0,
-            apart: false,
-            held: false,
-            watch: Vec::new(),
-            leans: Leans::default(),
-            overs: Vec::new(),
-            backs: Vec::new(),
-            written: Vec::new(),
-            wrote: Vec::new(),
-            reached: Vec::new(),
-            released: Vec::new(),
-            handed: Vec::new(),
-            flushes: None,
-            lost: None,
+            ..Batch::default()
         });
         if leads {
             group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
@@ -2810,8 +2896,10 @@ impl WorkState {
             }
         }
         // A copy two segments lean on counts as a draw's at rows slots where both used it so
-        // alone (`OverCopy::draw_rows`).
-        for copy in segment.overs.leaning() {
+        // alone (`OverCopy::draw_rows`). Into an image an earlier segment writes whole first, none:
+        // the image holds that segment's texels, which the leading copy would go ahead of.
+        let leaning = segment.overs.leaning();
+        for copy in leaning.filter(|copy| !group.leans.writes_first(copy.image)) {
             match group.overs.iter_mut().find(|kept| kept.image == copy.image) {
                 Some(kept) => kept.draw_rows &= copy.draw_rows,
                 None => group.overs.push(copy),
@@ -2854,6 +2942,9 @@ impl WorkState {
                 }
             }
         }
+        // Each call recorded with two pipelines is left the one to run, as late as this for a
+        // texture made while the segment waited (`crate::either`).
+        either::settle(counters, &segment.either);
         let mut staged = stage(segment, at, &mut group.watch);
         if !segment.binary_waits.is_empty() {
             let waits = segment.binary_waits.iter().map(|&(wait, _)| wait).collect();
@@ -2965,19 +3056,24 @@ impl WorkState {
         let partial = batch.partial;
         let head =
             (fifo.entries.front().filter(|_| partial)).and_then(|entry| entry.pending.as_ref());
+        // One the command buffer first writes whole takes none, its own copy back to come. It
+        // still takes it where a later submission carries its last segment, as the write may be
+        // there, behind another queue's read.
         let readers = (batch.finished.iter())
             .filter(|(_, _, error)| error.is_none())
-            .map(|(_, pending, _)| pending)
-            .chain(head)
-            .filter(|pending| !pending.gpu.managed_imaged.is_empty() && !pending.gpu.is_empty());
-        for pending in readers {
-            for texture in &pending.gpu.managed_imaged {
+            .map(|(_, pending, _)| (pending, true))
+            .chain(head.map(|pending| (pending, false)))
+            .filter(|(pending, _)| {
+                !pending.gpu.managed_imaged.is_empty() && !pending.gpu.is_empty()
+            });
+        for (pending, last) in readers {
+            for (texture, whole) in &pending.gpu.managed_imaged {
                 let Some(buffer) = texture.managed_over() else {
                     continue;
                 };
                 let taken =
                     (buffer.over_entries()).take_into(texture.id(), pending.seq, &mut batch.backs);
-                batch.overs.extend(taken);
+                batch.overs.extend(taken.filter(|_| !(last && *whole)));
             }
         }
         // Over a block no host write reaches, a texture takes its copy in only where an event
@@ -2986,7 +3082,8 @@ impl WorkState {
         let through = batch.leads.last().copied().unwrap_or(0);
         let private = &mut self.private_overs;
         (batch.overs).retain(|copy| !copy.on_events || private.takes(copy, through));
-        self.private_overs.wrote(&batch.leans);
+        let first = batch.leads.first().copied().unwrap_or(0);
+        self.private_overs.wrote(&batch.leans, first);
         // The copy-ins captured at or before the number of a command buffer that goes first in
         // it, each ahead of the first such one, and the copies back owed to the textures over
         // their ranges by writes submitted before, which its upload makes first
@@ -3333,6 +3430,11 @@ pub(crate) fn run(core: Arc<Core>) {
     let work = &core.work;
     let mut state = work.lock();
     loop {
+        // Read before the pass: only a pass that began with the stop set sends every group a queue
+        // holds. One that comes while a pass has given the lock up (for scheduled handlers, or
+        // around a submission) is the next round's, and so are the uploads a flush asks for then,
+        // for a call that waits for them: each sets `dirty`, so that round follows at once.
+        let stop = state.stop;
         if state.lost() {
             let submitted = state.progress;
             let error = |pending: Option<&Pending>| CommandBufferError::DeviceLost {
@@ -3361,7 +3463,7 @@ pub(crate) fn run(core: Arc<Core>) {
         } else {
             state = pass(&core, state);
         }
-        if state.stop {
+        if stop && state.flush == 0 {
             let ended: Vec<Ended> = (state.fifos.drain(..))
                 .flat_map(|fifo| end(fifo.entries, |_| CommandBufferError::NotRun))
                 .collect();
@@ -3463,7 +3565,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
         if !uploads.is_empty() {
             state.progress = value;
             drop(state);
-            submit(core, (earlier, value), None, uploads, Batch::empty());
+            submit(core, (earlier, value), None, uploads, Batch::default());
             state = work.lock();
         }
     }
@@ -3502,37 +3604,6 @@ impl Batch {
         };
         let kept = put_ahead(&mut self.segments, &mut self.starts, taken, part);
         self.copy_ins.extend(kept);
-    }
-
-    /// A submission of no command buffer's: an upload alone.
-    fn empty() -> Batch {
-        Batch {
-            first: 0,
-            segments: Vec::new(),
-            finished: Vec::new(),
-            parts_of: Vec::new(),
-            count: 0,
-            partial: false,
-            run: 0,
-            starts: Vec::new(),
-            leads: Vec::new(),
-            copy_ins: Vec::new(),
-            seen: 0,
-            unseen: 0,
-            apart: false,
-            held: false,
-            watch: Vec::new(),
-            leans: Leans::default(),
-            overs: Vec::new(),
-            backs: Vec::new(),
-            written: Vec::new(),
-            wrote: Vec::new(),
-            reached: Vec::new(),
-            released: Vec::new(),
-            handed: Vec::new(),
-            flushes: None,
-            lost: None,
-        }
     }
 }
 
@@ -3656,10 +3727,11 @@ pub(crate) fn parts<L: std::ops::Deref<Target = [P]>, P>(
     parts
 }
 
-/// Orders the zero fills of the uploads one submission carries, oldest first: where a fill an
-/// upload records before any barrier of its own meets bytes a fill of an earlier one wrote since
-/// the last barrier, a barrier ends the upload before it, so the two do not write the same bytes
-/// at once ([`Work::fill`]), counted in `core`'s counters.
+/// Orders the zero fills of the uploads one submission carries, and the other writes of blocks the
+/// consumer places things in ([`Work::write`]), oldest first: where a fill an upload records before
+/// any barrier of its own meets bytes a fill of an earlier one wrote since the last barrier, a
+/// barrier ends the upload before it, so the two do not write the same bytes at once
+/// ([`Work::fill`]), counted in `core`'s counters.
 fn order_fills(core: &Core, uploads: &[Upload]) {
     if uploads.len() < 2 {
         return;
@@ -4091,6 +4163,9 @@ fn submit(
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut sync_fd = None;
+    // The host time just before the submission's calls, 0 where a failure left none to make: the
+    // kernel end of a command buffer that presents, below.
+    let mut called = 0;
     if ok.is_ok() {
         // The host's writes to the Shared memory its command buffers and copy-ins reach are the
         // GPU's before it runs, where the Shared type is not host-coherent (`crate::coherence`).
@@ -4115,7 +4190,8 @@ fn submit(
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (core.work.asking).store(true, Ordering::SeqCst);
         let mut queue = lock(&core.queue);
-        (core.counters).queue_lock_wait(times::host_time().saturating_sub(asked));
+        called = times::host_time();
+        (core.counters).queue_lock_wait(called.saturating_sub(asked));
         // A bind of an import over several dma-bufs since the last submission: this one waits for
         // it, and every later command, in this submission and after it, is ordered after that
         // wait (`crate::import::Sparse`).
@@ -4140,6 +4216,7 @@ fn submit(
         (core.counters).runtime_command_buffers((uploads.len() + copy_ins.len()) as u64);
         split_parts_at_drains(&mut parts);
         let mut sync_used = false;
+        core.done.submitting(value);
         let mut lost = |err: CallError| match err {
             CallError::Submit(result, timing) => {
                 timed = Some(timing);
@@ -4211,8 +4288,10 @@ fn submit(
             // here, its own scheduled handlers' included, waits on a submitted signal. They run
             // before the completion thread learns of it below, so before its completed handlers.
             // One whose submission failed, or that was withdrawn from it, is not scheduled; its
-            // scheduled handlers run as it retires.
-            let now = times::host_time();
+            // scheduled handlers run as it retires. Its kernel end is the host time before the
+            // calls, not after them, as the GPU may have run it by their return: no command
+            // buffer an Apple M3 Max ran ended on the GPU before its kernel end (probe
+            // `command_buffer_time_order.m` in the conformance crate).
             for (cb, pending, error) in &mut finished {
                 if error.is_none() && withdrawn.contains(&pending.seq) {
                     *error = Some(CommandBufferError::OutOfMemory);
@@ -4220,7 +4299,7 @@ fn submit(
                 }
                 if error.is_none() && pending.gpu.presents() {
                     let scheduled = std::mem::take(&mut pending.handlers.scheduled);
-                    cb.scheduled(now, !scheduled.is_empty());
+                    cb.scheduled(called, !scheduled.is_empty());
                     if !scheduled.is_empty() {
                         command::run_scheduled(Arc::clone(cb), scheduled);
                     }
@@ -4356,41 +4435,28 @@ fn call(
         let first = info.commands.first().map(|command| command.command_buffer);
         lock(&core.work.waiting_infos).push((first, waits));
     }
+    // Read before the call begins: the makings of imports it follows (`crate::settle`).
+    let makings = core.settle.makings();
     let call = core.submit_calls.enter();
     if call.entered_in_free() {
         core.counters.count(Metric::SubmissionsDuringFrees);
     }
-    let began = times::host_time();
-    // For the device tests: the call fails as out of device memory, before the driver is called,
-    // once the calls to pass have gone (`Core::fail_submits`, `Core::pass_submits`).
-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-    let failed = {
-        let (ordering, less) = (Ordering::Relaxed, |left: u32| left.checked_sub(1));
-        (core.pass_submits.try_update(ordering, ordering, less)).is_err()
-            && (core.fail_submits.try_update(ordering, ordering, less)).is_ok()
-    };
-    #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
-    let failed = false;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    let fence = if last {
-        core.done
-            .sync_fence(&core.device)
-            .unwrap_or(vk::Fence::null())
-    } else {
-        vk::Fence::null()
-    };
+    let fence = (last.then(|| core.done.sync_fence(&core.device)).flatten()).unwrap_or_default();
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let (fence, _) = (vk::Fence::null(), last);
-    let result = match failed {
-        true => Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
-        // SAFETY: every command buffer is executable and in no other pending submission; each
-        // wait is a sparse bind's, on a signal submitted earlier, an exported surface's release
-        // point (a sync file imported into its own binary semaphore for this one wait,
-        // `crate::release`), or a consumer drawable acquire binary semaphore
-        // (`CommandBuffer::acquire_drawable`), and every signal raises its semaphore; the queue is
-        // held. The last part alone can take an unsignaled fence with no outstanding submission.
-        false => unsafe { core.device.queue_submit2(*queue, &infos, fence) },
-    };
+    let began = times::host_time();
+    // SAFETY: every command buffer is executable and in no other pending submission; each wait is
+    // a sparse bind's, on a signal submitted earlier, an exported surface's release point (a sync
+    // file imported into its own binary semaphore for this one wait, `crate::release`), or a
+    // consumer drawable acquire binary semaphore (`CommandBuffer::acquire_drawable`), and every
+    // signal raises its semaphore; the queue is held. The last part alone takes a fence, unsignaled
+    // and in no pending submission.
+    let result = unsafe { queue_submit2(core, *queue, &infos, fence) };
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    std::thread::sleep(std::time::Duration::from_millis(
+        core.late_submits.load(Ordering::Relaxed),
+    ));
     let nanos = times::host_time().saturating_sub(began);
     core.counters.submit_call(nanos);
     let met_free = call.met_free();
@@ -4403,6 +4469,7 @@ fn call(
     let met_free = Some(met_free);
     result
         .map(|()| {
+            (core.settle).submitted(core, makings, || last_work(core, &merged));
             for (cb, waits) in part
                 .iter()
                 .filter_map(|staged| staged.binary_waits.as_ref())
@@ -4412,6 +4479,45 @@ fn call(
             fence != vk::Fence::null()
         })
         .map_err(|result| (result, Timed { nanos, met_free }))
+}
+
+/// `vkQueueSubmit2` with `fence`. For the device tests, the call fails as out of device memory,
+/// before the driver is called, once the calls to pass have gone (`Core::fail_submits`,
+/// `Core::pass_submits`).
+///
+/// # Safety
+///
+/// As `vkQueueSubmit2`'s; `queue` is the device's, held for the call.
+pub(crate) unsafe fn queue_submit2(
+    core: &Core,
+    queue: vk::Queue,
+    infos: &[vk::SubmitInfo2<'_>],
+    fence: vk::Fence,
+) -> Result<(), vk::Result> {
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    {
+        let (ordering, less) = (Ordering::Relaxed, |left: u32| left.checked_sub(1));
+        if (core.pass_submits.try_update(ordering, ordering, less)).is_err()
+            && (core.fail_submits.try_update(ordering, ordering, less)).is_ok()
+        {
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
+    }
+    // SAFETY: the caller's.
+    unsafe { core.device.queue_submit2(queue, infos, fence) }
+}
+
+/// The progress value that completes after a command buffer of `infos`: the last one signalled,
+/// where a command buffer lies at or before its signal.
+fn last_work(core: &Core, infos: &[Info<'_>]) -> Option<u64> {
+    let (last, value) = (infos.iter().enumerate().rev()).find_map(|(index, info)| {
+        (info.signals.iter())
+            .find(|signal| signal.semaphore == core.done.progress)
+            .map(|signal| (index, signal.value))
+    })?;
+    (infos[..=last].iter())
+        .any(|info| !info.commands.is_empty())
+        .then_some(value)
 }
 
 /// Withdraws the command buffers of the guest's from `parts`, the parts of a submission whose

@@ -29,7 +29,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use self::partition::Partition;
 use crate::air::abi::{AbiInt, AirAbi, OutputRole, ParamRole, Stage as AbiStage};
 use crate::air::container::{self, LibraryFunction};
 use crate::air::{self, ConstValue, LinkedCode, LinkedModule, LinkedName, SpecRequest};
@@ -218,8 +217,9 @@ impl<'a> From<&'a MeshPipelineDescriptor> for FragmentPass<'a> {
 
 /// The indices a render pipeline's vertex function writes, each of which it also writes as
 /// written to a raw varying that a fragment function of the pipeline reads in its place:
-/// `[[viewport_array_index]]` and `[[render_target_array_index]]`; and the primitive ID's varying,
-/// which a fragment function reads as its `[[primitive_id]]`.
+/// `[[viewport_array_index]]` and `[[render_target_array_index]]`; the primitive ID's varying,
+/// which a fragment function reads as its `[[primitive_id]]`; and the indirect command's, which one
+/// with buffer arguments finds its command's record by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RawIndices {
     /// `[[viewport_array_index]]` (`IoRole::ViewportIndex`).
@@ -228,6 +228,8 @@ pub struct RawIndices {
     pub layer: bool,
     /// The primitive ID (`IoRole::PrimitiveId`).
     pub primitive_id: bool,
+    /// The indirect command (`IoRole::IndirectCommand`).
+    pub command: bool,
 }
 
 impl<'a> InputsFrom<'a> {
@@ -1787,7 +1789,8 @@ fn interpolated_float_inputs(spec: &air::Entry) -> impl Iterator<Item = VaryingK
 }
 
 /// The indices the specialized entry `spec` writes under `inputs`: a vertex function compiled
-/// under `LoweringInputs::primitive_id_varying` writes the primitive ID's varying.
+/// under `LoweringInputs::primitive_id_varying` writes the primitive ID's varying, one under
+/// `LoweringInputs::indirect_records` the indirect command's.
 fn raw_indices_written(spec: &air::Entry, inputs: &LowerInputs) -> RawIndices {
     let writes = |f: fn(&OutputRole) -> bool| spec.ep.outputs.iter().any(|o| f(&o.role));
     RawIndices {
@@ -1795,10 +1798,11 @@ fn raw_indices_written(spec: &air::Entry, inputs: &LowerInputs) -> RawIndices {
         layer: writes(|r| matches!(r, OutputRole::RenderTargetArrayIndex)),
         primitive_id: inputs.primitive_id_varying
             && matches!(spec.ep.stage, AbiStage::Vertex { .. }),
+        command: inputs.indirect_records && matches!(spec.ep.stage, AbiStage::Vertex { .. }),
     }
 }
 
-/// The indices the specialized entry `spec` reads. The varying keys the specialized fragment entry
+/// The varying keys the specialized fragment entry
 /// `spec` declares inputs of under `inputs`: its user varyings, and the raw indices it reads from
 /// their varyings (`LoweringInputs::viewport_index_varying`,
 /// `LoweringInputs::render_target_array_index_varying`).
@@ -1813,6 +1817,7 @@ fn varyings_read<'a>(
             VaryingKey::render_target_array_index(),
         ),
         (inputs.primitive_id_varying, VaryingKey::primitive_id()),
+        (inputs.indirect_records, VaryingKey::indirect_command()),
     ];
     spec.ep
         .params
@@ -1824,6 +1829,7 @@ fn varyings_read<'a>(
         .chain(raw.into_iter().filter_map(|(read, k)| read.then_some(k)))
 }
 
+/// The indices the specialized entry `spec` reads.
 fn raw_indices_read(spec: &air::Entry) -> RawIndices {
     use crate::air::abi::Builtin;
     let reads = |b: Builtin| {
@@ -1836,6 +1842,8 @@ fn raw_indices_read(spec: &air::Entry) -> RawIndices {
         viewport: reads(Builtin::ViewportArrayIndex),
         layer: reads(Builtin::RenderTargetArrayIndex),
         primitive_id: reads(Builtin::PrimitiveId),
+        command: (spec.ep.params.iter())
+            .any(|p| matches!(p.role, ParamRole::Buffer(_) | ParamRole::ArgumentBuffer(_))),
     }
 }
 
@@ -2611,7 +2619,7 @@ pub(crate) fn kernel_observes_partition(
             Shared::Entry(entries, fd),
             |r| {
                 let ordered = ordered_entry(r, m)?;
-                Ok(partition::partition(&ordered.spec) != Partition::Oblivious)
+                Ok(partition::observes(&ordered.spec))
             },
         )
     })
@@ -2720,6 +2728,19 @@ pub(crate) fn fragment_inputs(
     let mut out = v.lowering_inputs(crate::pipeline::sym::Stage::Fragment);
     out.multisampled = d.raster_sample_count > 1 && d.rasterization_enabled;
     out.max_call_stack_depth = call_stack_input(d.max_call_stack_depth);
+    // Where the function writes color 0's alpha as one, it goes by the attachments that gives.
+    let opaque = (d.alpha_to_one)
+        .then(|| {
+            let colors = d.color_attachments;
+            crate::pipeline::color_writes::opaque_color(colors, d.alpha_to_coverage, p)
+        })
+        .flatten();
+    out.opaque_color = opaque.is_some();
+    let d = FragmentPass {
+        color_attachments: opaque.as_ref().unwrap_or(d.color_attachments),
+        alpha_to_one: d.alpha_to_one && opaque.is_none(),
+        ..d
+    };
     // Every attachment's, whether the function writes it or not: the map needs no decode, and the
     // function records the entries of those it writes.
     let modes = (
@@ -2737,11 +2758,8 @@ pub(crate) fn fragment_inputs(
         d.color_attachments,
         d.texture_write_rounding_mode,
     );
-    out.extended_unorm_colors = crate::pipeline::color_writes::extended_unorm_colors(
-        d.color_attachments,
-        d.alpha_to_one,
-        p,
-    );
+    out.extended_unorm_colors =
+        crate::pipeline::color_writes::extended_unorm_colors(d.color_attachments, p);
     out.word_colors =
         crate::pipeline::color_writes::word_colors(d.color_attachments, d.alpha_to_coverage, p);
     if v.input_attachments || v.tile_image_attachments {
@@ -2841,12 +2859,9 @@ fn instanced_attributes(
 /// The caller's inputs `i` for the specialized entry `spec`, its object payload kept only where it
 /// widens an object or mesh function's payload arena (`LoweringInputs::object_payload`): any other
 /// function, and one whose own arena holds it, compiles as without it. OpenCL mode is kept for a
-/// kernel alone (`LoweringInputs::open_cl_mode`). An object function is always folded
-/// (`LoweringInputs::folded_groups`): its draws run any object grid Metal runs in pieces within the
-/// task stage's limits (`bind::mesh_arguments`), its one grid form.
+/// kernel alone (`LoweringInputs::open_cl_mode`).
 fn given_inputs(spec: &air::Entry, i: &LowerInputs) -> LowerInputs {
     let mut out = i.clone();
-    out.folded_groups = i.folded_groups || matches!(spec.ep.stage, AbiStage::Object { .. });
     out.open_cl_mode = i.open_cl_mode && matches!(spec.ep.stage, AbiStage::Kernel { .. });
     out.object_payload = i.object_payload.filter(|&bytes| {
         matches!(
@@ -2899,11 +2914,14 @@ fn lower_inputs_with(
         }
         InputsFrom::Vertex(desc, variant, depth, primitive_id, indirect, widened) => {
             let attributes = declared_attributes(spec);
-            // The primitive ID's de-indexed form, the private list form and a state made for
-            // indirect command buffers pull every attribute, whatever the caller's projection
-            // would fetch in fixed function: a command binds its vertex buffers by address alone.
-            let pull_every =
-                variant.primitive_id_indices.is_some() || variant.private_list || indirect;
+            // The primitive ID's de-indexed form, the private list form, the pulled variant and a
+            // state made for indirect command buffers pull every attribute, whatever the caller's
+            // projection would fetch in fixed function: a command binds its vertex buffers by
+            // address alone.
+            let pull_every = variant.primitive_id_indices.is_some()
+                || variant.private_list
+                || variant.pulled_attributes
+                || indirect;
             let projection = crate::pipeline::link::vertex::vertex_fetch_projection_for(
                 desc,
                 &attributes,
@@ -2938,6 +2956,9 @@ fn lower_inputs_with(
             // fragment function reads the varying without the field.
             out.primitive_id_varying =
                 written.primitive_id && read.primitive_id && !primitive_id_varying_on(p);
+            // Behind a vertex function that hands on its indirect command, a fragment function
+            // with buffer arguments reads the ones its command binds from the command's record.
+            out.indirect_records = written.command && read.command;
             out.primitive_varyings = varyings_read(spec, &out)
                 .filter(|k| primitive.contains(k))
                 .collect();
@@ -3127,7 +3148,7 @@ struct Analyzed {
     ordered: Arc<Specialized>,
     inputs: LowerInputs,
     memory: crate::memory::plan::MemoryPlan,
-    observed: Partition,
+    observed: bool,
     image_only: bool,
     unbound: unbound::Unbound,
 }
@@ -3167,8 +3188,7 @@ impl Analyzed {
             } else {
                 memory.tg_metal_static
             },
-            partition_oblivious: observed == Partition::Oblivious,
-            partition_simdgroups: observed == Partition::Simdgroups,
+            partition_oblivious: !observed,
             image_only: self.image_only,
         };
         Ok((plan, kernel))
@@ -3202,30 +3222,14 @@ fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Anal
         _ => None,
     };
     let inputs = lower_inputs_with(spec, r.inputs, p, cache, m)?;
-    // A partial threadgroups variant runs a direct `dispatchThreads`, whose invocations past the
-    // grid it walks: none of the other forms. It is refused first, so the variant asked with
-    // another form is refused as itself.
-    if inputs.partial_threadgroups && (inputs.flat_grid || inputs.folded_groups) {
+    // A partial threadgroups variant runs a kernel's direct `dispatchThreads`, whose invocations
+    // past the grid it walks; an object function has its one grid form.
+    if inputs.partial_threadgroups && matches!(spec.ep.stage, AbiStage::Object { .. }) {
         let other_form = crate::error::PartialThreadgroupsCause::OtherForm;
         return Err(Unsupported::partial_threadgroups(other_form).into());
     }
-    // A flat variant runs its grid in threadgroups of its own: only a kernel that does not observe
-    // its partition computes the same there; one of the call's threadgroups, also a kernel that
-    // observes it through its simdgroups alone.
-    let observed = partition::partition(spec);
+    let observed = partition::observes(spec);
     let image_only = images::image_only(spec);
-    let flat_runs = match inputs.call_threadgroups {
-        false => observed == Partition::Oblivious,
-        true => observed <= Partition::Simdgroups,
-    };
-    if inputs.flat_grid && !flat_runs {
-        return Err(Unsupported::not_representable(Feature::GpuEncodedIndirectCommands).into());
-    }
-    // A folded variant runs one threadgroup dispatch of its own threadgroup size, not a flat
-    // grid. The call's threadgroups are a flat grid's alone.
-    if inputs.folded_groups && inputs.flat_grid || inputs.call_threadgroups && !inputs.flat_grid {
-        return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
-    }
     let linked: Vec<LinkedKey<'_>> = r.linked.iter().map(|s| s.key).collect();
     let key = key::function_key(
         &ordered.air_hash,
@@ -3303,6 +3307,7 @@ fn lower_bounded<K>(
         crate::lower::emit::Emitted {
             mut module,
             merged,
+            fence_words,
             held,
         },
         entry_weight,
@@ -3332,7 +3337,7 @@ fn lower_bounded<K>(
     // keeps its own).
     drop(ordered);
     // The function's own side effects.
-    let writes_memory = crate::spirv::requirements::writes_memory(&module)?;
+    let writes_memory = crate::spirv::requirements::writes_memory(&module, &fence_words)?;
     // A stencil output drawn by bits runs the function once more for each bit, so its memory
     // writes would be made again.
     if writes_memory && plan.facts.contains(&RuntimeFact::StencilBitDraws) {
@@ -3345,15 +3350,11 @@ fn lower_bounded<K>(
     // native note on every profile, a result below the smallest normal half the device's.
     let mut precision = plan.precision.clone();
     let quantize = plan.families.arith.quantize;
-    // Whether the module computes `half` under the 16-bit float controls
-    // (`lower::arith::narrow::half_controls`), whatever its rounding form.
-    let controls = plan.families.arith.controls;
+    // Whether the device's 16-bit float controls make its conversions Metal's
+    // (`lower::arith::narrow::half_controls`).
+    let controls = crate::lower::arith::narrow::half_controls(p);
     let device_quantize = quantize == crate::spirv::builder::QuantizeForm::Device
         && crate::lower::arith::narrow::quantizes(&module);
-    // A `half` rounded through the device's conversion to 16 bits and back, with no quantize: the
-    // module records the native note.
-    let converts = quantize == crate::spirv::builder::QuantizeForm::Converted
-        && crate::lower::arith::narrow::rounds_by_conversion(&module, m)?;
     // A `half` read from its bits by the device's widening, or encoded to them by its narrowing
     // (every profile: `OpFConvert` with `shaderFloat16`, `UnpackHalf2x16` and `PackHalf2x16`
     // without): a NaN's bits are the device's, recorded. Under the float controls its denormals
@@ -3362,32 +3363,40 @@ fn lower_bounded<K>(
     let widens = crate::lower::arith::narrow::widens_bits(&module, m)?
         || crate::lower::arith::narrow::encodes_bits(&module, m)?;
     let native_widening = widens && !controls;
-    // A `half` rounded through the conversion and its widening under the float controls: Metal's
-    // `half(float)` by the Vulkan spec, but a driver's compiler may fold the pair into the value it
-    // started from or fuse the `float` operation computing the value into the narrowing and round
-    // its exact result once. The module records the native note on every device, a static note of
-    // the rounding.
-    let controlled = quantize == crate::spirv::builder::QuantizeForm::Controlled;
-    let fused = controlled && crate::lower::arith::narrow::rounds_by_conversion(&module, m)?;
-    // A `half` rounded through the device's conversion and its widening, each decorated
-    // `NoContraction`, under the float controls that make it Metal's, computed by the device's
-    // 16-bit arithmetic, which they make Metal's too, or read from its bits by the device's
-    // widening, which they make exact but for a NaN's bits: the entry declares them, and so
+    // A `half` rounded through the device's conversion to 16 bits and its widening, with no
+    // quantize: Metal's `half(float)` by the Vulkan spec under the float controls, the device's own
+    // without them, and a driver's compiler may fold the pair into the value it started from or
+    // fuse the `float` operation computing the value into the narrowing and round its exact result
+    // once. The module records the native note on every device, a static note of the rounding.
+    let sixteen = quantize != crate::spirv::builder::QuantizeForm::Device;
+    let converts = sixteen && crate::lower::arith::narrow::rounds_by_conversion(&module, m)?;
+    // A `half` so rounded, computed by the device's 16-bit arithmetic, or read from its bits or
+    // encoded to them by the device's conversion: the entry declares the 16-bit float controls the
+    // device offers and the Vulkan spec lets it declare (`narrow::controlled_modes`), and so
     // requires the device's float-controls properties for them, and no fact. A driver may fold
     // the round trip whatever the entry declares (NVIDIA's does), or compute the 16-bit arithmetic
     // in `float` unrounded (Intel's Windows driver on a UHD Graphics 630 does): the rounding is
-    // then the device's, the static note recorded below, and the rest is Metal's under them.
-    let declares_controls =
-        controls && (widens || crate::lower::arith::narrow::computes_in_16_bits(&module) || fused);
-    if declares_controls {
-        let modes = crate::lower::arith::narrow::controlled_modes(p).unwrap_or_default();
+    // then the device's, the static note recorded below.
+    let computes = crate::lower::arith::narrow::computes_in_16_bits(&module);
+    let half_values = sixteen && (widens || computes || converts);
+    let strict = plan.families.arith.preserve.contains(&32);
+    let modes = if half_values {
+        crate::lower::arith::narrow::controlled_modes(p, strict)
+    } else {
+        Vec::new()
+    };
+    if half_values {
         module.declare_modes(&modes)?;
     }
-    // Those controls without `DenormPreserve` for 16 bits, which the device does not offer: each
-    // `half` they cover is Metal's but a denormal, which the device may flush. Recorded by every
-    // module that declares them so, and by no other.
-    let half_denormals =
-        declares_controls && crate::lower::arith::narrow::flushes_half_denormals(p);
+    // Each control such an entry does not declare leaves its part to the device, recorded by every
+    // module that holds one of those operations there and by no other: without `DenormPreserve` a
+    // half denormal may flush, without `SignedZeroInfNanPreserve` a zero's sign, an infinity or a
+    // NaN is the device's (recorded, as a `float`'s is, where an operation must keep them), and
+    // without `RoundingModeRTE` the rounding's direction is, which the native note below holds.
+    let half_denormals = half_values && crate::lower::arith::narrow::flushes_half_denormals(p);
+    let half_specials = half_values
+        && strict
+        && !modes.contains(&crate::spirv::ir::ExecMode::SignedZeroInfNanPreserve { width: 16 });
     // An entry whose tangled instructions all stand where their invocations reach them together
     // takes its reconvergence mode only where the module holds one in a loop a back edge re-enters
     // from inside a selection.
@@ -3396,8 +3405,10 @@ fn lower_bounded<K>(
     // Metal's by the Vulkan spec under the controls the entry declares, but a driver's compiler may
     // compute it in `float` between its operands' narrowing and its result's widening and leave it
     // unrounded (Intel's Windows driver on a UHD Graphics 630 does). The module records the native
-    // note on every device, a static note of the rounding.
-    let half_arithmetic = crate::lower::arith::narrow::computes_half_arithmetic(&module);
+    // note on every device, a static note of the rounding; and for a `sqrt` alone where the
+    // controls do not make it round to nearest.
+    let half_arithmetic = crate::lower::arith::narrow::computes_half_arithmetic(&module)
+        || (sixteen && computes && !controls);
     // Native half rounding and widening: a module that rounds through the device's quantize or
     // conversion, computes `half` on the device's 16-bit instructions, or widens a `half` by the
     // device where that is not controlled to be Metal's, records each kind, and requires no fact.
@@ -3405,10 +3416,11 @@ fn lower_bounded<K>(
         (widens, PrecisionNote::NativeNanEncoding),
         (device_quantize, PrecisionNote::NativeHalfQuantize),
         (
-            converts || native_widening || fused || half_arithmetic,
+            converts || native_widening || half_arithmetic,
             PrecisionNote::NativeHalfConversion,
         ),
         (half_denormals, PrecisionNote::DeviceHalfDenormals),
+        (half_specials, PrecisionNote::DeviceSignedZeroInfNan),
     ];
     for (recorded, note) in native_half {
         if recorded && !precision.contains(&note) {
@@ -3457,15 +3469,19 @@ fn lower_bounded<K>(
         unbound,
     );
     let mut requirements = module.requirements.clone();
-    if !plan.families.fragment.tile_image_inputs
-        && plan.families.fragment.in_place_colors.keys().any(|c| {
-            interface.io.float_colors.contains_key(c)
-                && interface
-                    .io
-                    .color_writes
-                    .get(c)
-                    .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend()))
-        })
+    // A blend the fragment function computes over its own read of the attachment, in place and
+    // ordered within a draw. This covers 32-bit floats and, without the attachment
+    // feedback loop, a `BGR10_XR` or `BGRA10_XR` shader blend that needs the destination.
+    if !plan.families.fragment.ordered_colors.is_empty()
+        || !plan.families.fragment.tile_image_inputs
+            && plan.families.fragment.in_place_colors.keys().any(|c| {
+                interface.io.float_colors.contains_key(c)
+                    && interface
+                        .io
+                        .color_writes
+                        .get(c)
+                        .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend()))
+            })
     {
         requirements
             .features
@@ -3698,6 +3714,7 @@ fn stage_interface(
         in_place_textures: (plan.families.texture.in_place.keys().copied()).collect(),
         private_bytes: plan.private_bytes,
         handle_float_images: plan.families.access.heap_extended,
+        handle_float_writes: plan.families.texture.handle_float_writes,
         handle_image_writes: unbound.image_writes,
     }
 }

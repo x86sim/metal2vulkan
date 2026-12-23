@@ -2,13 +2,17 @@
 //! the wrap of their valid bits; timestamps placed on the host clock by a calibration either side
 //! of its reading, by the completion seen where the calibration would place them after it, and by
 //! the kernel start where it would place them before it; the overlap pairings taken at completions
-//! allow; and the host clock they are placed on rising.
+//! allow; the period a pairing holds for; and the host clock they are placed on rising.
 
-use crate::times::{Calibration, Ticks};
+use crate::times::{Calibration, Ticks, CALIBRATION_PERIOD};
 
-/// A calibration that read the GPU's tick `tick` at host nanosecond `host`.
+/// A calibration that read the GPU's tick `tick` at host nanosecond `host`, taken then.
 fn calibration(tick: u64, host: u64) -> Calibration {
-    Calibration { tick, host }
+    Calibration {
+        tick,
+        host,
+        taken: host,
+    }
 }
 
 #[test]
@@ -116,47 +120,6 @@ fn a_span_longer_than_its_kernel_start_to_its_completion_ends_at_the_completion(
     );
 }
 
-#[test]
-fn a_device_clock_ahead_of_its_queries_pairs_by_the_latest_end_in_the_round() {
-    let ticks = Ticks::new(52.083_332, 48);
-    let mut pair = calibration(327_524_000, 30_000_000_000);
-    let (first, last) = ((1_000, 1_096), (1_192, 1_288));
-    let seen = 30_000_200_000;
-    assert!(pair.at(&ticks, first.1) < 13_000_000_000);
-    pair.check_end(&ticks, first.1, 30_000_000_000, seen, [last.1, first.1]);
-    assert_eq!(
-        pair.place(&ticks, first, (0, seen)),
-        (seen - 15_000, seen - 10_000)
-    );
-    assert_eq!(pair.place(&ticks, last, (0, seen)), (seen - 5_000, seen));
-}
-
-#[test]
-fn a_reading_checks_against_kernel_start_not_completion_latency() {
-    let ticks = Ticks::new(1.0, 64);
-    let mut pair = calibration(5, 200_000_000);
-    let seen = 50_000_000_000;
-    for lower in [0, 199_000_000, 300_000_000, seen + 1] {
-        pair.check_end(&ticks, 5, lower, seen, [5]);
-        assert_eq!(pair.at(&ticks, 5), 200_000_000);
-    }
-    pair.check_end(&ticks, 5, 300_000_001, seen, [5]);
-    assert_eq!(pair.at(&ticks, 5), seen);
-}
-
-#[test]
-fn an_early_pairing_keeps_the_latest_end_across_tick_wrap() {
-    let ticks = Ticks::new(1.0, 32);
-    let mut pair = calibration(900_000_000, 5_000_000_000);
-    let seen = 5_001_000_000;
-    let before = u64::from(u32::MAX) - 7;
-    pair.check_end(&ticks, 6, 5_000_000_000, seen, [6, before]);
-    assert_eq!(
-        pair.place(&ticks, (before, 6), (0, seen)),
-        (seen - 14, seen)
-    );
-}
-
 /// A device without clock calibration pairs its clocks at completions (`Calibration::seen`): the
 /// round's latest end timestamp at the host time the round was seen. A later round seen sooner
 /// after its end moves the pairing earlier, and a command buffer placed before the move keeps its
@@ -202,6 +165,80 @@ fn completion_pairings_overlap_two_command_buffers_by_at_most_their_latencies_di
             "gap {gap}: the overlap is the latencies' difference less the gap"
         );
     }
+}
+
+/// A round's command buffers, all seen complete at one host time, are placed by a pairing bounded
+/// first by their latest end ([`Calibration::bound`]): however late the pairing, none is placed
+/// after that time and each keeps the gap to the one before it that the GPU's clock gives,
+/// where one placed after another with no bound ends where the one before it does. The latest end
+/// is the latest across the wrap of the valid bits, whatever its place in the round, and a pairing
+/// that places it no later than the time seen is not moved.
+#[test]
+fn a_rounds_latest_end_bounds_its_pairing_before_any_of_it_is_placed() {
+    let ticks = Ticks::new(1.0, 20);
+    let top = 1u64 << 20;
+    // The GPU's tick `top - 5_000` is host nanosecond 10_000_000 by the true pairing; the third
+    // command buffer runs across the counter's wrap. All are seen 20 us after the third's end.
+    let pairs = [
+        (top - 5_000, top - 4_000),
+        (top - 3_500, top - 1_000),
+        (top - 500, 700),
+    ];
+    let seen = 10_000_000 + 5_700 + 20_000;
+    for late in [0, 25_000, 400_000] {
+        let mut pairing = calibration(top - 5_000, 10_000_000 + late);
+        let mut unbounded = pairing;
+        pairing.bound(&ticks, [pairs[2].1, pairs[0].1, pairs[1].1], seen);
+        let start = 10_000_000 + late.min(20_000);
+        assert_eq!(pairing.host, start, "{late}");
+        assert_eq!(pairing.taken, unbounded.taken, "{late}: its period");
+        let place = |pairing: &mut Calibration| {
+            pairs.map(|pair| pairing.place(&ticks, pair, (9_990_000, seen)))
+        };
+        assert_eq!(
+            place(&mut pairing),
+            [(0, 1_000), (1_500, 4_000), (4_500, 5_700)].map(|(a, b)| (start + a, start + b)),
+            "{late}"
+        );
+        // What the bound is for: without it, a pairing later than the round was seen places the
+        // second over the first.
+        let without = place(&mut unbounded);
+        assert_eq!(without[1].0 < without[0].1, late > 20_000, "{late}");
+    }
+    let mut pairing = calibration(0, 5);
+    pairing.bound(&ticks, [], 0);
+    assert_eq!(pairing.host, 5, "a round with no timestamps");
+}
+
+/// A pairing holds for its period from when it was taken, however far a placement moved its host
+/// time: earlier, by a completion seen sooner after its end than the pairing's own, or later, by a
+/// kernel start.
+#[test]
+fn a_pairing_is_due_a_period_after_it_was_taken_wherever_a_placement_moved_it() {
+    let ticks = Ticks::new(1.0, 64);
+    const TAKEN: u64 = 1_000_000_000;
+    let due_at = |pairing: Calibration, what: &str| {
+        assert!(!pairing.due(TAKEN), "{what}: as it was taken");
+        assert!(
+            !pairing.due(TAKEN + CALIBRATION_PERIOD - 1),
+            "{what}: early"
+        );
+        assert!(pairing.due(TAKEN + CALIBRATION_PERIOD), "{what}: late");
+    };
+    due_at(calibration(5_000, TAKEN), "not moved");
+    // A completion seen 1 ms after the pairing, of a run whose end the pairing places 60 ms after
+    // it: the pairing's host time moves 59 ms earlier.
+    let mut earlier = calibration(5_000, TAKEN);
+    let end = 5_000 + 60_000_000;
+    let placed = earlier.place(&ticks, (end - 1_000, end), (0, TAKEN + 1_000_000));
+    assert_eq!(placed.1, TAKEN + 1_000_000);
+    due_at(earlier, "moved earlier");
+    // A kernel start 40 ms after where the pairing places the start: it moves 40 ms later.
+    let mut later = calibration(5_000, TAKEN);
+    let within = (TAKEN + 40_000_000, TAKEN + 50_000_000);
+    let placed = later.place(&ticks, (5_000, 6_000), within);
+    assert_eq!(placed.0, TAKEN + 40_000_000);
+    due_at(later, "moved later");
 }
 
 #[test]

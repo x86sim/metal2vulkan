@@ -52,10 +52,12 @@ multiply-add into the conversion of its result and rounds the exact result once.
 `Device::from_queries` made (`metal2vulkan-runtime`), which reads no driver identity, every device with
 the float controls takes the pair, NVIDIA's included, and every pipeline that rounds through it
 records `NativeHalfConversion`, as a driver's compiler may fold the pair or fuse the operation so.
-A device with `shaderFloat16` and the 16-bit `RoundingModeRTE` and `SignedZeroInfNanPreserve`
-controls but not the 16-bit `DenormPreserve` (lavapipe) computes `half` the same way under those
-two, and every pipeline that declares them there records `DeviceHalfDenormals`: a half denormal
-may flush to zero. A `half` read from memory or from its bits is the device's widening on every device (an
+Every device with `shaderFloat16` computes `half` on those 16-bit instructions, its entry declaring
+the 16-bit float controls the device offers and Vulkan's independence rules allow. Without
+`DenormPreserve` (lavapipe) the pipeline records `DeviceHalfDenormals`: a half denormal may flush
+to zero. Without `RoundingModeRTE` (MoltenVK and KosmicKrisp, whose rounding modes are not
+independent) the direction of a rounding is the device's, within `NativeHalfConversion`, and
+`SignedZeroInfNanPreserve` is declared only for an operation that is not fast. A `half` read from memory or from its bits is the device's widening on every device (an
 `OpFConvert` of the bits read as a 16-bit float with `shaderFloat16`, `GLSL.std.450
 UnpackHalf2x16` without it), and a `half` stored or reinterpreted as bits, unless they are the
 bits it was loaded from, the device's narrowing (an `OpFConvert` to 16 bits, `GLSL.std.450
@@ -141,6 +143,10 @@ it: host memory by its address (`Device::import_host_memory`) or, on Linux, a dm
 (`Device::import_dma_buf`) or several (`Device::import_dma_bufs`). Which to try first, and what to
 do where they refuse, is the consumer's; every refusal comes before any allocation is attempted,
 with nothing imported ([its README](../crates/metal2vulkan-runtime/README.md), "Imported blocks").
+
+A consumer that will take an import's device address again in a later process pads its dma-bufs to a
+multiple of `Device::dma_buf_replay_granule`, where that is `Some`, with pages of its own, and names
+the memory's own length apart (the same README, "Replaying a block's address").
 
 ## 7. Memory another API writes
 

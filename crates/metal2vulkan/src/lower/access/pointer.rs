@@ -23,20 +23,18 @@
 //!   into the constant blob, or two into one typed constant global (`memory::alloca`). Equality
 //!   compares the `u32` offsets; an unsigned order compares them relative to the start of the
 //!   2³² bytes both displacements lie in (the proven offset range's start when both ranges fit
-//!   one such span, else the slot's span below). The blob and a typed constant have no
-//!   Metal address the function can read, so a signed order on them, and any compare between
-//!   them and another object, stays refused.
+//!   one such span, else the bound address or [`NEAREST`], as below). The blob and a typed
+//!   constant have no Metal address the function can read, so a signed order on them, and any
+//!   compare between them and another object, stays refused.
 //! - Every other compare of static fat pointers, wide pointers, and null compares addresses. A
 //!   static fat pointer's address is its candidate slot's `SlotGuestBase` (the bound buffer's
 //!   `gpu_address + offset`; 0 when the slot is unbound, which is what Metal passes for a `nil`
 //!   buffer) plus the 64-bit displacement its `u32` offset stands for, and through the null root
 //!   that displacement alone. The displacement is the unique value congruent to the offset in the
-//!   2³² bytes starting at the pointer's proven offset range when that range fits them (exact by
-//!   the analysis), else in the slot's span: the binding's first 2³² bytes when the slot's window
-//!   lies in them, which hold every pointer an access reaches and every pointer MSL lets the
-//!   function form from the argument (C++ pointer arithmetic stays within `[b, b + size]`, and a
-//!   descriptor slot's range is at most `maxStorageBufferRange`), else the 2³² bytes from the
-//!   window's start (every pointer an access reaches). A slot whose address only a compare observes
+//!   2³² bytes from a start ([`displaced_from`]): the pointer's proven offset range's when that
+//!   range fits them, the bound address where the pointer is proven not to lie before it
+//!   ([`at_or_after`]), else [`NEAREST`] bytes from it, a span that holds every byte of the buffer,
+//!   before the address and after it. A slot whose address only a compare observes
 //!   is a `Whole` window. A wide pointer's address is the `u64` it holds. Every address is a
 //!   `u64`, and `SlotGuestBase` is placed as a `uvec2` (the same eight bytes).
 //!
@@ -56,17 +54,16 @@
 use std::borrow::Cow;
 
 use crate::air::ir::{
-    Align, CastOp, Const, Inst, InstId, InstKind, IntPredicate, Type, TypeId, Value, ValueId,
+    Align, BinOp as AirBin, CastOp, Const, Inst, InstId, InstKind, IntPredicate, Type, Value,
+    ValueId,
 };
 use crate::budget::Meter;
 use crate::error::{AccessCause, Error, Feature, Unsupported};
-use crate::lower::arith::{Form, Held};
 use crate::lower::emit::{EmitCx, SlotMemo};
 use crate::lower::select::SelectCx;
-use crate::memory::leaf::{k32, Leaf, Path};
-use crate::memory::provenance::{HandleClass, OffsetRange, Repr};
+use crate::memory::leaf::k32;
+use crate::memory::provenance::{gep_displacement, HandleClass, OffsetRange, Repr};
 use crate::memory::roots::k64;
-use crate::pipeline::interface::Window;
 use crate::pipeline::sym::{PushField, SlotRef};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
@@ -81,14 +78,26 @@ use super::{blob, buffer_roots, dynamic, operand, psb, refuse, statics, AccessPl
 /// Bytes a `u32` offset tells apart.
 const SPAN: i128 = 1 << 32;
 
-/// Where a compare operand's Metal address comes from.
+/// The start of the 2³² bytes around a bound address that every pointer into its buffer lies in.
+/// No buffer is longer than 2³¹ bytes (`metal2vulkan_runtime::MAX_BUFFER_LENGTH`) and each is bound
+/// at one of its bytes, so its first byte lies less than 2³¹ bytes before the address, and the
+/// address one past its last, which a program may form and compare, at most 2³¹ after it.
+const NEAREST: i64 = 1 - (1 << 31);
+
+/// The most pointers [`at_or_after`] follows from one pointer.
+const POINTERS: usize = 64;
+
+/// The deepest operand [`significant`] reads.
+const OPERANDS: u32 = 6;
+
+/// Where a pointer's Metal address comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Addr {
     /// The null pointer constant (`null`, `undef`, or `poison`): address 0.
     Null,
     /// A static-root fat pointer.
     Static(StaticAddr),
-    /// A wide pointer: `guest + bind_offset + offset` of its root entry.
+    /// A wide pointer: the address it holds.
     Wide(ValueId),
 }
 
@@ -100,9 +109,8 @@ pub struct StaticAddr {
     pub targets: Vec<(usize, u32)>,
     /// The pointer may be null (root 0), whose address is its displacement alone.
     pub null: bool,
-    /// The start of the 2³² bytes the displacement lies in when the proven offset range fixes
-    /// one; else each candidate slot's span (`window_start`; 0 through the null root).
-    pub start: Option<i64>,
+    /// The start of the 2³² bytes the displacement lies in ([`displaced_from`]).
+    pub start: i64,
 }
 
 /// An offset operand of a same-object compare.
@@ -117,14 +125,13 @@ pub enum Offset {
 /// The pointer-value strategies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointerValue {
-    /// `icmp` of two pointers into one object, by their offsets (`start` for an unsigned
-    /// order; `slot` names the slot whose span applies when `start` is `None`).
+    /// `icmp` of two pointers into one object, by their offsets (from `start` for an unsigned
+    /// order).
     CompareOffsets {
         pred: IntPredicate,
         a: Offset,
         b: Offset,
-        start: Option<i64>,
-        slot: Option<usize>,
+        start: i64,
     },
     /// `icmp` of Metal addresses.
     CompareAddresses {
@@ -200,9 +207,6 @@ impl PointerValue {
     }
 }
 
-/// Whether `v` is a device or constant pointer constant that is the null root: `null`, `undef`,
-/// or `poison`. A threadgroup or private null is not: the arena families hold those pointers as
-/// offsets with no null value, so such a constant operand stays refused there.
 /// Whether `v` is the null pointer constant (or an undefined pointer), in any space.
 pub(super) fn null_pointer_constant(cx: &SelectCx<'_>, v: Value) -> bool {
     let Value::Const(c) = v else { return false };
@@ -212,6 +216,9 @@ pub(super) fn null_pointer_constant(cx: &SelectCx<'_>, v: Value) -> bool {
     )
 }
 
+/// Whether `v` is a device or constant pointer constant that is the null root: `null`, `undef`,
+/// or `poison`. A threadgroup or private null is not: the arena families hold those pointers as
+/// offsets with no null value, so such a constant operand stays refused there.
 pub(super) fn null_constant(cx: &SelectCx<'_>, v: Value) -> bool {
     let Value::Const(c) = v else { return false };
     matches!(
@@ -344,6 +351,144 @@ fn common_start(cx: &SelectCx<'_>, a: Value, b: Value) -> Option<i64> {
     }
 }
 
+/// The start of the 2³² bytes the displacement of buffer pointer `v` from its slot's bound address
+/// lies in: its proven offset range's where that fits them, else the bound address where `v` is
+/// proven not to lie before it, else [`NEAREST`].
+pub(super) fn displaced_from(cx: &SelectCx<'_>, v: Value, m: &mut Meter) -> Result<i64, Error> {
+    if let Some(start) = range_start(cx, v) {
+        return Ok(start);
+    }
+    Ok(match at_or_after(cx, v, m)? {
+        true => 0,
+        false => NEAREST,
+    })
+}
+
+/// Whether buffer pointer `v` is proven to lie at or after the address its slot is bound at: every
+/// pointer it is made from does, and every displacement added on the way is a sum of constants and
+/// indices none of whose sums is negative. A pointer a loop steps forward is proven so too: each of
+/// its steps is, where the pointer before it was. At most [`POINTERS`] pointers are followed.
+fn at_or_after(cx: &SelectCx<'_>, v: Value, m: &mut Meter) -> Result<bool, Error> {
+    let mut reached = vec![v];
+    let mut next = 0;
+    while let Some(&p) = reached.get(next) {
+        next += 1;
+        m.tick(1)?;
+        match cx.memory.offset(p) {
+            Some(OffsetRange::Span { lo, .. }) if lo >= 0 => continue,
+            Some(OffsetRange::Top) => {}
+            _ => return Ok(false),
+        }
+        let Value::Inst(id) = p else {
+            return Ok(false);
+        };
+        let mut from = |p: Value| {
+            if reached.len() <= POINTERS && !reached.contains(&p) {
+                reached.push(p);
+            }
+        };
+        match cx.body.insts.get(id).map(|i| &i.kind) {
+            Some(InstKind::Gep {
+                src_ty,
+                base,
+                indices,
+                ..
+            }) => {
+                let layouts = &cx.memory.layouts;
+                let (konst, _) = gep_displacement(cx.entry, layouts, *src_ty, indices)?;
+                if konst.is_none_or(|k| k < 0) {
+                    return Ok(false);
+                }
+                for &i in indices {
+                    m.tick(1)?;
+                    if super::const_index(cx, i).is_none() && !not_negative(cx, i, OPERANDS) {
+                        return Ok(false);
+                    }
+                }
+                from(*base);
+            }
+            Some(InstKind::Cast {
+                op: CastOp::Bitcast,
+                v,
+            })
+            | Some(InstKind::Freeze(v)) => from(*v),
+            Some(InstKind::Select { t, f, .. }) => {
+                from(*t);
+                from(*f);
+            }
+            Some(InstKind::Phi { incoming, .. }) => incoming.iter().for_each(|(v, _)| from(*v)),
+            _ => return Ok(false),
+        }
+        if reached.len() > POINTERS {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether integer `v` is proven, within `depth` operands of it, not negative, read as signed: its
+/// top bit is clear.
+fn not_negative(cx: &SelectCx<'_>, v: Value, depth: u32) -> bool {
+    match (significant(cx, v, depth), width(cx, v)) {
+        (Some(bits), Some(width)) => bits < width,
+        _ => false,
+    }
+}
+
+/// The width of integer `v`; `None` for a value of another type.
+fn width(cx: &SelectCx<'_>, v: Value) -> Option<u32> {
+    match cx.value_ty(v).and_then(|t| cx.entry.module.types().get(t)) {
+        Some(Type::Int(bits)) => Some(u32::from(*bits)),
+        _ => None,
+    }
+}
+
+/// A number of low bits that hold integer `v`, read as unsigned: its width where nothing smaller is
+/// proven within `depth` operands of it; `None` for a value of another type.
+fn significant(cx: &SelectCx<'_>, v: Value, depth: u32) -> Option<u32> {
+    let width = width(cx, v)?;
+    if let Some(k) = super::const_index(cx, v) {
+        return Some(match u64::try_from(k) {
+            Ok(k) => u64::BITS - k.leading_zeros(),
+            Err(_) => width,
+        });
+    }
+    let (Value::Inst(id), Some(depth)) = (v, depth.checked_sub(1)) else {
+        return Some(width);
+    };
+    let of = |v: Value| significant(cx, v, depth);
+    let bits = match cx.body.insts.get(id).map(|i| &i.kind) {
+        Some(InstKind::Cast {
+            op: CastOp::ZExt | CastOp::Trunc,
+            v,
+        })
+        | Some(InstKind::Freeze(v)) => of(*v)?,
+        Some(InstKind::Cast {
+            op: CastOp::SExt,
+            v,
+        }) if not_negative(cx, *v, depth) => of(*v)?,
+        Some(InstKind::Select { t, f, .. }) => of(*t)?.max(of(*f)?),
+        Some(InstKind::BinOp { op, a, b, .. }) => match op {
+            AirBin::And | AirBin::URem => of(*a)?.min(of(*b)?),
+            AirBin::Or | AirBin::Xor => of(*a)?.max(of(*b)?),
+            AirBin::Add => of(*a)?.max(of(*b)?) + 1,
+            AirBin::Mul => of(*a)? + of(*b)?,
+            AirBin::UDiv => of(*a)?,
+            AirBin::Shl | AirBin::LShr => {
+                let by = super::const_index(cx, *b).and_then(|k| u32::try_from(k).ok());
+                match (by.filter(|&k| k < width), op) {
+                    (Some(k), AirBin::Shl) => of(*a)? + k,
+                    (Some(k), _) => of(*a)?.saturating_sub(k),
+                    (None, _) => width,
+                }
+            }
+            _ => width,
+        },
+        _ => width,
+    };
+    Some(bits.min(width))
+}
+
 /// A compare operand, classified.
 enum Kind {
     Null,
@@ -387,8 +532,28 @@ fn single_slot(cx: &SelectCx<'_>, v: Value) -> Result<Option<usize>, Error> {
     })
 }
 
-/// The address of compare operand `v`: its slots' guest bases become push fields, and a slot
-/// whose address only a compare observes gets a window (`access::finish_slots`).
+/// The Metal address of buffer pointer `v` as an operand reads it, planned: an encoded command's
+/// (`icb`). A pointer into the constant blob or a typed constant has none and is refused.
+pub(super) fn metal_address(cx: &mut SelectCx<'_>, v: Value, m: &mut Meter) -> Result<Addr, Error> {
+    let k = kind(cx, v)?;
+    address(cx, v, &k, m)
+}
+
+/// Read memory-plan slot `slot`'s Metal address: its guest base becomes a push field, and a slot
+/// whose address only such a read observes gets a window (`access::finish_slots`).
+pub(super) fn observe(cx: &mut SelectCx<'_>, slot: usize) -> Result<(), Error> {
+    let named = cx
+        .memory
+        .slots
+        .get(slot)
+        .ok_or_else(|| cx.invariant("a pointer's address names a missing slot"))?
+        .slot;
+    cx.push.insert(PushField::SlotGuestBase(named));
+    cx.families.access.observed.insert(slot);
+    Ok(())
+}
+
+/// The address of pointer `v` of kind `k`, its slots observed ([`observe`]).
 fn address(cx: &mut SelectCx<'_>, v: Value, k: &Kind, m: &mut Meter) -> Result<Addr, Error> {
     match k {
         Kind::Null => Ok(Addr::Null),
@@ -401,21 +566,14 @@ fn address(cx: &mut SelectCx<'_>, v: Value, k: &Kind, m: &mut Meter) -> Result<A
             }
             let mut out = Vec::with_capacity(targets.len());
             for t in &targets {
-                let slot = cx
-                    .memory
-                    .slots
-                    .get(t.slot)
-                    .ok_or_else(|| cx.invariant("a compared pointer names a missing slot"))?
-                    .slot;
-                cx.push.insert(PushField::SlotGuestBase(slot));
-                cx.families.access.observed.insert(t.slot);
+                observe(cx, t.slot)?;
                 out.push((t.slot, t.root));
             }
             Ok(Addr::Static(StaticAddr {
                 ptr: operand(cx, v)?,
                 targets: out,
                 null,
-                start: range_start(cx, v),
+                start: displaced_from(cx, v, m)?,
             }))
         }
         Kind::Blob | Kind::Constant(_) => Err(refuse(AccessCause::ConstantAddress)),
@@ -442,8 +600,7 @@ fn compare(
             pred,
             a: Offset::Local(blob::blob_ptr(cx, a)?),
             b: Offset::Local(blob::blob_ptr(cx, b)?),
-            start: Some(0),
-            slot: None,
+            start: 0,
         },
         (Kind::Constant(i), Kind::Constant(j)) if i == j && unsigned_or_equality(pred) => {
             let home = Home::Constant(*i);
@@ -451,8 +608,7 @@ fn compare(
                 pred,
                 a: Offset::Local(local::local_ptr(cx, a, home)?),
                 b: Offset::Local(local::local_ptr(cx, b, home)?),
-                start: Some(0),
-                slot: None,
+                start: 0,
             }
         }
         (Kind::Fat, Kind::Fat)
@@ -460,12 +616,18 @@ fn compare(
                 && single_slot(cx, a)?.is_some()
                 && single_slot(cx, a)? == single_slot(cx, b)? =>
         {
+            let start = match common_start(cx, a, b) {
+                Some(start) => start,
+                // An equality is of the offsets alone.
+                None if matches!(pred, IntPredicate::Eq | IntPredicate::Ne) => 0,
+                None if at_or_after(cx, a, m)? && at_or_after(cx, b, m)? => 0,
+                None => NEAREST,
+            };
             PointerValue::CompareOffsets {
                 pred,
                 a: Offset::Fat(operand(cx, a)?),
                 b: Offset::Fat(operand(cx, b)?),
-                start: common_start(cx, a, b),
-                slot: single_slot(cx, a)?,
+                start,
             }
         }
         (Kind::Null | Kind::Fat | Kind::Wide, Kind::Null | Kind::Fat | Kind::Wide) => {
@@ -492,26 +654,6 @@ fn static_escape(cx: &SelectCx<'_>, v: Value) -> Result<Option<Kind>, Error> {
     })
 }
 
-/// The 8-byte leaf of a stored Metal address of AIR pointer type `ty` (a `u64`).
-fn address_leaf(cx: &SelectCx<'_>, ty: TypeId, align: Option<Align>) -> Result<Leaf, Error> {
-    if cx.memory.layouts.store_size(ty) != Some(8) {
-        return Err(refuse(AccessCause::PointerSize));
-    }
-    let held = Held::Int {
-        bits: 64,
-        container: 64,
-    };
-    Ok(Leaf {
-        form: Form { held, lanes: 1 },
-        bytes: 8,
-        path: if align.map_or(1, |a| a.bytes()) >= 4 {
-            Path::Aligned
-        } else {
-            Path::Bytes
-        },
-    })
-}
-
 /// A store of pointer `val` (taking the static form) through `ptr`: a leaf store of its
 /// address through a static-root destination, at the address a wide one holds, or into an arena's
 /// pointer cell (`dynamic::store_destination`). A destination in the blob, a typed object or a
@@ -527,7 +669,7 @@ fn store_pointer(
     let ty = cx
         .value_ty(val)
         .ok_or_else(|| cx.invariant("a stored pointer without a type"))?;
-    let leaf = address_leaf(cx, ty, align)?;
+    let leaf = dynamic::pointer_leaf(cx, ty, align)?;
     let to = match cx.memory.repr(ptr) {
         Some(Repr::BufPtr { wide: false, .. }) => {
             let (targets, null, in_blob) = buffer_roots(cx, ptr, m)?;
@@ -785,62 +927,62 @@ pub(super) fn direct_base(
     Ok(base)
 }
 
-/// The start of the 2³² bytes a pointer into plan slot `slot` whose offset range the analysis
-/// does not bound is taken to lie in. 0 when the slot's window lies in the binding's first 2³²
-/// bytes (`Whole`, or `Bounded` within them): that span holds every pointer an access of the
-/// window reaches and every pointer an MSL function can form from the argument (C++ pointer
-/// arithmetic stays within `[b, b + size]`, and a descriptor slot's bound range is at most
-/// `maxStorageBufferRange`). Else the window's start (every pointer an access of the window
-/// reaches).
-fn window_start(cx: &mut EmitCx<'_>, slot: usize) -> BResult<(SlotRef, i64)> {
-    let Some(choice) = cx.plan.slots.get(slot).copied().flatten() else {
-        return Err(cx.fail("a pointer address names an unplanned slot"));
-    };
-    let start = match choice.window {
-        Window::Bounded { start, len }
-            if start < 0 || i128::from(start) + i128::from(len) > SPAN =>
-        {
-            start
-        }
-        Window::Bounded { .. } | Window::Whole => 0,
-    };
-    Ok((choice.slot, start))
-}
-
 /// The Metal address of `a` (a `u64`) in the open block.
-fn emit_address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &Addr) -> BResult<SValue> {
+pub(super) fn emit_address(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    a: &Addr,
+) -> BResult<SValue> {
     match a {
         Addr::Null => k64(fb, 0),
         // A wide pointer is the address it holds.
         Addr::Wide(p) => cx.operand(fb, *p),
         Addr::Static(s) => {
             let fat = cx.operand(fb, s.ptr)?;
-            let root = fat_part(fb, fat, 0)?;
-            let m = fat_part(fb, fat, 1)?;
-            let mut acc = if s.null {
-                Some(psb::displacement(fb, m, s.start.unwrap_or(0))?)
-            } else {
-                None
-            };
-            for &(slot, r) in &s.targets {
-                let (slot, window) = window_start(cx, slot)?;
-                let base = slot_address(cx, fb, slot)?;
-                let d = psb::displacement(fb, m, s.start.unwrap_or(window))?;
-                let here = fb.binary(BinOp::IAdd, base, d)?;
-                acc = Some(match acc {
-                    None => here,
-                    Some(prev) => {
-                        let rk = k32(fb, r)?;
-                        let is = fb.binary(BinOp::IEqual, root, rk)?;
-                        fb.select(is, here, prev)?
-                    }
-                });
-            }
-            match acc {
-                Some(x) => Ok(x),
-                None => Err(cx.fail("a static address with no candidate")),
-            }
+            static_address(cx, fb, fat, (s.targets.iter().copied(), s.null), s.start)
         }
+    }
+}
+
+/// The Metal address (a `u64`) of static-root fat pointer `fat`, whose candidates are `targets`
+/// (memory-plan slot, root number) and, where `null`, the null root: the slot's address its root
+/// names plus the displacement its `u32` offset stands for in the 2³² bytes from `start`
+/// ([`displaced_from`]).
+/// The pointer need not lie in its slot's window: a stored, compared or encoded pointer is not an
+/// access.
+pub(super) fn static_address(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    fat: SValue,
+    (targets, null): (impl Iterator<Item = (usize, u32)>, bool),
+    start: i64,
+) -> BResult<SValue> {
+    let root = fat_part(fb, fat, 0)?;
+    let m = fat_part(fb, fat, 1)?;
+    let mut acc = if null {
+        Some(psb::displacement(fb, m, start)?)
+    } else {
+        None
+    };
+    for (slot, r) in targets {
+        let Some(choice) = cx.plan.slots.get(slot).copied().flatten() else {
+            return Err(cx.fail("a pointer address names an unplanned slot"));
+        };
+        let base = slot_address(cx, fb, choice.slot)?;
+        let d = psb::displacement(fb, m, start)?;
+        let here = fb.binary(BinOp::IAdd, base, d)?;
+        acc = Some(match acc {
+            None => here,
+            Some(prev) => {
+                let rk = k32(fb, r)?;
+                let is = fb.binary(BinOp::IEqual, root, rk)?;
+                fb.select(is, here, prev)?
+            }
+        });
+    }
+    match acc {
+        Some(x) => Ok(x),
+        None => Err(cx.fail("a static address with no candidate")),
     }
 }
 
@@ -908,26 +1050,13 @@ pub fn emit(
     s: &PointerValue,
 ) -> BResult<()> {
     let r = match s {
-        PointerValue::CompareOffsets {
-            pred,
-            a,
-            b,
-            start,
-            slot,
-        } => {
+        PointerValue::CompareOffsets { pred, a, b, start } => {
             let mut x = offset_value(cx, fb, *a)?;
             let mut y = offset_value(cx, fb, *b)?;
-            if !matches!(pred, IntPredicate::Eq | IntPredicate::Ne) {
-                let start = match (start, slot) {
-                    (Some(s), _) => *s,
-                    (None, Some(slot)) => window_start(cx, *slot)?.1,
-                    (None, None) => 0,
-                };
-                if start as u32 != 0 {
-                    let k = k32(fb, start as u32)?;
-                    x = fb.binary(BinOp::ISub, x, k)?;
-                    y = fb.binary(BinOp::ISub, y, k)?;
-                }
+            if !matches!(pred, IntPredicate::Eq | IntPredicate::Ne) && *start as u32 != 0 {
+                let k = k32(fb, *start as u32)?;
+                x = fb.binary(BinOp::ISub, x, k)?;
+                y = fb.binary(BinOp::ISub, y, k)?;
             }
             fb.binary(predicate_op(*pred), x, y)?
         }

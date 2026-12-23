@@ -55,6 +55,12 @@
 //! synchronized cache's data while another creates through it, but Intel's Windows driver
 //! (101.2145) for the UHD Graphics 630 has faulted inside `vkGetPipelineCacheData` so.
 //!
+//! **The first creation runs alone.** Until the process's first creation has ended, on whichever
+//! device, one another thread begins waits for it ([`First`]), counted as a wait for a look is;
+//! every later one runs beside others, a later device's first among them. Vulkan lets threads
+//! create pipelines at once, but NVIDIA's Linux driver (615.71.09 and 620.85.02) has faulted inside
+//! `vkCreateGraphicsPipelines` where the first ones of a process ran at once.
+//!
 //! The cache holds at most [`PIPELINE_CACHE_BOUND`]: a cache past it when the reaper looks is
 //! replaced by a fresh, empty one that creations take from then on, and destroyed once no creation
 //! holds it (counted in `Metrics::pipeline_caches_replaced`); the next write replaces the blob with
@@ -97,25 +103,47 @@
 //!
 //! The files live in two generations, `g<N>/` (young) and `g<N-1>/` (old), which the consumer's cap
 //! ([`DeviceOptions::pipeline_cache_cap`]) bounds at half of it each. A lookup tries young, then
-//! old; a hit in old is renamed into young, which is its mark of use. Generations start at 1, and
-//! the first has no old: a lookup there tries young alone. A write goes into young, made by the
-//! reaper: a state hands its lowering over ([`keep_translation`]) and returns, and a lowering that
-//! would take the ones waiting past [`PENDING_BYTES`] is dropped and counted, never waited for,
-//! except that one larger than that by itself is queued where nothing else waits. The
-//! bytes young holds are counted in `state`, 40 bytes beside the generations: young's number, its
-//! bytes and a checksum of both, then the newest translator versions a store opened the directory
-//! under ([`Versions`]) and a checksum of them, read and written under a lock on the file, which
-//! every store on the directory, in this process or another, holds open for its life. The write
-//! that takes young past half the cap makes the next generation young: young becomes old, and the
-//! old one is dead. A store keeps young's number as it last read or wrote the state, so a lookup
-//! reads no state: a move another store made is seen at this store's next write, and until then
-//! its lookups try the generations it knew, a miss at worst. A thread of the store's own removes
-//! the dead generation and ends, so no thread that submits, waits for or completes work removes
-//! files. So a file stays at least half the cap and at most the cap of other writes and moves
-//! after its last use, until a newer translator's open (below), opening reads one file whatever
-//! the store holds, and nothing per file is kept in memory. The same thread removes the
-//! `pipelines/` directories under young and old in which an earlier version kept one file of
-//! pipeline data per `VkPipeline`; their bytes stay counted in young until it moves on.
+//! old; a hit in old has the reaper rename the file into young, which is its mark of use.
+//! Generations start at 1, and the first has no old: a lookup there tries young alone. A write goes
+//! into young, made by the reaper: a state hands its lowering over ([`keep_translation`]) and
+//! returns, and a lowering that would take the ones waiting past [`PENDING_BYTES`] is dropped and
+//! counted, never waited for, except that one larger than that by itself is queued where nothing
+//! else waits. The bytes young holds are counted in `state`, 40 bytes beside the generations:
+//! young's number, its bytes and a checksum of both, then the newest translator versions a store
+//! opened the directory under ([`Versions`]) and a checksum of them, read and written under a lock
+//! on the file, which every store on the directory, in this process or another, holds open for its
+//! life. The write that takes young past half the cap makes the next generation young: young
+//! becomes old, and the old one is dead. A store keeps young's number as it last read or wrote the
+//! state, so a lookup reads no state: a move another store made is seen at this store's next write,
+//! and until then its lookups try the generations it knew, a miss at worst. A thread of the store's
+//! own removes the dead generation and ends, so no thread that submits, waits for or completes work
+//! removes files. So a file stays at least half the cap and at most the cap of other writes and
+//! moves after its last use, until a newer translator's open (below), and opening reads one file
+//! whatever the store holds. The same thread removes the `pipelines/` directories under young and
+//! old in which an earlier version kept one file of pipeline data per `VkPipeline`; their bytes
+//! stay counted in young until it moves on.
+//!
+//! **The names.** A lookup of a file that is not there still takes the directory's lock in the
+//! kernel, which the reaper's own writes there hold while the filesystem makes them wait. So the
+//! store keeps the names of young's and old's files in memory, eight bytes and a set's room each,
+//! at most [`NAMES_KEPT`] a generation, and a lookup asks the disk for no file they lack: a state
+//! of a content no device lowered before makes no system call to learn that. The reaper reads them
+//! once, after the device's open, off every guest thread ([`Store::list`]), and each write and move
+//! of the store's own adds its file; the generations a store starts itself, a new directory's and
+//! a newer translator's first open's among them, begin empty and are never read. Until the read is
+//! done, and in a generation that holds more files, a lookup asks the disk. The names only spare
+//! the disk: a name whose file is gone is a miss once the disk is asked, and a file that another
+//! store, of this process or another, writes to a generation after this store read it is a miss
+//! here until this store's device is made again, which costs a lowering and never answers wrong.
+//!
+//! **No creation changes the directory.** A lookup only reads: a file it finds in old, to be moved
+//! into young, and a torn one, to be removed, it leaves to the reaper ([`Store::tidy`]), at most
+//! [`LEFT_KEPT`] at a time. So no creation waits for the state file's lock, nor for a directory's
+//! to change it. The reaper does what lookups left before its next write; and where a write or a
+//! move makes the next generation young, the files still left go there with it, under the state
+//! file's lock, which a removal takes before it lists the dead: so a file a lookup used is not
+//! removed with old. Where they do not all fit in half the cap, the rest are, and a file of a
+//! generation that another store's move left dead may be.
 //!
 //! **A newer translator.** Every lowering's and record's name holds the translator's semantics
 //! version, and a lowering decodes under its own artifact format version alone, so a store under
@@ -134,13 +162,18 @@
 //! generations misses in them until its next write reads the new young.
 //!
 //! Every write is a temporary file renamed over its name, counted before it is written and given
-//! back where it fails, so the count is never below what young holds. Every file checks itself
-//! (the translator's encoding, the blob's checksum): a file cut short, by a crash or a power loss,
-//! is a miss and is removed, and nothing unchecked reaches the driver. A failed read or write is
-//! a miss too: the caches never fail a call. A state file that does not check, or is missing, is
-//! rebuilt from the generations' names, with young counted full, so the next write moves on and
-//! the removal takes the rest. A removal cut short by the process's end is found by the next
-//! open, which looks for the generation below old.
+//! back where it fails, so the count is never below what young holds. The store's temporaries are
+//! made in a directory of their own under the generation ([`NEW`]), which no lookup opens a file
+//! in: making a file holds its directory's lock in the kernel, for hundreds of milliseconds at
+//! times where the filesystem waits for its journal, and a lookup of a name the kernel does not
+//! hold takes that lock. The rename still takes the lock of the directory lookups read. One a
+//! killed write left goes with its generation. Every file checks itself (the translator's encoding,
+//! the blob's checksum): a file cut short, by a crash or a power loss, is a miss and is removed,
+//! and nothing unchecked reaches the driver. A failed read or write is a miss too: the caches never
+//! fail a call. A state file that does not check, or is missing, is rebuilt from the generations'
+//! names, with young counted full, so the next write moves on and the removal takes the rest. A
+//! removal cut short by the process's end is found by the next open, which looks for the generation
+//! below old.
 //!
 //! [`DeviceOptions::pipeline_cache_dir`]: crate::DeviceOptions::pipeline_cache_dir
 //! [`DeviceOptions::pipeline_cache_cap`]: crate::DeviceOptions::pipeline_cache_cap
@@ -153,14 +186,14 @@ use crate::times::host_time;
 use ash::vk;
 use metal2vulkan::cache::{Hash256, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION};
 use metal2vulkan::error::PartialThreadgroupsCause;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    TryLockError,
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+    RwLockWriteGuard, TryLockError,
 };
 use std::time::{Duration, Instant, SystemTime};
 
@@ -196,10 +229,11 @@ const MIN_WRITE_DELTA: u64 = 256 * 1024;
 const MIN_WRITE_INTERVAL_NANOS: u64 = 5_000_000_000;
 /// Coalesce the smaller additions from opening several screens. Only the reaper waits.
 const IDLE_NANOS: u64 = 10_000_000_000;
-/// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
-/// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
-/// write's file lives only for that write. A younger one, of a write another process may still
-/// rename, stays; where the prune removes one a write still holds, that write fails, a miss.
+/// The age past which a blob's or a stage entry's temporary file ([`write_whole`]) is a write's
+/// that ended before its rename, its process killed or crashed, and the prune of its directory
+/// removes it ([`prune_blobs`], `crate::stage`'s): a write's file lives only for that write. A
+/// younger one, of a write another process may still rename, stays; where a prune removes one a
+/// write still holds, that write fails, a miss.
 const STALE_TEMP: Duration = Duration::from_secs(60);
 
 /// How often the reaper's last write of the blob ([`Caches::last_write`]) tries again for
@@ -216,6 +250,14 @@ pub(crate) const BLOBS_KEPT: usize = 4;
 /// recorded session's 282 lowerings fill. A lowering larger than this alone is queued where none
 /// waits, so the heaviest kernels, the costliest to lower again, are kept too.
 pub(crate) const PENDING_BYTES: u64 = 8 << 20;
+/// The most files of one generation whose names a store keeps in memory: 65,536, above twenty
+/// times those half of [`DEFAULT_CAP`] holds at the mean size of a long recorded session's
+/// lowerings (32 KB). A lookup in a generation that holds more asks the disk.
+pub(crate) const NAMES_KEPT: usize = 1 << 16;
+/// The most files a store's lookups leave to the reaper ([`Store::tidy`]): 4,096, about what a
+/// store of [`DEFAULT_CAP`] holds at 32 KB a file. Past it a file stays as it is until a later
+/// lookup of it.
+pub(crate) const LEFT_KEPT: usize = 1 << 12;
 /// What a translation file holds where the translator refused the lowering, but for the vote word
 /// ([`REFUSED_VOTE`]) or a structure of the kernel's ([`REFUSALS`]): bytes no lowering encodes
 /// to, and that a file cut short is not.
@@ -262,6 +304,9 @@ const RECORD: &[u8; 8] = b"m2vrndr2";
 /// The length of a render content's record ([`record_bytes`]): its first bytes, two versions, the
 /// descriptor's key, three stages of a tag and a digest each, and the checksum.
 pub(crate) const RECORD_LEN: usize = 8 + 4 + 4 + 32 + 3 * 33 + 8;
+/// The directory, under a generation, the store writes each file in before it renames it into its
+/// own ([`write_through`]).
+pub(crate) const NEW: &str = "new";
 /// The directory, under a generation, an earlier version kept a file of pipeline data per
 /// `VkPipeline` in: removed where it is found.
 const PIPELINES: &str = "pipelines";
@@ -308,6 +353,54 @@ impl Versions {
     }
 }
 
+/// The names of the files one generation holds, so that a lookup of a file it does not hold asks
+/// no disk ([`Store::list`]).
+pub(crate) struct Names {
+    generation: u64,
+    /// Set once the generation's directories were read, or from the start where it began empty:
+    /// before, a name that is not among `held` may be on disk.
+    whole: bool,
+    /// The [`checksum`] of each file's path under the generation, at most [`NAMES_KEPT`]; none
+    /// where the generation holds more or could not be read, and every lookup in it asks the disk.
+    held: Option<HashSet<u64>>,
+}
+
+impl Names {
+    /// Generation `generation`'s, none held; `whole` where it holds no file.
+    pub(crate) fn new(generation: u64, whole: bool) -> Names {
+        Names {
+            generation,
+            whole,
+            held: Some(HashSet::new()),
+        }
+    }
+
+    /// Adds the [`checksum`]s `files`; where that is past [`NAMES_KEPT`], or `files` is none, it
+    /// holds none from now on.
+    pub(crate) fn add(&mut self, files: Option<HashSet<u64>>) {
+        self.held = self.held.take().zip(files).and_then(|(mut held, files)| {
+            held.extend(files);
+            (held.len() <= NAMES_KEPT).then_some(held)
+        });
+    }
+
+    /// Whether the generation holds no `file`, as far as this store knows. A name it holds may be
+    /// of a file that is gone: the lookup then asks the disk and misses.
+    pub(crate) fn lacks(&self, file: &str) -> bool {
+        let held = self.held.as_ref().filter(|_| self.whole);
+        held.is_some_and(|held| !held.contains(&checksum(file.as_bytes())))
+    }
+}
+
+/// What a lookup leaves the reaper to do with the file it opened.
+#[derive(Clone, Copy)]
+enum Left {
+    /// Move it, of this many bytes, into young: a hit in old.
+    Move(u64),
+    /// Remove it: its bytes do not decode.
+    Remove,
+}
+
 /// The lowerings of a cache directory, `translations/<name>` under two generations of at most
 /// half of `cap` bytes each (the module's doc).
 pub(crate) struct Store {
@@ -328,7 +421,14 @@ pub(crate) struct Store {
     /// Young's number as this store last read or wrote the state file, 0 before it has: what a
     /// lookup tries, without reading the file. It only grows.
     young: AtomicU64,
-    /// The device's counters, whose thread gauge holds the removal thread while it runs.
+    /// The file names of young and old, each from the reaper's read of it ([`Store::list`]) or
+    /// from its start where this store began it.
+    names: Mutex<Vec<Names>>,
+    /// The files lookups left to the reaper, at most [`LEFT_KEPT`], each under the generation the
+    /// lookup found it in.
+    left: Mutex<BTreeMap<String, (u64, Left)>>,
+    /// The device's counters, which hold the lookups' time, and whose thread gauge holds the
+    /// removal thread while it runs.
     counters: Counters,
     /// The removal thread last started, joined by the next start or at the device's teardown.
     removal: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -341,6 +441,9 @@ pub(crate) struct Store {
     /// The times a lookup opened, or tried to open, a file under a generation.
     #[cfg(test)]
     pub(crate) file_opens: AtomicUsize,
+    /// The times the store read a generation's file names.
+    #[cfg(test)]
+    pub(crate) name_lists: AtomicUsize,
 }
 
 impl Store {
@@ -375,6 +478,8 @@ impl Store {
             writer: Mutex::new(()),
             removing: AtomicBool::new(false),
             young: AtomicU64::new(0),
+            names: Mutex::new(Vec::new()),
+            left: Mutex::new(BTreeMap::new()),
             counters,
             removal: Mutex::new(None),
             #[cfg(test)]
@@ -383,6 +488,8 @@ impl Store {
             state_reads: AtomicUsize::new(0),
             #[cfg(test)]
             file_opens: AtomicUsize::new(0),
+            #[cfg(test)]
+            name_lists: AtomicUsize::new(0),
         });
         store.meet();
         if let Some(state) = store.current() {
@@ -424,6 +531,8 @@ impl Store {
                         young: next,
                         bytes: 0,
                     };
+                    self.begins_empty(next - 1);
+                    self.begins_empty(next);
                     Some(())
                 })?;
             }
@@ -441,8 +550,8 @@ impl Store {
     }
 
     /// What `decode` makes of the bytes of `file`, a path under a generation, where the
-    /// directory holds it and they decode; bytes that do not are removed. A hit in old moves the
-    /// file into young.
+    /// directory holds it and they decode. The reaper removes bytes that do not, and moves a hit in
+    /// old into young.
     pub(crate) fn get<T>(
         self: &Arc<Self>,
         file: &str,
@@ -484,13 +593,12 @@ impl Store {
         if len > self.half {
             return false;
         }
-        let Some(young) = self.reserve(len) else {
+        let Some(young) = self.reserve(len, None) else {
             return false;
         };
-        if self
-            .place(young, file, |path| write_whole(path, &[bytes]))
-            .is_ok()
-        {
+        let new = self.generation(young).join(NEW);
+        let write = |path: &Path| write_through(&new, path, &[bytes]);
+        if self.place(young, file, write).is_ok() {
             return true;
         }
         self.give_back(young, len);
@@ -530,9 +638,25 @@ impl Store {
         self.join_removal();
     }
 
-    /// Looks `file` up in young, then old: `decode`'s answer for its bytes where they are `len`
-    /// long (any length with none). Bytes that do not decode are removed where `torn`.
+    /// [`find`](Self::find) on the calling thread, a creating one, its time counted
+    /// (`Metrics::cache_lookup_nanos`).
     fn lookup<T>(
+        self: &Arc<Self>,
+        file: &str,
+        fits: impl Fn(u64) -> bool,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+        torn: bool,
+    ) -> Option<T> {
+        let start = host_time();
+        let found = self.find(file, fits, decode, torn);
+        (self.counters).cache_lookup(host_time().saturating_sub(start));
+        found
+    }
+
+    /// Looks `file` up in young, then old, each only where its names do not say it holds none
+    /// ([`Store::lacks`]): `decode`'s answer for its bytes where their length `fits`. A hit in old
+    /// is left to the reaper to move, and bytes that do not decode to remove where `torn`.
+    fn find<T>(
         self: &Arc<Self>,
         file: &str,
         fits: impl Fn(u64) -> bool,
@@ -542,6 +666,9 @@ impl Store {
         let young = self.young()?;
         let mut decode = Some(decode);
         for (number, old) in [(young, false), (young.saturating_sub(1), true)] {
+            if self.lacks(number, file) {
+                continue;
+            }
             let path = self.generation(number).join(file);
             #[cfg(test)]
             self.file_opens.fetch_add(1, Relaxed);
@@ -552,51 +679,182 @@ impl Store {
             };
             let Some(value) = decode.take().and_then(|decode| decode(&bytes)) else {
                 if torn {
-                    let _ = fs::remove_file(&path);
+                    self.leave(file, number, Left::Remove);
                 }
                 return None;
             };
             if old {
-                self.promote(&path, file, bytes.len() as u64);
+                self.leave(file, number, Left::Move(bytes.len() as u64));
             }
             return Some(value);
         }
         None
     }
 
-    /// Moves `from`, `len` bytes, into young as `file`.
-    fn promote(self: &Arc<Self>, from: &Path, file: &str, len: u64) {
-        let Some(young) = self.reserve(len) else {
+    /// Leaves `file`, of generation `number`, to the reaper ([`Store::tidy`]).
+    fn leave(&self, file: &str, number: u64, what: Left) {
+        if !self.writable {
             return;
-        };
-        if self.place(young, file, |to| fs::rename(from, to)).is_err() {
-            self.give_back(young, len);
+        }
+        let mut left = lock(&self.left);
+        if left.len() < LEFT_KEPT {
+            left.insert(file.to_owned(), (number, what));
         }
     }
 
-    /// Counts `len` bytes into young, moving on to the next generation first where they take it
-    /// past half the cap; young's number.
-    fn reserve(self: &Arc<Self>, len: u64) -> Option<u64> {
-        let (young, moved) = self.update(|state| {
-            if state.bytes.saturating_add(len) <= self.half {
-                state.bytes += len;
-                return Some((state.young, false));
+    /// Whether lookups left the reaper a file.
+    fn is_untidy(&self) -> bool {
+        !lock(&self.left).is_empty()
+    }
+
+    /// On the reaper: moves into young, or removes, one file a lookup left; false where none is.
+    pub(crate) fn tidy(self: &Arc<Self>) -> bool {
+        let first = lock(&self.left).pop_first();
+        let Some((file, (number, what))) = first else {
+            return false;
+        };
+        match what {
+            Left::Move(len) => {
+                self.reserve(len, Some((file, number, len)));
             }
-            let next = state.young + 1;
-            make_dir(&self.generation(next)).ok()?;
-            *state = State {
-                young: next,
-                bytes: len,
+            Left::Remove => {
+                let _ = fs::remove_file(self.generation(number).join(file));
+            }
+        }
+        true
+    }
+
+    /// The files lookups left to move, with the generation each is in and its bytes, as many as fit
+    /// in `room` bytes; the torn ones are removed. None is left after.
+    fn take_left(&self, mut room: u64) -> Vec<(String, u64, u64)> {
+        let mut taken = Vec::new();
+        for (file, (number, what)) in std::mem::take(&mut *lock(&self.left)) {
+            match what {
+                Left::Move(len) if len <= room => {
+                    room -= len;
+                    taken.push((file, number, len));
+                }
+                Left::Move(_) => {}
+                Left::Remove => {
+                    let _ = fs::remove_file(self.generation(number).join(file));
+                }
+            }
+        }
+        taken
+    }
+
+    /// Whether generation `number` holds no `file`, known without asking the disk
+    /// ([`Names::lacks`]).
+    fn lacks(&self, number: u64, file: &str) -> bool {
+        let names = lock(&self.names);
+        let of = names.iter().find(|names| names.generation == number);
+        of.is_some_and(|names| names.lacks(file))
+    }
+
+    /// For the tests: whether the store has the names of young and old.
+    #[cfg(test)]
+    pub(crate) fn is_listed(&self) -> bool {
+        let names = lock(&self.names);
+        names.len() == 2 && names.iter().all(|names| names.whole)
+    }
+
+    /// Notes that generation `number` holds no file, as this store, under the state file's lock,
+    /// makes it young or the one before young; and forgets those below the one before it.
+    fn begins_empty(&self, number: u64) {
+        let mut names = lock(&self.names);
+        names.retain(|names| names.generation + 1 == number);
+        names.push(Names::new(number, true));
+    }
+
+    /// On the reaper: reads the file names of young and old, each where this store does not have
+    /// them yet, and forgets those of the generations below old. No lock is held while it reads,
+    /// so no lookup waits for it.
+    pub(crate) fn list(&self) {
+        let Some(young) = self.young() else {
+            return;
+        };
+        for number in [young, young.saturating_sub(1)] {
+            {
+                let mut names = lock(&self.names);
+                names.retain(|names| names.generation + 1 >= young);
+                if names.iter().any(|names| names.generation == number) {
+                    continue;
+                }
+                // Before the read, so a file moved there while it runs is added too.
+                names.push(Names::new(number, false));
+            }
+            let listed = self.listed(number);
+            let mut names = lock(&self.names);
+            if let Some(names) = names.iter_mut().find(|names| names.generation == number) {
+                names.add(listed);
+                names.whole = true;
+            }
+        }
+    }
+
+    /// The [`checksum`] of the path under generation `number` of each file it holds, at most one
+    /// more than [`NAMES_KEPT`] of a kind; none where a directory cannot be read.
+    fn listed(&self, number: u64) -> Option<HashSet<u64>> {
+        #[cfg(test)]
+        self.name_lists.fetch_add(1, Relaxed);
+        let mut files = HashSet::new();
+        for kind in [TRANSLATIONS, RENDERS] {
+            let entries = match fs::read_dir(self.generation(number).join(kind)) {
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                entries => entries.ok()?,
             };
-            Some((next, true))
+            for entry in entries.take(NAMES_KEPT + 1) {
+                let name = entry.ok()?.file_name();
+                files.insert(checksum(format!("{kind}/{}", name.to_str()?).as_bytes()));
+            }
+        }
+        Some(files)
+    }
+
+    /// Counts `len` bytes into young; its number. Where they take it past half the cap, the next
+    /// generation becomes young first, and the files lookups left ([`Store::take_left`]) are
+    /// counted and moved into it. `used`, whose bytes `len` are, is moved into young too. The moves
+    /// are made under the state file's lock, after the count, and one that fails is given back.
+    fn reserve(self: &Arc<Self>, len: u64, used: Option<(String, u64, u64)>) -> Option<u64> {
+        let (young, turned) = self.locked(|file| {
+            let (young, left) = self.change(file, |state| {
+                if state.bytes.saturating_add(len) <= self.half {
+                    state.bytes += len;
+                    return Some((state.young, None));
+                }
+                let next = state.young + 1;
+                make_dir(&self.generation(next)).ok()?;
+                self.begins_empty(next);
+                let left = self.take_left(self.half.saturating_sub(len));
+                *state = State {
+                    young: next,
+                    bytes: len + left.iter().map(|(_, _, len)| len).sum::<u64>(),
+                };
+                Some((next, Some(left)))
+            })?;
+            let turned = left.is_some();
+            let mut lost = 0;
+            for (name, number, len) in used.into_iter().chain(left.into_iter().flatten()) {
+                let from = self.generation(number).join(&name);
+                if (self.place(young, &name, |to| fs::rename(&from, to))).is_err() {
+                    lost += len;
+                }
+            }
+            if lost > 0 {
+                self.change(file, |state| {
+                    state.bytes = state.bytes.saturating_sub(lost);
+                    Some(())
+                });
+            }
+            Some((young, turned))
         })?;
-        if moved {
+        if turned {
             self.remove_dead();
         }
         Some(young)
     }
 
-    /// Takes `len` bytes a failed write or move counted back out of young, where it is still
+    /// Takes `len` bytes a failed write counted back out of young, where it is still
     /// `young`.
     fn give_back(&self, young: u64, len: u64) {
         self.update(|state| {
@@ -642,7 +900,11 @@ impl Store {
                 young: young.max(1),
                 bytes: self.half,
             },
-            None => State { young: 1, bytes: 0 },
+            None => {
+                self.begins_empty(0);
+                self.begins_empty(1);
+                State { young: 1, bytes: 0 }
+            }
         };
         make_dir(&self.generation(state.young)).ok()?;
         write_state(file, state).ok()?;
@@ -650,14 +912,24 @@ impl Store {
     }
 
     /// Runs `op` on `file`'s path in generation `young`, and where a directory is missing, once
-    /// more after making the file's directories under the generation's. Never the generation's
-    /// own: a removal may have taken it, and the write is then a miss.
+    /// more after making the file's directories, and [`NEW`], under the generation's. Never the
+    /// generation's own: a removal may have taken it, and the write is then a miss.
     fn place(
         &self,
         young: u64,
         file: &str,
         op: impl Fn(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.made(young, file, op)?;
+        let mut names = lock(&self.names);
+        if let Some(names) = names.iter_mut().find(|names| names.generation == young) {
+            names.add(Some(HashSet::from([checksum(file.as_bytes())])));
+        }
+        Ok(())
+    }
+
+    /// [`place`](Self::place), before the generation's names hold the file.
+    fn made(&self, young: u64, file: &str, op: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
         let mut dir = self.generation(young);
         let path = dir.join(file);
         match op(&path) {
@@ -672,6 +944,7 @@ impl Store {
             dir.push(part);
             make_dir(&dir)?;
         }
+        make_dir(&self.generation(young).join(NEW))?;
         op(&path)
     }
 
@@ -734,7 +1007,9 @@ impl Store {
     /// old, which the next open looks for; and an earlier version's pipeline data under young and
     /// old.
     pub(crate) fn dead(&self) -> Vec<PathBuf> {
-        let Some(young) = self.current().map(|state| state.young) else {
+        // Under the lock: the files a turn to the next generation takes along have left the dead.
+        let read = self.locked(read_state).or_else(|| self.current());
+        let Some(young) = read.map(|state| state.young) else {
             return Vec::new();
         };
         let mut numbers = generations(&self.root);
@@ -757,6 +1032,13 @@ pub(crate) static REMOVAL_PAUSE: AtomicU64 = AtomicU64::new(0);
 /// test that tears the state once a store is settled.
 #[cfg(test)]
 pub(crate) static LAST_LOOK_PAUSE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// The directory of each temporary file this thread made ([`write_through`]).
+    pub(crate) static MADE_IN: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Makes directory `dir` where it is missing; not its parent.
 fn make_dir(dir: &Path) -> io::Result<()> {
@@ -899,7 +1181,6 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let now = SystemTime::now();
     let mut others: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -922,10 +1203,8 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
             continue;
         };
         match temp {
-            Some(temp) if temp.ends_with(".tmp") => {
-                if now.duration_since(time).is_ok_and(|age| age > STALE_TEMP) {
-                    let _ = fs::remove_file(entry.path());
-                }
+            Some(temp) if is_stale_temp(temp, time) => {
+                let _ = fs::remove_file(entry.path());
             }
             None if name != own => others.push((time, entry.path())),
             _ => {}
@@ -937,19 +1216,34 @@ pub(crate) fn prune_blobs(dir: &Path, own: &str) {
     }
 }
 
-/// Writes `parts`, one after another, to `path` through a temporary file beside it, named for this
-/// process and this write, then renamed over it.
+/// Whether a file named as another, a dot and then `rest`, last written at `written`, is a
+/// temporary file of [`write_whole`]'s older than [`STALE_TEMP`].
+pub(crate) fn is_stale_temp(rest: &str, written: SystemTime) -> bool {
+    rest.ends_with(".tmp")
+        && (SystemTime::now().duration_since(written)).is_ok_and(|age| age > STALE_TEMP)
+}
+
+/// [`write_through`] a temporary file beside `path`.
 pub(crate) fn write_whole(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    write_through(path.parent().unwrap_or(Path::new("")), path, parts)
+}
+
+/// Writes `parts`, one after another, to `path` through a temporary file in `dir`, named for
+/// `path`, this process and this write, then renamed over it.
+fn write_through(dir: &Path, path: &Path, parts: &[&[u8]]) -> io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
-    let mut temp = path.as_os_str().to_owned();
+    let mut temp = path.file_name().unwrap_or_default().to_owned();
     temp.push(format!(
         ".{}.{}.tmp",
         std::process::id(),
         WRITES.fetch_add(1, Relaxed)
     ));
-    let temp = PathBuf::from(temp);
-    let written = File::create(&temp)
-        .and_then(|mut file| parts.iter().try_for_each(|part| file.write_all(part)));
+    let temp = dir.join(temp);
+    let written = File::create(&temp).and_then(|mut file| {
+        #[cfg(test)]
+        MADE_IN.with_borrow_mut(|made| made.push(dir.to_owned()));
+        parts.iter().try_for_each(|part| file.write_all(part))
+    });
     match written.and_then(|()| fs::rename(&temp, path)) {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -1271,12 +1565,17 @@ pub(crate) fn keep_translation(core: &Core, key: &[u8], bytes: Vec<u8>) {
     keep(core, Caches::translation_file(key), bytes);
 }
 
-/// Hands the record of the render content of descriptor key digest `content`, the keys of its
-/// functions' lowerings, to the reaper, as [`keep_translation`] does a lowering.
-pub(crate) fn keep_record(core: &Core, content: &Hash256, lowerings: &Lowerings) {
+/// Hands the record of the render content of descriptor key digest `content` and form `extended`
+/// ([`Caches::record_file`]), the keys of its functions' lowerings, to the reaper, as
+/// [`keep_translation`] does a lowering.
+pub(crate) fn keep_record(
+    core: &Core,
+    (content, extended): (&Hash256, bool),
+    lowerings: &Lowerings,
+) {
     keep(
         core,
-        Caches::record_file(content),
+        Caches::record_file(content, extended),
         record_bytes(content, lowerings),
     );
 }
@@ -1286,8 +1585,7 @@ fn keep(core: &Core, file: String, bytes: Vec<u8>) {
     if core.caches.store.is_none() {
         return;
     }
-    let queued = lock(&core.caches.pending).push(file, bytes);
-    match queued {
+    match core.caches.queue(file, bytes) {
         true => core.reaper.poke(),
         false => core.counters.count(Metric::CacheWritesDropped),
     }
@@ -1310,6 +1608,14 @@ pub(crate) fn refusal_marker(why: VariantRefusal) -> &'static [u8] {
 /// lowering.
 pub(crate) fn keep_observer(core: &Core, key: &[u8]) {
     keep_translation(core, key, OBSERVES.to_vec());
+}
+
+/// What the reaper does next in the cache directory ([`Caches::next_change`]).
+pub(crate) enum Change {
+    /// Move or remove a file a lookup left ([`Store::tidy`]).
+    Tidy,
+    /// Write a lowering, refusal or record under its file name.
+    Write(String, Vec<u8>),
 }
 
 /// The files waiting for the reaper to write them, in order: at most `bound` bytes of them, or one
@@ -1352,14 +1658,73 @@ impl Pending {
 }
 
 /// A creation through the device's `VkPipelineCache`, from [`creation`] until it is dropped,
-/// holding [`Caches::creations`] shared: let go last, after the cache. It borrows the core and
-/// lives on its creating thread for that one create alone (`pipeline::made_through_cache`), so it
-/// never outlives that thread's create, and the teardown's last write, which waits for it, waits
-/// for no thread that drops the device's last handle.
+/// holding [`Caches::creations`] shared: let go after the cache. It borrows the core and lives on
+/// its creating thread for that one create alone (`pipeline::made_through_cache`), so it never
+/// outlives that thread's create, and the teardown's last write, which waits for it, waits for no
+/// thread that drops the device's last handle.
 pub(crate) struct Creation<'a> {
     core: &'a Core,
     cache: Option<Arc<PipelineCache>>,
     _shared: RwLockReadGuard<'a, ()>,
+    /// Held by the process's first creation: let go last.
+    _first: Option<Alone<'static>>,
+}
+
+/// The process's first pipeline creation, which runs alone (the module's doc).
+struct First {
+    /// Whether a creation has ended.
+    ended: AtomicBool,
+    /// Held by a creation begun while none has ended.
+    running: Mutex<()>,
+}
+
+/// The process's: a static, as what the driver sets up is the process's and not a device's. With
+/// the first creation of the first device alone, a second device's ran at once with no fault.
+static FIRST: First = First::new();
+
+/// [`First::running`] held, and [`First::ended`] set once it is dropped.
+struct Alone<'a> {
+    ended: &'a AtomicBool,
+    _running: MutexGuard<'a, ()>,
+}
+
+impl First {
+    const fn new() -> First {
+        First {
+            ended: AtomicBool::new(false),
+            running: Mutex::new(()),
+        }
+    }
+
+    /// A creation's start: held by the first until it ends, and nothing for every later one, which
+    /// waits here while the first runs, the wait counted
+    /// (`Metrics::pipeline_cache_lock_wait_nanos`).
+    fn enter(&self, counters: &Counters) -> Option<Alone<'_>> {
+        if self.ended.load(SeqCst) {
+            return None;
+        }
+        let running = match self.running.try_lock() {
+            Ok(running) => running,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => waited(counters, || lock(&self.running)),
+        };
+        (!self.ended.load(SeqCst)).then_some(Alone {
+            ended: &self.ended,
+            _running: running,
+        })
+    }
+}
+
+/// Makes the process's next creation its first again, for a test.
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+pub(crate) fn forget_the_first_creation() {
+    FIRST.ended.store(false, SeqCst);
+}
+
+impl Drop for Alone<'_> {
+    fn drop(&mut self) {
+        self.ended.store(true, SeqCst);
+    }
 }
 
 impl Creation<'_> {
@@ -1388,10 +1753,12 @@ impl Drop for Creation<'_> {
 
 /// A creation through `core`'s `VkPipelineCache`: where the reaper has not made the cache yet,
 /// which it does first when it starts, the calling thread waits for it, and where the reaper's
-/// look holds [`Caches::creations`], for that look.
+/// look holds [`Caches::creations`], for that look; and while the process's first creation runs, for
+/// that ([`First`]).
 pub(crate) fn creation(core: &Core) -> Creation<'_> {
     let caches = &core.caches;
     caches.creating.fetch_add(1, SeqCst);
+    let first = FIRST.enter(&core.counters);
     let shared = caches.share(&core.counters);
     let mut pipelines = lock(&caches.pipelines);
     while !pipelines.made {
@@ -1409,7 +1776,16 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
         core,
         cache,
         _shared: shared,
+        _first: first,
     }
+}
+
+/// `take`'s guard of a lock another holds: the wait for it counted.
+fn waited<T>(counters: &Counters, take: impl FnOnce() -> T) -> T {
+    let start = host_time();
+    let guard = take();
+    counters.pipeline_cache_lock_wait(host_time().saturating_sub(start));
+    guard
 }
 
 /// A `VkPipelineCache` of `device` started from `data`, internally synchronized.
@@ -1640,16 +2016,19 @@ impl Caches {
     }
 
     /// The file, under a generation, of the record of the render content of descriptor key digest
-    /// `content`.
-    pub(crate) fn record_file(content: &Hash256) -> String {
-        format!("{RENDERS}/{}", hex(content))
+    /// `content`: of a state's own content without the map of extended-range textures, or, where
+    /// `extended`, with it (`Kinds::maps`).
+    pub(crate) fn record_file(content: &Hash256, extended: bool) -> String {
+        let form = if extended { "-extended" } else { "" };
+        format!("{RENDERS}/{}{form}", hex(content))
     }
 
-    /// The lowerings the record of the render content of descriptor key digest `content` names,
+    /// The lowerings the record of the render content of descriptor key digest `content` and form
+    /// `extended` ([`record_file`](Self::record_file)) names,
     /// where the store holds one that reads as its record ([`read_record`]); bytes that do not are
     /// removed, a miss.
-    pub(crate) fn record(&self, content: &Hash256) -> Option<Lowerings> {
-        let file = Caches::record_file(content);
+    pub(crate) fn record(&self, content: &Hash256, extended: bool) -> Option<Lowerings> {
+        let file = Caches::record_file(content, extended);
         (self.store.as_ref()?).get(&file, |bytes| read_record(bytes, content))
     }
 
@@ -1671,9 +2050,15 @@ impl Caches {
         kept.flatten()
     }
 
-    /// The next lowering, refusal or record waiting for the reaper to write it; none while a test
-    /// stalls the writes, which then stay in the queue.
-    pub(crate) fn next_write(&self) -> Option<(String, Vec<u8>)> {
+    /// Queues `bytes` for the reaper to write as `file`; false where the queue has no room
+    /// ([`Pending::push`]).
+    pub(crate) fn queue(&self, file: String, bytes: Vec<u8>) -> bool {
+        lock(&self.pending).push(file, bytes)
+    }
+
+    /// What the reaper does next in the cache directory: the files lookups left, then a lowering,
+    /// refusal or record. None while a test stalls the writes, which then stay in the queue.
+    pub(crate) fn next_change(&self) -> Option<Change> {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         if self
             .writes_stalled
@@ -1681,17 +2066,30 @@ impl Caches {
         {
             return None;
         }
-        lock(&self.pending).pop()
+        if self.store.as_ref()?.is_untidy() {
+            return Some(Change::Tidy);
+        }
+        let (file, bytes) = lock(&self.pending).pop()?;
+        Some(Change::Write(file, bytes))
     }
 
-    /// On the reaper: writes `bytes` under `file` in the store, as [`keep_translation`] queued
-    /// them.
-    pub(crate) fn write_kept(&self, file: &str, bytes: &[u8], counters: &Counters) {
-        if let Some(store) = &self.store {
-            if store.put(file, bytes) {
-                counters.cache_written(bytes.len() as u64);
+    /// On the reaper: makes `change`, then lists the names of a generation another store made
+    /// young, where it found one.
+    pub(crate) fn change(&self, change: Change, counters: &Counters) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        match change {
+            Change::Tidy => {
+                store.tidy();
+            }
+            Change::Write(file, bytes) => {
+                if store.put(&file, &bytes) {
+                    counters.cache_written(bytes.len() as u64);
+                }
             }
         }
+        store.list();
     }
 
     /// Why the translator refused the lowering of key digest `key` on a device before, where it
@@ -1717,10 +2115,10 @@ impl Caches {
     }
 
     /// On the reaper, first: makes the device's `VkPipelineCache` empty, which creations waiting
-    /// for a cache take at once; then, where the device has a blob that checks, whose data begins
-    /// with the header the device's driver writes and that the driver takes, makes a cache from
-    /// it and makes that the cache creations take from then on. A blob that is not taken is
-    /// removed. So no creation waits for the blob's read or the driver's parse of it, which for a
+    /// for a cache take at once, and reads the store's file names ([`Store::list`]); then, where the
+    /// device has a blob that checks, whose data begins with the header the device's driver writes
+    /// and that the driver takes, makes a cache from it and makes that the cache creations take
+    /// from then on. A blob that is not taken is removed. So no creation waits for the blob's read or the driver's parse of it, which for a
     /// blob of 32 MiB take tens of milliseconds: a creation meanwhile goes through the empty
     /// cache, and what it compiles there is not in this run's blob.
     ///
@@ -1758,6 +2156,9 @@ impl Caches {
         pipelines.seeding = self.dir.is_some() && header.is_some();
         drop(pipelines);
         self.made.notify_all();
+        if let Some(store) = &self.store {
+            store.list();
+        }
         if let (Some(dir), Some(header)) = (&self.dir, header) {
             let name = blob_name(&header);
             prune_blobs(dir, &name);
@@ -1839,12 +2240,9 @@ impl Caches {
         match self.creations.try_read() {
             Ok(shared) => shared,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                let start = host_time();
-                let shared = (self.creations.read()).unwrap_or_else(PoisonError::into_inner);
-                counters.pipeline_cache_lock_wait(host_time().saturating_sub(start));
-                shared
-            }
+            Err(TryLockError::WouldBlock) => waited(counters, || {
+                (self.creations.read()).unwrap_or_else(PoisonError::into_inner)
+            }),
         }
     }
 

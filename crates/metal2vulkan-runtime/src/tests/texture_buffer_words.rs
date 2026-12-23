@@ -47,14 +47,15 @@ mod on_device {
     use crate::tests::command::on_device::{each_device, finished};
     use crate::tests::labels::Label;
     use crate::{
-        Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType,
-        FunctionDescriptor, IndexClass, Library, MemoryClass, PixelFormat, SamplerAddressMode,
-        SamplerBorderColor, SamplerDescriptor, SamplerState, StageSource, Texture,
-        TextureDescriptor, TextureType, TextureUsage,
+        Block, Buffer, CommandBuffer, ComputeCommandEncoder, ComputePipelineDescriptor,
+        ComputePipelineState, Device, DispatchType, FunctionDescriptor, IndexClass, IndexGrant,
+        Library, MemoryClass, PixelFormat, SamplerAddressMode, SamplerBorderColor,
+        SamplerDescriptor, SamplerState, StageSource, Texture, TextureDescriptor, TextureType,
+        TextureUsage,
     };
     use metal2vulkan::device::FormatUsage;
     use metal2vulkan::metal::format as formats;
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble, llvm_assemble_text, AssembleError};
 
     /// The texels of each texture buffer.
     const WIDTH: usize = 5;
@@ -846,6 +847,788 @@ mod on_device {
         });
     }
 
+    /// A format no device holds as words: Vulkan requires it as a uniform and a storage texel
+    /// buffer.
+    fn own_view() -> Case {
+        let texel = |t: usize| [t as f32, -0.5 * t as f32, 1.0 / (1 + t) as f32, 2.0];
+        Case {
+            format: PixelFormat::RGBA32Float,
+            bytes: 16,
+            texels: (0..WIDTH)
+                .flat_map(texel)
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+            alpha: true,
+            decode: Decode::Exact,
+            value: |b| [0, 4, 8, 12].map(|at| f32::from_bits(le(&b[at..at + 4]) as u32).into()),
+        }
+    }
+
+    /// A dispatch of `tb_word_formats_args`, whose argument buffer takes the resource IDs of its two
+    /// texture buffers after it is encoded, in an encoder that declared the heap of their bytes.
+    struct Later {
+        name: String,
+        device: Device,
+        block: Block,
+        state: ComputePipelineState,
+        data: Buffer,
+        values: Buffer,
+        reads: Buffer,
+        widths: Buffer,
+        args: Buffer,
+        /// The first of its two texture buffers' indices.
+        first: u32,
+        _grant: IndexGrant,
+    }
+
+    impl Later {
+        /// The kernel's library, or None where no assembler is there.
+        fn library() -> Option<Library> {
+            let name = "tb_word_formats.ll";
+            match llvm_assemble(&engine_dir().join(name)) {
+                Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
+                Err(AssembleError::Missing(why)) => {
+                    eprintln!("SKIPPED: {why}");
+                    None
+                }
+                Err(error) => panic!("{name}: {error:?}"),
+            }
+        }
+
+        fn new(name: &str, device: &Device, library: &Library, first: u32) -> Later {
+            let grant = (device.grant_indices(IndexClass::Texture, first, 2))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let function = library
+                .function("tb_word_formats_args")
+                .expect("the kernel");
+            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                FunctionDescriptor::new(function),
+            ));
+            let state = (device.new_compute_pipeline_state(&descriptor, |s| Ok(vec![0; s.len()])))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let block = (device.take_block(MemoryClass::Shared, 16 << 10)).expect("a block");
+            let place =
+                |at, len| (device.new_buffer(block.id, at, len, Some(0))).expect("a buffer");
+            Later {
+                name: name.to_owned(),
+                device: device.clone(),
+                state,
+                data: place(0, DATA),
+                values: place(4096, 256),
+                reads: place(8192, 256),
+                widths: place(8448, 16),
+                args: place(8704, 16),
+                block,
+                first,
+                _grant: grant,
+            }
+        }
+
+        fn ok<T>(&self, result: Result<T, crate::Error>) -> T {
+            result.unwrap_or_else(|error| panic!("{}: {error}", self.name))
+        }
+
+        /// The buffers' bytes before a dispatch of `case`.
+        fn reset(&self, case: &Case) {
+            let gauge = self.device.counters().gauges().word_texture_buffers;
+            assert_eq!(gauge, 0, "{}: {:?}", self.name, case.format);
+            let src_at = usize::try_from(PLACES[0]).expect("a place");
+            set_bytes(&self.data, 0, &[SENTINEL; DATA as usize]);
+            set_bytes(&self.data, src_at, &case.texels);
+            set_bytes(&self.values, 0, &thread_values(case));
+            set_bytes(&self.reads, 0, &[0; 256]);
+            set_bytes(&self.args, 0, &[0; 16]);
+        }
+
+        fn encode(&self, command_buffer: &CommandBuffer) {
+            let mut encoder = self.encoder(command_buffer);
+            self.ok(encoder.use_heap(self.block.id));
+            self.dispatch(&mut encoder);
+            encoder.end_encoding();
+        }
+
+        fn dispatch(&self, encoder: &mut ComputeCommandEncoder) {
+            let threads = u32::try_from(THREADS).expect("threads");
+            self.ok(encoder.dispatch_threadgroups([1, 1, 1], [threads, 1, 1]));
+        }
+
+        /// An encoder with the kernel and its buffers set.
+        fn encoder(&self, command_buffer: &CommandBuffer) -> ComputeCommandEncoder {
+            let mut encoder = self.ok(command_buffer.compute_command_encoder(DispatchType::Serial));
+            self.ok(encoder.set_compute_pipeline_state(&self.state));
+            let buffers = [
+                (0, &self.values),
+                (1, &self.reads),
+                (3, &self.widths),
+                (4, &self.args),
+            ];
+            for (slot, buffer) in buffers {
+                self.ok(encoder.set_buffer(Some(buffer), 0, slot));
+            }
+            encoder
+        }
+
+        /// The two texture buffers of `case`, their IDs in the argument buffer.
+        fn make(&self, case: &Case) -> [Texture; 2] {
+            let make = |index, at, usage| {
+                let mut d = TextureDescriptor::new(TextureType::TextureBuffer, case.format, 5, 1);
+                d.usage = usage;
+                self.ok(self.data.new_texture(&d, Some(index), at, 256))
+            };
+            let made = [
+                make(self.first, PLACES[0], TextureUsage::SHADER_READ),
+                make(self.first + 1, PLACES[1], TextureUsage::SHADER_WRITE),
+            ];
+            let ids: Vec<u8> = (made.iter())
+                .flat_map(|t| t.gpu_resource_id().to_bits().to_le_bytes())
+                .collect();
+            set_bytes(&self.args, 0, &ids);
+            made
+        }
+
+        fn finished(&self, command_buffer: &CommandBuffer) {
+            finished(&self.name, command_buffer);
+            assert_eq!(command_buffer.error(), None, "{}", self.name);
+        }
+
+        /// What of the texels read and written differs from Metal's.
+        fn wrong(&self, case: &Case) -> Vec<String> {
+            let mut wrong = Vec::new();
+            let format = case.format;
+            let decode = decode_on(&self.device, case, TextureUsage::SHADER_READ);
+            let read = floats(&self.reads);
+            for t in 0..WIDTH {
+                let want = (case.value)(&case.texels[t * case.bytes..(t + 1) * case.bytes]);
+                if let Some(d) = differs(&read[4 * t..4 * t + 4], want, decode) {
+                    wrong.push(format!("{format:?}: texel {t}: {d}"));
+                }
+            }
+            let all = bytes(&self.data);
+            let dst_at = usize::try_from(PLACES[1]).expect("a place");
+            let len = WIDTH * case.bytes;
+            if all[dst_at..dst_at + len] != case.texels[..]
+                || all[dst_at + len..dst_at + len + 64]
+                    .iter()
+                    .any(|&b| b != SENTINEL)
+            {
+                let got = &all[dst_at..dst_at + len + 8];
+                wrong.push(format!("{format:?}: written {got:02x?}"));
+            }
+            wrong
+        }
+
+        fn release(self) {
+            let Later {
+                name,
+                device,
+                block,
+                state,
+                data,
+                values,
+                reads,
+                widths,
+                args,
+                ..
+            } = self;
+            drop((state, data, values, reads, widths, args));
+            (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
+
+    /// Metal's order of a dispatch's encoding and of the making of what it reads through an
+    /// argument buffer is free: the resource ID is read as the dispatch runs. So a dispatch of
+    /// `tb_word_formats_args` encoded while no texture buffer held as words lives, whose argument
+    /// buffer then takes the IDs of two made after it, before the commit, reads and writes their
+    /// texels as Metal does, in the bytes of a heap the encoder declared: for each format, and for
+    /// `RGBA32Float`, which every device holds as its own view. On a device that holds some format
+    /// as words each dispatch is recorded with both pipelines, and the kernel's words twin runs
+    /// where one of the two is held as words, as its submission finds, and the plain one where both
+    /// are the format's own views (`crate::either`).
+    #[test]
+    fn a_dispatch_reads_texture_buffers_made_after_it_through_an_argument_buffer() {
+        let Some(library) = Later::library() else {
+            return;
+        };
+        each_device(Label::TextureBufferWordsLater, |name, _, device| {
+            let later = Later::new(name, &device, &library, 1);
+            let counters = device.counters();
+            let queue = device.new_command_queue(1).expect("a queue");
+            let mut wrong = Vec::new();
+            let (mut ran, mut tested) = (0, 0);
+            let twins = device.core().counters.twin_runs();
+            // Its kernel has a twin on a device that holds some format as words for some usage.
+            let has_twin = counters.metrics().word_contents > 0;
+            for case in cases().into_iter().chain([own_view()]) {
+                later.reset(&case);
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                later.encode(&command_buffer);
+                let _made = later.make(&case);
+                later.ok(command_buffer.commit());
+                later.finished(&command_buffer);
+                wrong.extend(later.wrong(&case));
+                ran += 1;
+                let held = [TextureUsage::SHADER_READ, TextureUsage::SHADER_WRITE]
+                    .map(|usage| held_as_words(&device, case.format, usage));
+                tested += u64::from(held.contains(&true));
+            }
+            let twins = device.core().counters.twin_runs() - twins;
+            println!(
+                "{name}: {ran} formats, {tested} of them held as words, made after the dispatch: {} \
+                 answers differ, {twins} dispatches ran the words twin",
+                wrong.len()
+            );
+            assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+            assert_eq!(twins, tested, "{name}: dispatches that ran the words twin");
+            let metrics = counters.metrics();
+            let both = if has_twin { ran } else { 0 };
+            assert_eq!(
+                (metrics.heap_word_runs, metrics.tested_word_runs),
+                (both, tested),
+                "{name}: those recorded with both pipelines, and those that ran the twin"
+            );
+            later.release();
+        });
+    }
+
+    /// Each command buffer's dispatches take their pipeline as they are submitted: of two enqueued
+    /// and recorded while no texture buffer held as words lives, committed in the other order after
+    /// two are made, each dispatch reads and writes their texels as Metal does, by the words twin;
+    /// and so does a third's, committed before they are made and held behind a shared event until
+    /// they are.
+    #[test]
+    fn dispatches_reach_texture_buffers_made_while_their_command_buffers_wait() {
+        let Some(library) = Later::library() else {
+            return;
+        };
+        each_device(Label::TextureBufferWordsEnqueued, |name, _, device| {
+            let held = |case: &Case| {
+                [TextureUsage::SHADER_READ, TextureUsage::SHADER_WRITE]
+                    .iter()
+                    .all(|&usage| held_as_words(&device, case.format, usage))
+            };
+            let Some(case) = cases().into_iter().find(held) else {
+                println!("{name}: no format held as words");
+                return;
+            };
+            let later = Later::new(name, &device, &library, 1);
+            let runs = || {
+                let metrics = device.counters().metrics();
+                (metrics.heap_word_runs, metrics.tested_word_runs)
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let [first, second] = [(); 2].map(|()| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                later.ok(command_buffer.enqueue());
+                command_buffer
+            });
+            later.reset(&case);
+            later.encode(&first);
+            later.encode(&second);
+            let made = later.make(&case);
+            later.ok(second.commit());
+            later.ok(first.commit());
+            later.finished(&first);
+            // The second runs after the first, over what it wrote.
+            later.finished(&second);
+            assert_eq!(later.wrong(&case), Vec::<String>::new(), "{name}");
+            assert_eq!(runs(), (2, 2), "{name}: made before the commits");
+            drop((made, first, second));
+
+            later.reset(&case);
+            let event = device.new_shared_event().expect("an event");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            later.ok(command_buffer.encode_wait_for_event(event.as_event(), 1));
+            later.encode(&command_buffer);
+            later.ok(command_buffer.commit());
+            let made = later.make(&case);
+            event.set_signaled_value(1);
+            later.finished(&command_buffer);
+            assert_eq!(later.wrong(&case), Vec::<String>::new(), "{name}");
+            assert_eq!(runs(), (3, 3), "{name}: made after the commit");
+            println!("{name}: {:?} read by 3 words twins", case.format);
+            drop((made, command_buffer));
+            later.release();
+        });
+    }
+
+    /// The counts a dispatch is left are its own, whatever an earlier one left in the memory they
+    /// lie in: over 48 frames of two command buffers each, more than the 32 parts of the memory the
+    /// command buffers take them from, two in flight at once, the first over texture buffers of the
+    /// format's own view, the second over two held as words made once both are recorded and the
+    /// first is committed, each dispatch runs, and each reads and writes its texels as Metal does.
+    /// Every other frame's second makes none held as words, so its memory holds in turn the counts
+    /// of each pipeline.
+    #[test]
+    fn dispatches_in_reused_memory_run_by_their_own_counts() {
+        const FRAMES: usize = 48;
+        const _: () = assert!(2 * FRAMES as u64 > crate::ring::BLOCK / crate::ring::CHUNK);
+        let Some(library) = Later::library() else {
+            return;
+        };
+        each_device(Label::TextureBufferWordsReused, |name, _, device| {
+            let usage = [TextureUsage::SHADER_READ, TextureUsage::SHADER_WRITE];
+            let held =
+                |case: &Case| (usage.iter()).all(|&u| held_as_words(&device, case.format, u));
+            let Some(words) = cases().into_iter().find(held) else {
+                println!("{name}: no format held as words");
+                return;
+            };
+            let (own, first) = (own_view(), Later::new(name, &device, &library, 1));
+            let second = Later::new(name, &device, &library, 3);
+            let queue = device.new_command_queue(2).expect("a queue");
+            let mut tested = 0;
+            for frame in 0..FRAMES {
+                let case = if frame % 2 == 0 { &words } else { &own };
+                first.reset(&own);
+                second.reset(case);
+                let kept = first.make(&own);
+                let buffers = [&first, &second].map(|later| {
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    later.encode(&command_buffer);
+                    command_buffer
+                });
+                first.ok(buffers[0].commit());
+                let made = second.make(case);
+                second.ok(buffers[1].commit());
+                first.finished(&buffers[0]);
+                second.finished(&buffers[1]);
+                let wrong = [first.wrong(&own), second.wrong(case)];
+                assert_eq!(
+                    wrong,
+                    [(); 2].map(|()| Vec::<String>::new()),
+                    "{name}: frame {frame}"
+                );
+                tested += u64::from(frame % 2 == 0);
+                drop((kept, made, buffers));
+            }
+            let metrics = device.counters().metrics();
+            assert_eq!(metrics.heap_word_runs, 2 * FRAMES as u64, "{name}");
+            // The first of a frame ran its twin too where it was submitted once the second's
+            // texture buffers lived.
+            let ran = metrics.tested_word_runs;
+            assert!(ran >= tested && ran <= 2 * tested, "{name}: {ran}");
+            println!("{name}: {FRAMES} frames of two command buffers, {ran} words twins ran");
+            first.release();
+            second.release();
+        });
+    }
+
+    /// The user-space instructions the encoding thread retires for a dispatch and for a draw of a
+    /// function that reaches a texture buffer through an argument buffer, in an encoder that
+    /// declared the heap of its bytes, whose every such call is recorded with both pipelines, and in
+    /// one that declared none, which records the plain one: the first at most [`TWICE_BARS`] where
+    /// the device's type is a CPU's (lavapipe's). As
+    /// [`every_device_draws_small_draws_within_the_instruction_budget`](crate::tests::small_draws)
+    /// measures.
+    #[test]
+    fn every_device_records_a_call_with_two_pipelines_within_the_instruction_budget() {
+        use crate::tests::command::on_device::open_each_device;
+        use crate::tests::draw::on_device::{library, pass, run, state, target};
+        use crate::{ColorAttachmentDescriptor, PrimitiveType, RenderPipelineDescriptor};
+        const CALLS: u64 = 4096;
+        let test = Label::TextureBufferWordsInstructions;
+        let sets = library(&engine_dir().join("abt_descriptor_sets.ll"));
+        let (Some(kernels), Some(sets)) = (Later::library(), sets) else {
+            return;
+        };
+        let stage = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                sets.function(name).expect("the function"),
+            ))
+        };
+        let mut d = RenderPipelineDescriptor::new(stage("abt_vert_plain"));
+        d.fragment = Some(stage("abt_frag_texel_buffer"));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+        let instance = crate::tests::validation::unlayered(test.name());
+        open_each_device(test, &instance, Default::default, |name, _, device| {
+            let Some(mut counter) = crate::tests::budget::counter(name) else {
+                return;
+            };
+            let later = Later::new(name, &device, &kernels, 1);
+            if device.counters().metrics().word_contents == 0 {
+                crate::tests::budget::not_offered(test.name(), name, "a format held as words");
+                later.release();
+                return;
+            }
+            let own = own_view();
+            later.reset(&own);
+            let made = later.make(&own);
+            let table = later.ok(device.new_buffer(later.block.id, 12 << 10, 40, Some(0)));
+            set_bytes(&table, 0, &[0; 40]);
+            // The argument buffer's fourth member, at byte 24.
+            let id = made[0].gpu_resource_id().to_bits().to_le_bytes();
+            set_bytes(&table, 24, &id);
+            let state = state(name, &device, &d);
+            let usage = TextureUsage::RENDER_TARGET;
+            let color = target(&device, PixelFormat::RGBA32Float, usage);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut counts = [[0; 2]; 2];
+            // As many are recorded and run first, so the counted ones find their pools grown.
+            for heap in [0, 1, 0, 1] {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = later.encoder(&command_buffer);
+                if heap == 1 {
+                    later.ok(encoder.use_heap(later.block.id));
+                }
+                later.dispatch(&mut encoder);
+                let ((), counted) = (counter.measure(|| {
+                    for _ in 0..CALLS {
+                        later.dispatch(&mut encoder);
+                    }
+                }))
+                .expect("a count");
+                counts[0][heap] = counted / CALLS;
+                encoder.end_encoding();
+                let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                if heap == 1 {
+                    later.ok(encoder.use_heap(later.block.id));
+                }
+                later.ok(encoder.set_render_pipeline_state(&state));
+                later.ok(encoder.set_fragment_buffer(Some(&table), 0, 0));
+                let mut draw =
+                    || later.ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                draw();
+                let ((), counted) =
+                    (counter.measure(|| (0..CALLS).for_each(|_| draw()))).expect("a count");
+                counts[1][heap] = counted / CALLS;
+                encoder.end_encoding();
+                run(name, &command_buffer);
+            }
+            let recorded = device.counters().metrics().heap_word_runs;
+            assert_eq!(recorded, 4 * (CALLS + 1), "{name}: calls recorded twice");
+            let [dispatch, draw] = counts;
+            println!(
+                "{name}: user-space instructions a dispatch: {} with one pipeline, {} with two (the \
+                 bar {}); a draw: {} with one, {} with two (the bar {})",
+                dispatch[0], dispatch[1], TWICE_BARS[0], draw[0], draw[1], TWICE_BARS[1]
+            );
+            crate::tests::budget::measured(test.name(), name);
+            let (_, vk_instance) = instance.raw();
+            // SAFETY: the device's physical device is one of the instance's.
+            let properties =
+                unsafe { vk_instance.get_physical_device_properties(device.core().physical) };
+            if properties.device_type == ash::vk::PhysicalDeviceType::CPU {
+                let within = dispatch[1] <= TWICE_BARS[0] && draw[1] <= TWICE_BARS[1];
+                assert!(within, "{name}: {counts:?} past {TWICE_BARS:?}");
+            }
+            drop((made, table, state, color));
+            later.release();
+        });
+    }
+
+    /// The bars of
+    /// [`every_device_records_a_call_with_two_pipelines_within_the_instruction_budget`], for a
+    /// dispatch and for a draw: a tenth past the 2,027 and the 1,852 each retired on lavapipe.
+    const TWICE_BARS: [u64; 2] = [2_230, 2_037];
+
+    /// [`a_dispatch_reads_texture_buffers_made_after_it_through_an_argument_buffer`] for a draw:
+    /// `abt_frag_texel_buffer` writes texel 0 of the texture buffer its argument buffer holds, in
+    /// the first format the device holds as words, made after the draw is encoded.
+    #[test]
+    fn a_draw_reads_a_texture_buffer_made_after_it_through_an_argument_buffer() {
+        use crate::tests::draw::on_device::{
+            examples, library, pass, read, run, state, target, SIDE,
+        };
+        use crate::{ColorAttachmentDescriptor, PrimitiveType, RenderPipelineDescriptor};
+        let (Some(_), Some(sets)) = (
+            examples(),
+            library(&engine_dir().join("abt_descriptor_sets.ll")),
+        ) else {
+            return;
+        };
+        let stage = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                sets.function(name).expect("the function"),
+            ))
+        };
+        let mut d = RenderPipelineDescriptor::new(stage("abt_vert_plain"));
+        d.fragment = Some(stage("abt_frag_texel_buffer"));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+        each_device(Label::TextureBufferWordsLaterDraw, |name, _, device| {
+            let usage = TextureUsage::SHADER_READ;
+            let Some(case) =
+                (cases().into_iter()).find(|case| held_as_words(&device, case.format, usage))
+            else {
+                println!("{name}: no format held as words");
+                return;
+            };
+            let format = case.format;
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let state = state(name, &device, &d);
+            let block = (device.take_block(MemoryClass::Shared, 4 << 10)).expect("a block");
+            let place =
+                |at, len| (device.new_buffer(block.id, at, len, Some(0))).expect("a buffer");
+            let (data, args) = (place(0, 256), place(1024, 40));
+            set_bytes(&data, 0, &case.texels);
+            set_bytes(&args, 0, &[0; 40]);
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(1).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let ok = |result: Result<(), crate::Error>| {
+                result.unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"))
+            };
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            ok(encoder.use_heap(block.id));
+            ok(encoder.set_render_pipeline_state(&state));
+            ok(encoder.set_fragment_buffer(Some(&args), 0, 0));
+            let before = device.core().counters.twin_runs();
+            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            encoder.end_encoding();
+            let mut td = TextureDescriptor::new(TextureType::TextureBuffer, format, 5, 1);
+            td.usage = usage;
+            let texture = (data.new_texture(&td, Some(1), 0, 256))
+                .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
+            // The argument buffer's fourth member, at byte 24.
+            set_bytes(
+                &args,
+                24,
+                &texture.gpu_resource_id().to_bits().to_le_bytes(),
+            );
+            run(name, &command_buffer);
+            let twins = device.core().counters.twin_runs() - before;
+            let pixels: Vec<f32> = (read(&color, 16).as_chunks::<4>().0.iter())
+                .map(|&b| f32::from_le_bytes(b))
+                .collect();
+            let want = (case.value)(&case.texels[..case.bytes]);
+            let centre = (SIDE * SIDE / 2 + SIDE / 2) as usize * 4;
+            let differ = differs(&pixels[centre..centre + 4], want, case.decode);
+            println!("{name}: {format:?} made after the draw: {differ:?}, {twins} twin runs");
+            assert_eq!(differ, None, "{name}: {format:?}");
+            assert_eq!(twins, 1, "{name}: draws that ran the words twin");
+            let by_heap = || device.counters().metrics().heap_word_runs;
+            assert_eq!(by_heap(), 1, "{name}: the heap alone asked for it");
+            let with_tests = device.counters().metrics().tested_word_runs;
+            assert_eq!(with_tests, 1, "{name}: its submission left the twin to run");
+            // The same draw while the texture buffer lives: the twin runs for that.
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            ok(encoder.use_heap(block.id));
+            ok(encoder.set_render_pipeline_state(&state));
+            ok(encoder.set_fragment_buffer(Some(&args), 0, 0));
+            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            encoder.end_encoding();
+            run(name, &command_buffer);
+            let twins = device.core().counters.twin_runs() - before;
+            assert_eq!(
+                (twins, by_heap()),
+                (2, 1),
+                "{name}: the live texture asked for it"
+            );
+        });
+    }
+
+    /// A fragment function that writes texel `iid`, `tess_primitive_ids`'s instance, of the texture
+    /// buffer its argument buffer 0 holds.
+    const INSTANCE_TEXEL: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+%"struct.metal::texture_buffer" = type { ptr addrspace(1) }
+%struct.Held = type { %"struct.metal::texture_buffer" }
+
+define <4 x float> @instance_texel(i32 %0, ptr addrspace(1) noundef readonly align 8 captures(none) dereferenceable(8) "air-buffer-no-alias" %1) local_unnamed_addr #0 {
+  %3 = getelementptr inbounds %struct.Held, ptr addrspace(1) %1, i64 0, i32 0, i32 0
+  %4 = load ptr addrspace(1), ptr addrspace(1) %3, align 8
+  %5 = tail call ptr addrspace(2) @air.get_read_sampler()
+  %6 = tail call { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1) readonly captures(none) %4, ptr addrspace(2) %5, i32 %0, i32 1)
+  %7 = extractvalue { <4 x float>, i8 } %6, 0
+  ret <4 x float> %7
+}
+
+declare ptr addrspace(2) @air.get_read_sampler() local_unnamed_addr
+
+declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1) readonly captures(none), ptr addrspace(2), i32, i32) local_unnamed_addr
+
+attributes #0 = { mustprogress nofree nounwind willreturn memory(read) }
+
+!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
+!air.fragment = !{!9}
+!air.compile_options = !{!17, !18}
+!air.version = !{!19}
+!air.language_version = !{!20}
+
+!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 26, i32 5]}
+!1 = !{i32 1, !"wchar_size", i32 4}
+!2 = !{i32 7, !"frame-pointer", i32 2}
+!3 = !{i32 7, !"air.max_device_buffers", i32 31}
+!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
+!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
+!6 = !{i32 7, !"air.max_textures", i32 128}
+!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
+!8 = !{i32 7, !"air.max_samplers", i32 16}
+!9 = !{ptr @instance_texel, !10, !12}
+!10 = !{!11}
+!11 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!12 = !{!13, !14}
+!13 = !{i32 0, !"air.fragment_input", !"generated(3iidj)", !"air.flat", !"air.arg_type_name", !"uint", !"air.arg_name", !"iid"}
+!14 = !{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.struct_type_info", !15, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Held", !"air.arg_name", !"held"}
+!15 = !{i32 0, i32 8, i32 0, !"texture_buffer<float, read>", !"texels", !"air.indirect_argument", !16}
+!16 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture_buffer<float, read>", !"air.arg_name", !"texels"}
+!17 = !{!"air.compile.denorms_disable"}
+!18 = !{!"air.compile.fast_math_enable"}
+!19 = !{i32 2, i32 8, i32 0}
+!20 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+    /// [`a_draw_reads_a_texture_buffer_made_after_it_through_an_argument_buffer`] for a draw of three
+    /// patches from patch 1 in each of 8 to 1 instances: patch `pid` of instance `iid` covers part
+    /// of the tile at column `pid`, two pixels wide, and row `iid % 2`, four high
+    /// (`tess_primitive_ids`), in texel `iid` of the texture buffer, over the instances before it,
+    /// and nothing else is drawn. The same draw again, encoded while the texture buffer lives, draws
+    /// the same. Of more than one instance each is recorded as one direct draw, of the words twin
+    /// alone: KosmicKrisp runs patches of an indirect draw's later instances on an earlier one's
+    /// control points (`Call::stated` in `crate::render_encoder`).
+    #[test]
+    fn a_draw_of_patches_in_instances_reads_a_texture_buffer_made_after_it() {
+        use crate::tests::draw::on_device::{library, pass, read, run, state, target, SIDE};
+        use crate::{ClearColor, ColorAttachmentDescriptor, RenderPipelineDescriptor};
+        use metal2vulkan::metal::{TessellationFactorStepFunction, TessellationPartitionMode};
+        use metal2vulkan::pipeline::TessellationDescriptor;
+        const ROUNDS: u32 = 2 * INSTANCES;
+        const START: u32 = 1;
+        const PATCHES: u32 = 3;
+        const INSTANCES: u32 = 8;
+        let Some(vertex) = library(&engine_dir().join("tess_primitive_ids.ll")) else {
+            return;
+        };
+        let bitcode = llvm_assemble_text(INSTANCE_TEXEL).expect("the fragment function");
+        let fragment = Library::from_air(&bitcode).expect("the fragment library");
+        let stage = |library: &Library, name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let mut d = RenderPipelineDescriptor::new(stage(&vertex, "tess_primitive_ids"));
+        d.fragment = Some(stage(&fragment, "instance_texel"));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+        let mut t = TessellationDescriptor::default();
+        t.factor_step_function = TessellationFactorStepFunction::PerPatch;
+        t.partition_mode = TessellationPartitionMode::Integer;
+        t.max_tessellation_factor = 16;
+        d.tessellation = Some(t);
+        each_device(Label::TextureBufferWordsLaterPatches, |name, _, device| {
+            let usage = TextureUsage::SHADER_READ;
+            let Some(case) =
+                (cases().into_iter()).find(|case| held_as_words(&device, case.format, usage))
+            else {
+                println!("{name}: no format held as words");
+                return;
+            };
+            let format = case.format;
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let state = state(name, &device, &d);
+            let block = (device.take_block(MemoryClass::Shared, 4 << 10)).expect("a block");
+            let place =
+                |at, len| (device.new_buffer(block.id, at, len, Some(0))).expect("a buffer");
+            let (data, args, factors) = (place(0, 256), place(1024, 8), place(2048, 32));
+            // A texel an instance: the case's five, then its first three again.
+            let len = INSTANCES as usize * case.bytes;
+            let texels: Vec<u8> = case.texels.iter().copied().cycle().take(len).collect();
+            set_bytes(&data, 0, &texels);
+            // Every factor 1, a `half`, four to a triangle patch.
+            set_bytes(
+                &factors,
+                0,
+                &[0x00, 0x3c].repeat(4 * (START + PATCHES) as usize),
+            );
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let mut cleared = pass(&color, None);
+            cleared.color_attachments[0].clear_color = ClearColor::new(-7.0, -7.0, -7.0, -7.0);
+            let queue = device.new_command_queue(1).expect("a queue");
+            let ok = |result: Result<(), crate::Error>| {
+                result.unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"))
+            };
+            let draw = |instances: u32, declares: bool| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.render_command_encoder(&cleared))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                if declares {
+                    ok(encoder.use_heap(block.id));
+                }
+                ok(encoder.set_render_pipeline_state(&state));
+                ok(encoder.set_tessellation_factor_buffer(Some(&factors), 0, 0));
+                ok(encoder.set_fragment_buffer(Some(&args), 0, 0));
+                ok(encoder.draw_patches(3, START, PATCHES, None, instances, 0));
+                encoder.end_encoding();
+                command_buffer
+            };
+            // What of the drawn picture differs from Metal's.
+            let wrong = |instances: u32| {
+                let pixels: Vec<f32> = (read(&color, 16).as_chunks::<4>().0.iter())
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect();
+                let mut wrong = Vec::new();
+                for (row, column) in (0..2).flat_map(|row| (0..SIDE / 2).map(move |c| (row, c))) {
+                    // The row's last instance, whose texel its patches leave.
+                    let last = (0..instances).rfind(|iid| iid % 2 == row);
+                    let drawn = last.is_some() && (START..START + PATCHES).contains(&column);
+                    let texel = last.unwrap_or(0) as usize * case.bytes;
+                    let want = (case.value)(&texels[texel..texel + case.bytes]);
+                    let mut covered = 0;
+                    for at in 0..8 {
+                        let (x, y) = (column * 2 + at % 2, row * 4 + at / 2);
+                        let at = 4 * (y * SIDE + x) as usize;
+                        let got = &pixels[at..at + 4];
+                        if got == [-7.0; 4] {
+                            continue;
+                        }
+                        covered += 1;
+                        if let Some(d) = differs(got, want, case.decode) {
+                            wrong.push(format!("{instances} instances: ({x}, {y}): {d}"));
+                        }
+                    }
+                    if (covered > 0) != drawn {
+                        let tile = format!("patch {column} in row {row}: {covered} pixels");
+                        wrong.push(format!("{instances} instances: {tile}"));
+                    }
+                }
+                wrong
+            };
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            for round in 0..ROUNDS {
+                let instances = INSTANCES - round % INSTANCES;
+                set_bytes(&args, 0, &[0; 8]);
+                let command_buffer = draw(instances, true);
+                let mut td =
+                    TextureDescriptor::new(TextureType::TextureBuffer, format, INSTANCES, 1);
+                td.usage = usage;
+                let texture = (data.new_texture(&td, Some(1), 0, 256))
+                    .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
+                set_bytes(&args, 0, &texture.gpu_resource_id().to_bits().to_le_bytes());
+                run(name, &command_buffer);
+                before.extend(wrong(instances));
+                run(name, &draw(instances, false));
+                after.extend(wrong(instances));
+            }
+            println!(
+                "{name}: {format:?}: patches in instances, drawn before the texture buffer was \
+                 made and after: {} and {} wrong",
+                before.len(),
+                after.len()
+            );
+            let none: [Vec<String>; 2] = Default::default();
+            assert_eq!([before, after], none, "{name}: {format:?}");
+            let metrics = device.counters().metrics();
+            assert_eq!(
+                (metrics.heap_word_runs, metrics.tested_word_runs),
+                (u64::from(ROUNDS), u64::from(ROUNDS)),
+                "{name}: the heap alone asked for the twin, which ran"
+            );
+        });
+    }
+
     /// A kernel that reaches no texture buffer (`vwp_words`, over two buffers) declares no words
     /// constant, so its state and its dispatch make its plain `VkPipeline`s and no words twin, and
     /// its dispatch runs no twin, though a texture buffer held as words lives on the device, where
@@ -1495,7 +2278,7 @@ mod on_device {
     /// (`icb_merged_patch_vertex`, a post-tessellation vertex function), each under its layout.
     #[test]
     fn an_execution_through_the_twin_sizes_its_own_shape() {
-        use crate::indirect::CommandDraw;
+        use crate::indirect::{CommandDraw, Commands};
         use crate::render::Raster;
         use crate::tests::draw::on_device::{descriptor, examples, library, state};
         use crate::{ColorAttachmentDescriptor, RenderPipelineDescriptor};
@@ -1541,6 +2324,10 @@ mod on_device {
                 println!("texture buffer words shapes: {name}: no indirect command buffers");
                 return;
             };
+            if indirect.reads_records() {
+                println!("texture buffer words shapes: {name}: no generated commands");
+                return;
+            }
             for (what, d, class, draw) in contents {
                 if draw == CommandDraw::Patches && !indirect.limits.tessellation_stages {
                     println!("texture buffer words shapes: {name}: {what}: no tessellation stages");
@@ -1549,7 +2336,7 @@ mod on_device {
                 let state = state(name, &device, d);
                 let compiled = &state.inner.compiled;
                 // A content has a words twin where the device holds some format as words.
-                if !compiled.binds_words(|_, _| true) {
+                if !compiled.binds_words(false, |_, _| true).twin(false) {
                     println!("texture buffer words shapes: {name}: {what}: no words twin");
                     continue;
                 }
@@ -1562,10 +2349,13 @@ mod on_device {
                     plain, twin,
                     "{name}: {what}: the twin is a pipeline of its own"
                 );
-                let layout = IndirectDrawLayout::new(0, 0).expect("a layout");
+                let commands = Commands {
+                    layout: IndirectDrawLayout::new(0, 0).expect("a layout"),
+                    inherits_buffers: false,
+                };
                 let before = indirect.held().1;
                 for pipeline in [plain, twin] {
-                    (indirect.shape(core, (compiled, pipeline), (layout, draw), 1))
+                    (indirect.shape(core, (compiled, pipeline), (commands, draw), 1))
                         .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
                 }
                 let shapes = indirect.held().1 - before;

@@ -29,7 +29,8 @@ mod on_device {
     use crate::{
         Buffer, CommandQueue, ComputePipelineDescriptor, ComputePipelineState, Device,
         DispatchType, FunctionDescriptor, IndexClass, Library, MemoryClass, NumberedSampler,
-        PixelFormat, Region, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
+        PixelFormat, Region, SamplerState, StageSource, Texture, TextureDescriptor, TextureType,
+        TextureUsage,
     };
     use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
 
@@ -415,19 +416,19 @@ mod on_device {
         });
     }
 
-    /// A 4K `x420` surface's texture of `YCBCR10_420_2P`, a 1024 x 1024 `420f` one's of
-    /// `RGB8_420_2P` and `YCBCR8_420_2P`, a 512 x 512 `444f` one's of `RGB8_444_2P` and a 3840 x 2160
-    /// `444f` one's of `YCBCR8_444_2P`, made over its buffer: each plane in place where the
-    /// device's answer for the plane's own format is in place, nothing copied at the make; the
-    /// texture answers its own
-    /// format and its word the surface's range and matrix; its bytes and views are refused. A
-    /// device whose limits hold no second-plane array refuses the make.
+    /// Make `YCBCR10_420_2P` and `RGB10_420_2P` textures over a 4K `x420` surface,
+    /// `RGB8_420_2P` and `YCBCR8_420_2P` over a 1024 x 1024 `420f` surface, `RGB8_444_2P` over
+    /// a 512 x 512 `444f` surface and `YCBCR8_444_2P` over a 3840 x 2160 `444f` surface.
+    /// Each plane stays in place where the plane's own format does, with nothing copied at
+    /// creation. The texture answers its format and its word carries the surface's range
+    /// and matrix. Bytes and views are refused, as is creation on a device whose limits
+    /// hold no second-plane array.
     #[test]
     fn a_two_plane_surface_s_texture_lies_in_its_planes_and_answers_its_format() {
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
         each_device(Label::YcbcrPlanesMake, |name, _, device| {
             let first = IndexClass::Texture.range().start;
-            let _grant = (device.grant_indices(IndexClass::Texture, first, 5)).expect("a grant");
+            let _grant = (device.grant_indices(IndexClass::Texture, first, 6)).expect("a grant");
             let luma = Plane {
                 what: "4K x420 luma",
                 format: PixelFormat::R16Unorm,
@@ -449,6 +450,11 @@ mod on_device {
                     PixelFormat::YCBCR104202P,
                     [&luma, &chroma],
                     (YCbCrRange::Video, YCbCrMatrix::Bt709),
+                ),
+                (
+                    PixelFormat::RGB104202P,
+                    [&luma, &chroma],
+                    (YCbCrRange::Video, YCbCrMatrix::Bt2020),
                 ),
                 (PixelFormat::RGB84202P, [&nv12[0], &nv12[1]], full_601),
                 (PixelFormat::YCBCR84202P, [&nv12[0], &nv12[1]], full_601),
@@ -661,6 +667,152 @@ mod on_device {
         let [r, g, b] = FULL_601
             .map(|(kb, kr)| ((l + kb * cb + kr * cr + 2048) >> 12).clamp(0, 2048) as f32 / 2048.0);
         [r, g, b, 1.0]
+    }
+
+    /// A `64 x 16` picture with all 1024 luma codes. On an M4 Pro, `RGB10_420_2P` over
+    /// `x420` and `xf20` reads Cr, Y and Cb over 1023 and alpha one, whatever the matrix.
+    /// Read every texel, sample at its centre and gather at its lower right corner.
+    #[test]
+    fn every_device_reads_ten_bit_codes_from_both_planes_without_converting_them() {
+        use crate::error::{Error, Gap, YCbCrPlanesGap};
+        use crate::tests::chroma_pairs::on_device::{
+            bits, buffer_of, library as swizzled, point, run, state, texel_at,
+        };
+        use crate::{RenderPassDescriptor, SamplerDescriptor, SamplerMinMagFilter};
+        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
+        let Some(library) = swizzled() else {
+            return;
+        };
+        each_device(Label::YcbcrCodes10, |name, _, device| {
+            if !device.core().translator.profile().second_planes() {
+                println!("PROBE ten-bit codes {name}: refused, no second-plane array");
+                return;
+            }
+            let _textures = device
+                .grant_indices(IndexClass::Texture, 1, 2)
+                .expect("textures");
+            let _samplers = device
+                .grant_indices(IndexClass::Sampler, 1, 2)
+                .expect("samplers");
+            let nearest = device
+                .new_sampler_state(&SamplerDescriptor::new(), 1)
+                .expect("nearest");
+            let mut linear = SamplerDescriptor::new();
+            linear.min_filter = SamplerMinMagFilter::Linear;
+            linear.mag_filter = SamplerMinMagFilter::Linear;
+            let linear = device.new_sampler_state(&linear, 2).expect("linear");
+            let read = state(&device, &library, "fpv_swz_read");
+            let sample = state(&device, &library, "fpv_swz_sample");
+            let gathers = [(0, "fpv_swz_gather_x"), (2, "fpv_swz_gather_z")]
+                .map(|(lane, entry)| (lane, state(&device, &library, entry)));
+            let luma = |x: u32, y: u32| y * 64 + x;
+            let pair = |x: u32, y: u32| {
+                let i = 2 * x;
+                [
+                    (73 * i + 617 * y + 13) % 1024,
+                    (217 * (i + 1) + 47 * y + 71) % 1024,
+                ]
+            };
+            let mut bytes = vec![0xee; 6144];
+            let mut put = |at: u32, v: u32| {
+                let at = at as usize;
+                bytes[at..at + 2].copy_from_slice(&((v as u16) << 6).to_le_bytes());
+            };
+            let at = (0..16).flat_map(|y| (0..64).map(move |x| (x, y)));
+            for (x, y) in at.clone() {
+                put(256 * y + 2 * x, luma(x, y));
+                if x < 32 && y < 8 {
+                    let [cb, cr] = pair(x, y);
+                    put(4096 + 256 * y + 4 * x, cb);
+                    put(4096 + 256 * y + 4 * x + 2, cr);
+                }
+            }
+            let buffer = buffer_of(name, &device, MemoryClass::Shared, &bytes);
+            let texel = |x: u32, y: u32| {
+                // The adjacent pair lies towards the nearer edge of this chroma texel.
+                let axis = |t: u32, last: u32| {
+                    let a = t / 2;
+                    (
+                        a,
+                        if t % 2 == 0 {
+                            a.saturating_sub(1)
+                        } else {
+                            (a + 1).min(last)
+                        },
+                    )
+                };
+                let (a, b) = axis(x, 31);
+                let (c, d) = axis(y, 7);
+                let chroma = |k: usize| {
+                    (9 * pair(a, c)[k] + 3 * pair(b, c)[k] + 3 * pair(a, d)[k] + pair(b, d)[k] + 8)
+                        / 16
+                };
+                [chroma(1), luma(x, y), chroma(0), 1023].map(|v| (f64::from(v) / 1023.0) as f32)
+            };
+            let reads: Vec<_> = at.clone().map(|(x, y)| texel_at(x, y)).collect();
+            let points = |offset: f32| {
+                at.clone()
+                    .map(|(x, y)| point((x as f32 + offset) / 64.0, (y as f32 + offset) / 16.0))
+                    .collect::<Vec<_>>()
+            };
+            let centres = points(0.5);
+            let corners = points(1.0);
+            let pf = PixelFormat::RGB104202P;
+            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 64, 16);
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            for (index, conversion) in [
+                (1, (YCbCrRange::Video, YCbCrMatrix::Bt2020)),
+                (2, (YCbCrRange::Full, YCbCrMatrix::Bt601)),
+            ] {
+                let texture = buffer
+                    .new_ycbcr_texture(&d, Some(index), [(0, 256), (4096, 256)], conversion)
+                    .unwrap_or_else(|error| panic!("{name}: {conversion:?}: {error}"));
+                let got = run(name, &device, (&read, &texture, &nearest), &reads);
+                let sampled = run(name, &device, (&sample, &texture, &nearest), &centres);
+                let filtered = run(name, &device, (&sample, &texture, &linear), &centres);
+                let mut worst = 0.0f32;
+                for (i, (x, y)) in at.clone().enumerate() {
+                    let want = texel(x, y);
+                    assert_eq!(bits(got[i]), bits(want), "{name}: read ({x}, {y})");
+                    assert_eq!(bits(sampled[i]), bits(want), "{name}: nearest ({x}, {y})");
+                    assert_eq!(filtered[i][3], 1.0, "{name}: alpha");
+                    for (&v, expected) in filtered[i][..3].iter().zip(want) {
+                        let error = (v - expected).abs();
+                        assert!(
+                            error <= 1.0 / 1023.0,
+                            "{name}: linear ({x}, {y}): {v} for {expected}"
+                        );
+                        worst = worst.max(error);
+                    }
+                }
+                for (lane, gather) in &gathers {
+                    let got = run(name, &device, (gather, &texture, &nearest), &corners);
+                    for (i, (x, y)) in at.clone().enumerate() {
+                        let t = |a: u32, b: u32| texel(a.min(63), b.min(15))[*lane];
+                        let want = [t(x, y + 1), t(x + 1, y + 1), t(x + 1, y), t(x, y)];
+                        assert_eq!(
+                            bits(got[i]),
+                            bits(want),
+                            "{name}: gather of {lane} at ({x}, {y})"
+                        );
+                    }
+                }
+                let queue = device.new_command_queue(1).expect("queue");
+                let cb = queue.command_buffer().expect("command buffer");
+                let mut pass = RenderPassDescriptor::default();
+                pass.color_attachments[0].texture = Some(texture);
+                let result = cb.render_command_encoder(&pass).map(|e| e.end_encoding());
+                let gap = Gap::YCbCrPlanes {
+                    pixel_format: pf,
+                    cause: YCbCrPlanesGap::RenderTarget,
+                };
+                assert!(
+                    matches!(result, Err(Error::Unsupported(g)) if g == gap),
+                    "{name}: {result:?}"
+                );
+                println!("PROBE {name} ten-bit codes {conversion:?}: 1024 texels, largest linear error {worst}");
+            }
+        });
     }
 
     /// Both green coefficients are negative. Read the converted codes, sample with nearest
@@ -930,6 +1082,208 @@ mod on_device {
         });
     }
 
+    /// A read outside a texture held as its planes, whose texel is converted from both, is Metal's
+    /// zero texel of a format without alpha, `(0, 0, 0, 1)`: past each edge at each parity, far past
+    /// both, and at a level the texture has not; the last texel is Metal's own.
+    #[test]
+    fn every_device_reads_zero_outside_a_two_plane_texture() {
+        use crate::tests::chroma_pairs::on_device::{bits, buffer_of, not_zero, reads_outside};
+        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
+        each_device(Label::PlaneReadsOutside, |name, _, device| {
+            if !device.core().translator.profile().second_planes() {
+                println!("PROBE plane-reads-outside {name}: refused, no second-plane array");
+                return;
+            }
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut wrong = Vec::new();
+            for (pf, halved) in [
+                (PixelFormat::YCBCR84202P, true),
+                (PixelFormat::YCBCR84442P, false),
+                (PixelFormat::RGB84202P, true),
+                (PixelFormat::RGB84442P, false),
+            ] {
+                let label = format!("{name}: {pf:?}");
+                let surface = Bytes {
+                    size: (64, 16),
+                    pitch: 64,
+                    chroma: 1024,
+                    chroma_pitch: 128,
+                    halved,
+                };
+                let (width, height) = surface.size;
+                let buffer = buffer_of(&label, &device, MemoryClass::Shared, &surface.bytes());
+                let mut d = TextureDescriptor::new(TextureType::Type2D, pf, width, height);
+                d.usage = TextureUsage::SHADER_READ;
+                let planes = [(0, surface.pitch), (surface.chroma, surface.chroma_pitch)];
+                let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
+                let texture = (buffer.new_ycbcr_texture(&d, Some(1), planes, conversion))
+                    .unwrap_or_else(|error| panic!("{label}: the texture: {error}"));
+                let Some(got) = reads_outside(&label, &device, &texture, surface.size) else {
+                    return;
+                };
+                let last = byte_texel(pf, surface.codes(width - 1, height - 1));
+                assert_eq!(bits(got[0]), bits(last), "{label}: the last texel");
+                let off = not_zero(surface.size, &got);
+                println!("{label}: {} of 10 reads outside are zero", 10 - off.len());
+                wrong.extend(off.into_iter().map(|off| format!("{pf:?} {off}")));
+            }
+            assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+        });
+    }
+
+    /// `px_edges`' `pe_argument_gather` at each of `positions` (`float2`s): each thread's gather of
+    /// red of `texture`, which an argument buffer holds beside `sampler`, by the content lowered for
+    /// two-plane textures reached through handles, which a texture held as its planes has the
+    /// device run while it lives.
+    fn gather_through_handle(
+        name: &str,
+        device: &Device,
+        library: &Library,
+        (texture, sampler): (&Texture, &SamplerState),
+        positions: &[[u8; 8]],
+    ) -> Vec<[f32; 4]> {
+        use crate::tests::chroma_pairs::on_device::buffer_of;
+        use crate::{Resource, ResourceUsage};
+        let function = library.function("pe_argument_gather").expect("the kernel");
+        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+            FunctionDescriptor::new(function),
+        ));
+        let state = (device.new_compute_pipeline_state(&descriptor, |samplers| {
+            assert!(samplers.is_empty(), "{name}: {samplers:?}");
+            Ok(Vec::new())
+        }))
+        .unwrap_or_else(|error| panic!("{name}: pe_argument_gather: {error}"));
+        let mut arguments = texture.gpu_resource_id().to_bits().to_le_bytes().to_vec();
+        arguments.extend(sampler.gpu_resource_id().to_bits().to_le_bytes());
+        let arguments = buffer_of(name, device, MemoryClass::Shared, &arguments);
+        let n = positions.len();
+        let at = buffer_of(name, device, MemoryClass::Shared, &positions.concat());
+        let out = buffer_of(name, device, MemoryClass::Shared, &vec![0xab; 16 * n]);
+        let launches = || device.counters().metrics().two_plane_launches;
+        let before = launches();
+        let queue = device.new_command_queue(1).expect("a queue");
+        let command_buffer = queue.command_buffer().expect("a command buffer");
+        let mut encoder =
+            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+        encoder
+            .set_compute_pipeline_state(&state)
+            .expect("the state");
+        (encoder.use_resource(Resource::Texture(texture), ResourceUsage::READ))
+            .expect("the texture");
+        encoder.set_buffer(Some(&at), 0, 0).expect("the positions");
+        encoder.set_buffer(Some(&out), 0, 1).expect("the output");
+        encoder
+            .set_buffer(Some(&arguments), 0, 3)
+            .expect("the arguments");
+        (encoder.dispatch_threads([n as u32, 1, 1], [n as u32, 1, 1]))
+            .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
+        encoder.end_encoding();
+        command_buffer.commit().expect("a commit");
+        finished(name, &command_buffer);
+        assert_eq!(command_buffer.error(), None, "{name}");
+        assert_eq!(
+            launches() - before,
+            1,
+            "{name}: the dispatch ran the content lowered for two-plane handles"
+        );
+        let contents = out.contents().expect("a Shared buffer");
+        // SAFETY: the dispatch that wrote the buffer finished, and its writes reach the host;
+        // the buffer holds `16 n` bytes.
+        let got = unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), 4 * n) };
+        (got.chunks(4))
+            .map(|c| std::array::from_fn(|k| c[k]))
+            .collect()
+    }
+
+    /// An `RGB10_420_2P` texture over a 64 x 16 `x420` surface of one luma code, one Cb and one Cr,
+    /// each word's low six bits set, as a surface may hold them: Metal reads the high ten alone (the
+    /// conformance cases `ycbcr-ten-bit-codes-*`). A gather of red through an argument buffer's
+    /// handle is Cr's value at each of the four texels, as one through a slot is; a read outside
+    /// the texture is `(0, 0, 0, 1)`; and a linear sample of the largest code, whose words are the
+    /// planes' largest, is 1 within a code and never past it, as no code's value is.
+    #[test]
+    fn every_device_reads_ten_bit_codes_whose_words_low_bits_are_set() {
+        use crate::tests::chroma_pairs::on_device::{
+            bits, buffer_of, library as swizzled, library_of, not_zero, point, reads_outside, run,
+            state,
+        };
+        use crate::{SamplerDescriptor, SamplerMinMagFilter};
+        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
+        const W: u32 = 64;
+        const H: u32 = 16;
+        const ROW: u64 = 256;
+        let (Some(slots), Some(handles)) = (swizzled(), library_of("px_edges")) else {
+            return;
+        };
+        each_device(Label::YcbcrCodes10LowBits, |name, _, device| {
+            if !device.core().translator.profile().second_planes() {
+                println!("PROBE ten-bit low bits {name}: refused, no second-plane array");
+                return;
+            }
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 2)).expect("textures");
+            let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1)).expect("a sampler");
+            let mut linear = SamplerDescriptor::new();
+            linear.min_filter = SamplerMinMagFilter::Linear;
+            linear.mag_filter = SamplerMinMagFilter::Linear;
+            let linear = (device.new_sampler_state(&linear, 1)).expect("the sampler");
+            let [sample, gather] =
+                ["fpv_swz_sample", "fpv_swz_gather_x"].map(|entry| state(&device, &slots, entry));
+            let texture = |index: u32, [y, cb, cr]: [u16; 3]| {
+                let word = |code: u16| (code << 6 | 0x3f).to_le_bytes();
+                let luma = word(y).repeat((ROW * u64::from(H) / 2) as usize);
+                let chroma = [word(cb), word(cr)].concat();
+                let chroma = chroma.repeat((ROW * u64::from(H / 2) / 4) as usize);
+                let bytes = [luma, chroma].concat();
+                let buffer = buffer_of(name, &device, MemoryClass::Shared, &bytes);
+                let mut d =
+                    TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB104202P, W, H);
+                d.usage = TextureUsage::SHADER_READ;
+                let planes = [(0, ROW), (ROW * u64::from(H), ROW)];
+                let conversion = (YCbCrRange::Video, YCbCrMatrix::Bt2020);
+                (buffer.new_ycbcr_texture(&d, Some(index), planes, conversion))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+            };
+            // Texel corners, texel centres and points between, the texture's edges among them.
+            let at: Vec<[u8; 8]> = (0..4 * W)
+                .map(|k| point(k as f32 / (4 * W) as f32, (k % 33) as f32 / 32.0))
+                .collect();
+            let codes = [200, 300, 700];
+            let value = |code: u16| (f64::from(code) / 1023.0) as f32;
+            let mixed = texture(1, codes);
+            let through = gather_through_handle(name, &device, &handles, (&mixed, &linear), &at);
+            let slot = run(name, &device, (&gather, &mixed, &linear), &at);
+            for (k, (through, slot)) in through.into_iter().zip(slot).enumerate() {
+                let want = [value(codes[2]); 4];
+                assert_eq!(bits(slot), bits(want), "{name}: gather {k} through a slot");
+                assert_eq!(
+                    bits(through),
+                    bits(want),
+                    "{name}: gather {k} through a handle"
+                );
+            }
+            let Some(outside) = reads_outside(name, &device, &mixed, (W, H)) else {
+                return;
+            };
+            let last = [codes[2], codes[0], codes[1], 1023].map(value);
+            assert_eq!(bits(outside[0]), bits(last), "{name}: the last texel");
+            let off = not_zero((W, H), &outside);
+            assert!(off.is_empty(), "{name}: {off:#?}");
+            let white = texture(2, [1023; 3]);
+            let sampled = run(name, &device, (&sample, &white, &linear), &at);
+            for (k, sampled) in sampled.iter().enumerate() {
+                let near = |v: &f32| (1.0 - 1.0 / 1023.0..=1.0).contains(v);
+                assert!(sampled.iter().all(near), "{name}: sample {k}: {sampled:?}");
+            }
+            println!(
+                "PROBE ten-bit low bits {name}: {} gathers through a handle and a slot, 10 reads \
+                 outside and {} linear samples",
+                at.len(),
+                sampled.len()
+            );
+        });
+    }
+
     /// `px_edges`' `pe_argument_gather` gathers red of an `RGBA8Unorm` texture an argument buffer
     /// holds beside a linear sampler state, while an `RGB8_420_2P` texture held as its planes
     /// lives, so the state runs the content lowered for textures reached through handles
@@ -939,19 +1293,13 @@ mod on_device {
     /// value of its code (llvmpipe's is a bit from `k / 255` for some codes).
     #[test]
     fn every_device_gathers_an_ordinary_texture_through_a_handle_while_a_plane_texture_lives() {
-        use crate::tests::chroma_pairs::on_device::{buffer_of, point};
-        use crate::{Resource, ResourceUsage, SamplerDescriptor, SamplerMinMagFilter};
+        use crate::tests::chroma_pairs::on_device::{buffer_of, library_of, point};
+        use crate::{SamplerDescriptor, SamplerMinMagFilter};
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
-        use metal2vulkan_devtools::engine_dir;
         const W: u32 = 4;
         const H: u32 = 3;
-        let library = match llvm_assemble(&engine_dir().join("px_edges.ll")) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("px_edges.ll: {error:?}"),
+        let Some(library) = library_of("px_edges") else {
+            return;
         };
         each_device(Label::PlaneHandleGather, |name, _, device| {
             if !device.core().translator.profile().second_planes() {
@@ -997,58 +1345,15 @@ mod on_device {
             linear.mag_filter = SamplerMinMagFilter::Linear;
             let sampler = (device.new_sampler_state(&linear, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let function = library.function("pe_argument_gather").expect("the kernel");
-            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
-                FunctionDescriptor::new(function),
-            ));
-            let state = (device.new_compute_pipeline_state(&descriptor, |samplers| {
-                assert!(samplers.is_empty(), "{name}: {samplers:?}");
-                Ok(Vec::new())
-            }))
-            .unwrap_or_else(|error| panic!("{name}: pe_argument_gather: {error}"));
-            let mut arguments = texture.gpu_resource_id().to_bits().to_le_bytes().to_vec();
-            arguments.extend(sampler.gpu_resource_id().to_bits().to_le_bytes());
-            let arguments = buffer_of(name, &device, MemoryClass::Shared, &arguments);
             let corners: Vec<(u32, u32)> = (0..H - 1)
                 .flat_map(|j| (0..W - 1).map(move |i| (i, j)))
                 .collect();
-            let positions: Vec<u8> = (corners.iter())
-                .flat_map(|&(i, j)| point((i + 1) as f32 / W as f32, (j + 1) as f32 / H as f32))
+            let positions: Vec<[u8; 8]> = (corners.iter())
+                .map(|&(i, j)| point((i + 1) as f32 / W as f32, (j + 1) as f32 / H as f32))
                 .collect();
             let n = corners.len();
-            let at = buffer_of(name, &device, MemoryClass::Shared, &positions);
-            let out = buffer_of(name, &device, MemoryClass::Shared, &vec![0xab; 16 * n]);
-            let launches = || device.counters().metrics().two_plane_launches;
-            let before = launches();
-            let queue = device.new_command_queue(1).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder =
-                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-            encoder
-                .set_compute_pipeline_state(&state)
-                .expect("the state");
-            (encoder.use_resource(Resource::Texture(&texture), ResourceUsage::READ))
-                .expect("the texture");
-            encoder.set_buffer(Some(&at), 0, 0).expect("the positions");
-            encoder.set_buffer(Some(&out), 0, 1).expect("the output");
-            encoder
-                .set_buffer(Some(&arguments), 0, 3)
-                .expect("the arguments");
-            (encoder.dispatch_threads([n as u32, 1, 1], [n as u32, 1, 1]))
-                .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            assert_eq!(
-                launches() - before,
-                1,
-                "{name}: the dispatch ran the content lowered for two-plane handles"
-            );
-            let contents = out.contents().expect("a Shared buffer");
-            // SAFETY: the dispatch that wrote the buffer finished, and its writes reach the host;
-            // the buffer holds `16 n` bytes.
-            let got = unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), 4 * n) };
+            let got =
+                gather_through_handle(name, &device, &library, (&texture, &sampler), &positions);
             // Each lane's code, its value within a hundredth of a step of `k / 255`.
             let code = |v: f32| {
                 let k = (f64::from(v) * 255.0).round();
@@ -1057,9 +1362,8 @@ mod on_device {
             };
             for (k, &(i, j)) in corners.iter().enumerate() {
                 let want = [red(i, j + 1), red(i + 1, j + 1), red(i + 1, j), red(i, j)];
-                let lanes = [got[4 * k], got[4 * k + 1], got[4 * k + 2], got[4 * k + 3]];
                 assert_eq!(
-                    lanes.map(code),
+                    got[k].map(code),
                     want,
                     "{name}: the gather at corner ({i}, {j})"
                 );

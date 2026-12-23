@@ -39,6 +39,7 @@ mod static_vectors;
 mod table_copies;
 mod texture_writes;
 mod unbound_immediates;
+mod undefined_parts;
 mod unobserved;
 mod unrolling;
 mod vector_data;
@@ -1245,6 +1246,44 @@ fn predicate_gated_parameters_resolve_from_their_globals() {
     assert_eq!(b.location.count, AbiInt::Const(1));
 }
 
+/// A predicate that names a function constant's own global, as a compile for Metal 1.2 writes it,
+/// gates by the value the request gives: the argument stays where that is not zero, and goes where
+/// it is zero or none is given.
+#[test]
+fn a_predicate_that_is_a_function_constant_gates_by_its_value() {
+    for (given, kept) in [
+        (Some(int(1)), &[0, 1][..]),
+        (Some(int(0)), &[0]),
+        (None, &[0]),
+    ] {
+        let mut m = ModuleBuilder::new();
+        let void = m.void();
+        let i32t = m.int(32);
+        let dev = m.ptr(AddrSpace::Device);
+        let gate = fc_global(&mut m, "gate", i32t);
+        let fty = m.fn_ty(void, &[dev, dev]);
+        let mut f = m.define("k", fty);
+        f.ret(None);
+        let k = f.finish();
+        let module = m.finish().unwrap();
+        let gated = ParamBinding {
+            predicate: Some(Predicate {
+                global: gate,
+                name: DiagName::new("gate"),
+            }),
+            ..buffer(1, 1)
+        };
+        let abi = abi(
+            vec![kernel(k, vec![buffer(0, 0), gated])],
+            vec![fc_decl(0, gate, i32t)],
+        );
+        let constants: Vec<_> = given.clone().map(|value| (0, value)).into_iter().collect();
+        let e = specialize(module, &abi, &request(&constants), &mut meter()).unwrap();
+        let params: Vec<u32> = e.ep.params.iter().map(|p| p.param).collect();
+        assert_eq!(params, kept, "{given:?}");
+    }
+}
+
 #[test]
 fn request_errors_are_typed() {
     let spec = |constants: &[(u32, ConstValue)], entry: &str| {
@@ -2224,9 +2263,15 @@ fn static_initializer_float_arithmetic_folds_where_every_ieee_evaluation_agrees(
         "store float 0x40200000, %a0, align 4"
     );
 
-    // Where evaluations can disagree, the initializer stays refused: a zero operand (the sign
-    // of the result under `nsz`), an infinite operand (`half(65535)` overflows), a subnormal
-    // result (flushed or not), an overflowing result, and `frem`.
+    // A zero operand: 0 - 1.
+    assert_eq!(
+        fold(Type::Float, BinOp::FAdd, minus_one, false, 0),
+        "store float 0xBF800000, %a0, align 4"
+    );
+
+    // Where evaluations can disagree, the initializer stays refused: an infinite operand
+    // (`half(65535)` overflows), a subnormal result (flushed or not), an overflowing result, and
+    // `frem`.
     let refused = |ty, op, k, swap, n| {
         let err = float_static_init(ty, op, k, swap, n).unwrap_err();
         assert!(
@@ -2234,11 +2279,101 @@ fn static_initializer_float_arithmetic_folds_where_every_ieee_evaluation_agrees(
             "{err:?}"
         );
     };
-    refused(Type::Float, BinOp::FAdd, minus_one, false, 0);
     refused(Type::Half, BinOp::FDiv, 0x3c00, true, 65535);
     refused(Type::Half, BinOp::FDiv, 0x3c00, true, 32768);
     refused(Type::Float, BinOp::FMul, 0x7f00_0000, false, 4);
     refused(Type::Float, BinOp::FRem, minus_one, false, 4);
+}
+
+/// A zero operand beside a zero or a normal one has one IEEE 754 answer: the other operand, its
+/// negation, or a zero of the sign IEEE 754 gives it. A division by zero stays refused.
+#[test]
+fn static_initializer_float_arithmetic_folds_a_zero_operand() {
+    let bits = |v: f32| u64::from(v.to_bits());
+    let float = |op, k: f32, swap| float_static_init(Type::Float, op, bits(k), swap, 0);
+    // `op(0, k)`, and `op(k, 0)` where the operand order matters: the bits stored.
+    for (op, k, swap, want) in [
+        (BinOp::FAdd, -1.0, false, -1.0f32),
+        (BinOp::FAdd, 0.5, true, 0.5),
+        (BinOp::FAdd, 0.0, false, 0.0),
+        (BinOp::FAdd, -0.0, false, 0.0),
+        (BinOp::FAdd, f32::MIN_POSITIVE, false, f32::MIN_POSITIVE),
+        (BinOp::FSub, 0.5, false, -0.5),
+        (BinOp::FSub, 0.5, true, 0.5),
+        (BinOp::FSub, 0.0, false, 0.0),
+        (BinOp::FSub, -0.0, true, -0.0),
+        (BinOp::FMul, 2.0, false, 0.0),
+        (BinOp::FMul, -2.0, false, -0.0),
+        (BinOp::FMul, -0.0, true, -0.0),
+        (BinOp::FDiv, 255.0, false, 0.0),
+        (BinOp::FDiv, -255.0, false, -0.0),
+    ] {
+        assert_eq!(
+            float(op, k, swap),
+            Ok(format!("store float 0x{:X}, %a0, align 4", want.to_bits())),
+            "{op:?} {k:?} swapped {swap}"
+        );
+    }
+    let half = float_static_init(Type::Half, BinOp::FAdd, 0x0400, false, 0);
+    assert_eq!(half.unwrap(), "store half 0x400, %a0, align 4");
+    let double = float_static_init(Type::Double, BinOp::FSub, f64::to_bits(1.5), false, 0);
+    assert_eq!(
+        double.unwrap(),
+        format!("store double 0x{:X}, %a0, align 4", (-1.5f64).to_bits())
+    );
+    // By zero, of a zero by zero, and beside a subnormal operand or an infinite one.
+    for (op, k, swap) in [
+        (BinOp::FDiv, 1.0, true),
+        (BinOp::FDiv, 0.0, true),
+        (BinOp::FDiv, 0.0, false),
+        (BinOp::FAdd, f32::from_bits(1), false),
+        (BinOp::FMul, f32::INFINITY, false),
+    ] {
+        let err = float(op, k, swap).unwrap_err();
+        assert!(
+            matches!(&err, Error::Unsupported(u) if u.feature == Feature::StaticInitializer),
+            "{op:?} {k:?}: {err:?}"
+        );
+    }
+}
+
+/// A static initializer's `fneg` of a zero is the zero of the other sign.
+#[test]
+fn a_static_initializers_negation_of_a_zero_flips_its_sign() {
+    for (x, want) in [(0.0f32, -0.0f32), (-0.0, 0.0), (1.5, -1.5)] {
+        let mut m = ModuleBuilder::new();
+        let void = m.void();
+        let f32t = m.float();
+        let dev = m.ptr(AddrSpace::Device);
+        let c = fc_global(&mut m, "c", f32t);
+        let zero = m.constant(f32t, Const::Float(0));
+        let g = m.simple_global("g", f32t, AddrSpace::Constant, Some(zero));
+        let (caddr, gaddr) = (m.global_addr(c), m.global_addr(g));
+        static_init(&mut m, "init", |f| {
+            let v = load(f, f32t, caddr);
+            let r = f.push(
+                f32t,
+                InstKind::FNeg {
+                    v,
+                    fmf: FastMath::NONE,
+                },
+            );
+            store(f, r, gaddr);
+        });
+        let fty = m.fn_ty(void, &[dev]);
+        let mut f = m.define("k", fty);
+        let v = load(&mut f, f32t, gaddr);
+        store(&mut f, v, arg(0));
+        f.ret(None);
+        let k = f.finish();
+        let module = m.finish().unwrap();
+        let decl = fc_decl(0, c, f32t);
+        let abi = abi(vec![kernel(k, vec![buffer(0, 0)])], vec![decl]);
+        let constants = [(0, float_constant(x))];
+        let e = specialize(module, &abi, &request(&constants), &mut meter()).unwrap();
+        let want = format!("store float 0x{:X}, %a0, align 4", want.to_bits());
+        assert_eq!(stored(&e), want, "{x:?}");
+    }
 }
 
 /// The value a kernel stores after a static initializer stores the `i64` `first` (if any) at

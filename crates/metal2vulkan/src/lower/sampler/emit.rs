@@ -2,14 +2,14 @@
 
 use crate::lower::emit::EmitCx;
 use crate::lower::texture::{
-    heap_element, heap_element_index, held_texel, identity_id, live_or_zero, occupancy_live,
-    with_word, zero_of_demote,
+    heap_element_index, held_texel, identity_id, occupancy_live, sampled_heap_element, with_word,
+    zero_of_demote,
 };
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
 use crate::spirv::builder::ops::image::ArmedOffset;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, OperandRule};
-use crate::spirv::ids::{TypeId, Value as SValue};
+use crate::spirv::ids::{GlobalId, TypeId, Value as SValue};
 use crate::spirv::ir::{
     BinOp, ConstBits, Constant, Contraction, ConvOp, DerivOp, GlslOp, ImageOperands, ImageQuery,
     MemAccess, QuadDirection, Type as SType, UnOp,
@@ -17,7 +17,7 @@ use crate::spirv::ir::{
 
 use crate::air::ir::ValueId;
 use crate::lower::texture::TexelClass;
-use crate::memory::handles::EntryField;
+use crate::memory::handles::SamplerField;
 use crate::metal::sampler::{SamplerUse, SamplerWord};
 use crate::pipeline::sym::{CombinedSampler, SamplerRef};
 
@@ -586,16 +586,15 @@ pub(super) fn by_anisotropy(
     ))
 }
 
-/// The sampled image of `source`, its image facts, and for a heap element whether its handle is
-/// live (not the null element): a combined binding's, or a heap element's image (`NonUniform`) with
-/// its heap sampler.
+/// The sampled image of `source` and its image facts: a combined binding's, or a heap element's
+/// image (`NonUniform`) with its heap sampler.
 pub(super) fn sampled_image(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     source: Source,
-) -> BResult<(SValue, CombinedImage, Option<SValue>)> {
-    let (parts, image, live) = sampled_parts(cx, fb, source, None)?;
-    Ok((fb.sampled_image(parts.img, parts.sampler)?, image, live))
+) -> BResult<(SValue, CombinedImage)> {
+    let (parts, image) = sampled_parts(cx, fb, source, false, None)?;
+    Ok((fb.sampled_image(parts.img, parts.sampler)?, image))
 }
 
 /// The image and the sampler a sampling of a source reads ([`sampled_parts`]).
@@ -605,19 +604,34 @@ pub(super) struct Parts {
     pub(super) sampler: SValue,
 }
 
-/// [`sampled_image`]'s image and sampler, before `OpSampledImage` joins them, its image facts and
-/// whether a heap element's handle is live.
+/// [`sampled_image`]'s image and sampler, before `OpSampledImage` joins them, and its image facts.
+/// Where `padded`, a handle that names a padded plane
+/// reads the null element (`texture::sampled_heap_element`).
 pub(super) fn sampled_parts(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     source: Source,
+    padded: bool,
     index: Option<SValue>,
-) -> BResult<(Parts, CombinedImage, Option<SValue>)> {
+) -> BResult<(Parts, CombinedImage)> {
     match source {
         Source::Combined(key) => {
             let (img, i) = identity_image(cx, fb, key)?;
             let sampler = identity_sampler(cx, fb, key.sampler, i.use_)?;
-            Ok((Parts { img, sampler }, i.combined(), None))
+            Ok((Parts { img, sampler }, i.combined()))
+        }
+        // The slot's image, through the element of the sampler handle's table entry.
+        Source::SlotSampler { key, sampler } => {
+            let identity = &cx.plan.families.sampler.slot_sampler_identity;
+            let Some(i) = identity.get(&key).copied() else {
+                return Err(cx.fail(format!("slot sampler {key:?} has no identity sampling")));
+            };
+            let Some(g) = cx.decl.families.sampler.identity.get(&i.use_).copied() else {
+                return Err(cx.fail(format!("the sampler array of {:?} is not declared", i.use_)));
+            };
+            let img = slot_image(cx, fb, key.texture, i.class)?;
+            let sampler = heap_sampler(cx, fb, sampler, g)?;
+            Ok((Parts { img, sampler }, i.combined()))
         }
         // The heap element through the slot's or constexpr sampler's element of the set-1 sampler
         // array of the use, as a texture slot's sampling reads it.
@@ -625,7 +639,7 @@ pub(super) fn sampled_parts(
             let Some(use_) = cx.plan.families.sampler.heap_identity.get(&key).copied() else {
                 return Err(cx.fail(format!("heap sampler {key:?} has no identity use")));
             };
-            let element = heap_element(cx, fb, key.group, handle, index)?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
             let sampler = identity_sampler(cx, fb, key.sampler, use_)?;
             let image = CombinedImage {
                 plane: super::plane_of(element.decl.dim),
@@ -636,7 +650,7 @@ pub(super) fn sampled_parts(
                 img: element.img,
                 sampler,
             };
-            Ok((parts, image, element.live))
+            Ok((parts, image))
         }
         Source::HeapSampler {
             handle,
@@ -646,13 +660,8 @@ pub(super) fn sampled_parts(
             let Some(g) = cx.decl.families.sampler.heap_samplers.get(&key).copied() else {
                 return Err(cx.fail(format!("argument sampler array {key:?} is not declared")));
             };
-            let element = heap_element(cx, fb, key.group, handle, index)?;
-            // The element of the sampler handle's table entry; a missed or null handle is the null
-            // entry's element 0, the neutral sampler.
-            let index = heap_sampler_field(cx, fb, sampler, EntryField::Element)?;
-            let base = fb.module().global_value(g)?;
-            let p = fb.access_chain_non_uniform(base, index)?;
-            let sampler = fb.load(p, MemAccess::default())?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
+            let sampler = heap_sampler(cx, fb, sampler, g)?;
             let image = CombinedImage {
                 plane: super::plane_of(element.decl.dim),
                 arrayed: element.decl.arrayed,
@@ -662,7 +671,7 @@ pub(super) fn sampled_parts(
                 img: element.img,
                 sampler,
             };
-            Ok((parts, image, element.live))
+            Ok((parts, image))
         }
         // The heap element through the set-1 sampler array's element at the pushed index of the
         // candidate the handle names.
@@ -683,7 +692,7 @@ pub(super) fn sampled_parts(
             let Some(g) = cx.decl.families.sampler.identity.get(&use_).copied() else {
                 return Err(cx.fail(format!("the sampler array of {use_:?} is not declared")));
             };
-            let element = heap_element(cx, fb, key.group, handle, index)?;
+            let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
             let index = identity_element(cx, fb, sampler, key, use_)?;
             let base = fb.module().global_value(g)?;
             let p = fb.access_chain_non_uniform(base, index)?;
@@ -697,7 +706,7 @@ pub(super) fn sampled_parts(
                 img: element.img,
                 sampler,
             };
-            Ok((parts, image, element.live))
+            Ok((parts, image))
         }
     }
 }
@@ -804,6 +813,7 @@ fn source_occupancy(
     }
     let element = match source {
         Source::Combined(key) => identity_id(cx, fb, key.texture)?.0,
+        Source::SlotSampler { key, .. } => identity_id(cx, fb, key.texture)?.0,
         Source::Heap { handle, .. }
         | Source::HeapSampler { handle, .. }
         | Source::HeapArray { handle, .. } => {
@@ -848,12 +858,14 @@ pub(super) fn sampled_value<'c>(
     grads: Option<(SValue, SValue)>,
 ) -> BResult<SValue> {
     if let Some((element, live)) = source_occupancy(cx, fb, s.source)? {
-        let heap = !matches!(s.source, Source::Combined(_));
+        let heap = s.source.heap_element().is_some();
         let quad_lod = heap && matches!(s.op, SampleOp::Lod { .. });
-        let (guard, index) = if quad_lod {
-            quad_lod_index(fb, element, live)?
-        } else {
-            (live, element)
+        let (guard, index) = match quad_lod {
+            true => {
+                let (any, index) = quad_lod_index(fb, element, live)?;
+                (any, Some(index))
+            }
+            false => (live, None),
         };
         // For a heap handle whose occupancy condition may be non-uniform across a fragment quad,
         // hoist implicit derivatives before branching so the sample inside the live arm uses
@@ -886,7 +898,7 @@ pub(super) fn sampled_value<'c>(
         }
         let s_ref: &Sampling = owned.as_ref().unwrap_or(s);
         let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-            let v = sampled_value_live(cx, fb, s_ref, grads, Some(index))?;
+            let v = sampled_value_live(cx, fb, s_ref, grads, index)?;
             Ok(ArmEnd::FallThrough(vec![v]))
         });
         let zero: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
@@ -894,14 +906,23 @@ pub(super) fn sampled_value<'c>(
             Ok(ArmEnd::FallThrough(vec![z]))
         });
         let Merged(merged) = fb.if_(cx, guard, then, Some(zero))?;
-        return match merged[..] {
-            [v] => live_or_zero(fb, quad_lod.then_some(live), v),
-            _ => Err(cx.fail("a guarded sampling without its merged value")),
+        let [v] = merged[..] else {
+            return Err(cx.fail("a guarded sampling without its merged value"));
         };
+        // A lane whose own image is not live queried a live neighbour's.
+        if !quad_lod {
+            return Ok(v);
+        }
+        let ty = fb.value_ty(v)?;
+        let zero = fb.module().constant(Constant::Null { ty })?;
+        let zero = fb.module().const_value(zero)?;
+        return fb.select(live, v, zero);
     }
     sampled_value_live(cx, fb, s, grads, None)
 }
 
+/// [`sampled_value`] of a sampling `s` whose element holds an image, or whose device reads zero of
+/// one that holds none. `index` replaces a heap handle's own element ([`quad_lod_index`]).
 fn sampled_value_live<'c>(
     cx: &mut EmitCx<'c>,
     fb: &mut FunctionBuilder<'_>,
@@ -909,34 +930,30 @@ fn sampled_value_live<'c>(
     grads: Option<(SValue, SValue)>,
     index: Option<SValue>,
 ) -> BResult<SValue> {
-    use crate::lower::texture::{padded_test, ImageRef};
-    let (group, handle) = match s.source {
-        Source::Combined(_) => return sampled_native(cx, fb, s, grads, index),
-        Source::Heap { key, handle } => (key.group, handle),
-        Source::HeapSampler { key, handle, .. } => (key.group, handle),
-        Source::HeapArray { key, handle, .. } => (key.group, handle),
-    };
-    if matches!(s.op, SampleOp::QueryLevel { .. } | SampleOp::Lod { .. }) {
-        return sampled_native(cx, fb, s, grads, index);
-    }
-    let Some(test) = padded_test(cx, fb, ImageRef::Heap { group, handle })? else {
+    let (Some(_), Some((group, handle))) = (s.padded, s.source.heap_element()) else {
         return sampled_native(cx, fb, s, grads, index);
     };
-    let raw: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-        let v = super::extended::padded_sample(cx, fb, s, group, handle, index)?;
+    let h = cx.operand(fb, handle)?;
+    let slopes = super::extended::padded_slopes(cx, fb, s, grads)?;
+    // The device's sample keeps its place, so an implicit level's derivatives stay in the
+    // fragment's uniform control flow: of the null element where the handle names a plane, whose
+    // value the plane's own replaces.
+    let native = sampled_native(cx, fb, s, grads, index)?;
+    let test = crate::lower::texture::padded_mark(fb, h)?;
+    let plane: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        let v = super::extended::padded_sample(cx, fb, s, (group, h), slopes)?;
         Ok(ArmEnd::FallThrough(vec![v]))
     });
-    let ordinary: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-        let v = sampled_native(cx, fb, s, grads, index)?;
-        Ok(ArmEnd::FallThrough(vec![v]))
-    });
-    let Merged(merged) = fb.if_(cx, test, raw, Some(ordinary))?;
+    let other: ArmFn<'_, EmitCx<'c>> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![native])));
+    let Merged(merged) = fb.if_(cx, test, plane, Some(other))?;
     match merged[..] {
         [v] => Ok(v),
-        _ => Err(cx.fail("missing padded sample")),
+        _ => Err(cx.fail("a padded plane's sample without its merged value")),
     }
 }
 
+/// [`sampled_value`] of a sampling `s` as the device samples its image: of the null element where
+/// `s` may reach a padded plane and its handle names one.
 fn sampled_native(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -944,11 +961,10 @@ fn sampled_native(
     grads: Option<(SValue, SValue)>,
     index: Option<SValue>,
 ) -> BResult<SValue> {
-    let (parts, image, live) = sampled_parts(cx, fb, s.source, index)?;
+    let (parts, image) = sampled_parts(cx, fb, s.source, s.padded.is_some(), index)?;
     let si = fb.sampled_image(parts.img, parts.sampler)?;
     if let SampleOp::QueryLevel { min } = &s.op {
-        let x = query_level(cx, fb, si, *min)?;
-        return live_or_zero(fb, live, x);
+        return query_level(cx, fb, si, *min);
     }
     if let SampleOp::PixelFetch { offset } = &s.op {
         let (x, at) = pixel_fetch(cx, fb, s, si, image, offset.as_ref())?;
@@ -956,14 +972,12 @@ fn sampled_native(
         let x = super::chroma::sampled(cx, fb, s, image, x)?;
         // A texture held as its planes: the texel converted from both (`super::planes`).
         let x = super::planes::fetched(cx, fb, s, image, at, x)?;
-        let x = live_or_zero(fb, live, x)?;
         return texel_value(cx, fb, s, image, x);
     }
     if let SampleOp::Bicubic(b) = &s.op {
         // The routines return the held texel, a `half` result already rounded; the word is 0.
         let x = super::bicubic::emit(cx, fb, s, si, image, b)?;
         let x = super::chroma::sampled(cx, fb, s, image, x)?;
-        let x = live_or_zero(fb, live, x)?;
         return with_word(cx, fb, &s.result, x, None);
     }
     let (mut coord, mut grad) = plane_and_gradients(cx, fb, s, grads)?;
@@ -1009,31 +1023,22 @@ fn sampled_native(
                 (plane, grad, true),
                 (lod, *min_lod, offset, *dref),
             )?;
+            // A sample whose filter a `BGR10_XR_sRGB` texture takes from its decoded texels
+            // (`super::xr_srgb`): the device samples in the arm that keeps its value alone.
+            if let Some(site) = super::xr_srgb::site(cx, fb, s, image, (plane, &ops))? {
+                let device: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
+                    let (si, _) = sampled_image(cx, fb, s.source)?;
+                    let x = device_sample(cx, fb, s, si, (coord, ops, dref, beyond))?;
+                    let x = super::chroma::sampled(cx, fb, s, image, x)?;
+                    let x = super::planes::sampled(cx, fb, s, (image, parts), (coord, ops), x)?;
+                    Ok(ArmEnd::FallThrough(vec![x]))
+                });
+                let texel = super::xr_srgb::chosen(cx, fb, s, (site, coord), device)?;
+                let held = held_form(cx, fb, s, image, texel)?;
+                return with_word(cx, fb, &s.result, held, None);
+            }
             sampled = Some((coord, ops));
-            let x = fb.sample(si, coord, dref, false, &ops)?;
-            // Past the device's limit the sample with the scaled derivatives replaces the
-            // implicit one; the implicit sample stays where it was, unconditional.
-            let x = match beyond {
-                None => x,
-                Some((test, grads)) => {
-                    let mut grad_ops = ops;
-                    grad_ops.bias = None;
-                    grad_ops.grad = Some(grads);
-                    let past: ArmFn<'_, EmitCx<'_>> = Box::new(|fb, cx| {
-                        // A sampled image is consumed in the block that makes it.
-                        let (si, _, _) = sampled_image(cx, fb, s.source)?;
-                        let x = fb.sample(si, coord, dref, false, &grad_ops)?;
-                        Ok(ArmEnd::FallThrough(vec![x]))
-                    });
-                    let within: ArmFn<'_, EmitCx<'_>> =
-                        Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![x])));
-                    let Merged(merged) = fb.if_(cx, test, past, Some(within))?;
-                    match merged[..] {
-                        [x] => x,
-                        _ => return Err(cx.fail("a biased sample without its merged texel")),
-                    }
-                }
-            };
+            let x = device_sample(cx, fb, s, si, (coord, ops, dref, beyond))?;
             // A depth sample without comparison reads the first component.
             if s.depth && dref.is_none() {
                 fb.composite_extract(x, &[0])?
@@ -1065,8 +1070,7 @@ fn sampled_native(
             // `x` is the level the sampler would access (clamped), `y` the level relative to the
             // base (unclamped).
             let l = fb.query_lod(si, coord)?;
-            let l = fb.composite_extract(l, &[if *clamped { 0 } else { 1 }])?;
-            return live_or_zero(fb, live, l);
+            return fb.composite_extract(l, &[if *clamped { 0 } else { 1 }]);
         }
         SampleOp::PixelFetch { .. } | SampleOp::Bicubic(_) | SampleOp::QueryLevel { .. } => {
             return Err(cx.fail("a fetching sample or level query past its own path"))
@@ -1081,8 +1085,41 @@ fn sampled_native(
         Some(sampled) => super::planes::sampled(cx, fb, s, (image, parts), sampled, texel)?,
         None => texel,
     };
-    let texel = live_or_zero(fb, live, texel)?;
     texel_value(cx, fb, s, image, texel)
+}
+
+/// A sample's coordinate, operands and reference, and where its bias passes the device's limit the
+/// test and the scaled derivatives that take its place.
+type DeviceSample = (SValue, ImageOperands, Option<SValue>, Beyond);
+
+/// The device's sample `s` of the sampled image `si`: past the device's bias limit the sample with
+/// the scaled derivatives replaces the implicit one, which stays unconditional.
+fn device_sample(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    si: SValue,
+    (coord, ops, dref, beyond): DeviceSample,
+) -> BResult<SValue> {
+    let x = fb.sample(si, coord, dref, false, &ops)?;
+    let Some((test, grads)) = beyond else {
+        return Ok(x);
+    };
+    let mut grad_ops = ops;
+    grad_ops.bias = None;
+    grad_ops.grad = Some(grads);
+    let past: ArmFn<'_, EmitCx<'_>> = Box::new(|fb, cx| {
+        // A sampled image is consumed in the block that makes it.
+        let (si, _) = sampled_image(cx, fb, s.source)?;
+        let x = fb.sample(si, coord, dref, false, &grad_ops)?;
+        Ok(ArmEnd::FallThrough(vec![x]))
+    });
+    let within: ArmFn<'_, EmitCx<'_>> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![x])));
+    let Merged(merged) = fb.if_(cx, test, past, Some(within))?;
+    match merged[..] {
+        [x] => Ok(x),
+        _ => Err(cx.fail("a biased sample without its merged texel")),
+    }
 }
 
 /// The plane coordinate of `s`, read from the AIR operand as given: the device's sampler, and an
@@ -1296,7 +1333,7 @@ pub(crate) fn sampler_word(
             let id = sampler_id(cx, fb, n)?;
             fb.composite_extract(id, &[1])
         }
-        Pixel::Heap(handle) => heap_sampler_field(cx, fb, handle, EntryField::Flags),
+        Pixel::Heap(handle) => heap_sampler_field(cx, fb, handle, SamplerField::Word),
         Pixel::None | Pixel::Always => Err(cx.fail("a constexpr sampler's word")),
     }
 }
@@ -1319,23 +1356,42 @@ pub(super) fn identity_image(
     let Some(i) = cx.plan.families.sampler.identity.get(&key).copied() else {
         return Err(cx.fail(format!("combined binding {key:?} has no identity sampling")));
     };
-    let slot = cx
-        .plan
-        .families
-        .texture
-        .slots
-        .get(&key.texture)
-        .map(|s| s.slot);
-    let images = cx.decl.families.texture.heap.get(&i.class).copied();
+    Ok((slot_image(cx, fb, key.texture, i.class)?, i))
+}
+
+/// The image texture slot `texture`'s pushed resource ID names in the set-1 array of `class`,
+/// loaded in the open block.
+fn slot_image(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    texture: u32,
+    class: crate::pipeline::sym::ImageHandleClass,
+) -> BResult<SValue> {
+    let slot = (cx.plan.families.texture.slots.get(&texture)).map(|s| s.slot);
+    let images = cx.decl.families.texture.heap.get(&class).copied();
     let (Some(slot), Some(images)) = (slot, images) else {
-        return Err(cx.fail(format!("combined binding {key:?} is not declared")));
+        return Err(cx.fail(format!("sampled texture slot {texture} is not declared")));
     };
     let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
     let element = fb.composite_extract(id, &[0])?;
     let base = fb.module().global_value(images)?;
     let p = fb.access_chain(base, &[element])?;
-    let img = fb.load(p, MemAccess::default())?;
-    Ok((img, i))
+    fb.load(p, MemAccess::default())
+}
+
+/// The sampler of the sampler table entry an argument buffer's sampler handle `handle` names, in
+/// set-1 sampler array `samplers`; a missed or null handle is the null entry's element 0, the
+/// neutral sampler.
+fn heap_sampler(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    handle: ValueId,
+    samplers: GlobalId,
+) -> BResult<SValue> {
+    let index = heap_sampler_field(cx, fb, handle, SamplerField::Element)?;
+    let base = fb.module().global_value(samplers)?;
+    let p = fb.access_chain_non_uniform(base, index)?;
+    fb.load(p, MemAccess::default())
 }
 
 /// Under the identity domains, sampler `sampler` in use `use_`: the element of the set-1 sampler
@@ -1351,19 +1407,29 @@ fn identity_sampler(
     let Some(samplers) = cx.decl.families.sampler.identity.get(&use_).copied() else {
         return Err(cx.fail(format!("the sampler array of {use_:?} is not declared")));
     };
-    let element = match sampler {
-        SamplerRef::Slot(n) => {
-            let id = sampler_id(cx, fb, n)?;
-            fb.composite_extract(id, &[0])?
-        }
-        SamplerRef::Constexpr(_) => {
-            let c = CombinedSampler::new(sampler, use_.compare, use_.integer_texture);
-            cx.push_field(fb, crate::pipeline::sym::PushField::ConstexprSampler(c))?
-        }
-    };
+    let element = identity_sampler_element(cx, fb, sampler, use_)?;
     let base = fb.module().global_value(samplers)?;
     let p = fb.access_chain(base, &[element])?;
     fb.load(p, MemAccess::default())
+}
+
+/// The index of [`identity_sampler`]'s element (a `u32`).
+pub(super) fn identity_sampler_element(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    sampler: SamplerRef,
+    use_: SamplerUse,
+) -> BResult<SValue> {
+    match sampler {
+        SamplerRef::Slot(n) => {
+            let id = sampler_id(cx, fb, n)?;
+            fb.composite_extract(id, &[0])
+        }
+        SamplerRef::Constexpr(_) => {
+            let c = CombinedSampler::new(sampler, use_.compare, use_.integer_texture);
+            cx.push_field(fb, crate::pipeline::sym::PushField::ConstexprSampler(c))
+        }
+    }
 }
 
 /// Field `field` of the sampler table entry an argument buffer's sampler handle `handle` names: the
@@ -1374,12 +1440,12 @@ fn heap_sampler_field(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     handle: ValueId,
-    field: EntryField,
+    field: SamplerField,
 ) -> BResult<SValue> {
     let id = cx.operand(fb, handle)?;
     let word = match field {
-        EntryField::Element => 0,
-        EntryField::Flags => 1,
+        SamplerField::Element => 0,
+        SamplerField::Word => 1,
     };
     fb.composite_extract(id, &[word])
 }
@@ -1450,7 +1516,7 @@ pub(super) fn centre(
                 return Err(cx.fail("a word's texel centre without an argument buffer's sampler"));
             };
             let mask = SamplerWord::nearest_pixel(image.texel != TexelClass::Float);
-            let word = heap_sampler_field(cx, fb, handle, EntryField::Flags)?;
+            let word = heap_sampler_field(cx, fb, handle, SamplerField::Word)?;
             Centre::TexelWhere(word_states(fb, word, mask)?)
         }
     })
@@ -1664,7 +1730,7 @@ pub(super) fn sample_operands(
                 let axes = match reach {
                     BiasReach::Axes if unshared => {
                         // A sampled image is consumed in the block that makes it.
-                        let (si, image, _) = sampled_image(cx, fb, s.source)?;
+                        let (si, image) = sampled_image(cx, fb, s.source)?;
                         let img = fb.image(si)?;
                         let zero = fb.u32_const(0)?;
                         let zero = fb.module().const_value(zero)?;
@@ -1875,7 +1941,7 @@ fn query_level(
 /// clamp between whole levels this is not the clamp Metal was measured to answer
 /// (`metal::sampler::query_min_level`); MSL leaves the query undefined outside a fragment function
 /// (MSL 6.13).
-pub(super) fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
+fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
     let u32_const = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> {
         let c = fb.u32_const(v)?;
         fb.module().const_value(c)
@@ -1893,7 +1959,6 @@ pub(super) fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BRes
     fb.convert(ConvOp::ConvertUToF, level, f)
 }
 
-/// The `f32` constant with bits `bits`.
 /// Metal's length of the gradient of components `x` and `y` (`f32`s): `max(M + 3m/16, 49M/64 +
 /// 21m/32)` of their larger and smaller magnitude `M` and `m`, each product and sum rounded as
 /// written (no contraction). Measured on an Apple M4 under macOS 27.0.1, 2D textures sampled with
@@ -1927,7 +1992,7 @@ fn f32_const(fb: &mut FunctionBuilder<'_>, bits: u32) -> BResult<SValue> {
 /// The explicit level of a sample outside a fragment function (`Lod::Base`): Metal's default level
 /// 0 shifted by the whole bias (Metal does not clamp it to `maxSamplerLodBias`, and an explicit
 /// level is not clamped there either), then bounded below by the minimum-LOD clamp.
-fn base_level(
+pub(super) fn base_level(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     bias: Option<ValueId>,
@@ -1964,7 +2029,9 @@ pub(super) fn word_pixel(s: &Sampling) -> Option<Pixel> {
                 ..
             },
         ) => Some(Pixel::Spec(n)),
-        (_, Source::HeapSampler { sampler, .. }) => Some(Pixel::Heap(sampler)),
+        (_, Source::HeapSampler { sampler, .. } | Source::SlotSampler { sampler, .. }) => {
+            Some(Pixel::Heap(sampler))
+        }
         _ => None,
     }
 }
@@ -2095,10 +2162,21 @@ pub(super) fn held_value(
     image: super::CombinedImage,
     texel: SValue,
 ) -> BResult<SValue> {
+    let texel = extended_value(cx, fb, s, image, texel)?;
+    held_form(cx, fb, s, image, texel)
+}
+
+/// Metal's value `texel` of sampling `s` as the result's type holds it.
+fn held_form(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    image: super::CombinedImage,
+    texel: SValue,
+) -> BResult<SValue> {
     let Some(form) = s.texel else {
         return Err(cx.fail("a sample without a texel form"));
     };
-    let texel = extended_value(cx, fb, s, image, texel)?;
     held_texel(fb, image.texel, form, texel)
 }
 
@@ -2106,7 +2184,7 @@ pub(super) fn held_value(
 /// the texture's word names an extended-range format held as UNORM codes
 /// (`lower::texture::extended_unorm`): a sample's filter, and a fetch's texel and a gather's
 /// texels by their codes. A depth texture's, a comparison's and another class's are `texel`.
-fn extended_value(
+pub(super) fn extended_value(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     s: &Sampling,
@@ -2129,11 +2207,12 @@ fn extended_value(
     };
     let word = match s.source {
         Source::Combined(key) => Word::Slot(key.texture),
+        Source::SlotSampler { key, .. } => Word::Slot(key.texture),
         Source::Heap { handle, .. }
         | Source::HeapSampler { handle, .. }
         | Source::HeapArray { handle, .. } => Word::Heap(cx.operand(fb, handle)?),
     };
-    xr::decoded(cx, fb, word, texel, (lanes, source), None)
+    xr::decoded(cx, fb, word, texel, (lanes, source), s.half(), None)
 }
 
 #[cfg(test)]

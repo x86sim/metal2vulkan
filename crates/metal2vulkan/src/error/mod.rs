@@ -684,7 +684,7 @@ pub enum Feature {
     /// A kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) that the
     /// lowering cannot make, its cause named (`PartialThreadgroupsCause`): a tile function, one
     /// with compute derivatives, a body whose uniform barriers need a vote word that the stage's workgroup memory cannot hold beside its
-    /// static arena, or the input beside `flat_grid` or `folded_groups`. The
+    /// static arena, or an object function asked for it. The
     /// kernel's dispatches keep the plain module's exact split.
     PartialThreadgroups,
     /// An irreducible region containing a convergent instruction.
@@ -782,7 +782,8 @@ pub enum Feature {
     RasterOrderGroups,
     /// Framebuffer fetch in a shape not implemented (a write the function would compute over its
     /// own read of the attachment), or that needs a feature the device lacks (sample-rate shading
-    /// for a multisampled pass's read).
+    /// for a multisampled pass's read, or an attachment feedback loop or rasterization-order
+    /// colour reads for a `BGR10_XR` or `BGRA10_XR` shader blend that needs the destination).
     FramebufferFetch,
     /// `[[primitive_id]]` in a fragment function: behind a mesh function on a device without
     /// geometry or tessellation shaders, whose fragment stage reads it from a varying no mesh
@@ -820,9 +821,10 @@ pub enum Feature {
     /// Metal's pull-model interpolation at a sample or an offset (`interpolate_at_sample`,
     /// `interpolate_at_offset`) outside the fragment function's first block, or after a
     /// `discard_fragment` in it, where some of the quad's invocations may have left the control
-    /// flow, in a form not lowered, on any device: at a run-time offset, in a function that loops
-    /// over its covered samples, or at a run-time sample index of an interpolant that is not a
-    /// whole variable. A device's `InterpolateAtSample` and `InterpolateAtOffset` may read the
+    /// flow, in a form not lowered, on any device: at a run-time offset, or at a run-time sample
+    /// index of an interpolant that is not a whole variable. In a function that loops over its
+    /// covered samples, whose body runs once the helper invocations have left, so is one in the
+    /// first block, at any offset or at any sample of such an interpolant. A device's `InterpolateAtSample` and `InterpolateAtOffset` may read the
     /// quad's other invocations, and RADV's read values that are not the input's there, measured
     /// on the Radeon RX 7900 XTX (RADV NAVI31, Mesa 26.2.6; jobs m3-max-91029 and m3-max-91032):
     /// in full quads of an 8x8 target, a read in a branch the odd columns take or in a loop whose
@@ -1183,8 +1185,6 @@ pub enum ArgumentBufferCause {
     /// A texture or sampler value that merges a handle loaded from an argument buffer with a
     /// static one: a bound texture or sampler, an element of a handle array, a constexpr sampler.
     StaticAndHeap,
-    /// A bound texture sampled through a sampler loaded from an argument buffer.
-    HeapSamplerOnSlotTexture,
     /// The member a handle load reads, or one of the members a merge of members' addresses may
     /// read, holds no handle of the kind its use takes: a sampler member used as a texture or the
     /// reverse, a member that holds no handle, or a texture member and a sampler member.
@@ -1574,9 +1574,9 @@ pub enum FormatCause {
     /// structure: any use of the input but an extract of lane 0, 1 or 2, a shuffle that takes none
     /// of lane 3, or an insert over lane 3, of the input or of a value that carries it whole.
     TwoPlaneAlphaRead,
-    /// An `RGB10A8_2P_XR10` attachment of a pipeline that rasterizes more than one sample: its
-    /// alpha plane is an image of one sample, and Metal's multisampled two-plane target is
-    /// unmeasured.
+    /// An `RGB10A8_2P_XR10` attachment of a pipeline that rasterizes more than one sample. Metal
+    /// makes the pipeline, but no texture of the format with more than one sample, so none could
+    /// draw into one.
     TwoPlaneSamples,
 }
 
@@ -1591,8 +1591,8 @@ pub enum PartialThreadgroupsCause {
     /// Compute derivatives: the quads of a threadgroup whose invocations past the grid return
     /// would be left partial.
     ComputeDerivatives,
-    /// The variant asked beside `LoweringInputs::flat_grid` or `folded_groups`: each runs a dispatch other than the direct `dispatchThreads` whose invocations past the
-    /// grid the variant walks.
+    /// An object function: its draws run its grid in pieces of its own form, not a kernel's direct
+    /// `dispatchThreads`, whose invocations past the grid the variant walks.
     OtherForm,
     /// A tile function (`LoweringInputs::tile_attachments`): its threadgroups are its tile's.
     TileFunction,
@@ -1703,7 +1703,11 @@ pub enum VaryingCause {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeInput {
-    /// A shader-blended 32-bit float output requires its ordered in-place color input.
+    /// A blend the fragment function computes over its read of the attachment requires its in-place
+    /// color input. This applies to a shader-blended 32-bit float output, whose input orders the
+    /// read within a draw, and, without the attachment feedback loop, to a shader blend that
+    /// fetches a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` destination, whose input does where
+    /// the device has `VK_EXT_rasterization_order_attachment_access`.
     OrderedColorInput,
     /// The format of a storage texture on a profile that cannot access it without one: the
     /// slot's `StorageImageChoice`.

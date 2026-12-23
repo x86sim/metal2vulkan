@@ -75,9 +75,6 @@ pub fn mechanism(fact: &RuntimeFact, profile: &DeviceProfile) -> Mechanism {
         // The mode a kernel was compiled in: the compile layer checks it against the pipeline's;
         // nothing on the device reads it.
         RuntimeFact::OpenClMode => Mechanism::None,
-        // A pipeline compiled under the flat-grid variant; its plans state it.
-        RuntimeFact::FlatGrid => Mechanism::Variant,
-        RuntimeFact::CallThreadgroups => Mechanism::Variant,
         // The offsets and the tile memory are specialized; the pass binds its tile memory.
         RuntimeFact::TileThreadgroupMemory { .. } => Mechanism::Specialization,
         // The binder checks the object function's arena with the encoder's lengths, which it
@@ -88,7 +85,7 @@ pub fn mechanism(fact: &RuntimeFact, profile: &DeviceProfile) -> Mechanism {
         // A separate compile of the pipeline, which an amplification multiview does not express
         // asks for; the binder writes each amplification's words before its draw.
         RuntimeFact::AmplificationDraws { .. } => Mechanism::Variant,
-        // A pipeline compiled under the folded-groups variant; its plans state it.
+        // Every object function's one grid form, compiled in.
         RuntimeFact::FoldedGroups => Mechanism::Variant,
         RuntimeFact::QuadPrimitiveIds => Mechanism::Variant,
         RuntimeFact::PrivateList => Mechanism::Variant,
@@ -103,6 +100,8 @@ pub fn mechanism(fact: &RuntimeFact, profile: &DeviceProfile) -> Mechanism {
         // The consumer draws each draw once and then once per stencil bit its state can replace,
         // pushing the bit for each.
         RuntimeFact::StencilBitDraws => Mechanism::PushConstant,
+        // The binder writes the pass's positions per draw.
+        RuntimeFact::SamplePositions => Mechanism::PushConstant,
         // The pipeline's robustness, which the consumer states as it makes it.
         RuntimeFact::RobustStorageBuffers => Mechanism::PipelineState,
         // The runtime refuses a dispatch whose slot address is not a multiple of the alignment.
@@ -116,13 +115,15 @@ pub fn mechanism(fact: &RuntimeFact, profile: &DeviceProfile) -> Mechanism {
         // A separate compile of the vertex function, which a draw that reads the depth through a
         // viewport depth range past `[0, 1]` asks for.
         RuntimeFact::DepthRangeFold => Mechanism::Variant,
+        // A separate compile of the vertex function, which a draw through a viewport Vulkan takes
+        // no form of asks for.
+        RuntimeFact::ViewportFold => Mechanism::Variant,
         RuntimeFact::RotatedWeights => Mechanism::Variant,
+        // The consumer refuses the function's work where a command's state is the consumer's.
+        RuntimeFact::CommandCopies => Mechanism::None,
         // A separate link of the mesh pipeline's synthesized vertex stage.
         // The binder's region flags a draw whose last object threadgroup along an axis is partial.
         RuntimeFact::PartialObjectThreadgroups => Mechanism::RegionSelected,
-        // A separate compile that reads the tables' words through their device addresses, which
-        // a shape whose tables may pass `maxStorageBufferRange` asks for.
-        RuntimeFact::FunctionTableRange { .. } => Mechanism::Variant,
         // The binder's regions carry the tile as Metal's threadgroup; the tile pipeline checks its
         // descriptor's flag.
         RuntimeFact::TileThreadgroup { .. } => Mechanism::RegionSelected,

@@ -89,8 +89,7 @@ fn refused_formats_are_exactly_the_documented_set() {
     // - `RGB10A2Unorm_sRGB`, held raw.
     // - `BGRA4Unorm`, held in the 4-bit word of its bits.
     // - the twenty held for copies alone (`copies_only`).
-    // - `R10Unorm_PACKED` and `RG10Unorm_PACKED`, compiled as pass-refused color attachments.
-    assert_eq!(count("not_implemented"), 45 + 3 + 40 - 2, "{refused:?}");
+    assert_eq!(count("not_implemented"), 45 + 3 + 40, "{refused:?}");
     assert!(refused["not_implemented"].iter().all(|&pf| {
         (ycbcr_format(pf).is_some() && !ycbcr(pf))
             || matches!(pf, P::RGBA16FloatXR | P::AnyDepth | P::AnyStencil)
@@ -132,15 +131,6 @@ fn direct_formats_round_trip() {
             assert!(pvrtc || crate::bind::AstcDecode::of(pf).is_some(), "{pf:?}");
             continue;
         }
-        // A packed 10-bit code stream format whose render pipelines alone are compiled
-        // (`PackedPassRefused`) holds no image of its own: no direct or byte format.
-        if candidates[0].emulation == FormatEmulation::PackedPassRefused {
-            assert!(packed_codes(pf), "{pf:?}");
-            assert_eq!(candidates.len(), 1, "{pf:?}");
-            assert_eq!(direct_format(pf), None, "{pf:?}");
-            assert_eq!(byte_format(pf), None, "{pf:?}");
-            continue;
-        }
         assert_eq!(direct_format(pf), Some(candidates[0].format));
         // `storage_image_choice` relies on it: a storage image ignores the view's mapping. The
         // first candidate is direct but for an extended-range format's raw bytes and
@@ -175,17 +165,13 @@ fn direct_formats_round_trip() {
                     extended_unorm(pf) && ExtendedRange::of(pf).is_none(),
                     "{pf:?}"
                 );
-                assert!(!crate::metal::texel_format::crosses_classes(pf), "{pf:?}");
-                match pf {
-                    PixelFormat::RGB10A82PXR10 => {
-                        assert_eq!(candidates.len(), 2, "{pf:?}");
-                        let x = &candidates[1];
-                        assert_eq!(x.format, vk::Format::A2B10G10R10_UNORM_PACK32, "{pf:?}");
-                        assert_eq!(x.emulation, FormatEmulation::ExtendedRangeUnorm, "{pf:?}");
-                        assert!(extended_unorm_exchanged(pf, x.format), "{pf:?}");
-                    }
-                    _ => assert_eq!(candidates.len(), 1, "{pf:?}"),
-                }
+                let exchanged: &[_] = match pf {
+                    PixelFormat::RGB10A82PXR10 => &[vk::Format::A2B10G10R10_UNORM_PACK32],
+                    _ => &[],
+                };
+                let fallbacks: Vec<_> = candidates[1..].iter().map(|c| c.format).collect();
+                assert_eq!(fallbacks, exchanged, "{pf:?}");
+                assert!(fallbacks.iter().all(|&f| extended_unorm_exchanged(pf, f)));
                 assert_eq!(
                     write_conversion(pf),
                     Some(WriteConversion::Encoded),
@@ -1147,7 +1133,6 @@ fn formats_metal_names_are_named_and_refused_typed() {
     // And `BGRA4Unorm`, held in the 4-bit word of its bits (`A4R4G4B4_UNORM_PACK16`, or
     // `ABGR4Unorm`'s word through a rotating view).
     // And the twenty held for copies alone (`copies_only`).
-    // And `R10Unorm_PACKED` and `RG10Unorm_PACKED`, pass-refused color attachments (`packed_codes`).
     let bfloat = |pf| ExtendedRange::of(pf).is_some_and(ExtendedRange::bfloat);
     let rgb10a2_srgb = |pf| ExtendedRange::of(pf) == Some(ExtendedRange::Rgb10A2Srgb);
     assert_eq!(
@@ -1155,7 +1140,7 @@ fn formats_metal_names_are_named_and_refused_typed() {
             .iter()
             .filter(|&&pf| matches!(pf, formats_named_not_held!()))
             .count(),
-        named.len() - 4 - 11 - 3 - 1 - 1 - 20 - 2
+        named.len() - 4 - 11 - 3 - 1 - 1 - 20
     );
     for (raw, name) in named {
         let pf = PixelFormat::try_from(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
@@ -1172,29 +1157,6 @@ fn formats_metal_names_are_named_and_refused_typed() {
             continue;
         }
         if pf == PixelFormat::BGRA4Unorm || copies_only(pf) {
-            continue;
-        }
-        if packed_codes(pf) {
-            for (stem, device) in committed_devices() {
-                for u in [
-                    U::SampledImage,
-                    U::SampledImageFilterLinear,
-                    U::StorageImage,
-                ] {
-                    assert_eq!(
-                        vk_format(pf, &usages(&[u]), device.profile()),
-                        Err(Unsupported::not_implemented(Feature::Format).into()),
-                        "{name} {u:?} on {stem}"
-                    );
-                }
-                let mapped = vk_format(
-                    pf,
-                    &usages(&[U::ColorAttachment, U::ColorAttachmentBlend]),
-                    device.profile(),
-                )
-                .unwrap_or_else(|e| panic!("{name} color attachment on {stem}: {e:?}"));
-                assert_eq!(mapped.emulation, FormatEmulation::PackedPassRefused);
-            }
             continue;
         }
         assert!(matches!(pf, formats_named_not_held!()), "{name}");
@@ -2131,8 +2093,7 @@ fn out_of_bounds_alpha_follows_the_measured_formats() {
         let held_none = (ycbcr_format(pf).is_some() && !ycbcr(pf))
             || matches!(pf, P::RGBA16FloatXR | P::AnyDepth | P::AnyStencil)
             || matches!(pf, formats_named_not_held!())
-            || copies_only(pf)
-            || packed_codes(pf);
+            || copies_only(pf);
         assert_eq!(
             out_of_bounds_alpha_one(pf).is_none(),
             placeholder || held_none,
@@ -2592,7 +2553,7 @@ fn footprint_answers_where_no_image_does() {
         };
         answered += 1;
         assert!(
-            matches!(repr(pf), Repr::NotImplemented) || copies_only(pf) || packed_codes(pf),
+            matches!(repr(pf), Repr::NotImplemented) || copies_only(pf),
             "{pf:?}: {shape:?}, but the crate holds an image of it"
         );
         // Every candidate of the format is refused, so no device can hold its texture, whatever
@@ -2909,11 +2870,12 @@ fn the_srgb_straggler_is_held_for_copies_alone_and_keeps_its_footprint() {
 /// one asserted here. That is the measurement, not a restatement of the rule: a red of
 /// `0.0333404541` is half 0.033325195, whose product with 15 is 0.49988, which stores 0, while the
 /// exact product 0.50011 would store 1.
-/// A color attachment whose clear the device converts into a unorm, snorm or sRGB code is
-/// `normalized_color`: the 8-, 10- and 16-bit unorm formats, the packed ones, `A8Unorm`, the snorm
-/// formats and the sRGB ones. A float, integer, extended-range or depth format is not.
+/// An attachment whose clear the device converts is `clear_converted`: the 8-, 10- and 16-bit
+/// unorm formats, the packed ones, `A8Unorm`, the snorm and sRGB formats, the half-float and
+/// small-float ones, and the unorm depths. A 32-bit float, integer, extended-range or stencil
+/// format, and one no pass renders, is not.
 #[test]
-fn normalized_colors_are_the_unorm_snorm_and_srgb_attachments() {
+fn a_clear_is_converted_into_every_attachment_of_other_than_32_bit_floats_and_integers() {
     use PixelFormat as P;
     for pf in [
         P::RGBA8Unorm,
@@ -2925,20 +2887,28 @@ fn normalized_colors_are_the_unorm_snorm_and_srgb_attachments() {
         P::B5G6R5Unorm,
         P::A8Unorm,
         P::RG8Snorm,
-    ] {
-        assert!(normalized_color(pf), "{pf:?}");
-    }
-    for pf in [
+        P::R16Float,
         P::RGBA16Float,
-        P::RGBA32Float,
         P::RG11B10Float,
         P::RGB9E5Float,
-        P::RGBA8Uint,
-        P::BGR10XR,
         P::Depth16Unorm,
-        P::Depth32Float,
+        P::Depth24UnormStencil8,
     ] {
-        assert!(!normalized_color(pf), "{pf:?}");
+        assert!(clear_converted(pf), "{pf:?}");
+    }
+    for pf in [
+        P::R32Float,
+        P::RGBA32Float,
+        P::RGBA8Uint,
+        P::RGBA16Sint,
+        P::BGR10XR,
+        P::YCBCR84202P,
+        P::Depth32Float,
+        P::Depth32FloatStencil8,
+        P::Stencil8,
+        P::BC1RGBA,
+    ] {
+        assert!(!clear_converted(pf), "{pf:?}");
     }
 }
 

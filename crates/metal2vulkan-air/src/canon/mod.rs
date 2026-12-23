@@ -26,10 +26,11 @@
 //!    memoized size pre-pass checked against `Limit::InlinedInstructions`; a call cycle is
 //!    `Unsupported{Recursion}`. Between the pre-pass and building the inlined body, a value use of
 //!    an unsupplied constant that the entry's own entry block makes certain is refused as SCCP
-//!    would refuse it. **Devirtualization** then makes the inlined body's calls through constant
-//!    function addresses direct, reads visible-function tables as buffers of words, and makes each
-//!    call through a table a switch over the functions it may call; the direct calls this makes are
-//!    inlined in turn, round after round, until none is made.
+//!    would refuse it. **Devirtualization** then reads each member of a struct value that holds a
+//!    pointer as the value inserted into it (`members`), makes the inlined body's calls through
+//!    constant function addresses direct, reads visible-function tables as buffers of words, and
+//!    makes each call through a table a switch over the functions it may call; the direct calls this
+//!    makes are inlined in turn, round after round, until none is made.
 //! 7. **SCCP** over the inlined entry, including `air.is_function_constant_defined`, loads of
 //!    bound constants, loads of the integer fields of a constant-space global whose value is
 //!    its initializer (`const_loads`), a pointer loaded from a constant table at an index only the
@@ -140,6 +141,7 @@ mod link;
 #[cfg(test)]
 mod link_tests;
 mod matmul2d;
+mod members;
 pub mod opencl;
 mod opencl_1d;
 mod out;
@@ -518,18 +520,9 @@ pub fn specialize_dynamic(
 
     // Static initializers: their stores become constant initializers; a global computed from an
     // unsupplied constant is tainted like the constant itself.
-    let evaluated = static_init::evaluate(&mut parts, &fcs, static_init::Unevaluable::Refuse, m)?;
-    for (g, index) in evaluated.derived {
-        m.charge(std::mem::size_of::<(GlobalId, sccp::FcState)>() * 2)?;
-        fcs.insert(
-            g,
-            sccp::FcState {
-                index,
-                supplied: false,
-                decl: false,
-            },
-        );
-    }
+    let mut evaluated =
+        static_init::evaluate(&mut parts, &fcs, static_init::Unevaluable::Refuse, m)?;
+    evaluated.derive(&mut fcs, m)?;
 
     // Recursion through visible functions: each recursive part of the call graph becomes an
     // explicit call stack, so inlining and devirtualization take none of its calls. Each function
@@ -764,8 +757,9 @@ pub fn specialize_dynamic(
     // The AIR 2.7 simdgroup-matrix block loads and stores in their AIR 2.8 form.
     let body = legacy_matrix::expand(body, &mut parts, m)?;
     // Metal runtime routines: each `frexp` and `ilogb` call becomes the routine's measured answer
-    // in plain AIR, each OpenCL C `mad` call its multiply and addition, and each `mul24` and
-    // `mad24` call the 32-bit product of its operands' low 24 bits (and the addition).
+    // in plain AIR, as does each `nextafter` call and each vote of a mask, each OpenCL C `mad` call
+    // its multiply and addition, and each `mul24` and `mad24` call the 32-bit product of its
+    // operands' low 24 bits (and the addition).
     let body = routine::expand(body, &mut parts, m)?;
     // Aggregate loads and stores of buffer, threadgroup and stack memory as their members'
     // accesses.
@@ -1130,8 +1124,9 @@ fn reinline(
 }
 
 /// Devirtualize the inlined, erased entry `body`, inline the direct calls that makes, and repeat
-/// until a round makes none. Returns the body and the table parameters every use of which was
-/// rewritten into word loads.
+/// until a round makes none, each round over the body whose members of struct values are read as
+/// the values inserted ([`members`]). Returns the body and the table parameters every use of which
+/// was rewritten into word loads.
 ///
 /// Each round's new calls lie in code the round before inlined, so a chain of rounds longer than
 /// the module's defined functions calls some function from within its own inlined body: a round
@@ -1159,7 +1154,7 @@ fn inline_rounds(
         fcs: r.fcs,
         name: r.name,
     };
-    let mut body = body;
+    let mut body = members::read(body, parts, &params, r.tables, m)?;
     let mut rounds = 0usize;
     while let Some(pass) = devirt::pass(&body, parts, stubs, &cx, m)? {
         // Each body a round replaces is freed as the round makes its successor.
@@ -1189,6 +1184,7 @@ fn inline_rounds(
             m,
         )?;
         body = erased_entry(parts, r.func, inlined, r.emap, m)?;
+        body = members::read(body, parts, &params, r.tables, m)?;
     }
     // A table parameter keeps its role when anything but a word load or its address uses it.
     let mut rewritten = Vec::new();
@@ -1288,18 +1284,9 @@ pub fn static_values(
         &pending,
         m,
     )?;
-    let evaluated = static_init::evaluate(&mut parts, &fcs, static_init::Unevaluable::Opaque, m)?;
-    for (g, index) in evaluated.derived {
-        m.charge(std::mem::size_of::<(GlobalId, sccp::FcState)>() * 2)?;
-        fcs.insert(
-            g,
-            sccp::FcState {
-                index,
-                supplied: false,
-                decl: false,
-            },
-        );
-    }
+    let mut evaluated =
+        static_init::evaluate(&mut parts, &fcs, static_init::Unevaluable::Opaque, m)?;
+    evaluated.derive(&mut fcs, m)?;
     let values = interface::Values {
         types: &parts.types,
         globals: &parts.globals,

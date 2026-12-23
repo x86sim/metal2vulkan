@@ -80,7 +80,9 @@ pub(super) fn value(
             slice(cx, fb, sl)?;
             return Ok(None);
         }
-        TextureStrategy::ExtendedSample(e) => crate::lower::sampler::extended::emit(cx, fb, e)?,
+        TextureStrategy::ExtendedSample(e) => {
+            crate::lower::sampler::extended::emit(cx, fb, e, grads)?
+        }
         TextureStrategy::AbsentArgument(a) => {
             return Ok(null_value(cx, fb, &a.value)?.first().copied());
         }
@@ -338,9 +340,6 @@ fn f32s(fb: &mut FunctionBuilder<'_>, n: u8, v: f32) -> BResult<SValue> {
 struct Loaded {
     decl: ImageDecl,
     img: SValue,
-    /// A heap element's handle is not null (the null arm's value is then the operation's, as for a
-    /// static null handle).
-    live: Option<SValue>,
     /// The level of a slot's level views is one of the bound texture's.
     within: Option<SValue>,
     /// A heap element's flags, where its handle carries the out-of-bounds-alpha flag.
@@ -387,6 +386,8 @@ fn image(
     image_as(cx, fb, image, level, false)
 }
 
+/// [`image`], the unsigned image of the plane a heap handle names where `padded`
+/// ([`padded_image`]).
 fn image_as(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -397,15 +398,20 @@ fn image_as(
     let index = match *image {
         ImageRef::Slot(index) => index,
         ImageRef::Heap { group, handle } => {
-            let h = if padded {
-                padded_element(cx, fb, group, handle, None)?
-            } else {
-                heap_element(cx, fb, group, handle, None)?
-            };
+            if padded {
+                let h = cx.operand(fb, handle)?;
+                let (decl, img) = padded_image(cx, fb, group, h)?;
+                return Ok(Loaded {
+                    decl,
+                    img,
+                    within: None,
+                    flagged: None,
+                });
+            }
+            let h = heap_element(cx, fb, group, handle)?;
             return Ok(Loaded {
                 decl: h.decl,
                 img: h.img,
-                live: h.live,
                 within: None,
                 flagged: h.flagged,
             });
@@ -483,11 +489,10 @@ fn identity_image(
     };
     let base = fb.module().global_value(g)?;
     if decl.level_views.is_some() {
-        let (img, within) = level_element(cx, fb, at, base, None, level)?;
+        let (img, within) = level_element(cx, fb, at, base, level)?;
         return Ok(Loaded {
             decl,
             img,
-            live: None,
             within: Some(within),
             flagged: None,
         });
@@ -503,7 +508,6 @@ fn identity_image(
     Ok(Loaded {
         decl,
         img,
-        live: None,
         within: None,
         flagged: None,
     })
@@ -521,19 +525,16 @@ pub(crate) fn slot_image(
 }
 
 /// Element `level` (`None`: 0) of slot `slot`'s level views, and whether the level is below the
-/// bound texture's level count (`PushField::TextureLevels`). The views are the `n` elements of the
-/// slot's own array `ptr` points to (`Some(n)`), or under the identity domains (`None`) the run of
-/// the set-1 array `ptr` points to from the element the slot's `PushField::TextureLevelBase`
-/// names. A constant level below `n` indexes the slot's array as is (that element is a neutral
-/// where the texture lacks the level), and the level 0 the run's first element; any other level is
-/// clamped below the count first (the first element for a count of 0), so the access never leaves
-/// the views, and indexes them `NonUniform` where the level is not a constant.
+/// bound texture's level count (`PushField::TextureLevels`). The views are the run of the set-1
+/// array `ptr` points to from the element the slot's `PushField::TextureLevelBase` names. The
+/// constant level 0 is the run's first element; any other level is clamped below the count first
+/// (the first element for a count of 0), so the access never leaves the views, and indexes them
+/// `NonUniform` where the level is not a constant.
 fn level_element(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     slot: crate::pipeline::sym::SlotRef,
     ptr: SValue,
-    n: Option<u32>,
     level: Option<ValueId>,
 ) -> BResult<(SValue, SValue)> {
     use crate::pipeline::sym::PushField;
@@ -543,40 +544,31 @@ fn level_element(
         None => u32s(fb, 1, 0)?,
     };
     let within = fb.binary(BinOp::ULessThan, l, count)?;
-    let first = match n {
-        Some(_) => None,
-        None => Some(cx.push_field(fb, PushField::TextureLevelBase(slot))?),
-    };
+    let first = cx.push_field(fb, PushField::TextureLevelBase(slot))?;
     let constant = fb.const_scalar(l)?;
-    let element = match (constant, n, first) {
-        (Some(k), Some(n), _) if k < u64::from(n) => fb.access_chain(ptr, &[l])?,
-        (Some(0), _, Some(first)) => fb.access_chain(ptr, &[first])?,
-        _ => {
-            let one = u32s(fb, 1, 1)?;
-            let some = fb.glsl(GlslOp::UMax, &[count, one])?;
-            let top = fb.binary(BinOp::ISub, some, one)?;
-            let mut index = fb.glsl(GlslOp::UMin, &[l, top])?;
-            if let Some(first) = first {
-                index = fb.binary(BinOp::IAdd, first, index)?;
-            }
-            match (constant, first) {
-                (Some(_), Some(_)) => fb.access_chain(ptr, &[index])?,
-                _ => fb.access_chain_non_uniform(ptr, index)?,
-            }
+    let element = if constant == Some(0) {
+        fb.access_chain(ptr, &[first])?
+    } else {
+        let one = u32s(fb, 1, 1)?;
+        let some = fb.glsl(GlslOp::UMax, &[count, one])?;
+        let top = fb.binary(BinOp::ISub, some, one)?;
+        let index = fb.glsl(GlslOp::UMin, &[l, top])?;
+        let index = fb.binary(BinOp::IAdd, first, index)?;
+        match constant {
+            Some(_) => fb.access_chain(ptr, &[index])?,
+            None => fb.access_chain_non_uniform(ptr, index)?,
         }
     };
     let img = fb.load(element, MemAccess::default())?;
     Ok((img, within))
 }
 
-/// A heap element.
+/// A heap element. Element 0, a null handle's, is a null descriptor, which answers as Metal's nil
+/// texture does.
 pub(crate) struct HeapElement {
     pub decl: ImageDecl,
     /// The image, loaded through a `NonUniform` access chain.
     pub img: SValue,
-    /// The handle is live (not the null element). `None` under the identity domains, whose
-    /// element 0 is a null descriptor that answers as Metal's nil texture does.
-    pub live: Option<SValue>,
     /// The handle's flags, where the function's heap handles carry the texture's
     /// out-of-bounds-alpha flag (`memory::handles::Lookup::Flagged`): `heap_alpha_one` reads the
     /// flag.
@@ -596,8 +588,8 @@ pub(crate) fn heap_element_index(
     let access = &cx.plan.families.access;
     // Every handle carries its word's low bits where the function reads a heap texture's border
     // texels (`AccessPlan::heap_border`) or maps an extended-range texture's codes
-    // (`AccessPlan::heap_extended`, beside `extended_unorm::HANDLE_EXTENDED`).
-    if access.heap_border || access.heap_extended {
+    // (`AccessPlan::marks_handles`, beside `extended_unorm::HANDLE_EXTENDED`).
+    if access.heap_border || access.marks_handles() {
         let element = u32s(fb, 1, crate::pipeline::link::IDENTITY_TEXTURES - 1)?;
         return fb.binary(BinOp::BitwiseAnd, h, element);
     }
@@ -672,19 +664,54 @@ fn heap_declared(
 }
 
 /// Element `handle` of heap group `group`'s array: its declaration, the image loaded through a
-/// `NonUniform` access chain, whether the handle is live (not the null element), and the handle
+/// `NonUniform` access chain, and the handle
 /// where it carries the out-of-bounds-alpha flag, in the group's own class.
 pub(crate) fn heap_element(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     group: u32,
     handle: ValueId,
+) -> BResult<HeapElement> {
+    let declared = heap_declared(cx, group)?;
+    heap_element_of(cx, fb, declared, handle)
+}
+
+/// [`heap_element`] of a texel access of a sampler's: where `padded`, the null element for a
+/// handle that names a padded plane ([`padded_mark`]), whose unsigned image a `float` access may
+/// not reach and whose value the site replaces with the plane's own. `index`, where given, stands
+/// for the handle's own element.
+pub(crate) fn sampled_heap_element(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    (group, handle): (u32, ValueId),
+    padded: bool,
     index: Option<SValue>,
 ) -> BResult<HeapElement> {
     let declared = heap_declared(cx, group)?;
-    heap_element_of(cx, fb, declared, handle, index)
+    let h = cx.operand(fb, handle)?;
+    let mut element = match index {
+        Some(index) => index,
+        None => heap_element_index(cx, fb, h)?,
+    };
+    if padded {
+        let plane = padded_mark(fb, h)?;
+        let null = u32s(fb, 1, 0)?;
+        element = fb.select(plane, null, element)?;
+    }
+    heap_element_at(cx, fb, declared, (element, h))
 }
 
+/// Whether heap handle `h` (a `u32`) carries [`super::PADDED_MARK`]: its texture is a padded plane
+/// (`LoweringInputs::padded_handles`), a `bool`.
+pub(crate) fn padded_mark(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<SValue> {
+    let mask = u32s(fb, 1, super::PADDED_MASK)?;
+    let mark = u32s(fb, 1, super::PADDED_MARK)?;
+    let bits = fb.binary(BinOp::BitwiseAnd, h, mask)?;
+    fb.binary(BinOp::IEqual, bits, mark)
+}
+
+/// [`padded_mark`] of access `image`'s handle, where its heap group may hold a padded plane;
+/// `None` for any other image.
 pub(crate) fn padded_test(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -693,48 +720,29 @@ pub(crate) fn padded_test(
     let ImageRef::Heap { group, handle } = image else {
         return Ok(None);
     };
-    if cx
-        .plan
-        .families
-        .texture
-        .heap
-        .get(&group)
-        .and_then(|h| h.padded)
-        .is_none()
-    {
+    let heap = cx.plan.families.texture.heap.get(&group);
+    if heap.and_then(|h| h.padded).is_none() {
         return Ok(None);
     }
     let h = cx.operand(fb, handle)?;
-    let mask = u32s(
-        fb,
-        1,
-        super::extended_unorm::HANDLE_EXTENDED
-            | super::chroma::HANDLE_CHROMA
-            | (7 << (super::HANDLE_WORD_SHIFT + 6)),
-    )?;
-    let tag = u32s(fb, 1, super::PADDED_MARK)?;
-    let bits = fb.binary(BinOp::BitwiseAnd, h, mask)?;
-    Ok(Some(fb.binary(BinOp::IEqual, bits, tag)?))
+    Ok(Some(padded_mark(fb, h)?))
 }
 
-pub(crate) fn padded_element(
+/// The unsigned image of the padded plane heap handle `h` (a `u32`) of group `group` names, and its
+/// declaration.
+pub(crate) fn padded_image(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     group: u32,
-    handle: ValueId,
-    index: Option<SValue>,
-) -> BResult<HeapElement> {
-    let Some(declared) = cx
-        .plan
-        .families
-        .texture
-        .heap
-        .get(&group)
-        .and_then(|h| h.padded)
-    else {
-        return Err(cx.fail("missing unsigned plane declaration"));
+    h: SValue,
+) -> BResult<(ImageDecl, SValue)> {
+    let heap = cx.plan.families.texture.heap.get(&group);
+    let Some(declared) = heap.and_then(|h| h.padded) else {
+        return Err(cx.fail(format!("heap group {group} declares no unsigned planes")));
     };
-    heap_element_of(cx, fb, declared, handle, index)
+    let element = heap_element_index(cx, fb, h)?;
+    let e = heap_element_at(cx, fb, declared, (element, h))?;
+    Ok((e.decl, e.img))
 }
 
 /// The pointer to the element of heap handle `handle` in the array of heap group `group`'s `R32`
@@ -749,64 +757,51 @@ pub(crate) fn heap_element_pointer(
     let Some((class, decl)) = h.and_then(|h| h.atomic) else {
         return Err(cx.fail(format!("heap group {group} has no atomic class")));
     };
-    let (pointer, _) = heap_pointer_of(cx, fb, class, handle, None)?;
-    Ok((decl, pointer))
+    let h = cx.operand(fb, handle)?;
+    let element = heap_element_index(cx, fb, h)?;
+    Ok((decl, heap_pointer_of(cx, fb, class, element)?))
 }
 
-/// The pointer to the element of heap handle `handle` in the array of heap class `class`, and the
-/// handle's operand.
+/// The pointer to element `element` of the array of heap class `class`.
 fn heap_pointer_of(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     class: crate::pipeline::sym::ImageHandleClass,
-    handle: ValueId,
-    index: Option<SValue>,
-) -> BResult<(SValue, SValue)> {
+    element: SValue,
+) -> BResult<SValue> {
     let Some(g) = cx.decl.families.texture.heap.get(&class).copied() else {
         return Err(cx.fail(format!("heap class {class:?} is not declared")));
     };
     let base = fb.module().global_value(g)?;
-    let h = cx.operand(fb, handle)?;
-    let element = match index {
-        Some(index) => index,
-        None => heap_element_index(cx, fb, h)?,
-    };
-    Ok((fb.access_chain_non_uniform(base, element)?, h))
+    fb.access_chain_non_uniform(base, element)
 }
 
 /// The element of heap handle `handle` in the array of heap class `class`, declared `decl`.
 fn heap_element_of(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    (class, decl): (crate::pipeline::sym::ImageHandleClass, ImageDecl),
+    declared: (crate::pipeline::sym::ImageHandleClass, ImageDecl),
     handle: ValueId,
-    index: Option<SValue>,
 ) -> BResult<HeapElement> {
-    let (p, h) = heap_pointer_of(cx, fb, class, handle, index)?;
+    let h = cx.operand(fb, handle)?;
+    let element = heap_element_index(cx, fb, h)?;
+    heap_element_at(cx, fb, declared, (element, h))
+}
+
+/// Element `element` of the array of heap class `class`, declared `decl`, for handle `h`.
+fn heap_element_at(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    (class, decl): (crate::pipeline::sym::ImageHandleClass, ImageDecl),
+    (element, h): (SValue, SValue),
+) -> BResult<HeapElement> {
+    let p = heap_pointer_of(cx, fb, class, element)?;
     let flagged = match cx.plan.families.access.heap_alpha {
         true => Some(HeapFlags(h)),
         false => None,
     };
     let img = fb.load(p, MemAccess::default())?;
-    Ok(HeapElement {
-        decl,
-        img,
-        live: None,
-        flagged,
-    })
-}
-
-/// `v` where `live` holds (a heap element's handle is not null), else the zero of `v`'s type.
-pub(crate) fn live_or_zero(
-    fb: &mut FunctionBuilder<'_>,
-    live: Option<SValue>,
-    v: SValue,
-) -> BResult<SValue> {
-    let Some(live) = live else { return Ok(v) };
-    let ty = fb.value_ty(v)?;
-    let z = fb.module().constant(Constant::Null { ty })?;
-    let z = fb.module().const_value(z)?;
-    fb.select(live, v, z)
+    Ok(HeapElement { decl, img, flagged })
 }
 
 /// The zero constant of lowered type `result`.
@@ -1650,18 +1645,6 @@ pub(super) fn out_of_bounds_texel(
     fb.composite_construct(ty, &[zero, zero, zero, alpha])
 }
 
-/// `a && b` of two optional conditions (`None`: true).
-fn and_kept(
-    fb: &mut FunctionBuilder<'_>,
-    a: Option<SValue>,
-    b: Option<SValue>,
-) -> BResult<Option<SValue>> {
-    Ok(match (a, b) {
-        (None, c) | (c, None) => c,
-        (Some(a), Some(b)) => Some(fb.binary(BinOp::LogicalAnd, a, b)?),
-    })
-}
-
 /// The `{T, i8}` value of `texel` with status word `word` (0 where none is given), or the texel
 /// itself where `result` is no such struct.
 pub(crate) fn with_word(
@@ -1686,18 +1669,10 @@ pub(crate) fn with_word(
     }
 }
 
-/// The texel a read hands the function, before a heap element's null handle zeroes it: the held
-/// texel, and the heap element's liveness where the image is one.
-struct ReadTexel {
-    texel: SValue,
-    live: Option<SValue>,
-}
-
 fn read<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
     if let Some(live) = image_ref_live(cx, fb, &r.image, r.level, true)? {
         let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-            let ReadTexel { texel, live } = read_texel(cx, fb, r)?;
-            let texel = live_or_zero(fb, live, texel)?;
+            let texel = read_texel(cx, fb, r)?;
             let v = with_word(cx, fb, &r.result, texel, None)?;
             Ok(ArmEnd::FallThrough(vec![v]))
         });
@@ -1711,13 +1686,11 @@ fn read<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BRes
             _ => Err(cx.fail("a guarded read without its merged value")),
         };
     }
-    let ReadTexel { texel, live } = read_texel(cx, fb, r)?;
-    let texel = live_or_zero(fb, live, texel)?;
+    let texel = read_texel(cx, fb, r)?;
     // `{T, i8}`: the status word is 0, Metal's for a resident access.
     with_word(cx, fb, &r.result, texel, None)
 }
 
-/// [`read`]'s texel ([`ReadTexel`]).
 /// Under the identity domains, read `r` of a sampled cube or cube array slot, a depth one's
 /// included, whose element `img` (declared `decl`) is the texture's cube view
 /// (`slot::samples_cube_element`): the texel `(x, y)` of face `f` (of cube `c`) at level `l` is
@@ -1831,28 +1804,28 @@ fn cube_face_texel(
     Ok((texel, inb))
 }
 
-/// The device's texel `texel` (a `vec4` of `f32`) of a `float` sampled colour image read at
-/// `image`, as Metal reads it where the texture's word names an extended-range format held as
-/// UNORM codes (`extended_unorm`): each channel by its code. A storage image's, a depth
-/// texture's, a texture buffer's, another class's and a slot's held raw
-/// (`ImageDecl::extended`) are `texel`.
+/// The device's texel `texel` (a `vec4` of `f32`) of read `r` of an image of `decl`, a `float`
+/// sampled colour one, as Metal reads it where the texture's word names an extended-range format
+/// held as UNORM codes (`extended_unorm`): each channel by its code. A storage image's, a depth
+/// texture's, a texture buffer's, another class's and a slot's held raw (`ImageDecl::extended`) are
+/// `texel`.
 fn extended_texel(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    (image, decl): (ImageRef, &ImageDecl),
+    (r, decl): (&Read, &ImageDecl),
     texel: SValue,
     in_range: Option<super::extended_unorm::InRange<'_>>,
 ) -> BResult<SValue> {
     use super::extended_unorm::{self as xr, Lanes, Word};
     let held = decl.usage == ImageUsage::Sampled
         && decl.texel == TexelClass::Float
-        && !decl.depth
+        && !(decl.depth || r.depth)
         && decl.dim != Dim::Buffer
         && decl.extended.is_none();
     if !held {
         return Ok(texel);
     }
-    let word = match image {
+    let word = match r.image {
         ImageRef::Slot(index) => Word::Slot(index),
         ImageRef::Heap { handle, .. } => Word::Heap(cx.operand(fb, handle)?),
     };
@@ -1862,6 +1835,7 @@ fn extended_texel(
         word,
         texel,
         (Lanes::Texel, xr::Source::Texel),
+        r.texel.is_half(),
         in_range,
     )
 }
@@ -1910,32 +1884,31 @@ fn unchecked_in_range(
     Ok(ok)
 }
 
-fn read_texel<'c>(
-    cx: &mut EmitCx<'c>,
-    fb: &mut FunctionBuilder<'_>,
-    r: &Read,
-) -> BResult<ReadTexel> {
+/// The texel of read `r`: where its handle may name a padded plane ([`padded_test`]), the plane's
+/// codes through its unsigned image, decoded, in one arm and the read of any other texture in the
+/// other.
+fn read_texel<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
     let Some(test) = padded_test(cx, fb, r.image)? else {
         return read_as(cx, fb, r);
     };
+    // The code an out-of-bounds fetch reads is not Metal's texel there, so the shader selects it.
     let mut raw = r.clone();
     raw.extended = Some(crate::metal::format::ExtendedRange::Rg10X12);
-    let codes: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-        let ReadTexel { texel, live } = read_as(cx, fb, &raw)?;
-        Ok(ArmEnd::FallThrough(vec![live_or_zero(fb, live, texel)?]))
-    });
-    let plain: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-        let ReadTexel { texel, live } = read_as(cx, fb, r)?;
-        Ok(ArmEnd::FallThrough(vec![live_or_zero(fb, live, texel)?]))
-    });
+    raw.check = super::ReadCheck::Shader;
+    let codes: ArmFn<'_, EmitCx<'c>> =
+        Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![read_as(cx, fb, &raw)?])));
+    let plain: ArmFn<'_, EmitCx<'c>> =
+        Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![read_as(cx, fb, r)?])));
     let merged = fb.if_(cx, test, codes, Some(plain))?.0;
     match merged[..] {
-        [texel] => Ok(ReadTexel { texel, live: None }),
+        [texel] => Ok(texel),
         _ => Err(cx.fail("missing plane read")),
     }
 }
 
-fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<ReadTexel> {
+/// The texel of read `r` through the image it names: under `r.extended`, a heap handle's unsigned
+/// image.
+fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
     // A two-plane 3D texture's read takes its first texel ([`planes_volume`]).
     let volume = decl_of(cx, &r.image).is_some_and(|d| planes_volume(&d));
     // A storage read's level is its level views'; a sampled read's, its `Lod`.
@@ -1947,7 +1920,6 @@ fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> B
     let Loaded {
         decl,
         img,
-        live,
         within,
         flagged,
     } = image_as(cx, fb, &r.image, view, r.extended.is_some())?;
@@ -1966,11 +1938,10 @@ fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> B
             return Err(cx.fail("a cube element's read of another form"));
         }
         let (texel, inb) = cube_face_texel(cx, fb, r, &decl, img)?;
-        let texel = extended_texel(cx, fb, (r.image, &decl), texel, None)?;
+        let texel = extended_texel(cx, fb, (r, &decl), texel, None)?;
         let oob = out_of_bounds_texel(cx, fb, &decl, &r.image, r.alpha, flagged)?;
         let texel = fb.select(inb, texel, oob)?;
-        let texel = from_image(fb, &decl, r.texel, texel)?;
-        return Ok(ReadTexel { texel, live });
+        return from_image(fb, &decl, r.texel, texel);
     }
     let plain = match (volume, r.through) {
         (true, _) => Some(u32s(fb, coord_len(&decl), 0)?),
@@ -2079,6 +2050,13 @@ fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> B
         (true, None) => fb.fetch(img, coord, &ops)?,
         (false, _) => fb.read(img, coord, &ops, mem)?,
     };
+    // A read the device's robustness bounds is answered zero out of bounds, which is Metal's texel
+    // only where the texel is the image's own: a decode of it, or of texels beside it, tests the
+    // read's operands itself, in its own arm.
+    let bounds = (!r.checked() && through.is_none() && sampled && !volume).then(|| {
+        let n = coord_len(&decl);
+        move |fb: &mut FunctionBuilder<'_>| unchecked_in_range(fb, img, (coord, n), level, sample)
+    });
     // A 4:2:2 texture's texel: its bytes decoded as Metal reads them, where the function decodes
     // its texture (`super::chroma`).
     let texel = match sampled && !volume && sample.is_none() && chroma_image(&decl) {
@@ -2087,27 +2065,17 @@ fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> B
                 ImageRef::Slot(index) => super::chroma::Bound::Slot(index),
                 ImageRef::Heap { handle, .. } => super::chroma::Bound::Handle(handle),
             };
-            let texel = super::chroma::read(cx, fb, (bound, img), coord, &ops, texel)?;
+            let texel = super::chroma::read(cx, fb, (bound, img), (coord, &ops), texel, bounds)?;
             // A texture held as its planes: the texel converted from both, where the function
             // converts its texture (`super::planes`).
-            super::planes::read(cx, fb, bound, (coord, &ops), texel)?
+            super::planes::read(cx, fb, bound, (coord, &ops), texel, bounds)?
         }
         false => texel,
     };
     // An extended-range texel's value: a texture held as UNORM codes mapped where its word names
-    // one, a slot's raw code decoded, before Metal's out-of-bounds texel is selected. A read the
-    // device's robustness bounds tests its operands in the arm, whose zero texel is not Metal's.
-    let bounds: Option<super::extended_unorm::InRange<'_>> =
-        match (r.checked(), &through, sampled, volume) {
-            (false, None, true, false) => {
-                let n = coord_len(&decl);
-                Some(Box::new(move |fb: &mut FunctionBuilder<'_>| {
-                    unchecked_in_range(fb, img, (coord, n), level, sample)
-                }))
-            }
-            _ => None,
-        };
-    let texel = extended_texel(cx, fb, (r.image, &decl), texel, bounds)?;
+    // one, a slot's raw code decoded, before Metal's out-of-bounds texel is selected.
+    let bounds = bounds.map(|f| Box::new(f) as super::extended_unorm::InRange<'_>);
+    let texel = extended_texel(cx, fb, (r, &decl), texel, bounds)?;
     let texel = match r.extended {
         Some(form) => {
             let half = r.texel.conv == TexelConv::F16;
@@ -2117,20 +2085,27 @@ fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> B
     };
     let texel = match inb {
         Some(inb) => {
-            let oob = out_of_bounds_texel(cx, fb, &decl, &r.image, r.alpha, flagged)?;
+            let oob = match (r.image, r.extended) {
+                // Neither padded plane has an alpha, whatever the handle's flag.
+                (ImageRef::Heap { .. }, Some(_)) => {
+                    crate::lower::arith::extended_range::per_lane_f(fb, [0.0, 0.0, 0.0, 1.0])?
+                }
+                _ => out_of_bounds_texel(cx, fb, &decl, &r.image, r.alpha, flagged)?,
+            };
             fb.select(inb, texel, oob)?
         }
         None => texel,
     };
     let texel = from_image(fb, &decl, r.texel, texel)?;
     // A read through a sampler's border texel, and its zero past its level or layer.
-    let texel = match &through {
-        Some((state, a)) => through::finish(cx, fb, r, (state, a), texel, None)?,
-        None => texel,
-    };
-    Ok(ReadTexel { texel, live })
+    match &through {
+        Some((state, a)) => through::finish(cx, fb, r, (state, a), texel, None),
+        None => Ok(texel),
+    }
 }
 
+/// Write `w`: a padded plane's codes through its unsigned image where its handle names one
+/// ([`padded_test`]), else the texel as any other texture stores it.
 fn write<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
     if let Some(live) = image_ref_live(cx, fb, &w.image, w.level, false)? {
         let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
@@ -2161,13 +2136,10 @@ fn write_live<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, w: &Write) 
     Ok(())
 }
 
+/// Write `w` through the image it names: under `w.extended`, a heap handle's unsigned image.
 fn write_as(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
     let Loaded {
-        decl,
-        img,
-        live,
-        within,
-        ..
+        decl, img, within, ..
     } = image_as(cx, fb, &w.image, w.level, w.extended.is_some())?;
     let coord = coordinate(cx, fb, &decl, &w.at)?;
     // A two-plane 3D texture's write stores level 0's texel `(x, y)` of its first slice, and
@@ -2188,8 +2160,8 @@ fn write_as(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BRe
     let mem = texel_memory(cx, fb, &w.image, w.coherent)?;
     if let Some((_, stored)) = volume {
         let mut cond = stored;
-        for c in [live, within].into_iter().flatten() {
-            cond = fb.binary(BinOp::LogicalAnd, cond, c)?;
+        if let Some(within) = within {
+            cond = fb.binary(BinOp::LogicalAnd, cond, within)?;
         }
         let then: ArmFn<'_, ()> = Box::new(move |fb, _| {
             fb.write(img, coord, texel, &ImageOperands::default(), mem)?;
@@ -2199,11 +2171,9 @@ fn write_as(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BRe
         return Ok(());
     }
     if !w.guard {
-        // A write through the null heap element, or at a level the texture lacks, is dropped.
-        let cond = match (live, within) {
-            (None, None) => return fb.write(img, coord, texel, &ImageOperands::default(), mem),
-            (Some(c), None) | (None, Some(c)) => c,
-            (Some(a), Some(b)) => fb.binary(BinOp::LogicalAnd, a, b)?,
+        // A write at a level the texture lacks is dropped.
+        let Some(cond) = within else {
+            return fb.write(img, coord, texel, &ImageOperands::default(), mem);
         };
         let then: ArmFn<'_, ()> = Box::new(move |fb, _| {
             fb.write(img, coord, texel, &ImageOperands::default(), mem)?;
@@ -2216,9 +2186,6 @@ fn write_as(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BRe
     let size = fb.query(ImageQuery::Size, img)?;
     let lt = fb.binary(BinOp::ULessThan, coord, size)?;
     let mut inb = if n == 1 { lt } else { fb.unary(UnOp::All, lt)? };
-    if let Some(live) = live {
-        inb = fb.binary(BinOp::LogicalAnd, inb, live)?;
-    }
     if let Some(within) = within {
         inb = fb.binary(BinOp::LogicalAnd, inb, within)?;
     }
@@ -2366,14 +2333,8 @@ fn slice_cells_live<'c>(
     s: &Slice,
 ) -> BResult<()> {
     let Loaded {
-        decl,
-        img,
-        live,
-        within,
-        ..
+        decl, img, within, ..
     } = image(cx, fb, &s.image, s.level)?;
-    // A write through the null heap element, or at a level the texture lacks, is dropped.
-    let within = and_kept(fb, live, within)?;
     let origin = coordinate(cx, fb, &decl, &s.at)?;
     let (w, h) = imageblock::extent(fb)?;
     let (bw, bh) = match s.size {
@@ -2419,6 +2380,7 @@ fn slice_cells_live<'c>(
             lanes: 4,
         };
         let texel = to_image(fb, &decl, (form, false), held)?;
+        let texel = saturated(cx, fb, &decl, (s.saturate, form), texel)?;
         let ty = vec(fb, u, dims)?;
         let delta = if dims == 2 {
             fb.composite_construct(ty, &[x, y])?
@@ -2428,7 +2390,7 @@ fn slice_cells_live<'c>(
         };
         let at = fb.binary(BinOp::IAdd, origin, delta)?;
         if !s.guard {
-            // A level the texture lacks drops the slice, as the null heap element does.
+            // A level the texture lacks drops the slice.
             let Some(within) = within else {
                 return fb.write(img, at, texel, &ImageOperands::default(), mem);
             };
@@ -2503,11 +2465,8 @@ fn query_live(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, q: &QueryOp) ->
     // A size query at a level answers from the image's first level ([`level_extent`]): a storage
     // slot's first level view, a sampled image's level 0.
     let storage = decl_of(cx, &q.image).is_some_and(|d| d.usage == ImageUsage::Storage);
-    let Loaded {
-        decl, img, live, ..
-    } = image(cx, fb, &q.image, None)?;
-    let value = query_value(cx, fb, q, (&decl, img, storage))?;
-    live_or_zero(fb, live, value)
+    let Loaded { decl, img, .. } = image(cx, fb, &q.image, None)?;
+    query_value(cx, fb, q, (&decl, img, storage))
 }
 
 /// The value of query `q` of image `img` of `decl` (a storage image's where `storage`, its first
@@ -2594,7 +2553,7 @@ fn query_value(
                         let Some(levels) = planned.and_then(|h| h.levels) else {
                             return Err(cx.fail("a heap storage image's level count is unplanned"));
                         };
-                        let element = heap_element_of(cx, fb, levels, handle, None)?;
+                        let element = heap_element_of(cx, fb, levels, handle)?;
                         fb.query(ImageQuery::Levels, element.img)?
                     }
                 },

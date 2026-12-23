@@ -29,6 +29,10 @@
 //!   runtime recorded. A presenting command buffer is one submission. The swapchain goes as the
 //!   guide says: its command buffers complete, its texture dropped, then the image destroyed,
 //!   before the texture's views go.
+//! - Encoders recorded before the drawable is acquired: two frames, each a pass that draws into a
+//!   drawable not yet acquired, with an unrelated command buffer committed after the acquire in the
+//!   first and before it in the second, whose pass is open across the acquire and loads the first's
+//!   texels. The stand-in reads both frames' texels.
 //! - A drawable over images with the input attachment usage, a consumer's swapchain's choice, is
 //!   viewed as an attachment with that usage only on a device without the attachment feedback
 //!   loop; one frame into it presents its clear.
@@ -62,13 +66,14 @@ mod on_device {
     use crate::tests::command::on_device::{
         each_device, fill, finished, on_each_device, within, word, Arena, PATIENCE,
     };
+    use crate::tests::draw::on_device as draws;
     use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
         host_time, Buffer, BufferLayout, ClearColor, CommandBuffer, CommandBufferError,
         CommandBufferStatus, CommandQueue, Device, Error, IndexClass, Instance, LoadAction,
-        PixelFormat, Refusal, RenderPassDescriptor, StorageMode, StoreAction, Texture,
-        TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        PixelFormat, PrimitiveType, Refusal, RenderPassDescriptor, ScissorRect, StorageMode,
+        StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
     use ash::prelude::VkResult;
     use ash::vk;
@@ -428,7 +433,8 @@ mod on_device {
     /// moves the image to the present layout) where the pass renders at home, as it renders a
     /// shader-read drawable too under unified image layouts
     /// (`floor::Capabilities::unified_layouts`), and five where it moves the image to the
-    /// attachment layout and back.
+    /// attachment layout and back: the second frame, which loads and draws nothing, begins no
+    /// rendering and moves none.
     /// The second frame presents from the command buffer's scheduled handler. The image is
     /// destroyed once the frames' command buffers completed and the texture is dropped, before
     /// its views go.
@@ -455,9 +461,9 @@ mod on_device {
             let first_texels = [0u8, 153, 51, 255].repeat(32);
             let third_texels = [102u8, 0, 255, 255].repeat(32);
             let moves = if device.core().unified_layouts { 0 } else { 2 };
-            for (usage, index, barriers, kind) in [
-                (TextureUsage::RENDER_TARGET, 4097, 3, "render-target"),
-                (read_render, 4096, 3 + moves, "shader-read"),
+            for (usage, index, moves, kind) in [
+                (TextureUsage::RENDER_TARGET, 4097, 0, "render-target"),
+                (read_render, 4096, moves, "shader-read"),
             ] {
                 let index = Some(index);
                 let info = swapchain(USAGE);
@@ -493,6 +499,7 @@ mod on_device {
                     let command_buffer = queue.command_buffer().expect("a command buffer");
                     presenting.frame(command_buffer, clear, from);
                     let after = counters.metrics();
+                    let barriers = 3 + if clear.is_some() { moves } else { 0 };
                     assert_eq!(
                         (
                             after.submissions - before.submissions,
@@ -523,6 +530,211 @@ mod on_device {
             // SAFETY: every submission that signalled or waited on it has completed.
             unsafe { device.raw().device.destroy_semaphore(ready, None) };
             println!("{name}: three frames presented from each drawable, one from a handler");
+        });
+    }
+
+    /// Encoders recorded into a drawable's texture before [`Texture::drawable_acquired`], for a
+    /// render-target drawable and a shader-read one, two frames each. The move home of each
+    /// acquire goes ahead of the pass recorded before it: carried in the first frame by an
+    /// unrelated command buffer committed after the acquire, and in the second by the frame's own
+    /// submission, its unrelated command buffer committed before the acquire. The first pass
+    /// clears and draws the top half green. The second, open across the acquire, loads that and
+    /// draws the right half blue: the texels the first present left are kept.
+    #[test]
+    fn every_device_runs_a_pass_recorded_before_its_drawable_was_acquired() {
+        let Some(library) = draws::examples() else {
+            return;
+        };
+        each_device(Label::PresentRecordedFirst, |name, _, device| {
+            (device.grant_indices(IndexClass::Texture, 4096, 2)).expect("a grant");
+            let ready = semaphore(&device);
+            let mut arena = Arena::new(&device);
+            let filled = arena.buffer();
+            let mut buffers = draws::Buffers::new(&device);
+            let (positions, colors) = draws::vertices(&device, &mut buffers);
+            let format = PixelFormat::BGRA8Unorm;
+            let d = draws::descriptor(&library, "colored_fragment", format);
+            let state = draws::state(name, &device, &d);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let unrelated = |value: u32| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                fill(&command_buffer, &filled, value);
+                draws::run(name, &command_buffer);
+                assert_eq!(word(&filled), value, "{name}: the unrelated fill");
+            };
+            // `BGRA8Unorm`'s bytes: blue, green, red, alpha.
+            let (red, green, blue) = ([0u8, 0, 255, 255], [0u8, 255, 0, 255], [255u8, 0, 0, 255]);
+            let half = EXTENT.map(|side| side as usize / 2);
+            let shown = |second: bool| -> Vec<u8> {
+                (0..EXTENT[1] as usize)
+                    .flat_map(|y| (0..EXTENT[0] as usize).map(move |x| (x, y)))
+                    .flat_map(|(x, y)| match (second && x >= half[0], y < half[1]) {
+                        (true, _) => blue,
+                        (false, true) => green,
+                        (false, false) => red,
+                    })
+                    .collect()
+            };
+            let target = TextureUsage::RENDER_TARGET;
+            for (usage, index) in [(target, 4096), (target | TextureUsage::SHADER_READ, 4097)] {
+                let info = swapchain(USAGE);
+                let stand_in = StandIn::new(&device, &info);
+                let d = descriptor(usage);
+                // SAFETY: the stand-in is made with `info` on the device, in the undefined
+                // layout, and is destroyed as a swapchain may be, below.
+                let drawable =
+                    unsafe { device.new_drawable_texture(&d, Some(index), stand_in.image, &info) }
+                        .unwrap_or_else(|error| panic!("{name}: a drawable's texture: {error}"));
+                let out = arena.buffer();
+                for second in [false, true] {
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    let mut d = RenderPassDescriptor::default();
+                    let color = &mut d.color_attachments[0];
+                    color.texture = Some(drawable.clone());
+                    color.store_action = StoreAction::Store;
+                    color.clear_color = ClearColor::new(1.0, 0.0, 0.0, 1.0);
+                    color.load_action = match second {
+                        true => LoadAction::Load,
+                        false => LoadAction::Clear,
+                    };
+                    let mut encoder = (command_buffer.render_command_encoder(&d)).expect("a pass");
+                    (encoder.set_render_pipeline_state(&state)).expect("a state");
+                    (encoder.set_vertex_buffer(Some(&positions), 0, 0)).expect("positions");
+                    (encoder.set_vertex_buffer(Some(&colors), 0, 1)).expect("colours");
+                    // The fixture's vertices: the top half in green, then the whole in blue.
+                    if second {
+                        encoder.set_scissor_rect(ScissorRect {
+                            x: half[0] as u64,
+                            y: 0,
+                            width: half[0] as u64,
+                            height: u64::from(EXTENT[1]),
+                        });
+                    }
+                    let first = if second { 3 } else { 0 };
+                    (encoder.draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0))
+                        .expect("a draw");
+                    let open = if second {
+                        unrelated(2 * index + 1);
+                        Some(encoder)
+                    } else {
+                        encoder.end_encoding();
+                        None
+                    };
+                    // SAFETY: the stand-in is the test's, undefined before the first frame and in
+                    // the present layout before the second, and nothing reads it; no command
+                    // buffer that uses it was committed since it was last presented.
+                    unsafe { drawable.drawable_acquired() }
+                        .unwrap_or_else(|error| panic!("{name}: an acquire: {error}"));
+                    match open {
+                        Some(encoder) => encoder.end_encoding(),
+                        None => unrelated(2 * index),
+                    }
+                    // SAFETY: `ready` is a binary semaphore of the device, unsignalled with no
+                    // signal or wait pending, and lives past the command buffer.
+                    unsafe { command_buffer.present_drawable(&drawable, ready) }
+                        .unwrap_or_else(|error| panic!("{name}: a present: {error}"));
+                    command_buffer.commit().expect("a commit");
+                    (command_buffer.wait_until_scheduled()).expect("a wait outside a handler");
+                    assert_ne!(
+                        command_buffer.status(),
+                        CommandBufferStatus::Error,
+                        "{name}: the presenting command buffer is scheduled"
+                    );
+                    show(&device, stand_in.image, ready, &out).expect("the stand-in present");
+                    finished(name, &command_buffer);
+                    assert_eq!(command_buffer.error(), None, "{name}");
+                    assert_eq!(
+                        texels(&out),
+                        shown(second),
+                        "{name}: usage {usage:?}, the second frame {second}: the presented texels"
+                    );
+                }
+                drop(drawable);
+                // SAFETY: every submission that used the image has completed, and nothing uses it
+                // again.
+                unsafe { stand_in.destroy(&device) };
+            }
+            // SAFETY: every submission that signalled or waited on it has completed.
+            unsafe { device.raw().device.destroy_semaphore(ready, None) };
+            println!("{name}: two frames recorded before their acquires, into each drawable");
+        });
+    }
+
+    /// A command buffer that presents ends its scheduling before its submission's calls, not as
+    /// they return, when the GPU may have run it already: with the driver's `vkQueueSubmit2` made
+    /// to return [`LATE`] after it took the work (`Core::late_submits`), its kernel end is that
+    /// long before a wait for its scheduling returns, and no later than its GPU start and end, the
+    /// order an Apple M3 Max reports for each command buffer that presents (probe
+    /// `command_buffer_time_order.m` in the conformance crate).
+    #[test]
+    fn every_device_ends_a_presenting_command_buffers_scheduling_before_the_gpu_ran_it() {
+        /// The calls' late return: past any fill's own latency.
+        const LATE: Duration = Duration::from_millis(100);
+        each_device(Label::PresentKernelEnd, |name, _, device| {
+            (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
+            let info = swapchain(USAGE);
+            let stand_in = StandIn::new(&device, &info);
+            let ready = semaphore(&device);
+            let mut arena = Arena::new(&device);
+            let out = arena.buffer();
+            let queue = device.new_command_queue(4).expect("a queue");
+            // SAFETY: the stand-in is made with `info` on the device, in the undefined layout,
+            // and is destroyed as a swapchain may be, below.
+            let drawable = unsafe {
+                device.new_drawable_texture(
+                    &descriptor(TextureUsage::RENDER_TARGET),
+                    Some(4096),
+                    stand_in.image,
+                    &info,
+                )
+            }
+            .unwrap_or_else(|error| panic!("{name}: a drawable's texture: {error}"));
+            settled(&device);
+            // SAFETY: the stand-in is the test's, in the undefined layout, and nothing reads it.
+            unsafe { drawable.drawable_acquired() }.expect("an acquire");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let clear = ClearColor::new(0.2, 0.6, 0.0, 1.0);
+            pass(&command_buffer, &drawable, Some(clear));
+            // SAFETY: `ready` is a binary semaphore of the device, unsignalled with no signal or
+            // wait pending, and lives past the command buffer.
+            unsafe { command_buffer.present_drawable(&drawable, ready) }
+                .unwrap_or_else(|error| panic!("{name}: a present: {error}"));
+            let late = &device.core().late_submits;
+            late.store(LATE.as_millis() as u64, Ordering::Relaxed);
+            command_buffer.commit().expect("a commit");
+            command_buffer
+                .wait_until_scheduled()
+                .expect("a wait outside a handler");
+            let scheduled = host_time();
+            late.store(0, Ordering::Relaxed);
+            show(&device, stand_in.image, ready, &out).expect("the stand-in present");
+            finished(name, &command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+            let kernel = (
+                command_buffer.kernel_start_time(),
+                command_buffer.kernel_end_time(),
+            );
+            let gpu = (
+                command_buffer.gpu_start_time(),
+                command_buffer.gpu_end_time(),
+            );
+            println!("{name}: a presenting command buffer: kernel {kernel:?}, GPU {gpu:?}, seen scheduled at {scheduled}");
+            assert!(
+                kernel.1 + LATE.as_nanos() as u64 <= scheduled,
+                "{name}: scheduled at {}, before the calls that returned by {scheduled}",
+                kernel.1
+            );
+            assert!(
+                0 < kernel.0 && kernel.0 <= kernel.1 && kernel.1 <= gpu.0 && gpu.0 <= gpu.1,
+                "{name}: kernel {kernel:?}, GPU {gpu:?}"
+            );
+            drop((command_buffer, drawable));
+            // SAFETY: every submission that used the image or the semaphore has completed, and
+            // nothing uses either again.
+            unsafe {
+                stand_in.destroy(&device);
+                device.raw().device.destroy_semaphore(ready, None);
+            }
         });
     }
 
@@ -1800,6 +2012,9 @@ mod on_device {
                 unsafe { cb.acquire_drawable(&d.1, acq) }.unwrap();
                 p.frame(cb.clone(), clear, from);
                 let after = counters.metrics();
+                // The acquire's, the pass's first, which one that begins no rendering records
+                // none of, and the segment's end.
+                let barriers = 2 + u64::from(clear.is_some());
                 assert!(cb.binary_wait_submitted(acq) && !cb.binary_wait_submitted(extra));
                 assert_eq!(
                     (
@@ -1807,8 +2022,8 @@ mod on_device {
                         after.submissions - before.submissions,
                         after.barriers - before.barriers
                     ),
-                    (before.upload_barriers, 1, 3),
-                    "{name} {from:?}: zero upload barriers, one submission, three barriers"
+                    (before.upload_barriers, 1, barriers),
+                    "{name} {from:?}: upload barriers, submissions, barriers"
                 );
                 assert!(
                     waits().iter().any(|(c, w)| c.is_some() && has_acq(w)),

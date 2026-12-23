@@ -708,23 +708,49 @@ fn a_buffer_without_an_address_space_takes_its_pointer_s() {
             None
         ]
     );
-    // An `array_ref` of buffers is a thread-space pointer, which does not carry its elements'
-    // space: the key is still needed.
-    let mut b = ModuleBuilder::new();
-    let thread = b.ptr(AddrSpace::Thread);
-    let void = b.void();
-    let f = entry_fn(&mut b, "k", void, &[thread]);
-    let ops = buffer_arg_without_space(0);
-    let arg = node(&mut b, &ops);
-    let inputs = node(&mut b, &[N(arg)]);
-    let outputs = node(&mut b, &[]);
-    let e = node(&mut b, &[F(f), N(outputs), N(inputs)]);
-    b.named_md("air.kernel", &[e]);
-    let m = b.finish().unwrap();
-    expect_abi(
-        decode(&m, &PointeeTable::default(), &mut meter()),
-        AbiError::MissingKey,
+}
+
+/// An `array_ref` of buffers is a thread-space pointer to the buffers' pointers, and a compiler
+/// before AIR 2.5 states no address space for it. The parameter's pointee, which typed-pointer
+/// bitcode states, carries the space: `i8 addrspace(1)**` is a table of `device` buffers, as the
+/// AIR 2.3 of macOS 11's system libraries declares one. Opaque-pointer bitcode states no pointee,
+/// so there the key is still needed, as it is where the pointee is not a pointer.
+#[test]
+fn a_buffer_table_without_an_address_space_takes_its_elements() {
+    let decoded = |pointee: Option<fn(&mut ModuleBuilder) -> TypeId>| {
+        let mut b = ModuleBuilder::new();
+        let thread = b.ptr(AddrSpace::Thread);
+        let void = b.void();
+        let f = entry_fn(&mut b, "k", void, &[thread]);
+        let ops = buffer_arg_without_space(0);
+        let arg = node(&mut b, &ops);
+        let inputs = node(&mut b, &[N(arg)]);
+        let outputs = node(&mut b, &[]);
+        let e = node(&mut b, &[F(f), N(outputs), N(inputs)]);
+        b.named_md("air.kernel", &[e]);
+        let pointee = pointee.map(|pointee| pointee(&mut b));
+        let m = b.finish().unwrap();
+        let abi = decode(&m, &PointeeTable::from_params(&[&[pointee]]), &mut meter())?;
+        match &abi.entries[0].params[0].role {
+            ParamRole::Buffer(buffer) => Ok::<AddrSpace, Error>(buffer.space),
+            other => panic!("a buffer, not {other:?}"),
+        }
+    };
+    assert_eq!(
+        decoded(Some(|b| b.ptr(AddrSpace::Device))).unwrap(),
+        AddrSpace::Device
     );
+    assert_eq!(
+        decoded(Some(|b| b.ptr(AddrSpace::Constant))).unwrap(),
+        AddrSpace::Constant
+    );
+    let array = |b: &mut ModuleBuilder| {
+        let device = b.ptr(AddrSpace::Device);
+        b.array(device, 3)
+    };
+    assert_eq!(decoded(Some(array)).unwrap(), AddrSpace::Device);
+    expect_abi(decoded(None), AbiError::MissingKey);
+    expect_abi(decoded(Some(|b| b.int(8))), AbiError::MissingKey);
 }
 
 #[test]
@@ -1069,10 +1095,19 @@ fn predicates_name_a_static_initializer_integer_or_float_global() {
             Err(site.err(AbiError::BadValue, Some("air.function_constant")))
         );
     };
-    // A function-constant initializer is the constant itself, not a predicate.
-    refused(kernel_with_predicate(|b| {
-        fc_global(b, "fc0", Some(Section::FcInitializer))
-    }));
+    // A function constant's own global, as a compile for Metal 1.2 names it (`xcrun metal
+    // -std=macos-metal1.2`): the module lists it as one. A global of the same shape that no list
+    // names has no value to gate by.
+    let listed = |section: Option<Section>| {
+        kernel_with_predicate(|b| {
+            let g = fc_global(b, "fc0", section);
+            let record = node(b, &[G(g), S("short"), S("fc0"), I(0)]);
+            b.named_md("air.function_constants", &[record]);
+            g
+        })
+    };
+    assert!(listed(None).is_ok(), "{:?}", listed(None));
+    refused(kernel_with_predicate(|b| fc_global(b, "fc0", None)));
     // A `double`: the predicate's normalization takes `half` and `float` only.
     refused(kernel_with_predicate(|b| {
         let t = b.ty(Type::Double);
@@ -1745,6 +1780,25 @@ fn roles_belong_to_their_stage() {
     ];
     for (list, input, output) in accepted {
         assert!(single_io(list, input, output).is_ok(), "{list}");
+    }
+}
+
+/// `[[thread_execution_width]]` and `[[threads_per_simdgroup]]` are one value. Apple's compiler
+/// states the first under a key of its own for a Metal language version up to 2.4, and as the
+/// second's from 3.0 on (`xcrun metal -std=macos-metal1.1` to `-std=metal4.1`, a kernel of each
+/// attribute); both keys decode to one builtin, in a kernel.
+#[test]
+fn the_older_width_key_is_the_simdgroup_s_width() {
+    for key in ["air.thread_execution_width", "air.threads_per_simdgroup"] {
+        let abi = single_io("air.kernel", &[I(0), S(key)], None).expect(key);
+        let roles: Vec<_> = (abi.entries.iter().flat_map(|e| &e.params))
+            .map(|p| p.role.clone())
+            .collect();
+        assert_eq!(
+            roles,
+            [ParamRole::Builtin(Builtin::ThreadsPerSimdgroup)],
+            "{key}"
+        );
     }
 }
 
@@ -3175,6 +3229,68 @@ fn closed_module_level_sets() {
     );
 }
 
+/// The versions a module Metal links at run time merges from its modules repeat like its compile
+/// options, and so does a signature: a repeat states nothing new. A list of two values, or of
+/// none, is refused naming the list.
+#[test]
+fn a_repeated_version_states_it_once() {
+    type Nodes = fn(&mut ModuleBuilder) -> Vec<MdId>;
+    let of = |name: &str, nodes: Nodes| {
+        module_with(|b| {
+            let nodes = nodes(b);
+            b.named_md(name, &nodes);
+        })
+    };
+    let metal = |b: &mut ModuleBuilder, minor| node(b, &[S("Metal"), I(2), I(minor), I(0)]);
+    let once: [(&str, Nodes); 3] = [
+        ("air.version", |b| vec![node(b, &[I(2), I(3), I(0)])]),
+        ("air.language_version", |b| {
+            vec![node(b, &[S("Metal"), I(2), I(3), I(0)])]
+        }),
+        ("air.signature", |b| {
+            vec![node(b, &[S("air.linked_constants_signature"), I(1)])]
+        }),
+    ];
+    let merged: [Nodes; 3] = [
+        |b| (0..3).map(|_| node(b, &[I(2), I(3), I(0)])).collect(),
+        |b| {
+            let of = |b: &mut _| node(b, &[S("Metal"), I(2), I(3), I(0)]);
+            vec![of(b), of(b)]
+        },
+        |b| {
+            let of = |b: &mut _| node(b, &[S("air.linked_constants_signature"), I(1)]);
+            vec![of(b), of(b)]
+        },
+    ];
+    for ((name, nodes), merged) in once.into_iter().zip(merged) {
+        assert_eq!(of(name, merged), of(name, nodes), "{name}");
+        assert!(of(name, nodes).is_ok(), "{name}");
+    }
+    let refused = |name: &'static str, r: Result<AirAbi, Error>| {
+        let Err(Error::InvalidInput(e)) = r else {
+            panic!("{name}: {r:?}");
+        };
+        assert_eq!(e.kind, InputErrorKind::Abi(AbiError::BadValue), "{name}");
+        assert_eq!(e.at.in_metadata(), Some((None, None, Some(name))));
+    };
+    refused(
+        "air.version",
+        of("air.version", |b| {
+            vec![node(b, &[I(2), I(3), I(0)]), node(b, &[I(2), I(4), I(0)])]
+        }),
+    );
+    refused(
+        "air.language_version",
+        module_with(|b| {
+            let nodes = [metal(b, 3), metal(b, 4)];
+            b.named_md("air.language_version", &nodes);
+        }),
+    );
+    for (name, _) in once {
+        refused(name, of(name, |_| Vec::new()));
+    }
+}
+
 /// What `-gline-tables-only` and `-frecord-sources` add to a module (Xcode's
 /// `MTL_ENABLE_DEBUG_INFO`): the compile units, the two debug-info module flags and, in an unlinked
 /// `.air`, the command line, the working directory and the recorded sources. The module decodes to
@@ -3926,6 +4042,61 @@ fn visible_function_grammar_is_strict() {
             let inputs = visible_inputs(b);
             let info = node(b, &[S("air.stitching_info"), Z]);
             vec![node(b, &[F(f), N(outputs), N(inputs), N(info), N(info)])]
+        }),
+        AbiError::UnknownKey,
+    );
+}
+
+/// AIR 2.3's stitching type: the value's size and alignment, then `helpers`.
+fn sized_stitching_type(b: &mut ModuleBuilder, helpers: [O; 3]) -> MdId {
+    let [x, y, z] = helpers;
+    node(b, &[S("air.stitching_type"), I(4), I(4), x, y, z])
+}
+
+/// A module of AIR 2.3 gives a stitching type as a size, an alignment and three helpers, and lists
+/// the arguments' types themselves, without an argument node around each.
+#[test]
+fn sized_stitching_types_decode() {
+    let abi = visible_module(|b, f, h| {
+        let outputs = visible_output(b);
+        let inputs = visible_inputs(b);
+        let result = sized_stitching_type(b, [F(h[0]), F(h[1]), Z]);
+        let arg = sized_stitching_type(b, [F(h[2]), Z, F(h[0])]);
+        let info = node(b, &[S("air.stitching_info"), N(result), N(arg), N(arg)]);
+        vec![node(b, &[F(f), N(outputs), N(inputs), N(info)])]
+    })
+    .unwrap();
+    let info = abi.visible_functions[0].stitching.as_ref().expect("info");
+    let given = |t: &StitchingType| t.helpers.map(|h| h.is_some());
+    assert_eq!(given(&info.result.unwrap()), [true, true, false, false]);
+    assert_eq!(info.arguments.len(), 2);
+    for a in &info.arguments {
+        assert_eq!(given(&a.ty), [true, false, true, false]);
+        assert_eq!(a.name, None);
+    }
+
+    // A size without an alignment, with two helpers, and with four.
+    let with_type = |ty: fn(&mut ModuleBuilder, [FuncId; 3]) -> MdId| {
+        visible_module(move |b, f, h| {
+            let outputs = visible_output(b);
+            let inputs = visible_inputs(b);
+            let ty = ty(b, h);
+            let info = node(b, &[S("air.stitching_info"), Z, N(ty)]);
+            vec![node(b, &[F(f), N(outputs), N(inputs), N(info)])]
+        })
+    };
+    expect_abi(
+        with_type(|b, h| node(b, &[S("air.stitching_type"), I(4), F(h[0]), Z, Z])),
+        AbiError::BadValue,
+    );
+    expect_abi(
+        with_type(|b, h| node(b, &[S("air.stitching_type"), I(4), I(4), F(h[0]), Z])),
+        AbiError::MissingKey,
+    );
+    expect_abi(
+        with_type(|b, h| {
+            let ops = &[S("air.stitching_type"), I(4), I(4), F(h[0]), Z, Z, Z];
+            node(b, ops)
         }),
         AbiError::UnknownKey,
     );

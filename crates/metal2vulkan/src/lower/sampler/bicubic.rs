@@ -228,7 +228,7 @@ pub(super) fn check(
 
 /// The check a bicubic sample with constant texel offset `offset` passes beyond [`check`]'s:
 /// no offset on a mirrored axis, whose footprint with an offset Metal was not measured on.
-fn check_offset(s: &SamplerState, offset: Option<&[i32]>) -> Result<(), Error> {
+pub(super) fn check_offset(s: &SamplerState, offset: Option<&[i32]>) -> Result<(), Error> {
     let modes = [s.address_s, s.address_t];
     let shifted = offset
         .unwrap_or(&[])
@@ -442,25 +442,44 @@ fn placed_offset(
             ..
         } => None,
         AxisAddress::Mode { .. } => return Ok(v),
-        AxisAddress::Word { mode, .. } => {
-            let repeat = scalar(fb, t.u32_, u64::from(SamplerAddressMode::Repeat.as_raw()))?;
-            let repeat = value(fb, repeat)?;
-            let mirror = scalar(fb, t.u32_, MIRROR_REPEAT)?;
-            let mirror = value(fb, mirror)?;
-            let mirror_clamp = scalar(fb, t.u32_, MIRROR_CLAMP_TO_EDGE)?;
-            let mirror_clamp = value(fb, mirror_clamp)?;
-            let repeats = fb.binary(BinOp::IEqual, mode, repeat)?;
-            let mirrors = fb.binary(BinOp::IEqual, mode, mirror)?;
-            let clamps_once = fb.binary(BinOp::IEqual, mode, mirror_clamp)?;
-            let wraps = fb.binary(BinOp::LogicalOr, repeats, mirrors)?;
-            Some(fb.binary(BinOp::LogicalOr, wraps, clamps_once)?)
-        }
+        AxisAddress::Word { mode, .. } => Some(word_wraps(fb, t, mode)?),
     };
     let dropped = super::position::offset_dropped(fb, n, base)?;
     let dropped = match wraps {
         Some(w) => fb.binary(BinOp::LogicalAnd, w, dropped)?,
         None => dropped,
     };
+    let zero = i32_value(fb, t, 0)?;
+    fb.select(dropped, zero, v)
+}
+
+/// Whether an axis of address mode `mode` (a `u32`, `MTLSamplerAddressMode`'s value) repeats or
+/// mirrors, once or again, so its sizes may drop an offset (a `bool`).
+fn word_wraps(fb: &mut FunctionBuilder<'_>, t: &Tys, mode: SValue) -> BResult<SValue> {
+    let repeat = scalar(fb, t.u32_, u64::from(SamplerAddressMode::Repeat.as_raw()))?;
+    let repeat = value(fb, repeat)?;
+    let mirror = scalar(fb, t.u32_, MIRROR_REPEAT)?;
+    let mirror = value(fb, mirror)?;
+    let mirror_clamp = scalar(fb, t.u32_, MIRROR_CLAMP_TO_EDGE)?;
+    let mirror_clamp = value(fb, mirror_clamp)?;
+    let repeats = fb.binary(BinOp::IEqual, mode, repeat)?;
+    let mirrors = fb.binary(BinOp::IEqual, mode, mirror)?;
+    let clamps_once = fb.binary(BinOp::IEqual, mode, mirror_clamp)?;
+    let wraps = fb.binary(BinOp::LogicalOr, repeats, mirrors)?;
+    fb.binary(BinOp::LogicalOr, wraps, clamps_once)
+}
+
+/// The texel offset `v` (an `int`) as Metal places it ([`placed_offset`]) on an axis of address
+/// mode `mode`, level size `n` and base-level size `base` (`u32`s).
+pub(super) fn word_placed_offset(
+    fb: &mut FunctionBuilder<'_>,
+    t: &Tys,
+    v: SValue,
+    (mode, n, base): (SValue, SValue, SValue),
+) -> BResult<SValue> {
+    let wraps = word_wraps(fb, t, mode)?;
+    let dropped = super::position::offset_dropped(fb, n, Some(base))?;
+    let dropped = fb.binary(BinOp::LogicalAnd, wraps, dropped)?;
     let zero = i32_value(fb, t, 0)?;
     fb.select(dropped, zero, v)
 }
@@ -610,6 +629,26 @@ fn tap(
     Ok((fb.convert(ConvOp::Bitcast, at, t.u32_)?, inside))
 }
 
+/// The tap at texel `i` (a whole `f32`) of an axis of `n` texels (a `u32`) under address mode `mode`
+/// (a `u32`, `MTLSamplerAddressMode`'s value).
+pub(super) fn word_tap(
+    fb: &mut FunctionBuilder<'_>,
+    t: &Tys,
+    i: SValue,
+    (mode, n): (SValue, SValue),
+) -> BResult<Tap> {
+    let zero = scalar(fb, t.u32_, 0)?;
+    let axis = Axis {
+        base: floor_index(fb, t, i, None)?,
+        k: value(fb, zero)?,
+        extent: fb.convert(ConvOp::Bitcast, n, t.i32_)?,
+    };
+    let bool_ = fb.module().ty(SType::Bool)?;
+    let no = scalar(fb, bool_, 0)?;
+    let pixel = value(fb, no)?;
+    tap(fb, t, &axis, 0, AxisAddress::Word { mode, pixel })
+}
+
 /// `MTLSamplerAddressModeMirrorRepeat`'s value.
 pub(super) const MIRROR_REPEAT: u64 = SamplerAddressMode::MirrorRepeat.as_raw() as u64;
 /// `MTLSamplerAddressModeMirrorClampToEdge`'s value.
@@ -675,7 +714,7 @@ fn border_column(b: BorderColor) -> u32 {
 /// The border texel a runtime sampler's taps read outside a border axis, as [`border_texel`] reads
 /// a constant color's: that of the color word `word` states, whose value is the color's column,
 /// under `ClampToZero` as under `ClampToBorderColor`.
-fn word_border_texel(
+pub(super) fn word_border_texel(
     fb: &mut FunctionBuilder<'_>,
     t: &Tys,
     bits: Bits,
@@ -846,14 +885,12 @@ impl Footprint {
 }
 
 /// Where an emulation reads its taps: the image of its own binding, or, in the shared emulation of
-/// a switch-at-use, each candidate's image in its own arm, or an extended-range
-/// texture's raw texels, each decoded (`super::extended`), or a 4:2:2 texture's bytes, each tap
+/// a switch-at-use, each candidate's image in its own arm, or a 4:2:2 texture's bytes, each tap
 /// decoded (`super::chroma`).
 #[derive(Clone, Copy)]
 pub(super) enum Texels<'a> {
     Own(SValue),
     Candidates(&'a super::Candidates<'a>),
-    Extended(&'a super::extended::Texture),
     Chroma(&'a crate::lower::texture::chroma::Image),
 }
 
@@ -861,8 +898,7 @@ impl Texels<'_> {
     /// The texels at `sites` (each a tap of every plane axis, `s` first), each passed through
     /// `post`: from the own image, a fetch per site in turn; from the candidates, one dispatch
     /// whose arms each fetch every site from their image (the null arm zeros), then each site's
-    /// border color and `post` in turn; from an extended-range texture, each site's raw texel
-    /// decoded to its `float` value, or the border texel, in turn.
+    /// border color and `post` in turn.
     pub(super) fn fetch<S: AsRef<[Tap]>>(
         self,
         cx: &mut EmitCx<'_>,
@@ -876,12 +912,6 @@ impl Texels<'_> {
             Texels::Own(img) => {
                 for site in sites {
                     let v = fp.fetch(fb, img, site.as_ref())?;
-                    out.push(post(cx, fb, v)?);
-                }
-            }
-            Texels::Extended(tex) => {
-                for site in sites {
-                    let v = super::extended::texel(fb, fp, tex, site.as_ref(), false)?;
                     out.push(post(cx, fb, v)?);
                 }
             }

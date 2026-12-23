@@ -638,7 +638,12 @@ fn conversion_words(from: Form, to: Form) -> u32 {
         return 0;
     }
     if !from.is_float() && to.float_fmt() == Some(FloatFmt::Half) {
-        return narrow::round_integer_words(to);
+        // As if unsigned, whose exact integers are the fewer.
+        return if narrow::holds_integers(from, false, to) {
+            0
+        } else {
+            narrow::round_integer_words(to)
+        };
     }
     let odd = if from.float_fmt() == Some(FloatFmt::F64) || !from.is_float() {
         if from.container() == 64 && !from.is_float() {
@@ -703,7 +708,7 @@ pub struct ArithPlan {
     /// (`stage_io::word_color`). Selected as a copy of the `float`.
     pub float_held_conversions: BTreeSet<InstId>,
     /// Whether the module defines precise `fmod`'s routine ([`declare`]): a call takes Metal's
-    /// precise `fmod` on `float` or `half` lanes ([`libm::uses`]), recorded at selection.
+    /// precise `fmod` on `float` or `half` lanes ([`libm::takes_fmod`]), recorded at selection.
     pub fmod: bool,
     /// Whether a selected fused multiply-add takes the device's `Fma` ([`fma::Route::Native`], or
     /// [`fma::Route::F16Native`] on 16-bit floats), whose note [`finish`] records.
@@ -712,6 +717,10 @@ pub struct ArithPlan {
     /// padded or bfloat form ([`ArithPlan::converts`]) by the device's arithmetic
     /// ([`extended_range`]): [`finish`] then records `PrecisionNote::DevicePackConversion`.
     pub extended_range: bool,
+    /// Whether the function takes a NaN as 0 by `OpIsNan`, as Metal does, outside a conversion that
+    /// records `PrecisionNote::DevicePackConversion` anyway ([`ArithPlan::tests_nan`]): [`finish`]
+    /// records the note where the entry declares no `SignedZeroInfNanPreserve` for 32 bits.
+    pub nan_tests: bool,
     /// How the module rounds an `f32` to `half` ([`narrow::round`]), decided by [`finish`] from
     /// the profile ([`narrow::quantize_form`]): the device's conversion to 16 bits and its
     /// widening under the float controls that make it Metal's, else that conversion as it is
@@ -727,11 +736,11 @@ pub struct ArithPlan {
     /// texel takes the rounding's NaN (`narrow::round_texel`). Decided by [`finish`], on every
     /// profile that rounds so.
     pub native_half_nans: bool,
-    /// Whether the module computes `half` under the 16-bit float controls
-    /// ([`narrow::half_controls`]), decided by [`finish`] from the profile: its `half` `/` and
+    /// Whether the module computes `half` on the device's 16-bit instructions
+    /// ([`narrow::half_in_16_bits`]), decided by [`finish`] from the profile: its `half` `/` and
     /// `sqrt` are the device's 16-bit instructions and it holds its `half` values at 16 bits
     /// (`spirv::half_hold`), whatever [`ArithPlan::quantize`] is.
-    pub controls: bool,
+    pub sixteen_bit_half: bool,
 }
 
 impl ArithPlan {
@@ -739,6 +748,12 @@ impl ArithPlan {
     /// `form`, which convert by the device's arithmetic ([`ArithPlan::extended_range`]).
     pub fn converts(&mut self, _form: crate::metal::format::ExtendedRange) {
         self.extended_range = true;
+    }
+
+    /// Record that the function takes a NaN as 0 by `OpIsNan`, which a device may fold in an entry
+    /// without `SignedZeroInfNanPreserve` for 32 bits ([`ArithPlan::nan_tests`]).
+    pub fn tests_nan(&mut self) {
+        self.nan_tests = true;
     }
 
     /// Record a fused multiply-add, selected: the device's `Fma`, on `float` or on 16-bit floats
@@ -765,7 +780,9 @@ pub const FAST_DIVIDE: &str = "arith.fdiv.fast";
 /// Complete the arith family's plan once every instruction and parameter is selected: declare
 /// `SignedZeroInfNanPreserve` for each required width the profile supports, and note
 /// `DeviceSignedZeroInfNan` for one it does not (the device's behavior is accepted and
-/// reported); then record `NativeFma` where a fused multiply-add takes the device's `Fma`
+/// reported), and `DevicePackConversion` where the function's own NaN tests run without the mode
+/// for 32 bits ([`ArithPlan::nan_tests`]); then record `NativeFma` where a fused multiply-add
+/// takes the device's `Fma`
 /// ([`ArithPlan::native_fma`]), and `NativeNanEncoding` where the entry reaches a signalling
 /// `float` NaN constant ([`nan::holds_signalling_float`]).
 pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
@@ -773,7 +790,7 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     cx.families.arith.native_half = narrow::native_rounding(cx.families.arith.quantize).is_some();
     // Under the float controls a `half`'s NaN is the device's conversion's.
     cx.families.arith.native_half_nans = cx.families.arith.quantize == QuantizeForm::Controlled;
-    cx.families.arith.controls = narrow::half_controls(cx.profile);
+    cx.families.arith.sixteen_bit_half = narrow::half_in_16_bits(cx.profile);
     // An extended-range, padded or bfloat texel's conversion is the device's arithmetic.
     if cx.families.arith.extended_range {
         cx.precision.insert(PrecisionNote::DevicePackConversion);
@@ -791,6 +808,10 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
         } else {
             cx.precision.insert(PrecisionNote::DeviceSignedZeroInfNan);
         }
+    }
+    // Without the mode a device may assume no NaN and fold the function's own tests.
+    if cx.families.arith.nan_tests && !cx.families.arith.modes.contains(&32) {
+        cx.precision.insert(PrecisionNote::DevicePackConversion);
     }
     // Every family selected its fused multiply-adds by now (a cube position's at selection).
     if cx.families.arith.native_fma {
@@ -1611,12 +1632,12 @@ fn air_math(f: MathFn) -> Result<Fun, Error> {
         M::Clz { .. } => Fun::Int(IntFn::Clz),
         M::Ctz { .. } => Fun::Int(IntFn::Ctz),
         M::SinCos => Fun::SinCos,
-        // Canonicalization replaces every runtime routine's call and every `mad`, `mul24` and
-        // `mad24` call (`air::canon::routine`).
-        M::Frexp | M::Ilogb | M::Mad | M::Mul24(_) | M::Mad24(_) => {
+        // Canonicalization replaces every runtime routine's call and every `nextafter`, `mad`,
+        // `mul24` and `mad24` call (`air::canon::routine`).
+        M::Frexp { .. } | M::Ilogb { .. } | M::NextAfter | M::Mad | M::Mul24(_) | M::Mad24(_) => {
             return Err(Error::Internal(crate::error::InternalError::new(
                 crate::error::InternalKind::Invariant,
-                "a runtime routine's, mad's, mul24's or mad24's call survived canonicalization",
+                "a call canonicalization writes as plain AIR survived it",
             )))
         }
     })
@@ -1902,7 +1923,7 @@ fn select_float_fn(
     cx.precision.extend(lowered.notes);
     fp_env(cx, fmf, f);
     if let FloatLowering::Fn(op) = lowered.how {
-        let fmod = libm::uses(op, f).contains(&libm::Fun::Fmod);
+        let fmod = libm::takes_fmod(op, f);
         let arith = &mut cx.families.arith;
         arith.fmod |= fmod;
     }
@@ -1980,13 +2001,12 @@ fn native_min_max(op: FloatFn, f: Form) -> bool {
 
 /// Whether the float binary operator `op` on lanes of form `f` takes the device's 16-bit
 /// arithmetic ([`ArithStrategy::F16`]): a `half` `fadd`, `fsub` or `fmul`, on one to four lanes
-/// (a chunk's own form), where profile `p` has `shaderFloat16` and computes under the 16-bit
-/// float controls ([`narrow::half_controls`]), which its entry then declares
-/// ([`narrow::computes_in_16_bits`]), its `half` roundings taking them too
-/// ([`QuantizeForm::Controlled`]); a driver that folds the conversion's round trip (NVIDIA's)
-/// leaves a 16-bit instruction's rounding as it is. Under those controls the instruction is
+/// (a chunk's own form), where profile `p` has `shaderFloat16` ([`narrow::half_in_16_bits`]),
+/// whose entry then declares the 16-bit float controls the device offers and Vulkan allows
+/// ([`narrow::controlled_modes`]); a driver that folds the conversion's round trip (NVIDIA's)
+/// leaves a 16-bit instruction's rounding as it is. Under all of them the instruction is
 /// Metal's by the Vulkan spec ([`ops::f16_binary`]). A `half` `fdiv` is Metal's precise division
-/// ([`divide::native`]): under those controls the device's 16-bit `OpFDiv`, its native form, and
+/// ([`divide::native`]): with `shaderFloat16` the device's 16-bit `OpFDiv`, its native form, and
 /// elsewhere the device's `float` quotient of the widened operands rounded to `half`, as Metal's
 /// fast and relaxed compiles answer the device's 16-bit quotient of widened operands as a `float`
 /// one and it has no form that keeps it apart. A `half` `frem` is not measured.
@@ -1994,8 +2014,7 @@ fn f16_arithmetic(p: &DeviceProfile, op: AirBin, f: Form) -> bool {
     matches!(op, AirBin::FAdd | AirBin::FSub | AirBin::FMul)
         && f.float_fmt() == Some(FloatFmt::Half)
         && (1..=4).contains(&f.lanes)
-        && p.fields().leaf.float16
-        && narrow::half_controls(p)
+        && narrow::half_in_16_bits(p)
 }
 
 /// How [`select_call`] lowers a float function call.
@@ -2042,7 +2061,7 @@ impl FloatFacts {
 /// [`device_float_notes`]).
 ///
 /// A call of precise `fmod` by its routine, whose answer is the one right value, Metal's on every
-/// device ([`libm::Fun::correctly_rounded`]), records no precision note, but on `half`, whose zero
+/// device ([`libm::takes_fmod`]), records no precision note, but on `half`, whose zero
 /// remainder of a nonzero dividend is the `float` remainder's sign, where Metal answers `+0`, on
 /// every device ([`FloatFn::half_zero_of_float`], `NativeTranscendentals`).
 fn function_notes(
@@ -2050,15 +2069,14 @@ fn function_notes(
     f: Form,
     (denormals, nans): (bool, bool),
 ) -> BTreeSet<PrecisionNote> {
-    let uses = libm::uses(op, f);
+    let fmod = libm::takes_fmod(op, f);
     // The device's instruction for one of Metal's functions, and the device's `fast::sqrt`: its
     // precision is Vulkan's, and its `f32` denormals the device's.
-    let native_uses = uses.iter().any(|r| r.native()) || op.native_instruction();
-    let exact = !native_uses && !uses.is_empty() && uses.iter().all(|r| r.correctly_rounded());
+    let native_uses = !(fmod || libm::operands(op, f).is_empty()) || op.native_instruction();
     let mut notes = BTreeSet::new();
     if native_uses {
         notes.insert(PrecisionNote::NativeTranscendentals);
-    } else if !exact {
+    } else if !fmod {
         notes.extend(precision_note(op.precision()));
     }
     // A `half` `fmod`'s zero, the `float` remainder's sign.
@@ -2391,13 +2409,7 @@ fn select_pack(
         PackDir::Pack => (form(cx, x)?, result_form(cx, inst)?),
         PackDir::Unpack => (result_form(cx, inst)?, form(cx, x)?),
     };
-    let word = Form {
-        held: Held::Int {
-            bits: math::packed_bits(p.format),
-            container: 32,
-        },
-        lanes: 1,
-    };
+    let word = pack::packed_word(math::packed_bits(p.format));
     if !floats.is_float() || usize::from(floats.lanes) != lanes || packed != word {
         return Err(cx.invariant("an air.pack whose types disagree with its format"));
     }

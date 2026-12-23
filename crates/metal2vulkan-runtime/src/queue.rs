@@ -1,11 +1,10 @@
 //! Command queues: Metal's bound on a queue's uncompleted command buffers, and abandoning a queue.
 
-use crate::command::CommandBuffer;
+use crate::command::{CommandBuffer, Gpu};
 use crate::counters::{Counters, Gauge};
 use crate::device::{lock, Core, Device};
 use crate::error::{Error, Refusal};
 use crate::fault::Recent;
-use crate::kept::Objects;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
@@ -49,14 +48,24 @@ pub(crate) struct QueueInner {
     pub(crate) recent: Recent,
 }
 
-/// A queue's live command buffers: those made and not yet retired, and the kept-object lists
-/// of retired ones, empty, with their capacity, each in the allocation it came in
-/// (`crate::kept::Objects`): together at most the queue's maximum, since each list is a live
-/// command buffer's or one retired since.
+/// The most records of retired command buffers a queue keeps for its next ones, whatever its
+/// maximum: as many as `newCommandQueue` lets live at once, so such a queue makes one a place.
+const RECORDS_KEPT: usize = 64;
+
+/// A queue's live command buffers: those made and not yet retired, and the records of retired
+/// ones, emptied with their lists' room, each in the allocation it came in ([`Gpu`]): at most
+/// [`RECORDS_KEPT`], and with the live ones at most the queue's maximum, since a command buffer
+/// made takes one where there is one.
 struct Live {
     count: u32,
-    objects: Vec<Objects>,
+    records: Vec<Emptied>,
+    /// For the device tests: the threads waiting for a place.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    waiting: u32,
 }
+
+/// A retired command buffer's record, emptied ([`Gpu`]).
+struct Emptied(Box<Gpu>);
 
 impl Device {
     /// `newCommandQueueWithMaxCommandBufferCount:`; `newCommandQueue` is this call with 64.
@@ -78,7 +87,9 @@ impl Device {
                 max: max_command_buffer_count,
                 live: Mutex::new(Live {
                     count: 0,
-                    objects: Vec::new(),
+                    records: Vec::new(),
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    waiting: 0,
                 }),
                 room: Condvar::new(),
                 last_end: AtomicU64::new(0),
@@ -100,8 +111,9 @@ impl Device {
 
 impl CommandQueue {
     /// `commandBuffer`: waits, as Metal does, while the queue's maximum count of its command
-    /// buffers are made and not yet completed. `commandBufferWithUnretainedReferences` is the same
-    /// call: what a command buffer keeps is one reference per object it uses.
+    /// buffers are made and not yet completed, or until [`Device::quiesce`], which ends the wait.
+    /// `commandBufferWithUnretainedReferences` is the same call: what a command buffer keeps is one
+    /// reference per object it uses.
     ///
     /// Err: [`Error::Quiesced`]; [`Refusal::WaitOnOwnThread`] in a handler or a listener of its
     /// device where the queue's maximum count are made and not yet completed.
@@ -118,20 +130,28 @@ impl CommandQueue {
             if crate::device::on_handler_thread(core) {
                 return Err(Error::Refused(Refusal::WaitOnOwnThread));
             }
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            {
+                live.waiting += 1;
+            }
             live = self
                 .inner
                 .room
                 .wait(live)
                 .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            {
+                live.waiting -= 1;
+            }
         }
         live.count += 1;
-        let kept = live.objects.pop().unwrap_or_default();
+        let record = (live.records.pop()).map_or_else(Box::default, |record| record.0);
         drop(live);
         core.counters.rise(Gauge::CommandBuffers);
         Ok(CommandBuffer::new(
             Arc::clone(&self.inner),
             self.device.clone(),
-            kept,
+            record,
         ))
     }
 
@@ -161,6 +181,21 @@ impl CommandQueue {
         if command_buffer.is_of(&self.inner) {
             command_buffer.send();
         }
+    }
+
+    /// For the device tests: its command buffers made and not yet retired, and the emptied records
+    /// it keeps for its next ones.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn live_for_test(&self) -> (u32, usize) {
+        let live = lock(&self.inner.live);
+        (live.count, live.records.len())
+    }
+
+    /// For the device tests: the threads waiting in [`command_buffer`](Self::command_buffer) for a
+    /// place.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn waiting_for_test(&self) -> u32 {
+        lock(&self.inner.live).waiting
     }
 
     /// No Metal counterpart: the device the queue was made on.
@@ -209,17 +244,32 @@ impl QueueInner {
         self.core.upgrade()
     }
 
+    /// The device closed: every thread waiting in [`CommandQueue::command_buffer`] for a place
+    /// looks again, and finds it so. The lock is taken once, so one that read the device open is
+    /// asleep by the wake.
+    pub(crate) fn wake_waiters(&self) {
+        drop(lock(&self.live));
+        self.room.notify_all();
+    }
+
     /// A command buffer of the queue retired, or was dropped uncommitted: its place goes back,
-    /// and `kept`, its kept-object lists emptied, for the next command buffer made. Its gauge
-    /// falls first, so a command buffer made in the freed place never reads one more live than
-    /// the queue holds.
-    pub(crate) fn release(&self, kept: Objects) {
+    /// and `record`, emptied, for the next command buffer made, or is freed, outside the lock, where
+    /// the queue keeps [`RECORDS_KEPT`] already. Its gauge falls first, so a command
+    /// buffer made in the freed place never reads one more live than the queue holds.
+    pub(crate) fn release(&self, record: Box<Gpu>) {
         self.counters.fall(Gauge::CommandBuffers);
         let mut live = lock(&self.live);
         live.count -= 1;
-        live.objects.push(kept);
+        let spare = match live.records.len() < RECORDS_KEPT {
+            true => {
+                live.records.push(Emptied(record));
+                None
+            }
+            false => Some(record),
+        };
         drop(live);
         self.room.notify_one();
+        drop(spare);
     }
 }
 

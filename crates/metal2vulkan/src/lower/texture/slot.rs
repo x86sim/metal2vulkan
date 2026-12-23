@@ -79,6 +79,8 @@ pub struct Uses {
     pub int_channels: bool,
     /// Read through a sampler (Metal 4.1 `read(sampler s, ...)`, `super::Through`).
     pub through: bool,
+    /// Written an imageblock slice (`super::slice`), a loop of writes to its image.
+    pub slice: bool,
 }
 
 /// The `OpTypeImage` a slot is declared as, and the conversion a storage image's class needs.
@@ -178,6 +180,15 @@ pub struct SlotPlan {
     /// its word names a format held as its planes, its `float` 2D sampled reads and samples read
     /// Metal's texels from both planes (`super::planes`).
     pub two_plane: bool,
+    /// The slot is bound to a texture of `BGR10_XR_sRGB` (`LoweringInputs::xr_srgb_slots`): its
+    /// `float` sampled reads, samples and gathers take its colours through the sRGB transfer
+    /// (`super::extended_unorm`).
+    pub xr_srgb: bool,
+    /// The slot may be bound to a texture of an extended-range format held as UNORM codes, whose
+    /// fields its `float` sampled reads, samples and gathers map to Metal's values
+    /// (`super::extended_unorm`): every slot but where `LoweringInputs::no_extended_slots` holds,
+    /// and there those [`two_plane`](Self::two_plane) and [`xr_srgb`](Self::xr_srgb) hold for.
+    pub coded: bool,
     /// The slot is rows-capable (`TextureSlot::rows`), set by [`finish`] ([`rows_capable`]).
     pub rows: bool,
 }
@@ -197,6 +208,8 @@ impl SlotPlan {
             decl: None,
             chroma: false,
             two_plane: false,
+            xr_srgb: false,
+            coded: true,
             rows: false,
         }
     }
@@ -274,7 +287,8 @@ pub struct HeapPlan {
     /// The `R32ui` / `R32i` class and declaration a texture atomic on the group goes through, set
     /// by [`finish`]: [`HeapPlan::class`] itself where that is the group's `R32` class.
     pub atomic: Option<(ImageHandleClass, ImageDecl)>,
-    /// Unsigned class of the same binding for a dynamically selected 10-bit plane.
+    /// Under `LoweringInputs::padded_handles`, the unsigned class and declaration a padded plane's
+    /// texels are reached through, set by [`finish`]: the same binding's.
     pub padded: Option<(ImageHandleClass, ImageDecl)>,
     /// A `read_write` storage group whose level count is queried: the sampled class of its shape
     /// and its declaration, set by [`finish`]. A query of a storage image needs a sampled one, so
@@ -383,7 +397,7 @@ fn declare_heap_as(
     };
     let buffer = shape.dim == ImageDim::Buffer;
     // A depth texture read without comparison is a member of the float class of its shape: the
-    // binder holds a depth texture there through its depth-aspect view (`bind::heap::fit`), whose
+    // binder holds a depth texture there through its depth-aspect view, whose
     // texel's first component is the depth, and the class is declared without `Depth`, an operand
     // Vulkan ignores. A group compared anywhere is the depth-comparison class of its shape, as a
     // compared slot is (the depth-comparison classes, 2D and cube): the binder holds only depth
@@ -1254,18 +1268,14 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             }
             false => None,
         };
-        let padded = if cx.stage == Stage::Kernel
-            && cx.inputs.padded_handles
-            && shape.dim == ImageDim::D2
-            && !shape.array
-            && !shape.ms
-            && !shape.depth
-            && h.texel == Some(TexelClass::Float)
-        {
+        let padded = if super::padded_shape(cx, shape) && h.texel == Some(TexelClass::Float) {
             let mut raw = h.clone();
             raw.texel = Some(TexelClass::Uint);
+            // Metal lists neither plane among its `read_write` formats, so a storage read of one
+            // is no program's, and what the device lacks for it refuses nothing here.
+            raw.uses.read &= h.access == ImageAccess::Sampled;
             let (class, mut decl) = declare_heap_as(cx, &raw, shape, false)?;
-            // R16_UINT supplies zero for G. A write to it discards G.
+            // A read of `R16_UINT` gives 0 for green, and a write to it drops green's code.
             decl.extended = Some(crate::metal::format::ExtendedRange::Rg10X12);
             Some((class, decl))
         } else {
@@ -1274,8 +1284,11 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         heap.push((*group, declared, atomic, levels, padded));
     }
     if heap.iter().any(|(_, _, _, _, p)| p.is_some()) {
+        // Both planes' conversion is the two-channel form's, with its precision note.
+        cx.families
+            .arith
+            .converts(crate::metal::format::ExtendedRange::Rg10X12);
         cx.families.access.heap_padded = true;
-        cx.families.access.heap_extended = true;
     }
     if let Some(needs) = input {
         return Err(needs);
@@ -1284,12 +1297,15 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     // store through any other at the same element, whichever of the array's classes each goes
     // through (a group's atomic its `R32` class, its reads and writes the formatless one).
     let mut array_uses: std::collections::BTreeMap<ImageHandleClass, Uses> = Default::default();
-    for (group, (class, _), _, _, _) in &heap {
+    // A padded plane's accesses go through the unsigned class's array too.
+    for (group, (class, _), _, _, padded) in &heap {
         if let Some(h) = cx.families.texture.heap.get(group) {
-            let u = array_uses.entry(array_of(*class)).or_default();
-            u.read |= h.uses.read;
-            u.write |= h.uses.write;
-            u.atomic |= h.uses.atomic;
+            for class in std::iter::once(*class).chain(padded.map(|(c, _)| c)) {
+                let u = array_uses.entry(array_of(class)).or_default();
+                u.read |= h.uses.read;
+                u.write |= h.uses.write;
+                u.atomic |= h.uses.atomic;
+            }
         }
     }
     // A slot's texture is an element of its class's array too, so a load through a slot may meet
@@ -1317,7 +1333,8 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             h.atomic = atomic;
             h.padded = padded;
             h.levels = levels;
-            h.volatile = in_volatile_array(class);
+            h.volatile =
+                in_volatile_array(class) || padded.is_some_and(|(c, _)| in_volatile_array(c));
         }
     }
     for (index, d) in decls {
@@ -1396,6 +1413,7 @@ fn rows_capable(cx: &SelectCx<'_>, index: u32, s: &SlotPlan) -> bool {
         || u.dynamic_level
         || u.faces
         || u.through
+        || u.slice
         || s.offset_base;
     let own_form = s.decl.is_some_and(|d| {
         d.class == StorageImageClass::Identity

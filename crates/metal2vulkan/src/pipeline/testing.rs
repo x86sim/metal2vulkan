@@ -222,6 +222,9 @@ pub fn fragment_inputs(
     p: &DeviceProfile,
 ) -> LowerInputs {
     let mut inputs = LowerInputs::new();
+    let opaque = r.opaque(p);
+    inputs.opaque_color = opaque.is_some();
+    let r = opaque.as_ref().unwrap_or(r);
     inputs.color_writes = crate::pipeline::color_writes::color_writes(
         0..r.color_attachments.len() as u32,
         &r.color_attachments,
@@ -236,11 +239,8 @@ pub fn fragment_inputs(
         &r.color_attachments,
         r.texture_write_rounding_mode,
     );
-    inputs.extended_unorm_colors = crate::pipeline::color_writes::extended_unorm_colors(
-        &r.color_attachments,
-        r.alpha_to_one,
-        p,
-    );
+    inputs.extended_unorm_colors =
+        crate::pipeline::color_writes::extended_unorm_colors(&r.color_attachments, p);
     inputs.word_colors =
         crate::pipeline::color_writes::word_colors(&r.color_attachments, r.alpha_to_coverage, p);
     inputs.rotated_colors = crate::pipeline::color_writes::rotated_colors(&r.color_attachments, p);
@@ -801,7 +801,10 @@ pub struct MoltenVkMslArgs {
 /// and stage. Compute and fragment stages fix the subgroup size at the device's 32 (MoltenVK does
 /// unless the stage allows a varying size), graphics stages fix up cube gradients (Apple GPUs), a
 /// vertex stage flips Y (`MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y` defaults on), and a fragment
-/// stage checks discarded stores.
+/// stage checks discarded stores. A runtime-sized descriptor array takes its descriptor set
+/// layout's count in MoltenVK, which no `spirv-cross` argument states: each set that holds one is
+/// put in the device address space instead (`--msl-device-argument-buffer`), where SPIRV-Cross
+/// takes an array of no stated size.
 ///
 /// Metal (`MVKDevice::getMTLCompileOptions` under the default on-demand fast math): language 4.0,
 /// and the math mode MoltenVK derives from the fast-math flags SPIRV-Cross reports for the entry
@@ -844,7 +847,7 @@ pub fn moltenvk_msl_args(words: &[u32]) -> Result<MoltenVkMslArgs, String> {
         ),
         other => return Err(format!("execution model {other:?} ({model})")),
     };
-    let spirv_cross = [
+    let mut spirv_cross = [
         "--msl",
         "--msl-version",
         "40000",
@@ -867,6 +870,9 @@ pub fn moltenvk_msl_args(words: &[u32]) -> Result<MoltenVkMslArgs, String> {
     .chain(stage_args)
     .map(|arg| (*arg).to_owned())
     .collect::<Vec<_>>();
+    for set in runtime_array_sets(&insts) {
+        spirv_cross.extend(["--msl-device-argument-buffer".to_owned(), set.to_string()]);
+    }
 
     let constants = insts
         .iter()
@@ -944,6 +950,37 @@ pub fn moltenvk_msl_args(words: &[u32]) -> Result<MoltenVkMslArgs, String> {
     }
     metal.push("-c".to_owned());
     Ok(MoltenVkMslArgs { spirv_cross, metal })
+}
+
+/// The descriptor sets of `insts` that hold a runtime-sized descriptor array, each once: those of
+/// the variables whose type points at an `OpTypeRuntimeArray`.
+fn runtime_array_sets(insts: &[(crate::spv::Op, &[u32])]) -> std::collections::BTreeSet<u32> {
+    use crate::spv::{Decoration, Op};
+    let (mut arrays, mut pointers, mut variables) = (
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    );
+    for (op, inst) in insts {
+        match (op, inst.get(1..).unwrap_or_default()) {
+            (Op::TypeRuntimeArray, [id, ..]) => arrays.insert(*id),
+            (Op::TypePointer, [id, _, pointee]) if arrays.contains(pointee) => pointers.insert(*id),
+            (Op::Variable, [ty, id, ..]) if pointers.contains(ty) => variables.insert(*id),
+            _ => false,
+        };
+    }
+    insts
+        .iter()
+        .filter_map(|(op, inst)| match (op, inst.get(1..).unwrap_or_default()) {
+            (Op::Decorate, [target, decoration, set])
+                if *decoration == Decoration::DescriptorSet as u32
+                    && variables.contains(target) =>
+            {
+                Some(*set)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// A SPIR-V literal string: UTF-8 bytes up to the first NUL.

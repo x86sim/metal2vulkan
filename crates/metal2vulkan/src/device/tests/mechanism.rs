@@ -54,8 +54,6 @@ fn every_fact() -> Vec<RuntimeFact> {
         RuntimeFact::CallStackDepth { depth: 8 },
         RuntimeFact::OpenClMode,
         RuntimeFact::AddressAlignment { slot, align: 16 },
-        RuntimeFact::FlatGrid,
-        RuntimeFact::CallThreadgroups,
         RuntimeFact::TileThreadgroupMemory { index: 1 },
         RuntimeFact::TileImageblock {
             data_size: 8,
@@ -80,7 +78,7 @@ fn every_fact() -> Vec<RuntimeFact> {
         RuntimeFact::DroppedColor { color: 1 },
         RuntimeFact::DepthClampRange,
         RuntimeFact::DepthRangeFold,
-        RuntimeFact::FunctionTableRange { addressed: false },
+        RuntimeFact::ViewportFold,
         RuntimeFact::TileThreadgroup { tile_sized: true },
         RuntimeFact::ObjectThreadgroupArena {
             static_bytes: 16,
@@ -92,7 +90,9 @@ fn every_fact() -> Vec<RuntimeFact> {
         },
         RuntimeFact::PrivateArena { slot_bytes: 28_704 },
         RuntimeFact::StencilBitDraws,
+        RuntimeFact::SamplePositions,
         RuntimeFact::RobustStorageBuffers,
+        RuntimeFact::CommandCopies,
     ]
 }
 
@@ -129,7 +129,6 @@ fn variant(f: &RuntimeFact) -> usize {
         RuntimeFact::ViewportCount => 30,
         RuntimeFact::AliasedImageblock { .. } => 31,
         RuntimeFact::CallStackDepth { .. } => 32,
-        RuntimeFact::FlatGrid => 33,
         RuntimeFact::TileThreadgroupMemory { .. } => 34,
         RuntimeFact::TileImageblock { .. } => 36,
         RuntimeFact::AmplificationDraws { .. } => 37,
@@ -138,7 +137,6 @@ fn variant(f: &RuntimeFact) -> usize {
         RuntimeFact::DroppedColor { .. } => 42,
         RuntimeFact::DepthClampRange => 43,
         RuntimeFact::DepthRangeFold => 6,
-        RuntimeFact::FunctionTableRange { .. } => 44,
         RuntimeFact::TileThreadgroup { .. } => 46,
         RuntimeFact::ObjectThreadgroupArena { .. } => 48,
         RuntimeFact::QuadPrimitiveIds => 40,
@@ -146,13 +144,15 @@ fn variant(f: &RuntimeFact) -> usize {
         RuntimeFact::PrivateList => 35,
         RuntimeFact::PartialObjectThreadgroups => 27,
         RuntimeFact::OpenClMode => 25,
-        RuntimeFact::CallThreadgroups => 26,
         RuntimeFact::PartialThreadgroups => 49,
         RuntimeFact::AddressAlignment { .. } => 47,
         RuntimeFact::GridTiles => 38,
         RuntimeFact::PrivateArena { .. } => 50,
         RuntimeFact::StencilBitDraws => 51,
-        RuntimeFact::RobustStorageBuffers => 52,
+        RuntimeFact::SamplePositions => 26,
+        RuntimeFact::RobustStorageBuffers => 44,
+        RuntimeFact::ViewportFold => 52,
+        RuntimeFact::CommandCopies => 33,
     }
 }
 
@@ -192,8 +192,6 @@ fn mechanism_is_total_over_every_fact_and_profile() {
                 RuntimeFact::StorageTextureNumericType { .. }
                 | RuntimeFact::EmulatedSimdgroups
                 | RuntimeFact::RenderTargetArrayLength { .. }
-                | RuntimeFact::FlatGrid
-                | RuntimeFact::CallThreadgroups
                 | RuntimeFact::PartialThreadgroups
                 | RuntimeFact::AmplificationDraws { .. }
                 | RuntimeFact::FoldedGroups
@@ -204,6 +202,7 @@ fn mechanism_is_total_over_every_fact_and_profile() {
                 | RuntimeFact::DroppedColor { .. }
                 | RuntimeFact::DepthClampRange
                 | RuntimeFact::DepthRangeFold
+                | RuntimeFact::ViewportFold
                 | RuntimeFact::RotatedWeights => Mechanism::Variant,
                 RuntimeFact::ImageViewShape { .. } => Mechanism::BinderView,
                 RuntimeFact::VertexFetch { .. } | RuntimeFact::TileAttachmentFormat { .. } => {
@@ -223,7 +222,6 @@ fn mechanism_is_total_over_every_fact_and_profile() {
                         Mechanism::PushConstant
                     }
                 }
-                RuntimeFact::FunctionTableRange { .. } => Mechanism::Variant,
                 RuntimeFact::FramebufferFetch { .. } | RuntimeFact::TileImageblock { .. } => {
                     Mechanism::RenderPassContract
                 }
@@ -232,8 +230,11 @@ fn mechanism_is_total_over_every_fact_and_profile() {
                 | RuntimeFact::AccelerationStructureInstanceCount { .. }
                 | RuntimeFact::ViewportCount
                 | RuntimeFact::PrivateArena { .. }
-                | RuntimeFact::StencilBitDraws => Mechanism::PushConstant,
-                RuntimeFact::AliasedImageblock { .. } => Mechanism::None,
+                | RuntimeFact::StencilBitDraws
+                | RuntimeFact::SamplePositions => Mechanism::PushConstant,
+                RuntimeFact::AliasedImageblock { .. } | RuntimeFact::CommandCopies => {
+                    Mechanism::None
+                }
                 RuntimeFact::RobustStorageBuffers => Mechanism::PipelineState,
                 RuntimeFact::CallStackDepth { .. } | RuntimeFact::OpenClMode => Mechanism::None,
             };

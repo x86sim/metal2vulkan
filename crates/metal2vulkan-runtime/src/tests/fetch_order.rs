@@ -141,6 +141,13 @@ mod on_device {
             matches!(self, Reads::Loop | Reads::Objects)
         }
 
+        /// The barriers inside the rendering a split draw of `primitives`, its pass's first,
+        /// records: one between each two, and, in place, the one that orders the pass's clear
+        /// before its first read, which the move to the feedback layout orders through the loop.
+        fn barriers(self, primitives: u64) -> u64 {
+            primitives - 1 + u64::from(self == Reads::Objects)
+        }
+
         /// The loop reads ([`Metrics::attachment_loop_reads`]) one fetching draw counts.
         fn loop_reads(self) -> u64 {
             u64::from(self == Reads::Loop)
@@ -394,7 +401,7 @@ mod on_device {
                         Counted {
                             split: primitives,
                             unordered: 0,
-                            in_pass_barriers: primitives - 1,
+                            in_pass_barriers: reads.barriers(primitives),
                             loop_reads: reads.loop_reads(),
                         },
                         "{name} {case}: {reads:?}"
@@ -515,7 +522,7 @@ mod on_device {
                     let want = Counted {
                         split: u64::from(READS),
                         unordered: 0,
-                        in_pass_barriers: u64::from(READS) - 1,
+                        in_pass_barriers: reads.barriers(u64::from(READS)),
                         loop_reads: reads.loop_reads(),
                     };
                     assert_eq!(counted, want, "{name} {case}: {reads:?}");
@@ -591,7 +598,7 @@ mod on_device {
             let split = |primitives: u64| Counted {
                 split: primitives,
                 unordered: 0,
-                in_pass_barriers: primitives - 1,
+                in_pass_barriers: reads.barriers(primitives),
                 loop_reads: reads.loop_reads(),
             };
             let vertices = 3 * TRIANGLES;
@@ -767,7 +774,7 @@ mod on_device {
                     let want = Counted {
                         split: primitives,
                         unordered: 0,
-                        in_pass_barriers: primitives - 1,
+                        in_pass_barriers: reads.barriers(primitives),
                         loop_reads: 0,
                     };
                     assert_eq!(counted, want, "{name}: render pass objects");

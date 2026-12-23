@@ -485,11 +485,18 @@ fn half(h: u16) -> f32 {
 /// 0 and alpha 1, whatever the low 6 bits hold (every word; `RG10Unorm_X12_sRGB` reads its codes
 /// so too); and writes `RoundEven(clamp(v, 0, 1) · 1023)` of the `f32` product (a NaN 0) in its
 /// word's top 10 bits, the low 6 bits zero (a grid, and three `f32`s about every midpoint, each
-/// lane). The product misses Metal's correctly rounded quotient at some codes.
+/// lane). The product is Metal's correctly rounded quotient but at 24 of the 1,024 codes, where it
+/// is one `f32` step below: the worst case the module docs state.
 #[test]
 fn padded_forms_read_and_write_the_devices_codes() {
     let value = |w: u32| (w >> 6) as f32 * reciprocal(1023.0);
-    let mut apart = 0;
+    let quotient = |w: u32| (f64::from(w >> 6) / 1023.0) as f32;
+    let low = (0..1024u32).filter(|c| {
+        let steps = quotient(c << 6).to_bits() - value(c << 6).to_bits();
+        assert!(steps <= 1, "code {c}: {steps} steps");
+        steps == 1
+    });
+    assert_eq!(low.count(), 24);
     for form in [
         ExtendedRange::R10X6,
         ExtendedRange::Rg10X12,
@@ -511,7 +518,6 @@ fn padded_forms_read_and_write_the_devices_codes() {
             assert_eq!(*f, want.map(f32::to_bits), "{form:?} words {l:x?}");
             let want = want.map(|v| to_half(f64::from(v), false).to_bits());
             assert_eq!(*h, want, "{form:?} half, words {l:x?}");
-            apart += usize::from(value(l[0]) != (f64::from(l[0] >> 6) / 1023.0) as f32);
         }
         if form == ExtendedRange::Rg10X12Srgb {
             continue;
@@ -541,7 +547,6 @@ fn padded_forms_read_and_write_the_devices_codes() {
             assert_eq!(*g, [code(r) << 6, green, 0, 0], "{form:?} values {r}, {gr}");
         }
     }
-    assert!(apart > 0, "the product never misses the quotient");
 }
 
 /// Metal's `float` of bfloat code `c`, as bits (`metal::format::ExtendedRange::R16Bfloat`): the
@@ -755,5 +760,28 @@ fn bfloat_attachments_store_metals_codes() {
                 false => assert_eq!(g[0], want, "{b:#x}, nearest even {nearest_even}"),
             }
         }
+    }
+}
+
+/// The BGR10_XR_sRGB writer quantizes the input to 1/8192 before encoding it.
+/// These 32 exceptions make the shader's analytic transfer select Metal's table
+/// index at every one of the 16,385 possible quantized inputs.
+#[test]
+fn bgr10_srgb_encode_corrections_match_metals_table() {
+    let expected = |input: u32| {
+        SRGB_ENCODE_FIRST
+            .partition_point(|&first| u32::from(first) <= input)
+            .saturating_sub(1) as u32
+    };
+    for input in 0..=2 * 8192 {
+        let value = f64::from(input) / 8192.0;
+        let analytic = (srgb_encode(value) * 510.0)
+            .round_ties_even()
+            .clamp(0.0, 639.0) as u32;
+        let corrected = super::BGR10_SRGB_ENCODE_OVERRIDES
+            .iter()
+            .find_map(|&(step, code)| (step == input).then_some(code))
+            .unwrap_or(analytic);
+        assert_eq!(corrected, expected(input), "input {input}");
     }
 }

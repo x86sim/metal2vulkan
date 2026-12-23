@@ -204,11 +204,12 @@ mod on_device {
     use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
-        ClearColor, CommandBuffer, Device, DispatchType, Error, Gap, IndexClass, Library,
-        LoadAction, PixelFormat, PrecisionNote, PrimitiveType, Refusal, Region,
-        RenderPassDescriptor, RenderPassKind, ScissorRect, StorageMode, StoreAction, Texture,
-        TextureDescriptor, TextureType, TextureUsage, Viewport,
+        AttachmentUsageCause, ClearColor, CommandBuffer, Device, DispatchType, Error, Gap,
+        IndexClass, Library, LoadAction, PixelFormat, PrecisionNote, PrimitiveType, Refusal,
+        Region, RenderPassDescriptor, RenderPassKind, ScissorRect, StorageMode, StoreAction,
+        Texture, TextureDescriptor, TextureType, TextureUsage, Viewport,
     };
+    use metal2vulkan::metal::format as formats;
 
     fn texture(
         device: &Device,
@@ -321,7 +322,8 @@ mod on_device {
                     attachment.texture = Some(texture.clone());
                     attachment.load_action = LoadAction::Clear;
                 }
-                let mut pass = (Pass::check(device.core(), &d))
+                let mut pass = Pass::default();
+                (pass.check(device.core(), &d))
                     .unwrap_or_else(|error| panic!("{name}: {count} attachments: {error}"));
                 (pass.floats(&device))
                     .unwrap_or_else(|error| panic!("{name}: {count} attachments: {error}"));
@@ -349,10 +351,11 @@ mod on_device {
 
     /// Clears and stores land, loads keep, the area cuts, a slice of an array is its own; a pass
     /// alone is one submission, three barriers and one pass where an attachment moves (a
-    /// shader-read texture's, but where a pass takes it as its own input), and one barrier, its
-    /// command buffer's end, where every attachment renders at home, colour targets made for
-    /// rendering alone among them (they take an index and the attachment-read usages, and a pass
-    /// that does not fetch does not move them); each view is made once and freed with its texture.
+    /// shader-read texture's), and one barrier, its command buffer's end, where every attachment
+    /// renders at home, colour targets made for rendering alone among them (they take an index and
+    /// the attachment-read usages, and a pass that does not fetch does not move them), as every
+    /// attachment does under unified image layouts (`floor::Capabilities::unified_layouts`); each
+    /// view is made once and freed with its texture.
     #[test]
     fn every_device_clears_loads_and_stores_render_attachments() {
         each_device(Label::RenderPasses, |name, _, device| {
@@ -409,12 +412,6 @@ mod on_device {
                 .record_for_test(&[], |_, _| {})
                 .expect("a command buffer's commands");
             run(name, &first);
-            // The barriers that move the shader-read texture to the layout a pass renders it in and
-            // back: none where that is its home.
-            let moves = match colors.renders_at_home() {
-                true => 0,
-                false => 2,
-            };
 
             // Clears into a level of a shader-read texture, an integer texture and a stencil.
             let mut d = RenderPassDescriptor::default();
@@ -443,6 +440,7 @@ mod on_device {
                 .end_encoding();
             run(name, &command_buffer);
             let after = counters.metrics();
+            let unified = device.core().unified_layouts;
             assert_eq!(
                 (
                     after.submissions - before.submissions,
@@ -450,7 +448,7 @@ mod on_device {
                     after.bytes_copied - before.bytes_copied,
                     after.passes - before.passes,
                 ),
-                (1, 1 + moves, 0, 1),
+                (1, if unified { 1 } else { 3 }, 0, 1),
                 "{name}: submissions, barriers, bytes copied, passes"
             );
             assert_eq!(
@@ -480,8 +478,9 @@ mod on_device {
             }
 
             // A load and store keeps the texels; a clear cut to 2x1 reaches 32 pixels a side, cut
-            // to the 4x2 level: the whole level. Two passes, two barriers each where each moves the
-            // texture, else the one between them, and no new view.
+            // to the 4x2 level: the whole level. Two passes, the first beginning no rendering and
+            // recording nothing, the second two barriers, and the command buffer's end, and no new
+            // view; under unified image layouts the second pass's start and the end.
             let mut keep = RenderPassDescriptor::default();
             keep.color_attachments[0].texture = Some(colors.clone());
             keep.color_attachments[0].level = 1;
@@ -508,7 +507,7 @@ mod on_device {
                     after.barriers - before.barriers,
                     after.passes - before.passes,
                 ),
-                (1, if moves == 0 { 2 } else { 5 }, 2),
+                (1, if unified { 2 } else { 3 }, 2),
                 "{name}: submissions, barriers, passes"
             );
             assert_eq!(
@@ -792,13 +791,14 @@ mod on_device {
     }
 
     /// A pass's notes are its descriptor's: `DeviceColorConversion` where a colour attachment of a
-    /// unorm, snorm or sRGB format loads by `Clear`, a texture of Metal's unknown usage and an sRGB
-    /// view of a unorm texture among them; none where it loads by `Load` or `DontCare`, and none
-    /// for a float or integer attachment's clear. Each pass is encoded and run, so each format is
+    /// unorm, snorm, sRGB, half-float or small-float format, or a depth attachment of a unorm
+    /// depth, loads by `Clear`, a texture of Metal's unknown usage and an sRGB view of a unorm
+    /// texture among them; none where it loads by `Load` or `DontCare`, and none for the clear of
+    /// a 32-bit float or an integer attachment. Each pass is encoded and run, so each format is
     /// one the device renders; a format the device makes no render target of is skipped, and the
-    /// 8-bit unorm and sRGB ones are made on every device.
+    /// 8-bit unorm and sRGB, the half-float and the 16-bit depth ones are made on every device.
     #[test]
-    fn every_device_notes_a_clear_of_a_normalized_attachment() {
+    fn every_device_notes_a_clear_the_device_converts() {
         each_device(Label::ClearNotes, |name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             let made = |pf, usage| {
@@ -808,10 +808,20 @@ mod on_device {
             };
             let notes = |what: &str, target: &Texture, load| {
                 let mut p = RenderPassDescriptor::default();
-                let c = &mut p.color_attachments[0];
-                c.texture = Some(target.clone());
-                c.load_action = load;
-                c.clear_color = ClearColor::new(0.5, 0.25, 1.0 / 3.0, 0.75);
+                match formats::is_depth_stencil(target.descriptor().pixel_format) {
+                    true => {
+                        let z = &mut p.depth_attachment;
+                        z.texture = Some(target.clone());
+                        z.load_action = load;
+                        z.clear_depth = 0.25;
+                    }
+                    false => {
+                        let c = &mut p.color_attachments[0];
+                        c.texture = Some(target.clone());
+                        c.load_action = load;
+                        c.clear_color = ClearColor::new(0.5, 0.25, 1.0 / 3.0, 0.75);
+                    }
+                }
                 let command_buffer = queue.command_buffer().expect("a command buffer");
                 let encoder = (command_buffer.render_command_encoder(&p))
                     .unwrap_or_else(|e| panic!("{name}: {what}: {e}"));
@@ -829,6 +839,10 @@ mod on_device {
                 PixelFormat::RGBA16Unorm,
                 PixelFormat::RGB10A2Unorm,
                 PixelFormat::RG8Snorm,
+                PixelFormat::RGBA16Float,
+                PixelFormat::RG11B10Float,
+                PixelFormat::RGB9E5Float,
+                PixelFormat::Depth16Unorm,
             ] {
                 let target = match made(pf, TextureUsage::RENDER_TARGET) {
                     Ok(target) => target,
@@ -844,14 +858,23 @@ mod on_device {
                 noted.push(pf);
             }
             eprintln!("{name}: the clear note on {noted:?}");
-            for pf in [PixelFormat::RGBA8Unorm, PixelFormat::RGBA8UnormSRGB] {
+            for pf in [
+                PixelFormat::RGBA8Unorm,
+                PixelFormat::RGBA8UnormSRGB,
+                PixelFormat::RGBA16Float,
+                PixelFormat::Depth16Unorm,
+            ] {
                 assert!(noted.contains(&pf), "{name}: no {pf:?} target made");
             }
             let unorm = (made(PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let depth = (made(PixelFormat::Depth16Unorm, TextureUsage::RENDER_TARGET))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
             for load in [LoadAction::Load, LoadAction::DontCare] {
-                let what = format!("RGBA8Unorm under {load:?}");
-                assert_eq!(notes(&what, &unorm, load), none, "{name}: {what}");
+                for (format, target) in [("RGBA8Unorm", &unorm), ("Depth16Unorm", &depth)] {
+                    let what = format!("{format} under {load:?}");
+                    assert_eq!(notes(&what, target, load), none, "{name}: {what}");
+                }
             }
             let unknown = (made(PixelFormat::RGBA8Unorm, TextureUsage::UNKNOWN))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -878,9 +901,9 @@ mod on_device {
                 "{name}: {what}"
             );
             for pf in [
-                PixelFormat::RGBA16Float,
                 PixelFormat::RGBA32Float,
                 PixelFormat::RGBA8Uint,
+                PixelFormat::Depth32Float,
             ] {
                 let target = (made(pf, TextureUsage::RENDER_TARGET))
                     .unwrap_or_else(|e| panic!("{name}: {pf:?}: {e}"));
@@ -913,7 +936,7 @@ mod on_device {
             );
             let sampled = texture(
                 &device,
-                TextureType::Type2D,
+                TextureType::Type3D,
                 PixelFormat::RGBA8Unorm,
                 [4, 4],
                 1,
@@ -988,6 +1011,7 @@ mod on_device {
                     color(&sampled, 0),
                     Error::Refused(Refusal::AttachmentUsage {
                         pixel_format: PixelFormat::RGBA8Unorm,
+                        cause: AttachmentUsageCause::Image,
                     }),
                 ),
                 (

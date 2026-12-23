@@ -841,7 +841,7 @@ codec_enum! {
     StorageFormatClass { NotStorage, Unknown, Format(f0) }
     HandleClass { Image(f0), SecondPlane(f0), Sampler { compare, integer }, FunctionTable, Occupancy }
     SyntheticBinding {
-        Imageblock, FunctionTableDirectory, TileMemory, FunctionTableSnapshot,
+        Imageblock, TileMemory,
     }
     ResourceKind {
         Buffer, Heap(f0), Synthetic(f0), AccelerationStructure(f0), TileAttachment(f0),
@@ -854,7 +854,7 @@ codec_enum! {
         AmplificationCount, ImageblockWidth, ImageblockHeight,
         RenderAreaWidth, RenderAreaHeight, TgOffset(f0),
         TileThreadgroupLength, TileGridWidth,
-        ObjectLocalSize(f0), ObjectFlatLocalSize, ObjectMultiRegion, SamplerMinLevel(f0),
+        ObjectLocalSize(f0), ObjectFlatLocalSize, ObjectMultiRegion,
         DeepThreadgroup,
         WorkgroupSize(f0), TexelBufferWords { stage, handles },
         TextureRows { stage },
@@ -863,7 +863,7 @@ codec_enum! {
         DispatchRegion, BaseVertexInstance,
         SlotBindOffset(f0), SlotGuestBase(f0), VertexBufferStride(f0), StageInRegion,
         TessellationFactorOffset, TessellationFactorInstanceStride, TessellationFactorScale,
-        TextureLevels(f0), InstanceCount(f0), ReplayRegionAddress,
+        TextureLevels(f0), InstanceCount(f0),
         ViewportCount, RenderTargetArrayLength,
         PatchIndexOffset, PatchIndexBound, StageInStride(f0),
         AmplificationId, AmplificationLayerOffset, AmplificationViewportOffset,
@@ -895,6 +895,10 @@ codec_enum! {
         FetchedPlane { color },
         TextureRows(f0),
         RowsTable,
+        ViewportFold,
+        SamplePositions,
+        IndirectRecords,
+        IndirectLayout,
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -1109,8 +1113,8 @@ codec_struct! {
         stage, slots, threadgroup, push, descriptors, spec, io, tessellation, writes_memory, payload, reaches_command_buffers, command_writes, writes_textures,
         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
         reaches_unbound_handles, numbered_samplers, own_pixel_textures,
-        private_bytes, handle_float_images, in_place_colors, in_place_textures,
-        handle_image_writes,
+        private_bytes, handle_float_images, handle_float_writes, in_place_colors,
+        in_place_textures, handle_image_writes,
     }
     TessellationStage { domain, control_points }
     TessellationDescriptor {
@@ -1132,12 +1136,12 @@ codec_struct! {
     StageIo {
         inputs, outputs, builtins, pulled, stage_in, multisampled, varyings_at_pixel,
         position_depth, coverage_loop, color_writes, rounded_colors, primitive_inputs,
-        early_fragment_tests, extended_range_colors, extended_unorm_colors, unattached_colors,
-        sample_mask,
+        early_fragment_tests, extended_range_colors, extended_unorm_colors, shader_blends,
+        unattached_colors, sample_mask,
         rotated_colors, rotated_factors, rotated_blends, decoded_fetches, kept_colors,
         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
         half_blend_colors, half_fast_colors, float_blend_colors, zero_indices,
-        word_colors, alpha_in_red_colors, alpha_test, depth_compares,
+        word_colors, alpha_in_red_colors, opaque_color, alpha_test, depth_compares,
         mismatched_component_counts, float_colors,
     }
     FloatColor { lanes, half, nan_free }
@@ -1171,6 +1175,7 @@ codec_enum! {
         Color { attachment, index },
         ViewportIndex, RenderTargetArrayIndex, PrimitiveVarying { user },
         PrimitiveId,
+        IndirectCommand,
     }
     IoInterpolation { Flat, Smooth { sampling, perspective } }
     IoSampling { Center, Centroid, Sample, Interpolant { center, centroid, sample } }
@@ -1222,8 +1227,6 @@ codec_enum! {
         AliasedImageblock { data_size },
         CallStackDepth { depth },
         OpenClMode,
-        FlatGrid,
-        CallThreadgroups,
         TileThreadgroupMemory { index },
         TileImageblock { data_size, alignment },
         AmplificationDraws { layered, viewports },
@@ -1232,7 +1235,6 @@ codec_enum! {
         DroppedColor { color },
         DepthClampRange,
         RotatedWeights,
-        FunctionTableRange { addressed },
         TileThreadgroup { tile_sized },
         ObjectThreadgroupArena { static_bytes, payload },
         QuadPrimitiveIds,
@@ -1246,6 +1248,9 @@ codec_enum! {
         StencilBitDraws,
         RobustStorageBuffers,
         DepthRangeFold,
+        ViewportFold,
+        CommandCopies,
+        SamplePositions,
     }
     Mechanism {
         Specialization, Variant, PushConstant, DynamicState, DynamicStateOrPushConstant,
@@ -1284,7 +1289,7 @@ codec_struct! {
     TextureReferenceType { data_type, texture_type, access, depth }
     KernelFacts {
         max_total_threads, work_group_size, flat_local_size, static_threadgroup_bytes,
-        partition_oblivious, partition_simdgroups, image_only,
+        partition_oblivious, image_only,
     }
     StrategyCensus { entries }
     StrategyUse { uses, words }
@@ -1314,7 +1319,7 @@ codec_struct! {
         reaches_command_buffers, command_writes, texture_writing_stages,
         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
         reaches_unbound_handles, writes_memory, numbered_samplers, stage_in, handle_float_images,
-        handle_image_writes,
+        handle_float_writes, handle_image_writes,
     }
     PipelineLayout { sets, push_constants }
     DescriptorSetLayout { set, bindings, flags }

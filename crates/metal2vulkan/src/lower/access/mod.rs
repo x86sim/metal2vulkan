@@ -71,7 +71,8 @@
 //! indices (`memory::handles`); a `select`, `phi`, `freeze`, or cast of them is integer arithmetic,
 //! and a handle-array parameter is a byte offset whose element loads yield the element slot's
 //! handle, clamped into the elements the load may read. A texture handle loaded from an argument
-//! buffer is its set-1 heap element, found in the stage's handle table.
+//! buffer is its set-1 heap element, the index its resource ID holds. A visible-function table
+//! loaded from one is its resource ID, the device address of its words ([`function_table`]).
 //!
 //! **Pointer values** ([`mod@pointer`]): `null`, `undef`, and `poison` pointers are the null root
 //! (a `select` side, a phi's incoming value, a GEP base, an access's pointer); compares of device
@@ -195,6 +196,8 @@ pub enum AccessStrategy {
     /// An indirect-command operation's writes into its command's records under the identity
     /// domains.
     Commands(icb::Command),
+    /// The commands an indirect command buffer holds.
+    CommandCount(icb::Count),
     /// A word of a visible-function table read by its resource id.
     FunctionTable(function_table::TableWord),
     /// A read of an argument the function constants removed.
@@ -547,7 +550,8 @@ impl FamilyStrategy for AccessStrategy {
             AccessStrategy::Imageblock(i) => i.name().into(),
             AccessStrategy::Object(o) => o.name(slots),
             AccessStrategy::Commands(c) => c.name(),
-            AccessStrategy::FunctionTable(t) => t.name(),
+            AccessStrategy::CommandCount(_) => icb::Count::NAME.into(),
+            AccessStrategy::FunctionTable(_) => "access.function_table.word".into(),
             AccessStrategy::AbsentRead(a) => a.name().into(),
         }
     }
@@ -575,7 +579,8 @@ impl FamilyStrategy for AccessStrategy {
             AccessStrategy::Imageblock(i) => i.words(),
             AccessStrategy::Object(o) => o.words(),
             AccessStrategy::Commands(c) => c.words(),
-            AccessStrategy::FunctionTable(t) => t.words(),
+            AccessStrategy::CommandCount(_) => icb::Count::WORDS,
+            AccessStrategy::FunctionTable(_) => function_table::TableWord::WORDS,
             AccessStrategy::AbsentRead(a) => a.words(),
         }
     }
@@ -853,10 +858,9 @@ pub struct AccessPlan {
     /// (`memory::handles::Lookup::Flagged`), from the resource ID's word
     /// (`access::handle::emit_identity_handle`).
     pub heap_alpha: bool,
-    /// Some visible-function table is read by its resource id ([`function_table`]): the function
-    /// reads the stage's function-table directory, one more storage descriptor, whose search reads
-    /// the ids as this states, and the stage's function-table snapshot, one more again.
-    pub function_tables: Option<function_table::TableReads>,
+    /// Some visible-function table is read by its resource ID ([`function_table`]), which takes
+    /// the zero range's address ([`place_zero_address`]).
+    pub table_words: bool,
     /// A heap texture's read through a sampler may hand back its border texels
     /// (`lower::texture::Through`), which bits 0-11 of the texture's resource ID's word hold
     /// (`docs/RESOURCE-ID.md`), as they do a slot's: each heap handle carries its word's low bits
@@ -868,6 +872,15 @@ pub struct AccessPlan {
     /// (`lower::texture::HANDLE_WORD`) and, where the word names such a format,
     /// `extended_unorm::HANDLE_EXTENDED`.
     pub heap_extended: bool,
+    /// With [`heap_extended`](Self::heap_extended), no such access maps the codes of a texture of
+    /// an extended-range format held as UNORM codes, each being the device's texel: the function is
+    /// lowered under `LoweringInputs::no_extended_handles`, and for neither a two-plane nor a
+    /// `BGR10_XR_sRGB` texture through a handle.
+    pub heap_uncoded: bool,
+    /// A `float` access of a plain 2D texture through a handle, a write too, takes a padded 10-bit
+    /// plane's codes where the texture's word names one (`LoweringInputs::padded_handles`): each
+    /// heap handle carries the marks [`heap_extended`](Self::heap_extended)'s do
+    /// (`lower::texture::PADDED_MARK`).
     pub heap_padded: bool,
     /// With [`heap_extended`](Self::heap_extended), the function is lowered under
     /// `LoweringInputs::chroma_handles`: each heap handle carries whether its texture is of a
@@ -880,12 +893,34 @@ pub struct AccessPlan {
     /// surface's range and matrix, and each such access through a handle reads Metal's texel where
     /// it is.
     pub heap_two_plane: bool,
+    /// With [`heap_extended`](Self::heap_extended), the function is lowered under
+    /// `LoweringInputs::xr_srgb_handles`: each heap handle carries whether its texture is of
+    /// `BGR10_XR_sRGB` (`lower::texture::extended_unorm::HANDLE_SRGB`), and each such access through a
+    /// handle takes its colours through the sRGB transfer where it is.
+    pub heap_xr_srgb: bool,
     /// The relaxed atomic loads an exit of a loop holding them depends on ([`atomic::spin`]): each
     /// acquires its memory. Planned before any instruction is selected.
     pub spins: BTreeSet<InstId>,
 }
 
 impl AccessPlan {
+    /// Whether each heap handle carries the marks of its texture's format
+    /// (`lower::texture::extended_unorm::handle_marks`) beside its word's low bits.
+    pub fn marks_handles(&self) -> bool {
+        (self.heap_extended && !self.heap_uncoded) || self.heap_chroma || self.heap_padded
+    }
+
+    /// The function reads, samples or gathers a `float` colour image through a handle, lowered
+    /// under `inputs`.
+    pub fn reads_float_handles(&mut self, inputs: &crate::pipeline::LoweringInputs) {
+        self.heap_extended = true;
+        self.heap_chroma = inputs.chroma_handles;
+        self.heap_two_plane = inputs.two_plane_handles;
+        self.heap_xr_srgb = inputs.xr_srgb_handles;
+        self.heap_uncoded =
+            inputs.no_extended_handles && !self.heap_two_plane && !self.heap_xr_srgb;
+    }
+
     /// The form of the function's heap texture handles: flagged where they carry the
     /// out-of-bounds alpha ([`heap_alpha`](Self::heap_alpha)).
     pub fn lookup(&self) -> crate::memory::handles::Lookup {
@@ -910,15 +945,6 @@ pub struct Declared {
     pub units: Vec<views::UnitViews>,
     /// A tile function's attachment images and render area ([`tile`]).
     pub tile: tile::TileDecl,
-    /// The stage's function-table directory and search and its snapshot, when a table is read by
-    /// its resource id.
-    pub function_tables: Option<function_table::FunctionTables>,
-}
-
-/// The module's routines the access family's strategies call, each charged once to the census: the
-/// function-table-directory search.
-pub fn routine_words(plan: &AccessPlan) -> impl Iterator<Item = (&'static str, u64)> + '_ {
-    function_table::routine_words(plan.function_tables)
 }
 
 /// Plan a used resource parameter (buffer, argument buffer, threadgroup, indirect constant).
@@ -1080,7 +1106,8 @@ pub(crate) fn note_indexed(cx: &mut SelectCx<'_>, slot: SlotRef) {
 /// clamps its offset instead, and an atomic outside its buffer runs nothing. A read whose own
 /// offset the memory plan proves one value counts too: emission checks it where its emitted
 /// offset is not a constant (a select or a phi of pointers), which is not known before it, so
-/// where every such read's emitted offset is a constant the field is placed and not read. A
+/// where every such read's emitted offset is a constant the field is placed and not read. A read of
+/// a visible-function table by its resource ID takes the field too ([`function_table`]). A
 /// `seq_cst` fence's add reaches the device's fence word past it too
 /// (`sync::barrier::total_order`), so a function with one keeps the field.
 fn place_zero_address(
@@ -1095,7 +1122,8 @@ fn place_zero_address(
         .any(|(plan, l)| matches!(l, Some(SlotLowering::Psb { .. })) && checked_read(&plan.slot));
     let pulled =
         (own.iter()).any(|(s, l)| matches!(l, SlotLowering::Psb { .. }) && checked_read(s));
-    match shared || pulled || cx.families.barrier.fence_word || access.dynamic.derefs {
+    let own_address = cx.families.barrier.fence_word || access.dynamic.derefs || access.table_words;
+    match shared || pulled || own_address {
         true => cx.push.insert(PushField::ZeroAddress),
         false => cx.push.remove(&PushField::ZeroAddress),
     };
@@ -1125,7 +1153,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
         .iter()
         .map(|&b| crate::lower::stage_io::fetch::slot(stage, b))
         .collect();
-    if cx.inputs.flat_grid || cx.inputs.folded_groups {
+    if stage == Stage::Object {
         plan_regions(cx, &sources)?;
     }
     // A kernel on a device that binds its buffer arguments reaches each through its storage view,
@@ -1427,76 +1455,23 @@ fn unwritten_slots(
         .collect()
 }
 
-/// The checks and push fields of a flat variant (`LoweringInputs::flat_grid`) or a folded variant
-/// (`LoweringInputs::folded_groups`), before its slots' forms are chosen: a kernel with neither a
-/// stage-input descriptor or fetch (`sources`) nor a tile function's attachments, or for a folded
-/// variant also an object function (whose draw's pieces fold its grid, `bind::mesh_arguments`). A
-/// flat variant reads the record's `threads_per_grid` whatever builtins it reads, from the record
-/// a preprocess writes for its dispatch beside the group counts ([`replay_region`]), so the push
-/// block holds that record's address in place of its `DispatchRegion`; and it runs no emulated
-/// simdgroups: its threads return early past the grid, which no workgroup barrier may follow. A
-/// folded variant reads its group counts and every grid builtin's region from the record a
-/// preprocess writes for its dispatch, whatever builtins it reads, and a folded object function
-/// its draw's counts at `GroupCountsAddress` and the rest of its region from its own
-/// `DispatchRegion` ([`object_region`]); its workgroups past Metal's last threadgroup return early
-/// as wholes, so it runs emulated simdgroups too.
+/// The checks and push fields of an object function, whose draw's pieces fold its grid
+/// (`bind::mesh_arguments`), before its slots' forms are chosen: neither a stage-input descriptor
+/// or fetch (`sources`) nor a tile function's attachments. It reads its draw's group counts at
+/// `GroupCountsAddress` and the rest of its region from its own `DispatchRegion`, whatever builtins
+/// it reads ([`object_region`]); its workgroups past Metal's last threadgroup return early as
+/// wholes.
 fn plan_regions(cx: &mut SelectCx<'_>, sources: &[SlotRef]) -> Result<(), Error> {
-    use crate::pipeline::sym::Stage;
-    // A folded object function: its draw's pieces fold Metal's object grid
-    // (`bind::mesh_arguments`).
-    let pieces = cx.inputs.folded_groups && cx.stage == Stage::Object;
-    if (cx.stage != Stage::Kernel && !pieces)
-        || !sources.is_empty()
+    if !sources.is_empty()
         || cx.inputs.stage_input.is_some()
         || cx.inputs.tile_attachments.is_some()
         || cx.families.access.tile.is_some()
     {
         return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
     }
-    if cx.inputs.flat_grid && cx.inputs.emulated_simdgroups {
-        return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
-    }
-    // A folded object function reads its draw's group counts at their address and the rest of
-    // its region from its own field, whatever builtins it reads ([`object_region`]); a folded
-    // kernel and a flat variant read their region from a record.
-    if pieces {
-        cx.push.insert(PushField::DispatchRegion);
-        cx.push.insert(PushField::GroupCountsAddress);
-    } else {
-        cx.push.remove(&PushField::DispatchRegion);
-        cx.push.insert(PushField::ReplayRegionAddress);
-    }
+    cx.push.insert(PushField::DispatchRegion);
+    cx.push.insert(PushField::GroupCountsAddress);
     Ok(())
-}
-
-/// The `DispatchRegion` value (`array<uvec4, 2>`, the layout) of a flat or folded kernel's
-/// dispatch: the 32-byte region record at `ReplayRegionAddress`, which a preprocess wrote for its
-/// dispatch beside its group counts. Routed here by `EmitCx::push_field` for the `DispatchRegion`
-/// of either.
-pub fn replay_region(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-    let address = cx.push_field(fb, PushField::ReplayRegionAddress)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
-    let two = fb.module().constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(2),
-    })?;
-    let region = fb.module().ty(SType::Array {
-        elem: uvec4,
-        len: two,
-        stride: Some(16),
-    })?;
-    let place = fb.device_place(address, region)?;
-    fb.load(
-        place,
-        crate::spirv::ir::MemAccess {
-            aligned: Some(16),
-            ..crate::spirv::ir::MemAccess::default()
-        },
-    )
 }
 
 /// The `DispatchRegion` value (`array<uvec4, 2>`) of a folded object function's draw: its own
@@ -1617,7 +1592,6 @@ pub fn declare(
             None => None,
         },
         tile: tile::declare(mb, &plan.families.access)?,
-        function_tables: function_table::declare(mb, plan)?,
         ..Declared::default()
     };
     for (i, s) in plan.slots.iter().enumerate() {
@@ -2068,6 +2042,9 @@ pub fn select(
     }
     // Under the identity domains an indirect-command operation is `icb`'s; its object word's
     // handle load stays `object`'s.
+    if let Some(c) = icb::select_count(cx, inst)? {
+        return Ok(AccessStrategy::CommandCount(c));
+    }
     if let Some(c) = icb::select(cx, inst, m)? {
         return Ok(AccessStrategy::Commands(c));
     }

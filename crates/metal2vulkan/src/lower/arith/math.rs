@@ -28,7 +28,7 @@ use crate::air::ir::IntPredicate;
 use crate::lower::arith::legal::{FloatFmt, Form, Held};
 use crate::lower::arith::libm::{self, Lib};
 use crate::lower::arith::nan::{self, NanTest};
-use crate::lower::arith::narrow;
+use crate::lower::arith::narrow::{self, u32_form};
 use crate::lower::arith::ops::{float_ty, fsplat, mask, ones, sext, splat, ty, CastKind};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, TypeRule};
@@ -131,14 +131,6 @@ fn arg(args: &[Value], i: usize) -> BResult<Value> {
             op: crate::spv::Op::ExtInst,
             rule: crate::spirv::error::OperandRule::Arity,
         })
-}
-
-/// The unsigned 32-bit form with `f`'s lanes.
-fn u32_form(f: Form) -> Form {
-    f.with(Held::Int {
-        bits: 32,
-        container: 32,
-    })
 }
 
 /// `ldexp(x, k)` (`x` of form `f`, `k` a held `i32` of its lanes) for every exponent, as Metal
@@ -336,12 +328,21 @@ pub fn int_fn(fb: &mut FunctionBuilder<'_>, op: IntFn, f: Form, args: &[Value]) 
         };
         glsl(fb, op, &[x, y])
     };
+    // A signed answer is sign-extended in the container: held, its bits above the width are clear.
+    // An unsigned one below has none set, its operands having none.
+    let held = |fb: &mut FunctionBuilder<'_>, s: Sign, r: Value| -> BResult<Value> {
+        if signed(s) {
+            mask(fb, f, r)
+        } else {
+            Ok(r)
+        }
+    };
     let n = u64::from(f.bits());
     match op {
         IntFn::Abs => {
             let x = sext(fb, f, a)?;
-            let r = glsl(fb, GlslOp::SAbs, &[x])?;
-            mask(fb, f, r)
+            // At most `2^(N - 1)`, which the width holds.
+            glsl(fb, GlslOp::SAbs, &[x])
         }
         IntFn::AbsDiff(s) => {
             let (x, y) = (ext(fb, s, a)?, ext(fb, s, arg(args, 1)?)?);
@@ -354,7 +355,7 @@ pub fn int_fn(fb: &mut FunctionBuilder<'_>, op: IntFn, f: Form, args: &[Value]) 
             let d1 = bin(fb, BinOp::ISub, x, y)?;
             let d2 = bin(fb, BinOp::ISub, y, x)?;
             let r = fb.select(c, d1, d2)?;
-            mask(fb, f, r)
+            held(fb, s, r)
         }
         IntFn::Min(s) | IntFn::Max(s) | IntFn::Min3(s) | IntFn::Max3(s) => {
             let max = matches!(op, IntFn::Max(_) | IntFn::Max3(_));
@@ -364,7 +365,7 @@ pub fn int_fn(fb: &mut FunctionBuilder<'_>, op: IntFn, f: Form, args: &[Value]) 
                 let z = ext(fb, s, arg(args, 2)?)?;
                 r = minmax(fb, s, max, r, z)?;
             }
-            mask(fb, f, r)
+            held(fb, s, r)
         }
         IntFn::Median3(s) => {
             let (x, y) = (ext(fb, s, a)?, ext(fb, s, arg(args, 1)?)?);
@@ -373,14 +374,14 @@ pub fn int_fn(fb: &mut FunctionBuilder<'_>, op: IntFn, f: Form, args: &[Value]) 
             let hi = minmax(fb, s, true, x, y)?;
             let mid = minmax(fb, s, false, hi, z)?;
             let r = minmax(fb, s, true, lo, mid)?;
-            mask(fb, f, r)
+            held(fb, s, r)
         }
         IntFn::Clamp(s) => {
             let x = ext(fb, s, a)?;
             let (lo, hi) = (ext(fb, s, arg(args, 1)?)?, ext(fb, s, arg(args, 2)?)?);
             let r = minmax(fb, s, true, x, lo)?;
             let r = minmax(fb, s, false, r, hi)?;
-            mask(fb, f, r)
+            held(fb, s, r)
         }
         IntFn::MulHi(s) | IntFn::MadHi(s) => {
             let (x, y) = (ext(fb, s, a)?, ext(fb, s, arg(args, 1)?)?);
@@ -404,8 +405,9 @@ pub fn int_fn(fb: &mut FunctionBuilder<'_>, op: IntFn, f: Form, args: &[Value]) 
             };
             if matches!(op, IntFn::MadHi(_)) {
                 r = bin(fb, BinOp::IAdd, r, arg(args, 2)?)?;
+                return mask(fb, f, r);
             }
-            mask(fb, f, r)
+            held(fb, s, r)
         }
         IntFn::AddSat(Sign::Unsigned) => {
             let b = arg(args, 1)?;
@@ -491,14 +493,14 @@ pub fn int_fn(fb: &mut FunctionBuilder<'_>, op: IntFn, f: Form, args: &[Value]) 
             let carry = bin(fb, BinOp::BitwiseAnd, both, one)?;
             let r = bin(fb, BinOp::IAdd, hx, hy)?;
             let r = bin(fb, BinOp::IAdd, r, carry)?;
-            mask(fb, f, r)
+            held(fb, s, r)
         }
         IntFn::ExtractBits(s) if f.container() == 64 => {
             extract_bits64(fb, f, signed(s), a, arg(args, 1)?, arg(args, 2)?)
         }
         IntFn::ExtractBits(s) => {
             let r = fb.bit_field_extract(signed(s), a, arg(args, 1)?, arg(args, 2)?)?;
-            mask(fb, f, r)
+            held(fb, s, r)
         }
         IntFn::InsertBits if f.container() == 64 => {
             insert_bits64(fb, f, a, arg(args, 1)?, arg(args, 2)?, arg(args, 3)?)
@@ -1139,9 +1141,10 @@ impl FloatFn {
         )
     }
 
-    /// Whether the call takes the device's instruction for one of Metal's functions that no
-    /// `libm::Fun` names, which answers its special operands as the device does: `fabs` (`FAbs`), `sign` (`FSign`), `fract` and
-    /// `fast::fract` (`Fract`), and `fast::sqrt` (`Sqrt`, where Metal's is `x · rsqrt(x)`).
+    /// Whether the call takes the device's instruction for one of Metal's functions that
+    /// [`libm::operands`] does not count, which answers its special operands as the device does:
+    /// `fabs` (`FAbs`), `sign` (`FSign`), `fract` and `fast::fract` (`Fract`), and `fast::sqrt`
+    /// (`Sqrt`, where Metal's is `x · rsqrt(x)`).
     pub fn native_instruction(self) -> bool {
         matches!(
             self,
@@ -1282,9 +1285,9 @@ impl FloatFn {
         // Each function the call takes: the device's instruction, or precise `fmod`'s routine's
         // calls, one per lane (the routine itself is the module's).
         let base = base
-            + libm::uses(self, f)
+            + libm::operands(self, f)
                 .iter()
-                .map(|r| libm::use_words(f.lanes, r.arity()))
+                .map(|&arity| libm::use_words(f.lanes, arity))
                 .sum::<u32>();
         let roundings = match self {
             _ if self.closed_on_narrow() => 0,
@@ -1301,8 +1304,8 @@ impl FloatFn {
 /// where the module defines it. A `half` function is its `float` function rounded, its zeros' signs
 /// and NaNs' signs that function's: a `half` `fmod`'s zero remainder the dividend's sign, as the
 /// `float` remainder keeps it ([`FloatFn::half_zero_of_float`]). A `half` `sqrt` is the device's
-/// 16-bit `Sqrt` where the module computes under the 16-bit float controls
-/// (`ModuleBuilder::half_controls`, [`sqrt_16`]).
+/// 16-bit `Sqrt` where the module computes `half` in 16 bits
+/// (`ModuleBuilder::sixteen_bit_half`, [`sqrt_16`]).
 pub fn float_fn(
     fb: &mut FunctionBuilder<'_>,
     op: FloatFn,
@@ -1312,7 +1315,7 @@ pub fn float_fn(
     lib: &Lib,
 ) -> BResult<Value> {
     use FloatFn as F;
-    if op == F::Sqrt && f.float_fmt() == Some(FloatFmt::Half) && fb.module().half_controls() {
+    if op == F::Sqrt && f.float_fmt() == Some(FloatFmt::Half) && fb.module().sixteen_bit_half() {
         return sqrt_16(fb, f, arg(args, 0)?);
     }
     let r = float_fn_core(fb, op, f, contract, args, lib)?;
@@ -1402,8 +1405,10 @@ pub(super) fn pow_const_int(
 /// widened, exactly. Vulkan bounds the 16-bit `Sqrt` as it does the `float` one, inherited from
 /// `1 / InverseSqrt` (2 ulp, then the division's 2.5), here in `half` ulp, where Metal's precise
 /// `sqrt` is correctly rounded (`PrecisionNote::NativeTranscendentals`). The module computes in 16 bits
-/// ([`narrow::computes_in_16_bits`]), so its entry declares the 16-bit float controls, under which
-/// a denormal operand and result are kept and a zero's sign, an infinity and a NaN are IEEE 754's.
+/// ([`narrow::computes_in_16_bits`]), so its entry declares the 16-bit float controls the device
+/// offers and Vulkan allows ([`narrow::controlled_modes`]): under `DenormPreserve` a denormal operand
+/// and result are kept, and under `SignedZeroInfNanPreserve` a zero's sign, an infinity and a NaN are
+/// IEEE 754's.
 fn sqrt_16(fb: &mut FunctionBuilder<'_>, f: Form, a: Value) -> BResult<Value> {
     let (h, w) = (float_ty(fb, f.lanes, 16)?, float_ty(fb, f.lanes, 32)?);
     let x = fb.convert(ConvOp::FConvert, a, h)?;
@@ -1534,7 +1539,7 @@ fn float_fn_core(
         F::Fmod => {
             let y = arg(args, 1)?;
             match lib.fmod(fb, f, a, y)? {
-                Some(r) if libm::uses(op, f).contains(&libm::Fun::Fmod) => Ok(r),
+                Some(r) if libm::takes_fmod(op, f) => Ok(r),
                 _ => bin(fb, BinOp::FRem, a, y),
             }
         }
@@ -1651,7 +1656,7 @@ fn float_fn_core(
 /// whatever the device's float arithmetic does with them. A narrow value's container is the
 /// widened value, whose sign bit is the format's.
 fn copysign(fb: &mut FunctionBuilder<'_>, f: Form, a: Value, b: Value) -> BResult<Value> {
-    let u = narrow::u32_form(f);
+    let u = u32_form(f);
     let ut = ty(fb, u)?;
     let ab = fb.convert(ConvOp::Bitcast, a, ut)?;
     let bb = fb.convert(ConvOp::Bitcast, b, ut)?;
@@ -2023,7 +2028,7 @@ pub(super) fn pi_scaled(
         }
     };
     // Finite: the exponent field is not all ones.
-    let u = narrow::u32_form(f);
+    let u = u32_form(f);
     let ut = ty(fb, u)?;
     let bits = fb.convert(ConvOp::Bitcast, x, ut)?;
     let exp = splat(fb, u, 0x7F80_0000)?;
@@ -2235,7 +2240,7 @@ fn device_nan(fb: &mut FunctionBuilder<'_>, a: Value, b: Value) -> BResult<Value
 /// Whether the sign bit of `v` (floats of form `f`, held in an `f32` container) is set, so `-0`
 /// and `-inf` count: the sign of a zero, which no comparison tells.
 fn sign_set(fb: &mut FunctionBuilder<'_>, f: Form, v: Value) -> BResult<Value> {
-    let u = narrow::u32_form(f);
+    let u = u32_form(f);
     let ut = ty(fb, u)?;
     let bits = fb.convert(ConvOp::Bitcast, v, ut)?;
     let k31 = splat(fb, u, 31)?;
@@ -2373,7 +2378,7 @@ pub(super) fn fast_atan2(
         (divide(fb, ys, xs)?, None)
     };
     // The quotient's sign: the exclusive or of the operands' sign bits.
-    let u = narrow::u32_form(f);
+    let u = u32_form(f);
     let ut = ty(fb, u)?;
     let yb = fb.convert(ConvOp::Bitcast, y, ut)?;
     let xb = fb.convert(ConvOp::Bitcast, x, ut)?;
@@ -2522,7 +2527,7 @@ pub fn convert(
     use crate::lower::arith::ops::cast;
     match k {
         ConvertKind::FromFp8(l) => {
-            let u = narrow::u32_form(from);
+            let u = u32_form(from);
             let v = narrow::fp8_to_f32(fb, l, u, to, x)?;
             // Every 8-bit float value is a value of every wider format: no rounding.
             if to.float_fmt() == Some(FloatFmt::F64) {
@@ -2534,7 +2539,7 @@ pub fn convert(
         }
         ConvertKind::Fp8ToInt { fp8, signed } => {
             let f = from.with(Held::Float(FloatFmt::F32));
-            let v = narrow::fp8_to_f32(fb, fp8, narrow::u32_form(from), f, x)?;
+            let v = narrow::fp8_to_f32(fb, fp8, u32_form(from), f, x)?;
             let kind = ConvertKind::ToInt {
                 signed,
                 round: None,
@@ -2549,7 +2554,7 @@ pub fn convert(
             bin(fb, BinOp::INotEqual, x, zero)
         }
         ConvertKind::ToBool => {
-            let u = narrow::u32_form(from);
+            let u = u32_form(from);
             let ut = ty(fb, u)?;
             let bits = fb.convert(ConvOp::Bitcast, x, ut)?;
             let exp = splat(fb, u, 0x7F80_0000)?;
@@ -2649,7 +2654,12 @@ pub fn convert(
                 let z = splat(fb, to, 0)?;
                 r = fb.select(nan, z, r)?;
             }
-            mask(fb, to, r)
+            // An unsigned result is at most `2^N - 1` by the clamp.
+            if signed {
+                mask(fb, to, r)
+            } else {
+                Ok(r)
+            }
         }
     }
 }
@@ -2833,8 +2843,16 @@ pub fn pack_layout(format: PackFormat) -> Option<(&'static [u32], bool)> {
     Some(match format {
         PackFormat::Unorm4x8 | PackFormat::Unorm4x8Srgb => (&[8, 8, 8, 8], false),
         PackFormat::Snorm4x8 => (&[8, 8, 8, 8], true),
+        PackFormat::Unorm1x8 => (&[8], false),
+        PackFormat::Snorm1x8 => (&[8], true),
+        PackFormat::Unorm2x8 => (&[8, 8], false),
+        PackFormat::Snorm2x8 => (&[8, 8], true),
+        PackFormat::Unorm1x16 => (&[16], false),
+        PackFormat::Snorm1x16 => (&[16], true),
         PackFormat::Unorm2x16 => (&[16, 16], false),
         PackFormat::Snorm2x16 => (&[16, 16], true),
+        PackFormat::Unorm4x16 => (&[16, 16, 16, 16], false),
+        PackFormat::Snorm4x16 => (&[16, 16, 16, 16], true),
         PackFormat::UnormRgb10a2 => (&[10, 10, 10, 2], false),
         PackFormat::SnormRgb10a2 => (&[10, 10, 10, 2], true),
         PackFormat::UnormRgb565 => (&[5, 6, 5], false),
@@ -2852,13 +2870,10 @@ pub fn float_unpack_lanes(format: PackFormat) -> Option<u8> {
     }
 }
 
-/// The AIR width of the packed integer of `format` (`rgb565` packs into a `ushort`).
+/// The AIR width of the packed integer of `format`: the sum of its channels' widths, and 32 for a
+/// packed float one.
 pub fn packed_bits(format: PackFormat) -> u8 {
-    if format == PackFormat::UnormRgb565 {
-        16
-    } else {
-        32
-    }
+    pack_layout(format).map_or(32, |(widths, _)| widths.iter().sum::<u32>() as u8)
 }
 
 /// `air.unpack` of a packed float format (the field layouts are the old engine's, device-measured
@@ -2882,7 +2897,7 @@ pub fn unpack_float(
     w: Value,
 ) -> BResult<Value> {
     let s = f.scalar_form().with(Held::Float(FloatFmt::F32));
-    let u = narrow::u32_form(s);
+    let u = u32_form(s);
     let c = |fb: &mut FunctionBuilder<'_>, k: u64| splat(fb, u, k);
     let mut lanes = Vec::with_capacity(3);
     if format == PackFormat::UnormRgb9e5 {

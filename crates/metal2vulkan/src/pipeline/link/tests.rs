@@ -158,6 +158,7 @@ pub(super) fn iface(
         in_place_textures: Vec::new(),
         private_bytes: 0,
         handle_float_images: false,
+        handle_float_writes: false,
         handle_image_writes: false,
     }
 }
@@ -349,8 +350,8 @@ fn the_contract_reads_descriptor_types_counts_and_spec_constants() {
     let k = Stage::Kernel;
     let mut b = ModuleBuilder::new();
     ssbo(&mut b, res(k, ResourceKind::Buffer, 3));
-    let directory = ResourceKind::Synthetic(SyntheticBinding::FunctionTableDirectory);
-    ubo(&mut b, res(k, directory, 0), 2);
+    let synthetic = ResourceKind::Synthetic(SyntheticBinding::TileMemory);
+    ubo(&mut b, res(k, synthetic, 0), 2);
     let storage = image(&mut b, Dim::D2, ImageUsage::Storage);
     opaque(
         &mut b,
@@ -398,7 +399,7 @@ fn the_contract_reads_descriptor_types_counts_and_spec_constants() {
         .collect();
     let mut want = vec![
         (res(k, ResourceKind::Buffer, 3), T::STORAGE_BUFFER, 1),
-        (res(k, directory, 0), T::UNIFORM_BUFFER, 1),
+        (res(k, synthetic, 0), T::UNIFORM_BUFFER, 1),
         (
             res(k, ResourceKind::TileAttachment(1), 0),
             T::STORAGE_IMAGE,
@@ -548,11 +549,7 @@ fn bindings_and_spec_ids_are_dense_and_exact() {
             StageDescriptor::new(res(fr, ResourceKind::Buffer, 0), T::UNIFORM_BUFFER, 1),
             StageDescriptor::new(res(fr, ResourceKind::Buffer, 2), T::STORAGE_BUFFER, 1),
             StageDescriptor::new(
-                res(
-                    fr,
-                    ResourceKind::Synthetic(SyntheticBinding::FunctionTableDirectory),
-                    0,
-                ),
+                res(fr, ResourceKind::Synthetic(SyntheticBinding::TileMemory), 0),
                 T::UNIFORM_BUFFER,
                 1,
             ),
@@ -590,7 +587,7 @@ fn bindings_and_spec_ids_are_dense_and_exact() {
         set.bindings[4].source,
         BindingSource::Synthetic {
             stage: fr,
-            binding: SyntheticBinding::FunctionTableDirectory
+            binding: SyntheticBinding::TileMemory
         }
     );
     assert_eq!(
@@ -1420,10 +1417,15 @@ fn second_plane_budgets_include_the_occupancy_buffer_without_native_nulls() {
             .profile()
             .second_planes()
     };
-    assert!(fits(458_752, 482_752, true));
-    assert!(!fits(458_752, 482_753, false));
-    assert!(!fits(458_753, 482_752, false));
-    assert!(fits(458_753, 482_753, false));
+    use crate::pipeline::link::{
+        IDENTITY_SAMPLER_DESCRIPTORS, IDENTITY_STORAGE_IMAGES, SECOND_PLANE_SAMPLED_IMAGES,
+    };
+    let stage = SECOND_PLANE_SAMPLED_IMAGES + IDENTITY_STORAGE_IMAGES;
+    let pool = stage + IDENTITY_SAMPLER_DESCRIPTORS;
+    assert!(fits(stage, pool, true));
+    assert!(!fits(stage, pool + 1, false));
+    assert!(!fits(stage + 1, pool, false));
+    assert!(fits(stage + 1, pool + 1, false));
 }
 
 // ---- Stage-interface locations ----

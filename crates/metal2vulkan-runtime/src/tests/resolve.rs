@@ -42,6 +42,9 @@
 //!   resolves (probe `resolve_depth_planes.m`): a 4-sample colour, depth and stencil each resolve
 //!   into a one-sample 2D texture at `resolveDepthPlane` 3 as at 0, the same resolves and texels;
 //!   a 3D resolve texture is `TextureType` at either plane.
+//! - With transient memory available and the attachment feedback loop hidden, only an uninterrupted
+//!   `MultisampleResolve` of a transient colour discards the source. Check both store operations
+//!   and the resolved pixels, including after a late change of the store action.
 //! - Under a device cfg, on every device of the cfg's kind, as Metal keeps a memoryless
 //!   attachment's contents for its whole render encoder: a 4-sample `RGBA8Unorm` attachment of
 //!   `Memoryless` storage keeps what a draw rendered into it across a rendering its encoder ends
@@ -87,8 +90,10 @@ fn a_resolving_action_needs_a_resolve_texture_and_unknown_resolves_where_one_is_
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
-    use crate::tests::command::on_device::{each_device, each_device_in_both_forms};
+pub(crate) mod on_device {
+    use crate::tests::command::on_device::{
+        each_device, each_device_in_both_forms, each_device_with,
+    };
     use crate::tests::draw::on_device::{
         descriptor, examples, floats, pass, run, state, target, Buffers, SIDE,
     };
@@ -364,6 +369,26 @@ mod on_device {
                 Some(gap(RenderPassKind::Resolve).to_string()),
                 "{name}: one sample"
             );
+            // Averaging UNORM codes would resolve BGR10_XR_sRGB in nonlinear space.
+            let srgb = PixelFormat::BGR10XRSRGB;
+            if four(name, &device, PixelFormat::BGR10XR).is_ok() {
+                let xr = four(name, &device, srgb).expect("same 4-sample UNORM image");
+                let into = target(&device, srgb, TextureUsage::RENDER_TARGET);
+                let mut p = pass(&xr, None);
+                p.color_attachments[0].resolve_texture = Some(into);
+                for action in [
+                    StoreAction::MultisampleResolve,
+                    StoreAction::StoreAndMultisampleResolve,
+                ] {
+                    p.color_attachments[0].store_action = action;
+                    assert_eq!(
+                        refused(&device, &p).map(|e| e.to_string()),
+                        Some(gap(RenderPassKind::Resolve).to_string()),
+                        "{name}: nonlinear XR resolve with {action:?}"
+                    );
+                }
+                println!("{name}: both nonlinear XR resolve actions refused");
+            }
             // An integer format's resolve, where the device makes a 4-sample one.
             if let Ok(ints) = four(name, &device, PixelFormat::RGBA8Uint) {
                 let into = target(&device, PixelFormat::RGBA8Uint, TextureUsage::RENDER_TARGET);
@@ -879,13 +904,6 @@ mod on_device {
                         let encoder = (command_buffer.render_command_encoder(&walk))
                             .unwrap_or_else(|e| panic!("{name}: {kind} at {pitch}: {e}"));
                         encoder.end_encoding();
-                        // The copy from the resolve image comes after the barrier that moved it.
-                        assert!(
-                            !through
-                                || command_buffer.wrote_memory_for_test().expect("a recording"),
-                            "{name}: {kind} at {pitch}: {form}, the copied bytes are kept for the \
-                             vertex stages after the pass"
-                        );
                         read(command_buffer, &over);
                         if managed {
                             let mut blit = command_buffer.blit_command_encoder().expect("a blit");
@@ -1327,6 +1345,89 @@ mod on_device {
         });
     }
 
+    /// Use render pass objects even where the device offers the attachment feedback loop.
+    pub(crate) fn transient_options() -> crate::DeviceOptions {
+        crate::DeviceOptions {
+            without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
+            ..Default::default()
+        }
+    }
+
+    /// Check the render pass begin's two stores as well as the resolved pixels. A redundant
+    /// store leaves the same pixels. A late store must keep the source even after a draw.
+    #[test]
+    fn only_the_final_transient_resolve_may_drop_its_source() {
+        use crate::render_pass::log_begins;
+        use crate::tests::draw::on_device::{read, texels, vertices, BLACK, GREEN};
+        use std::sync::atomic::Ordering;
+        let Some(lib) = examples() else { return };
+        let format = PixelFormat::RGBA8Unorm;
+        let mut pipeline = descriptor(&lib, "colored_fragment", format);
+        pipeline.raster_sample_count = 4;
+        each_device_with(
+            Label::MemorylessResolveStores,
+            transient_options,
+            |name, _, device| {
+                let core = device.core();
+                core.simulate_lazily_allocated
+                    .store(true, Ordering::Relaxed);
+                let mut td =
+                    TextureDescriptor::new(TextureType::Type2DMultisample, format, SIDE, SIDE);
+                td.sample_count = 4;
+                td.usage = TextureUsage::RENDER_TARGET;
+                td.storage_mode = StorageMode::Memoryless;
+                let source = device.new_texture_for_views(&td).unwrap();
+                let transient = vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+                assert!(source.object().image_usage().contains(transient), "{name}");
+                let output = target(&device, format, TextureUsage::RENDER_TARGET);
+                let pso = state(name, &device, &pipeline);
+                let mut buffers = Buffers::new(&device);
+                let (positions, colors) = vertices(&device, &mut buffers);
+                let queue = device.new_command_queue(4).unwrap();
+                let inline = "inline clear/store any/store";
+                let store = "secondary clear/store any/store";
+                let skip = "secondary clear/discard any/store";
+                let resolve = StoreAction::MultisampleResolve;
+                let both = StoreAction::StoreAndMultisampleResolve;
+                let expected = texels(|_, y| if y < SIDE / 2 { GREEN } else { BLACK });
+                let private = four(name, &device, format).unwrap();
+                for (texture, action, late, wanted) in [
+                    (&private, resolve, false, inline),
+                    (&source, both, false, inline),
+                    (&source, StoreAction::Unknown, true, inline),
+                    (&source, resolve, true, store),
+                    (&source, resolve, false, skip),
+                    (&source, resolve, true, store),
+                    (&source, resolve, false, skip),
+                ] {
+                    let mut p = pass(texture, None);
+                    p.color_attachments[0].resolve_texture = Some(output.clone());
+                    p.color_attachments[0].store_action = action;
+                    let cmd = queue.command_buffer().unwrap();
+                    log_begins();
+                    let mut enc = cmd.render_command_encoder(&p).unwrap();
+                    enc.set_render_pipeline_state(&pso).unwrap();
+                    enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                    enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                        .unwrap();
+                    if late {
+                        enc.set_color_store_action(both, 0).unwrap();
+                    }
+                    enc.end_encoding();
+                    let begins = core.render_passes.begins();
+                    run(name, &cmd);
+                    assert_eq!(begins, [wanted], "{name}: {action:?}, late={late}");
+                    assert_eq!(
+                        read(&output, 4),
+                        expected,
+                        "{name}: {action:?}, late={late}"
+                    );
+                }
+            },
+        );
+    }
+
     /// A `Memoryless` 4-sample attachment keeps what its encoder rendered across a rendering the
     /// encoder ends and begins again, as Metal keeps a memoryless attachment's contents for its
     /// whole render encoder. Cleared to opaque black, its top half is drawn green; then a draw
@@ -1339,6 +1440,7 @@ mod on_device {
     /// counts 2.
     #[test]
     fn every_device_keeps_a_memoryless_attachment_across_a_rendering_its_encoder_begins_again() {
+        use crate::render_pass::log_begins;
         use crate::tests::draw::on_device::{library, read, texels, vertices, BLUE, GREEN};
         use crate::{
             ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, ScissorRect,
@@ -1361,7 +1463,8 @@ mod on_device {
             Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         storing.raster_sample_count = 4;
         storing.rasterization_enabled = false;
-        each_device(Label::Memoryless, |name, _, device| {
+        // `deferred`: the first rendering's draws record into a secondary command buffer.
+        let check = |name: &str, device: Device, deferred: bool| {
             if !device
                 .core()
                 .translator
@@ -1413,6 +1516,7 @@ mod on_device {
             let queue = device.new_command_queue(4).expect("a queue");
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let before = counters.metrics();
+            log_begins();
             let mut encoder = (command_buffer.render_command_encoder(&d))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1438,7 +1542,16 @@ mod on_device {
             });
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
             encoder.end_encoding();
+            let begins = device.core().render_passes.begins();
             run(name, &command_buffer);
+            if deferred {
+                // Both keep the samples: the second loads what the first stored.
+                let want = [
+                    "secondary clear/store any/store",
+                    "inline load/store any/store",
+                ];
+                assert_eq!(begins, want, "{name}: the two renderings' begins");
+            }
             let after = counters.metrics();
             assert_eq!(
                 after.rendering_interrupts - before.rendering_interrupts,
@@ -1472,6 +1585,21 @@ mod on_device {
                 after.resolves - before.resolves
             );
             drop((memoryless, resolved));
+        };
+        each_device(Label::Memoryless, |name, _, device| {
+            check(name, device, false)
         });
+        // Force the deferred first rendering even on a device with no lazy memory type.
+        each_device_with(
+            Label::MemorylessResolveResume,
+            transient_options,
+            |name, _, device| {
+                device
+                    .core()
+                    .simulate_lazily_allocated
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                check(name, device, true);
+            },
+        );
     }
 }

@@ -54,16 +54,21 @@ device_tests() {
 }
 
 device_tests_128() {
-    local cache=$PWD/target/mesa-shader-cache-128
+    local cache=$PWD/target/mesa-shader-cache-128 avx
     mkdir -p "$cache"
-    scripts/lavapipe-image/lavapipe-image run --env LP_NATIVE_VECTOR_WIDTH=128 -- vulkaninfo > "$out/vulkaninfo-128.txt"
+    scripts/lavapipe-image/lavapipe-image run --env LP_NATIVE_VECTOR_WIDTH=128 --env GALLIUM_OVERRIDE_CPU_CAPS=sse4.1 -- vulkaninfo > "$out/vulkaninfo-128.txt"
     grep -E 'deviceName|subgroupSize|minSubgroupSize|maxSubgroupSize' "$out/vulkaninfo-128.txt" | sort -u
     grep -q 'deviceName *= llvmpipe .*128 bits' "$out/vulkaninfo-128.txt"
     grep -Eq 'maxSubgroupSize *= 4$' "$out/vulkaninfo-128.txt"
     grep '^binary_id(=metal2vulkan-runtime[):]' "$out/device-tests" > "$out/device-tests-runtime"
     echo "$(wc -l < "$out/device-tests-runtime") runtime device tests at 128-bit vectors"
+    avx='test(=tests::extended_range::on_device::every_device_renders_extended_range_targets_as_metal_stores_them)'
+    grep -vF "$avx" "$out/device-tests-runtime" > "$out/device-tests-128"
+    grep -F "$avx" "$out/device-tests-runtime" > "$out/device-tests-128-avx"
     scripts/lavapipe-image/lavapipe-image nextest --write "$cache" --env LP_NATIVE_VECTOR_WIDTH=128 \
-        --env MESA_SHADER_CACHE_DIR="$cache" "$out/cpu-icd.tar.zst" "$out/device-tests-runtime" --no-fail-fast
+        --env GALLIUM_OVERRIDE_CPU_CAPS=sse4.1 --env MESA_SHADER_CACHE_DIR="$cache" "$out/cpu-icd.tar.zst" "$out/device-tests-128" --no-fail-fast
+    scripts/lavapipe-image/lavapipe-image nextest --write "$cache" --env LP_NATIVE_VECTOR_WIDTH=128 \
+        --env MESA_SHADER_CACHE_DIR="$cache/avx" "$out/cpu-icd.tar.zst" "$out/device-tests-128-avx" --no-fail-fast
 }
 
 replay() {
@@ -107,6 +112,15 @@ no_unified_layouts() {
     scripts/lavapipe-image/lavapipe-image nextest "${shim[@]}" "$out/cpu-icd.tar.zst" "$out/device-tests-runtime" --no-fail-fast
     scripts/lavapipe-image/lavapipe-image replay "${shim[@]}" \
         --env CARGO_MANIFEST_DIR="$PWD/crates/metal2vulkan-conformance" target/debug/conformance
+    shim+=(--env M2V_SHIM_HIDE=VK_EXT_attachment_feedback_loop_layout)
+    scripts/lavapipe-image/lavapipe-image run "${shim[@]}" -- vulkaninfo > "$out/vulkaninfo-neither.txt"
+    grep -q 'deviceName *= llvmpipe' "$out/vulkaninfo-neither.txt"
+    if grep -E 'VK_KHR_unified_image_layouts|VK_EXT_attachment_feedback_loop_layout' "$out/vulkaninfo-neither.txt"; then
+        echo "the shim's device lists an extension it hides" >&2
+        return 1
+    fi
+    echo "the shim's device lists neither VK_KHR_unified_image_layouts nor VK_EXT_attachment_feedback_loop_layout"
+    scripts/lavapipe-image/lavapipe-image nextest "${shim[@]}" "$out/cpu-icd.tar.zst" "$out/device-tests-runtime" --no-fail-fast
 }
 
 no_linear_storage() {
@@ -117,12 +131,14 @@ no_linear_storage() {
     scripts/lavapipe-image/lavapipe-image run "${shim[@]}" -- vulkaninfo > "$out/vulkaninfo-linear.txt"
     grep -E 'deviceName' "$out/vulkaninfo-linear.txt" | sort -u
     grep -q 'deviceName *= llvmpipe' "$out/vulkaninfo-linear.txt"
-    grep 'every_device_makes_a_converted_texture_s_planes_with_no_copy_for_their_store' \
+    grep -E 'every_device_copies_converted_planes_for_their_store_only_for_an_explicit_target|every_device_refuses_a_pass_into_the_planes_of_a_texture_that_does_not_render' \
         "$out/device-tests-runtime" > "$out/device-tests-unstored"
-    [ "$(wc -l < "$out/device-tests-unstored")" -eq 1 ]
+    [ "$(wc -l < "$out/device-tests-unstored")" -eq 2 ]
     scripts/lavapipe-image/lavapipe-image nextest "${shim[@]}" "$out/cpu-icd.tar.zst" "$out/device-tests-unstored" \
         --no-fail-fast --no-capture 2>&1 | tee "$out/unstored.txt"
     grep -q "lacks the storage: \[YCBCR84202P, YCBCR84442P, YCBCR104202P\]" "$out/unstored.txt"
+    grep -q "counted copy for their store: \[YCBCR84202P luma, YCBCR84202P chroma, YCBCR84442P luma, YCBCR84442P chroma, YCBCR104202P luma, YCBCR104202P chroma\]" "$out/unstored.txt"
+    grep -q "a pass of unknown usage refused for its planes' linear storage" "$out/unstored.txt"
 }
 
 qualify_public_cases() {

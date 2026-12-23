@@ -129,6 +129,19 @@ pub(crate) struct Held {
     pub(crate) bgrg: SValue,
 }
 
+/// The value `(mask, marks)` of a 4:2:2 texture's handle in a function lowered under
+/// `LoweringInputs::chroma_handles`: the handle is of one where `h & mask == marks`. Its mark alone;
+/// and where another texture's handle may share the mark, with `planes::HANDLE_PLANES_YCBCR` or
+/// `extended_unorm::HANDLE_EXTENDED` clear, as a 4:2:2 texture's leaves them (`planes::HANDLE_KIND`):
+/// a texture held in two planes', under `LoweringInputs::two_plane_handles` (`planes`), and
+/// `BGR10_XR_sRGB`'s, under `LoweringInputs::xr_srgb_handles` (`srgb`).
+pub(crate) const fn reader(planes: bool, srgb: bool) -> (u32, u32) {
+    match planes || srgb {
+        true => (super::planes::HANDLE_KIND, HANDLE_CHROMA),
+        false => (HANDLE_CHROMA, HANDLE_CHROMA),
+    }
+}
+
 /// How a read, sample or gather of a `float` 2D image whose texture is `bound` decodes (module
 /// docs): at every run at a slot `LoweringInputs::chroma_pairs` names, where its handle's marks
 /// say so under `LoweringInputs::chroma_handles`, and nowhere (`None`, nothing emitted) else.
@@ -157,20 +170,16 @@ pub(crate) fn held(
             }
             let h = cx.operand(fb, handle)?;
             let zero = ku(fb, 0)?;
-            // Under `LoweringInputs::two_plane_handles` a texture held in two planes shares the
-            // mark, with `planes::HANDLE_PLANES_YCBCR` or `extended_unorm::HANDLE_EXTENDED`, which
-            // a 4:2:2 texture's handle clears (`planes::HANDLE_KIND`).
-            let named = match cx.plan.families.access.heap_two_plane {
+            let access = &cx.plan.families.access;
+            let (mask, marks) = reader(access.heap_two_plane, access.heap_xr_srgb);
+            let kind = ku(fb, mask)?;
+            let kind = fb.binary(BinOp::BitwiseAnd, h, kind)?;
+            // One mark, set or not.
+            let named = match mask == marks {
+                true => fb.binary(BinOp::INotEqual, kind, zero)?,
                 false => {
-                    let mark = ku(fb, HANDLE_CHROMA)?;
-                    let mark = fb.binary(BinOp::BitwiseAnd, h, mark)?;
-                    fb.binary(BinOp::INotEqual, mark, zero)?
-                }
-                true => {
-                    let kind = ku(fb, super::planes::HANDLE_KIND)?;
-                    let kind = fb.binary(BinOp::BitwiseAnd, h, kind)?;
-                    let chroma = ku(fb, HANDLE_CHROMA)?;
-                    fb.binary(BinOp::IEqual, kind, chroma)?
+                    let marks = ku(fb, marks)?;
+                    fb.binary(BinOp::IEqual, kind, marks)?
                 }
             };
             let order = ku(fb, HANDLE_CHROMA_BGRG)?;
@@ -468,16 +477,35 @@ pub(crate) fn row(
     Ok([texel(fb, 0, luma0)?, texel(fb, 1, luma1)?])
 }
 
+/// A read's texel `v` (a `vec4` of `f32`) of a format without alpha, computed from more than the
+/// device's own fetch of it: `v` where `in_range` says the read is inside its texture (or the caller
+/// has answered it, `None`), and else the zero MSL 4.1 section 6.13 gives a read out of bounds, its
+/// alpha 1. The texels beside one outside may be inside, and code 0 may be no zero, so the device's
+/// zero fetch does not make it.
+pub(crate) fn inside(
+    fb: &mut FunctionBuilder<'_>,
+    in_range: Option<impl FnOnce(&mut FunctionBuilder<'_>) -> BResult<SValue>>,
+    v: SValue,
+) -> BResult<SValue> {
+    let Some(in_range) = in_range else {
+        return Ok(v);
+    };
+    let ok = in_range(fb)?;
+    let ok = super::extended_unorm::spread_bool(fb, ok, 4)?;
+    let zero = crate::lower::arith::extended_range::per_lane_f(fb, [0.0, 0.0, 0.0, 1.0])?;
+    fb.select(ok, v, zero)
+}
+
 /// A sampled read's texel `native` (the device's fetch, a `vec4` of `f32`) at `at` (a `uvec2`)
 /// with operands `ops` of image `img`, whose texture is `bound`: Metal's decoded texel where the
-/// function decodes there ([`held`]), else `native`.
+/// function decodes there ([`held`]), its zero texel outside ([`inside`]), else `native`.
 pub(crate) fn read(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     (bound, img): (Bound, SValue),
-    at: SValue,
-    ops: &ImageOperands,
+    (at, ops): (SValue, &ImageOperands),
     native: SValue,
+    in_range: Option<impl FnOnce(&mut FunctionBuilder<'_>) -> BResult<SValue>>,
 ) -> BResult<SValue> {
     let Some(held) = held(cx, fb, bound)? else {
         return Ok(native);
@@ -485,7 +513,8 @@ pub(crate) fn read(
     let ops = *ops;
     let v = chosen(cx, fb, held, vec![native], move |fb, _, bgrg| {
         let im = Image::new(fb, img, bgrg)?;
-        Ok(vec![texel(fb, &im, at, &ops)?])
+        let v = texel(fb, &im, at, &ops)?;
+        Ok(vec![inside(fb, in_range, v)?])
     })?;
     match v[..] {
         [v] => Ok(v),

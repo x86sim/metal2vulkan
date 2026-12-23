@@ -2106,7 +2106,7 @@ mod on_device {
             // Round 1: initial luma + chroma.
             let mut host = vec![0u8; len as usize];
             host[..1024].fill(128);
-            for pair in host[1024..1536].chunks_exact_mut(2) {
+            for pair in host[1024..1536].as_chunks_mut::<2>().0 {
                 pair[0] = 40;
                 pair[1] = 220;
             }
@@ -2114,7 +2114,7 @@ mod on_device {
             let first = sample_run(name, &device, (&sample, &texture, &nearest), &sample_point)[0];
 
             // Round 2: mutate ONLY the second (chroma) plane and re-sample.
-            for pair in host[1024..1536].chunks_exact_mut(2) {
+            for pair in host[1024..1536].as_chunks_mut::<2>().0 {
                 pair[0] = 220;
                 pair[1] = 40;
             }

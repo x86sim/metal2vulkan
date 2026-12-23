@@ -24,7 +24,7 @@ mod on_device {
         TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
     use ash::vk;
-    use metal2vulkan::bind::{AstcDecode, AstcTexels};
+    use metal2vulkan::bind::AstcDecode;
     use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
     use std::cell::Cell;
 
@@ -315,7 +315,7 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
             let want = levels.iter().flat_map(|&(slice, level)| {
                 let ([w, h], held) = (model.extent(level), &model.slices[slice as usize]);
                 let blocks = held[level as usize].concat();
-                (model.decode).decode(AstcTexels::Float, &blocks, [w, h, 1])
+                (model.decode).decode(&blocks, [w, h, 1])
             });
             let float = |b: &[u8; 4]| f32::from_le_bytes(*b);
             let want: Vec<u8> = want.collect();

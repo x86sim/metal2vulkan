@@ -89,14 +89,14 @@ pub(super) fn shuffle_tree(g: &GroupPlan) -> bool {
 }
 
 /// Whether the module computes a `half` operation of form `f` on the device's 16-bit instructions,
-/// as it computes `half` `+` and `*` (`lower::arith`): it computes `half` under the 16-bit float
-/// controls (`narrow::half_controls`) and `f` is a `half` of one to four lanes, the forms
+/// as it computes `half` `+` and `*` (`lower::arith`): the profile has `shaderFloat16`
+/// (`narrow::half_in_16_bits`) and `f` is a `half` of one to four lanes, the forms
 /// `ops::f16_binary` takes. The 16-bit instruction keeps its rounding on a driver that folds a
 /// conversion's round trip, where an `f32` operation rounded by the conversion pair would not.
 pub(super) fn sixteen_bit_half(fb: &mut FunctionBuilder<'_>, f: Form) -> bool {
     f.float_fmt() == Some(FloatFmt::Half)
         && (1..=4).contains(&f.lanes)
-        && fb.module().half_controls()
+        && fb.module().sixteen_bit_half()
 }
 
 /// Whether `g` is an operation this module emits with the form it was selected for: a `bool`
@@ -220,16 +220,21 @@ pub fn reads_lanes(g: &GroupPlan) -> bool {
     }
 }
 
-/// Whether `g` is a fragment's quad operation that reads only its own quad, as every one does but
-/// a fill by a constant modulo whose segment ([`constant_fill_width`]) is wider than the quad. It
-/// reads the quad through quad instructions alone ([`quad_votes`], [`quad_lanes`]).
-pub(super) fn fragment_quad(g: &GroupPlan) -> bool {
-    let wide = matches!(
+/// Whether `g` is a fill by a constant modulo whose segment ([`constant_fill_width`]) is wider than
+/// a quad, which reads past the quad in either scope.
+pub(super) fn wide_fill(g: &GroupPlan) -> bool {
+    matches!(
         (g.op, g.konst),
         (GroupOp::ShuffleAndFillUp | GroupOp::ShuffleAndFillDown, Some(m))
             if constant_fill_width(m) > 4
-    );
-    g.helpers && g.scope == GroupScope::Quad && !wide
+    )
+}
+
+/// Whether `g` is a fragment's quad operation that reads only its own quad, as every one does but
+/// a [`wide_fill`]. It reads the quad through quad instructions alone ([`quad_votes`],
+/// [`quad_lanes`]).
+pub(super) fn fragment_quad(g: &GroupPlan) -> bool {
+    g.helpers && g.scope == GroupScope::Quad && !wide_fill(g)
 }
 
 /// The census name of a group strategy. A float sum or product and a float prefix sum or product

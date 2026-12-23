@@ -39,6 +39,7 @@ use crate::lower::arith::color_write;
 use crate::lower::arith::{FloatFmt, Form};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
+use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::color_writes::{self, LaneWrite};
 use crate::pipeline::lower_inputs::ChannelWrite;
 use crate::pipeline::stage_io::FloatColor;
@@ -67,20 +68,40 @@ pub(crate) fn plan(
         && matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half))
     {
         use crate::device::VkFeature as VF;
-        use crate::error::{Error, Feature, RuntimeInput, Unsupported};
+        use crate::error::{Attachment, Capability, Error, Feature, RuntimeInput, Unsupported};
         use crate::pipeline::sym::SampledType;
 
-        let feats = &cx.profile.fields().enabled.features;
-        let ordered = if cx.inputs.tile_image_attachments {
-            feats.contains(&VF::ShaderTileImageColorReadAccess)
-        } else {
-            feats.contains(&VF::RasterizationOrderColorAttachmentAccess)
-                && !feats.contains(&VF::AttachmentFeedbackLoopLayout)
-        };
-        if !(1..=4).contains(&f.lanes) || !ordered || cx.inputs.arrayed_fetches.contains(&color) {
+        if !rules.iter().flatten().all(|&r| computes(r)) {
             return Err(Unsupported::not_implemented(Feature::Format).into());
         }
-        if cx.inputs.input_attachments.get(&color) != Some(&SampledType::Float) {
+        // The device orders the read within a draw through the attachment's coherent tile image, or
+        // through its input attachment where the device has no feedback loop.
+        let feats = &cx.profile.fields().enabled.features;
+        let tile = feats.contains(&VF::ShaderTileImageColorReadAccess);
+        let input = feats.contains(&VF::RasterizationOrderColorAttachmentAccess)
+            && !feats.contains(&VF::AttachmentFeedbackLoopLayout);
+        if !tile && !input {
+            let refused = Unsupported::needs_any_of(
+                Feature::FramebufferFetch,
+                vec![
+                    vec![Capability::Feature(VF::ShaderTileImageColorReadAccess)],
+                    vec![Capability::Feature(
+                        VF::RasterizationOrderColorAttachmentAccess,
+                    )],
+                ],
+            );
+            return Err(refused.at_attachment(Attachment::Color(color)).into());
+        }
+        // The inputs give the color no such read: the other kind of input, none of its numeric
+        // class, or an arrayed fetch, whose element alone reads a layered target.
+        let given = match cx.inputs.tile_image_attachments {
+            true => tile,
+            false => input,
+        };
+        if !given
+            || cx.inputs.arrayed_fetches.contains(&color)
+            || cx.inputs.input_attachments.get(&color) != Some(&SampledType::Float)
+        {
             return Err(Error::NeedsInput(RuntimeInput::OrderedColorInput));
         }
         cx.families
@@ -91,10 +112,16 @@ pub(crate) fn plan(
             .fragment
             .in_place_colors
             .entry(color)
-            .or_insert(crate::lower::fragment::InPlaceSwizzle::Identity);
+            .or_insert(false);
         cx.facts
             .insert(crate::pipeline::facts::RuntimeFact::FramebufferFetch { color });
         crate::lower::fragment::fetch::plan_sample(cx)?;
+        // The attachment's texel is any `float`: without the mode a device may take no operand of
+        // the blend as an infinity or a NaN, and drop a product with zero.
+        cx.families.arith.preserve.insert(32);
+        for rule in rules.iter().take(usize::from(f.lanes)).flatten() {
+            cx.precision.extend(blend_notes(*rule));
+        }
     }
     let io = &mut cx.families.stage_io.interface;
     io.color_writes.insert(color, rules);
@@ -162,6 +189,80 @@ pub(crate) fn round(
     color_write::round(fb, f, x, &rules)
 }
 
+/// Whether [`emit_float_blend`] computes `rule`: a [`ChannelWrite::FloatBlend`] of an operation it
+/// has, whose factors, where the operation weighs its terms, read neither the blend color nor a
+/// second output. Every other rule is not its own.
+fn computes(rule: ChannelWrite) -> bool {
+    use crate::metal::{BlendFactor as F, BlendOperation as O};
+    let ChannelWrite::FloatBlend {
+        source,
+        destination,
+        operation,
+        ..
+    } = rule
+    else {
+        return true;
+    };
+    let reads = |f| {
+        matches!(
+            f,
+            F::Zero
+                | F::One
+                | F::SourceColor
+                | F::OneMinusSourceColor
+                | F::SourceAlpha
+                | F::OneMinusSourceAlpha
+                | F::DestinationColor
+                | F::OneMinusDestinationColor
+                | F::DestinationAlpha
+                | F::OneMinusDestinationAlpha
+                | F::SourceAlphaSaturated
+        )
+    };
+    match operation {
+        O::Min | O::Max => true,
+        O::Add | O::Subtract | O::ReverseSubtract => reads(source) && reads(destination),
+        O::Unspecialized => false,
+    }
+}
+
+/// The notes of [`emit_float_blend`]'s arithmetic for `rule`, where Metal's blend can answer
+/// otherwise. A minimum or a maximum, and a saturated source alpha, is the device's `NMin` or
+/// `NMax` ([`PrecisionNote::NativeMinMax`]: a NaN, two zeros, a denormal). A sum of weighted terms
+/// is the device's additions and products, whose denormals and NaN bits are its own
+/// ([`PrecisionNote::DeviceDenormals`], [`PrecisionNote::NativeNanEncoding`]), and where a factor
+/// is neither zero nor one, each product is rounded before the sum, where Metal's blend fuses the
+/// destination's ([`PrecisionNote::DeviceArithmetic`]).
+fn blend_notes(rule: ChannelWrite) -> Vec<PrecisionNote> {
+    use crate::metal::{BlendFactor as F, BlendOperation as O};
+    let ChannelWrite::FloatBlend {
+        source,
+        destination,
+        operation,
+        ..
+    } = rule
+    else {
+        return Vec::new();
+    };
+    if matches!(operation, O::Min | O::Max) {
+        return vec![PrecisionNote::NativeMinMax];
+    }
+    let mut notes = vec![
+        PrecisionNote::DeviceDenormals,
+        PrecisionNote::NativeNanEncoding,
+    ];
+    let factors = [source, destination];
+    if factors.iter().any(|f| !matches!(f, F::Zero | F::One)) {
+        notes.push(PrecisionNote::DeviceArithmetic);
+    }
+    if factors.contains(&F::SourceAlphaSaturated) {
+        notes.push(PrecisionNote::NativeMinMax);
+    }
+    notes
+}
+
+/// Output `x` blended over the attachment's own texel, each channel by its rule in `rules`, all of
+/// which [`computes`] takes (the plan refuses any other).
 fn emit_float_blend(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -205,7 +306,7 @@ fn emit_float_blend(
         one
     };
     let sub1 = |fb: &mut FunctionBuilder<'_>, v| fb.binary_no_contraction(BinOp::FSub, one, v);
-    let term = |fb: &mut FunctionBuilder<'_>, val, fac, (s_i, d_i)| -> BResult<Value> {
+    let term = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, val, fac, (s_i, d_i)| {
         if fac == F::One {
             return Ok(val);
         }
@@ -223,7 +324,7 @@ fn emit_float_blend(
                 let inv = sub1(fb, dst_a)?;
                 fb.glsl(GlslOp::NMin, &[src_a, inv])?
             }
-            _ => zero,
+            _ => return Err(cx.fail("a shader blend of an unplanned factor")),
         };
         fb.binary_no_contraction(BinOp::FMul, val, k)
     };
@@ -247,8 +348,8 @@ fn emit_float_blend(
             O::Min => fb.glsl(GlslOp::NMin, &[s_i, d_i])?,
             O::Max => fb.glsl(GlslOp::NMax, &[s_i, d_i])?,
             O::Add | O::Subtract | O::ReverseSubtract => {
-                let st = term(fb, s_i, source, (s_i, d_i))?;
-                let dt = term(fb, d_i, destination, (s_i, d_i))?;
+                let st = term(cx, fb, s_i, source, (s_i, d_i))?;
+                let dt = term(cx, fb, d_i, destination, (s_i, d_i))?;
                 let (op, a, b) = match operation {
                     O::Add => (BinOp::FAdd, st, dt),
                     O::Subtract => (BinOp::FSub, st, dt),
@@ -256,7 +357,7 @@ fn emit_float_blend(
                 };
                 fb.binary_no_contraction(op, a, b)?
             }
-            _ => s_i,
+            _ => return Err(cx.fail("a shader blend of an unplanned operation")),
         };
     }
     let ty = ops::ty(fb, f.with(Held::Float(FloatFmt::F32)))?;

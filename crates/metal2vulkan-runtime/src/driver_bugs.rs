@@ -132,19 +132,6 @@ const ROWS: &[Row] = rows! {
         repro: "https://github.com/tiann/iDroid/pull/2258",
         dies: "mali_declared_shared_heap_coherence_bug_range",
     },
-    // Qualcomm's proprietary driver (Adreno 830, driverVersion 0x80320040, Vulkan 1.3.284): a
-    // single-sample pass with a colour it loads and reads as its own input attachment in one
-    // subpass is split by FlexRender between system memory and the tile at low coverage, and
-    // shows uninitialised tile memory (macOS WindowServer's partial updates, the Lock Screen's
-    // clock). iDroid measured it and keyed the workaround on the driver's ID; the range is open
-    // (no fixed driver is known) and no minimal repro exists yet. There a pass reading its own
-    // colour in place runs as two subpasses from its first such read (`Core::adreno_two_subpasses`).
-    DriverBug {
-        bug: DriverBug::OwnInputsOneSubpass,
-        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
-        versions: 0..,
-        repro: "https://github.com/tiann/iDroid/blob/main/gpu/patches/metal2vulkan/Own-inputs-use-two-subpasses-for-single-colour-passe.patch",
-    },
     // Qualcomm's proprietary driver (Adreno 830, driverVersion 0x80320040): commands read an
     // update-after-bind descriptor set as it was when the command buffer bound it. Under iOS's
     // Control Center a draw recorded after its texture's element was written sampled the image of
@@ -168,6 +155,111 @@ const ROWS: &[Row] = rows! {
         driver: vk::DriverId::QUALCOMM_PROPRIETARY,
         versions: 0..,
         repro: "https://github.com/tiann/iDroid/blob/main/gpu/patches/metal2vulkan/Adreno-drain-queue-after-compute-buffer-writes-so-BD.patch",
+    },
+    // NVIDIA's driver: where memory is allocated with
+    // `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` and a buffer and a linear image are
+    // bound over the same range of it, a copy out of the image after a fill through the buffer
+    // reads, in some iterations, bytes other than the fill, where the buffer's own copy reads the
+    // fill in every one. Measured bad: 620.70.06 (an RTX 2080 in 64 of 28,800 iterations, an RTX
+    // 3090 in 2 of 19,200) and 620.85.02 (the RTX 3090 in 5 of 44,000, and in 2,663 of 38,400 with
+    // four processes of the repro at once; the RTX 2080 in none of 20,800). Measured clean:
+    // 615.71.09, on an RTX 5080 Laptop GPU alone (none of 48,800). Without the flag none of 51,200
+    // on the three cards. Not measured: every other version, and an RTX 20 or RTX 30 card on any
+    // version older than 620.70.06, so whether the 5080 is clean by its card or by its version is
+    // not known. The range is the whole of the driver until such a card is measured on an older
+    // one, and open at the end, as no fixed driver is known. There no memory is made with the flag
+    // (`floor::Capabilities::buffer_device_address_capture_replay` false).
+    DriverBug {
+        bug: DriverBug::CaptureReplay,
+        driver: vk::DriverId::NVIDIA_PROPRIETARY,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/capture_replay_repro/main.rs",
+    },
+    // Intel's driver for Windows: while one device of the process lives, no other device of it, of
+    // the same instance or another, makes a buffer with
+    // `VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT`: `vkCreateBuffer` answers
+    // `VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS`, which names an asked address the device cannot
+    // give, where none was asked for. On a UHD Graphics 630 at 101.2140 the repro's second device
+    // made none of 64, from the first on, with no `VkBufferOpaqueCaptureAddressCreateInfo` and
+    // with one of address 0 alike, and every one of 64 without the flag; one device alone, and one
+    // made after another was destroyed, made all 64, and 16 of them again at their addresses. So a
+    // process with two devices would have no memory on the second. Not measured: every other
+    // version and card. No fixed driver is known, so the range is the whole of the driver.
+    DriverBug {
+        bug: DriverBug::CaptureReplay,
+        driver: vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/capture_replay_repro/makes.rs",
+    },
+    // Intel's driver for Windows: `vkCmdCopyImage` between two multisample images copies part of a
+    // stencil, as if its region were not scaled to the samples. On a UHD Graphics 630 at 101.2140
+    // the repro's whole copy of a 64x64 stencil wrote its top left 32x64 texels at 2 samples, 32x32
+    // at 4, 16x32 at 8 and 16x16 at 16, of `D24_UNORM_S8_UINT` and `D32_SFLOAT_S8_UINT` alike,
+    // under full barriers and with no validation message, where the copy of a depth or a colour is
+    // whole; an RTX 5080 Laptop GPU copies every texel. In the runtime the same came of a copy of
+    // one aspect and of both, of the region in one part and in four, in the transfer layouts and in
+    // the general one, and of a slice past the first nothing arrived right. The range starts
+    // at that version, the one measured, 0x19485c: older versions are not measured, and the row
+    // does not claim them. No fixed driver is known, so it is open at the end. There the contents
+    // of a multisample stencil, which pass through such a copy, are refused.
+    DriverBug {
+        bug: DriverBug::MultisampleStencilCopy,
+        driver: vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+        versions: 0x0019_485c..,
+        repro: "crates/metal2vulkan-devtools/examples/multisample_stencil_copy_repro.rs",
+    },
+    // Qualcomm's driver: an input attachment read by a pipeline with
+    // `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` misses
+    // the colour an earlier draw of the subpass wrote through a pipeline without the flag. Vulkan
+    // asks the flag of the reader alone: its dependency's first scope is the colour writes "by all
+    // previous fragments (as defined by primitive order)" (vkspec 1.4.366,
+    // `VkPipelineColorBlendStateCreateFlagBits`), and the condition for it is "the pipeline
+    // performing the read" (8.10.5, Synchronization Options). On an Adreno 840 at 512.842.3
+    // (0x8034a003), reported in pull request 134, the runtime's reads after a draw without the flag
+    // gave the colour from before it, at every texel of a 48x48 pass of two colours
+    // (`tests::in_place_reads`), and the right one with a by-region barrier before each. The
+    // repro's blended draws missed all 46,080 texels there, none with the barrier or with both
+    // flags. Every other version is unmeasured. The range is the whole of the driver, as a
+    // missed one draws a wrong picture and one too many costs a barrier. No fixed driver is
+    // known. Mesa's Turnip, which drives the same GPUs, has an ID of its own and no row.
+    // On an affected driver such a read records that barrier.
+    DriverBug {
+        bug: DriverBug::RasterOrderWrites,
+        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/raster_order_repro.rs",
+    },
+    // KosmicKrisp, Mesa's driver over Metal: `vkCmdDrawIndirect` of a tessellated draw of several
+    // instances runs some patches of a later instance on an earlier one's control points, where
+    // `vkCmdDraw` of the same draw is right. On an Apple M3 Max at Mesa 26.3.1 (0x6803001) the repro
+    // counted 8 of 8 indirect draws of 8 instances wrong, and none of 8 direct ones, nor of 8 draws
+    // of 1 instance in either form. By the driver's source, read and not instrumented: the vertex
+    // and control shaders of such a draw run in compute, and an indirect draw's thread counts are
+    // dispatched as threadgroup counts
+    // (`libkk_tess_setup_indirect`, src/kosmickrisp/libkk/kk_tessellation.cl:80-87), so the
+    // invocations past an instance's vertices write over the next instance's. Not measured: every
+    // other version, so the range is the whole of the driver, as a missed one draws a wrong
+    // picture. No fixed driver is known. There an indirect command buffer's patch draws, which
+    // the runtime runs as such indirect draws, are refused. The ID is
+    // `VK_DRIVER_ID_MESA_KOSMICKRISP`, which `ash` does not name.
+    DriverBug {
+        bug: DriverBug::IndirectPatchInstances,
+        driver: vk::DriverId::from_raw(28),
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/indirect_patch_instances_repro.rs",
+    },
+    // Qualcomm's driver: even with the by-region barrier before every read, a read through
+    // an input attachment can miss the preceding colour write. On an Adreno 840 (0x8034a003)
+    // each_pixel_reads_the_colour_drawn_inside_its_scissor missed blue at all 1,024 pixels.
+    // A second subpass referencing the inputs read them all right. The first report is of a
+    // loaded attachment on an Adreno 830 (0x80320040). Other versions are unmeasured and no
+    // fixed one is known. A single-sample pass that reads in place keeps the inputs in use
+    // through an empty final subpass.
+    DriverBug {
+        bug: DriverBug::InputAttachmentReads,
+        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+        versions: 0x8032_0040..,
+        repro: "crates/metal2vulkan-devtools/examples/raster_order_repro.rs",
     },
 };
 

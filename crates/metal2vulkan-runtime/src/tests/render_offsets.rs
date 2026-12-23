@@ -95,10 +95,20 @@ mod on_device {
             (&encoder.tables, encoder.facts.nil, [0; 3]),
             [
                 encoder.alpha_test,
-                encoder.viewport_count as u32,
-                (encoder.viewports[0].znear as f32).to_bits(),
-                ((encoder.viewports[0].zfar - encoder.viewports[0].znear) as f32).to_bits(),
+                encoder.viewport_count.into(),
+                encoder.factor_stride as u32,
+                encoder.factor_scale.to_bits(),
             ],
+            (
+                || {
+                    [
+                        encoder.viewports[0].znear,
+                        encoder.viewports[0].zfar - encoder.viewports[0].znear,
+                    ]
+                    .map(|word| word as f32)
+                },
+                || [0.0; 4],
+            ),
             (
                 &encoder.moved,
                 &encoder.shadow_slots,
@@ -370,13 +380,13 @@ mod on_device {
         encoder.set_vertex_buffer_offset(32, 0)?;
         encoder.draw_indexed_primitives(triangle, 0, indexed, 1, 0, 0)?;
         assert!(
-            encoder.facts.held && !encoder.push_filled,
-            "{name}: full path"
+            encoder.facts.held && encoder.push_filled,
+            "{name}: Managed index takes the fast path"
         );
+        compare_full_push(&encoder);
         assert_eq!(counters.metrics().over_copies, copies);
 
         draw(&mut encoder, 3)?;
-        assert!(encoder.push_filled);
         encoder.set_vertex_buffer_offset(48, 0)?;
         encoder.draw_indexed_primitives(triangle, 3, indexed, 1, 0, 0)?;
         assert_eq!(counters.metrics().over_copies, copies + 1);
@@ -385,13 +395,17 @@ mod on_device {
         encoder.set_vertex_buffer(Some(&indices), 0, 0)?;
         draw(&mut encoder, 3)?;
         assert!(encoder.facts.managed && encoder.push_filled);
+        let first = encoder.push.clone();
         encoder.set_vertex_buffer_offset(16, 0)?;
         draw(&mut encoder, 0)?;
         assert!(
-            encoder.facts.held && !encoder.push_filled,
-            "{name}: Managed slot"
+            encoder.facts.held && encoder.push_filled && encoder.facts.managed,
+            "{name}: Managed slot takes the fast path"
         );
-        println!("draw_managed_indices: {name}: full path for index and slot, one copy back");
+        assert_ne!(encoder.push, first);
+        compare_full_push(&encoder);
+        draw(&mut encoder, 3)?;
+        println!("draw_managed_indices: {name}: fast path for index and slot, one copy back");
         encoder.end_encoding();
         run(name, &commands);
         Ok(())

@@ -12,10 +12,12 @@
 //! of earlier draws. Vulkan orders an earlier draw's color write before
 //! a later draw's read of the attachment by a barrier of the subpass's dependency on
 //! itself, by region, which the consumer records between them, but nothing orders the overlapping
-//! fragments of one draw. The function records `PrecisionNote::UnorderedFetchWithinDraw`. A read
+//! fragments of one draw. The function records `PrecisionNote::UnorderedFetchWithinDraw`
+//! ([`note_reads`]), but for a color whose blend it computes over an ordered input attachment
+//! (`FragmentPlan::ordered_colors`). A read
 //! in place through the attachment's tile image (`LoweringInputs::tile_image_attachments`,
 //! `fragment::input`) is coherent, ordered as Metal's, and records
-//! `PrecisionNote::UndefinedFetchInHelpers` instead. It states
+//! `PrecisionNote::UndefinedFetchInHelpers` instead, where a color input reads it. It states
 //! `RuntimeFact::FramebufferFetch{color}` for every index it reads, so the render pass can provide
 //! the self-dependency.
 //!
@@ -115,11 +117,16 @@ pub struct ColorInput {
     pub codes: Option<Fields>,
     /// The read takes its alpha lane from the attachment's alpha plane (`RGB10A8_2P_XR10`,
     /// [`plane_alpha`]).
-    pub plane: bool,
-    /// When reading the alpha plane in place through an input attachment (`VariantKey::input_attachments`,
-    /// without `VK_EXT_attachment_feedback_loop_layout`), the alpha plane's Vulkan input
-    /// attachment index.
-    pub plane_input: Option<u32>,
+    plane: Option<AlphaPlane>,
+}
+
+/// The source of a fetched two-plane colour's alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AlphaPlane {
+    /// The element of set 2 held in the feedback layout.
+    Element,
+    /// The alpha plane's input attachment in the colour's subpass.
+    Input(u32),
 }
 
 /// The form of a color value of AIR type `ty`, read or written: a scalar or 2 to 4 lanes of
@@ -165,12 +172,12 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         let refused = Unsupported::not_implemented(Feature::Format);
         return Err(refused.at_attachment(Attachment::Color(color)).into());
     }
-    let (codes, plane, plane_input) = match cx.inputs.extended_unorm_colors.get(&color).copied() {
+    let (codes, plane) = match cx.inputs.extended_unorm_colors.get(&color).copied() {
         Some(e) => {
-            let (fields, plane, plane_input) = extended_unorm_read(cx, b, (color, form), e)?;
-            (Some(fields), plane, plane_input)
+            let (fields, plane) = extended_unorm_read(cx, b, (color, form), e)?;
+            (Some(fields), plane)
         }
-        None => (None, false, None),
+        None => (None, None),
     };
     // A fetch of a bfloat attachment is unmeasured (its draws are built; what a fetch reads of the
     // `half`s Metal's tile holds is not).
@@ -196,7 +203,6 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         form,
         codes,
         plane,
-        plane_input,
     };
     // No descriptor holds the attachment: the function reads it through the sampled-texture
     // array's element the consumer pushes for it (`PushField::FetchedColor`), a view of the
@@ -223,20 +229,18 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
     {
         return Err(not_lowered());
     }
-    plan_fetch(cx, color, form, (plane, plane_input))?;
+    plan_fetch(cx, color, form, plane)?;
     Ok(input)
 }
 
 /// Plan the attachment read shared by a color input and a shader blend. Either can
-/// be the first use of the attachment. Both take the same word and sample. `plane` is whether a
-/// two-plane colour's read takes its alpha from the alpha plane, and `plane_input` that plane's
-/// input attachment where the subpass reads it in place (`extended_unorm_read`); `(false, None)`
-/// for a one-plane colour.
+/// be the first use of the attachment. Both take the same word and sample. `plane` is where a
+/// two-plane colour's alpha comes from, `None` for a one-plane colour.
 pub(crate) fn plan_fetch(
     cx: &mut SelectCx<'_>,
     color: u32,
     form: Form,
-    (plane, plane_input): (bool, Option<u32>),
+    plane: Option<AlphaPlane>,
 ) -> Result<(), Error> {
     if !cx.families.fragment.texture_fetches.contains_key(&color) {
         let class = texture_class(cx, color, form);
@@ -247,51 +251,29 @@ pub(crate) fn plan_fetch(
         cx.facts.insert(RuntimeFact::FramebufferFetch { color });
     }
     // Read in place where the render pass takes the color as its input attachment: a 2D
-    // element's read of the input's class (`fragment::input`).
+    // element's read of the input's class (`fragment::input`). An alpha read through
+    // set 2 keeps its colour in the feedback loop too.
     let class = cx.families.fragment.texture_fetches.get(&color).copied();
     if let (Some(class), Some(&input)) = (class, cx.inputs.input_attachments.get(&color)) {
-        // A two-plane colour can read in place only when its alpha is an input too.
-        // With the feedback loop the alpha comes from the second-plane array instead.
-        // Red and blue exchanged in an XR image are exchanged back by the read itself
-        // (`fragment::input::color_texel`).
-        if !class.arrayed && (!plane || plane_input.is_some()) && class.sampled_type == input {
-            let swizzle = match cx.inputs.alpha_in_red_colors.contains(&color) {
-                true => super::InPlaceSwizzle::AlphaInRed,
-                false => super::InPlaceSwizzle::Identity,
-            };
-            cx.families.fragment.in_place_colors.insert(color, swizzle);
+        if !class.arrayed && plane != Some(AlphaPlane::Element) && class.sampled_type == input {
+            let alpha_in_red = cx.inputs.alpha_in_red_colors.contains(&color);
+            cx.families
+                .fragment
+                .in_place_colors
+                .insert(color, alpha_in_red);
             cx.families.fragment.inputs.insert(color, input);
         }
     }
-    // The alpha plane's input attachment (on the own-inputs path when below `IN_PLACE_COLORS`),
-    // its element of the second-plane array (`PushField::FetchedPlane`), or both when
-    // `AttachmentFeedbackLoopLayout` is also enabled so an own-inputs pass reads in place while a
-    // bare/non-in-place pass falls back through the feedback loop with matching push fields.
-    if plane {
-        let has_loop = cx
-            .profile
-            .fields()
-            .enabled
-            .features
-            .contains(&VkFeature::AttachmentFeedbackLoopLayout);
-        if let Some(slot) = plane_input {
+    match plane {
+        Some(AlphaPlane::Input(slot)) => {
             cx.families.fragment.inputs.insert(slot, SampledType::Float);
         }
-        if plane_input.is_none() || has_loop {
+        Some(AlphaPlane::Element) => {
             cx.families.fragment.plane_fetches.insert(color);
             cx.push.insert(PushField::FetchedPlane { color });
         }
+        None => {}
     }
-    // A read in place through the attachment's tile image (`VK_EXT_shader_tile_image`) is
-    // coherent, in rasterization order, as Metal's is, and undefined in a helper invocation on a
-    // device whose `shaderTileImageReadFromHelperInvocation` is false. Any other read is ordered
-    // between draws alone, by the consumer's barriers: overlapping fragments of one draw are not.
-    let tile_image = cx.inputs.tile_image_attachments
-        && cx.families.fragment.in_place_colors.contains_key(&color);
-    cx.precision.insert(match tile_image {
-        true => PrecisionNote::UndefinedFetchInHelpers,
-        false => PrecisionNote::UnorderedFetchWithinDraw,
-    });
     // A `float` color the device's view decodes, an 8-bit sRGB format's through its
     // sRGB EOTF: the interface records the color, whose pipeline notes the decode where the
     // attachment is such a format (`color_writes::pipeline_writes`).
@@ -300,6 +282,29 @@ pub(crate) fn plan_fetch(
     }
     super::fetch::plan_sample(cx)?;
     Ok(())
+}
+
+/// Records the notes of the function's attachment reads, once every color input and blend is
+/// planned. A read in place through the attachment's tile image (`VK_EXT_shader_tile_image`) is
+/// coherent, in rasterization order, as Metal's is; so is one in place through the input attachment
+/// of a color whose blend the module requires ordered (`FragmentPlan::ordered_colors`). Any other
+/// is ordered between draws alone, by the consumer's barriers: overlapping fragments of one draw
+/// are not. A tile image's read is undefined in a helper invocation on a device whose
+/// `shaderTileImageReadFromHelperInvocation` is false, which a color input hands the function; a
+/// blend's read reaches the color output alone, which a helper does not write to the framebuffer.
+pub(super) fn note_reads(cx: &mut SelectCx<'_>) {
+    let plan = &cx.families.fragment;
+    for color in plan.texture_fetches.keys() {
+        let in_place = plan.in_place_colors.contains_key(color);
+        let note = if cx.inputs.tile_image_attachments && in_place {
+            (plan.colors.iter().any(|c| c.color == *color))
+                .then_some(PrecisionNote::UndefinedFetchInHelpers)
+        } else {
+            (!plan.ordered_colors.contains(color))
+                .then_some(PrecisionNote::UnorderedFetchWithinDraw)
+        };
+        cx.precision.extend(note);
+    }
 }
 
 /// Plan the read of color input `b` of `form` of attachment `color`, either `BGR10_XR` format, `BGRA10_XR` or
@@ -318,7 +323,7 @@ fn extended_unorm_read(
     b: &ParamBinding,
     (color, form): (u32, Form),
     e: ExtendedUnormColor,
-) -> Result<(Fields, bool, Option<u32>), Error> {
+) -> Result<(Fields, Option<AlphaPlane>), Error> {
     let Some(fields) = Fields::of(e.pixel_format) else {
         return Err(cx.invariant("an extended-range color whose fields are not known"));
     };
@@ -329,20 +334,9 @@ fn extended_unorm_read(
         }));
     }
     let planes = crate::metal::format::second_plane(e.pixel_format).is_some();
-    let plane = planes && form.lanes == 4 && reads_alpha_lane(cx, b.param);
-    if plane && cx.inputs.arrayed_fetches.contains(&color) {
-        let refused = Unsupported::format_use(FormatCause::TwoPlaneAlphaRead);
-        return Err(refused.at_attachment(Attachment::Color(color)).into());
-    }
-    let looped = VkFeature::AttachmentFeedbackLoopLayout;
-    let has_loop = cx.profile.fields().enabled.features.contains(&looped);
-    let plane_input = (plane && !(has_loop && cx.inputs.tile_image_attachments))
-        .then_some(e.plane)
-        .flatten()
-        .filter(|slot| cx.inputs.input_attachments.get(slot) == Some(&SampledType::Float));
-    if plane && !has_loop && plane_input.is_none() {
-        let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
-        return Err(refused.at_attachment(Attachment::Color(color)).into());
+    let plane = match planes && form.lanes == 4 && reads_alpha_lane(cx, b.param) {
+        true => Some(alpha_plane(cx, color, e)?),
+        false => None,
     };
     if e.pixel_format == crate::metal::PixelFormat::BGR10XRSRGB {
         cx.precision.insert(PrecisionNote::DevicePackConversion);
@@ -350,7 +344,41 @@ fn extended_unorm_read(
     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
     let io = &mut cx.families.stage_io.interface;
     io.extended_unorm_colors.insert(color, e);
-    Ok((fields, plane, plane_input))
+    Ok((fields, plane))
+}
+
+/// Where a read of `RGB10A8_2P_XR10` attachment `e`, color `color`, takes its alpha: from the
+/// second-plane array's element where the profile has the feedback loop, else from the alpha
+/// plane's input attachment beside the color's. Refused without either, and through a 2D array
+/// view, as the array's elements are 2D views.
+pub(crate) fn alpha_plane(
+    cx: &SelectCx<'_>,
+    color: u32,
+    e: ExtendedUnormColor,
+) -> Result<AlphaPlane, Error> {
+    let at = |refused: Unsupported| refused.at_attachment(Attachment::Color(color)).into();
+    if cx.inputs.arrayed_fetches.contains(&color) {
+        return Err(at(Unsupported::format_use(FormatCause::TwoPlaneAlphaRead)));
+    }
+    let looped = VkFeature::AttachmentFeedbackLoopLayout;
+    if cx.profile.fields().enabled.features.contains(&looped) {
+        return Ok(AlphaPlane::Element);
+    }
+    let input = |slot| {
+        slot < crate::pipeline::IN_PLACE_COLORS
+            && cx.inputs.input_attachments.get(&slot) == Some(&SampledType::Float)
+    };
+    (e.plane)
+        .filter(|&slot| {
+            !cx.inputs.tile_image_attachments && color < slot && input(color) && input(slot)
+        })
+        .map(AlphaPlane::Input)
+        .ok_or_else(|| {
+            at(Unsupported::needs(
+                Feature::FramebufferFetch,
+                Capability::Feature(looped),
+            ))
+        })
 }
 
 /// Whether the entry may use lane 3 (alpha) of the four-lane color input parameter `param`: any
@@ -496,8 +524,8 @@ pub(super) fn value(
         None => texel,
     };
     let texel = match c.plane {
-        true => plane_alpha(cx, fb, c.color, c.plane_input, texel)?,
-        false => texel,
+        Some(plane) => plane_alpha(cx, fb, c.color, plane, texel)?,
+        None => texel,
     };
     let x = match c.form.lanes {
         4 => texel,
@@ -512,55 +540,30 @@ pub(super) fn value(
 }
 
 /// `texel` (a `vec4` of `f32`, color `color`'s decoded read) with its alpha the attachment's alpha
-/// plane's: the second-plane array's element the consumer pushes for the color
-/// (`PushField::FetchedPlane`, an `R8Unorm` image read with its byte in every lane), fetched at
-/// level 0 of the calling fragment's own pixel, its byte's value rounded to `half` as the colour's
-/// decode rounds (`narrow::round`). The element is uniform over the draw. A fetch, its lane's
-/// narrowing (a conversion and its widening, where it is one) and a shuffle.
-fn plane_alpha<'c>(
-    cx: &mut EmitCx<'c>,
+/// plane's red lane, rounded to `half` as the colour's decode rounds.
+pub(crate) fn plane_alpha(
+    cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     color: u32,
-    plane_input: Option<u32>,
+    plane: AlphaPlane,
     texel: SValue,
 ) -> BResult<SValue> {
+    let byte = match plane {
+        AlphaPlane::Input(slot) => super::input::texel(cx, fb, slot)?,
+        AlphaPlane::Element => pushed_alpha(cx, fb, color)?,
+    };
     let half = Form {
         held: Held::Float(FloatFmt::Half),
         lanes: 4,
-    };
-    let byte = match (
-        plane_input,
-        cx.plan.families.fragment.plane_fetches.contains(&color),
-    ) {
-        (Some(slot), false) => super::input::texel(cx, fb, slot)?,
-        (Some(slot), true) => {
-            let word = cx.push_field(
-                fb,
-                PushField::FetchedColor {
-                    color,
-                    texels: SampledType::Float,
-                },
-            )?;
-            let pushed: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
-                Ok(ArmEnd::FallThrough(vec![fetched_plane(cx, fb, color)?]))
-            });
-            super::input::color_texel(
-                cx,
-                fb,
-                (slot, word),
-                (super::InPlaceSwizzle::Identity, false),
-                pushed,
-            )?
-        }
-        (None, _) => fetched_plane(cx, fb, color)?,
     };
     let byte = narrow::round(fb, half, byte)?;
     fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
 }
 
-/// Fetches color `color`'s second (alpha) plane through the second-plane array element pushed in
-/// `PushField::FetchedPlane { color }`.
-fn fetched_plane(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, color: u32) -> BResult<SValue> {
+/// The second-plane array's element the consumer pushes for the color
+/// (`PushField::FetchedPlane`, an `R8Unorm` image read with its byte in every lane),
+/// fetched at level 0 of the calling fragment's own pixel.
+fn pushed_alpha(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, color: u32) -> BResult<SValue> {
     let Some(planes) = cx.decl.families.texture.planes else {
         return Err(cx.fail(format!(
             "the second-plane array of fetched color {color} is not declared"
@@ -602,7 +605,7 @@ pub(crate) fn input_texel<'c>(
     else {
         return Err(cx.fail(format!("fetched color {color} is not planned")));
     };
-    let Some(&swizzle) = cx.plan.families.fragment.in_place_colors.get(&color) else {
+    let Some(&alpha_in_red) = cx.plan.families.fragment.in_place_colors.get(&color) else {
         return pushed_texel(cx, fb, color, class);
     };
     let texels = class.sampled_type;
@@ -613,7 +616,7 @@ pub(crate) fn input_texel<'c>(
             cx, fb, color, class,
         )?]))
     });
-    super::input::color_texel(cx, fb, (color, word), (swizzle, signed), pushed)
+    super::input::color_texel(cx, fb, (color, word), (alpha_in_red, signed), pushed)
 }
 
 /// The texel of color `color` read through the sampled-texture array's element the consumer pushes

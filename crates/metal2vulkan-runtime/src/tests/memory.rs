@@ -140,7 +140,7 @@ mod on_device {
     use crate::memory::Internal;
     use crate::memory::{IDLE_AGE_NANOS, IDLE_EVENTS};
     use crate::ring::{Writes, CHUNK, SPARE};
-    use crate::tests::command::on_device::{finished, pass_events, PATIENCE};
+    use crate::tests::command::on_device::{finished, pass_events, stocked, Stocked, PATIENCE};
     use crate::tests::compute::on_device::{add, WORDS};
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::tests::labels::Label;
@@ -1304,6 +1304,7 @@ mod on_device {
             // chunk the ring holds free.
             let (done, answer) = mpsc::channel();
             let (go, resume) = mpsc::channel::<()>();
+            let (asks, asked) = mpsc::channel();
             let taker = Arc::clone(core);
             thread::spawn(move || {
                 let bytes = vec![7u8; CHUNK as usize];
@@ -1312,6 +1313,7 @@ mod on_device {
                 while written.is_ok() && !taker.ring.asked() {
                     written = writes.write(&taker, &bytes).map(drop);
                 }
+                let _ = asks.send(());
                 if written.is_ok() && resume.recv_timeout(PATIENCE).is_ok() {
                     written =
                         (0..4 * SPARE).try_for_each(|_| writes.write(&taker, &bytes).map(drop));
@@ -1321,8 +1323,12 @@ mod on_device {
                 drop(taker);
                 let _ = done.send(written);
             });
-            wait_until("the ring's ask of the block-maker thread", || {
-                core.ring.asked()
+            // The word waits for the taking thread's own sight of its ask, not the test's: a word
+            // given between the take that asks and that thread's look at the ring would let the
+            // block-maker thread end first and withdraw the ask, and the takes, which stop at an
+            // ask, would go on without end.
+            (asked.recv_timeout(PATIENCE)).unwrap_or_else(|_| {
+                panic!("{name}: the ring's ask of the block-maker thread");
             });
             // The hook panics, the ring's ask outstanding, and the pool stops as the thread ends.
             word.send(()).expect("the hook waits for the word");
@@ -1660,12 +1666,7 @@ mod on_device {
             let hook = Arc::new(Hook::default());
             let device = device_with(&hook, physical, name);
             let (core, counters) = (device.core(), device.counters());
-            core.pool.await_internals();
-            wait_until("a wholly free unit in each class", || {
-                core.pool.stocked(MemoryClass::Private) && core.pool.stocked(MemoryClass::Shared)
-            });
-            let ahead = core.pool.hold_ahead();
-            let clock = core.pool.hold_idle_clock();
+            let Stocked { clock, ahead } = stocked(core);
             let len = MemoryClass::Shared.block_len() + 1;
             let block = (device.take_block(MemoryClass::Shared, len))
                 .unwrap_or_else(|error| panic!("{name}: a long Shared block: {error}"));

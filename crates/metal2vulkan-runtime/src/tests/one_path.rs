@@ -9,10 +9,10 @@
 //! directories, its `tests.rs` and `*_tests.rs` files, the modules it declares under
 //! `#[cfg(test)]`, and its inline `#[cfg(test)]` modules. A line [`ALLOWED`] lists may hold what
 //! the scan finds on it, and no other line may: the device type where unified memory is decided,
-//! the stage cache's key, the driver-bug table's row type and lookup, the translator's
-//! `DeviceDescription` and the two readers that fill it, Vulkan's enums mirrored, the registry of
-//! the translator's environment variables, the command line's device file, and numbers of a table
-//! or a grammar that equal a vendor's ID.
+//! the stage cache's key, a replay's identity, the driver-bug table's row type and lookup, the
+//! translator's `DeviceDescription` and the two readers that fill it, Vulkan's enums mirrored, the
+//! registry of the translator's environment variables, the command line's device file, and numbers
+//! of a table or a grammar that equal a vendor's ID.
 //!
 //! One file, the driver-bug table ([`DRIVER_BUGS`]; AGENTS.md, "Driver-bug rows"), may also hold
 //! what the scan finds, inside its complete rows alone. It is made with its first row. A row that
@@ -113,7 +113,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ),
     (
         "metal2vulkan-runtime/src/device.rs",
-        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}\",",
+        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={}\",",
     ),
     ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
     ("metal2vulkan-runtime/src/device.rs", "driver_version,"),
@@ -145,6 +145,16 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "metal2vulkan-runtime/src/stage.rs",
         "[ids.device_uuid, ids.driver_uuid]",
+    ),
+    // A replay's identity: a block's capture is taken again only on the device and driver that made
+    // it, compared with this device's own and with nothing else.
+    (
+        "metal2vulkan-runtime/src/replay.rs",
+        "bytes.extend([of.vendor_id, of.device_id].map(u32::to_le_bytes).concat());",
+    ),
+    (
+        "metal2vulkan-runtime/src/replay.rs",
+        "bytes.extend(of.driver_version.to_le_bytes());",
     ),
     // The driver-bug table's row type and its lookup, which read the driver's ID and version for
     // the table's rows alone.

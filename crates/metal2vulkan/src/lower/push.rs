@@ -170,7 +170,6 @@ pub const fn shape(f: PushField) -> FieldShape {
     match f {
         PushField::ArgumentTableAddress
         | PushField::CaptureIndexAddress
-        | PushField::ReplayRegionAddress
         | PushField::GroupCountsAddress
         | PushField::TessellationFactorAddress
         | PushField::PatchIndexAddress
@@ -186,8 +185,12 @@ pub const fn shape(f: PushField) -> FieldShape {
         PushField::DepthClampRange => FieldShape::UVec2,
         // A draw's depth range fold, two `f32`s' bits.
         PushField::DepthRangeFold => FieldShape::UVec2,
+        // The map of a draw's viewport, four `f32`s' bits.
+        PushField::ViewportFold => FieldShape::UVec4Array(1),
         // The alpha test reference's code.
         PushField::AlphaTestReference => FieldShape::U32,
+        // Eight samples' positions, two bytes each.
+        PushField::SamplePositions => FieldShape::UVec4Array(1),
         // Base vertex, base instance.
         PushField::BaseVertexInstance => FieldShape::UVec2,
         // The draw's vertices per primitive, and the stencil bit a draw keeps.
@@ -208,13 +211,19 @@ pub const fn shape(f: PushField) -> FieldShape {
         // The bytes of a slot's buffer before its bind offset, and its length: each at most 2 GiB
         // under the identity domains.
         PushField::SlotBounds(_) => FieldShape::UVec2,
-        // The identity domains' zero range, an indirect command buffer's execution range, and the
-        // rows table.
-        PushField::ZeroAddress | PushField::IndirectRange | PushField::RowsTable => FieldShape::U64,
+        // The identity domains' zero range, an indirect command buffer's execution range, its
+        // commands' records, and the rows table.
+        PushField::ZeroAddress
+        | PushField::IndirectRange
+        | PushField::IndirectRecords
+        | PushField::RowsTable => FieldShape::U64,
         // A rows-capable slot's pitch, width and height.
         PushField::TextureRows(_) => FieldShape::UVec2,
-        // The command of an indirect command buffer's execution, and its part's first.
-        PushField::IndirectSequence | PushField::IndirectBase => FieldShape::U32,
+        // The command of an indirect command buffer's execution, its part's first, and its
+        // records' layout.
+        PushField::IndirectSequence | PushField::IndirectBase | PushField::IndirectLayout => {
+            FieldShape::U32
+        }
         // A texture's mipmap level count and its levels' first storage element, an acceleration
         // structure's instance count, the render encoder's viewport count, the render pass's array
         // length, a kernel stage-in buffer's bound stride, a storage texture's integer channels'
@@ -479,17 +488,34 @@ pub(crate) fn tail_never_pushed(
 /// `value`, a pushed field's value as its member was read, where the stage's tail does not hold
 /// the value the consumer never pushes there (`never`, [`tail_never_pushed`]), else the null of
 /// its type: the value the consumer's push gives, through a select whose condition is the tail's
-/// test, so the field's every use reads the tail too.
+/// test, so the field's every use reads the tail too. An array's elements are each selected, never
+/// the array: SPIRV-Cross writes a select of the null array and the push block's member as one MSL
+/// conditional over two array types, which Metal refuses.
 pub(crate) fn fold_never_pushed(
     fb: &mut crate::spirv::builder::FunctionBuilder<'_>,
     never: crate::spirv::ids::Value,
     value: crate::spirv::ids::Value,
 ) -> crate::spirv::error::BResult<crate::spirv::ids::Value> {
-    use crate::spirv::ir::Constant;
+    use crate::spirv::ir::{Constant, Type};
     let ty = fb.value_ty(value)?;
-    let null = fb.module().constant(Constant::Null { ty })?;
-    let null = fb.module().const_value(null)?;
-    fb.select(never, null, value)
+    let elements = match *fb.module().types().get(ty)? {
+        Type::Array { len, .. } => {
+            let module = fb.module();
+            (module.consts().array_len(len, module.types())?).unwrap_or(0)
+        }
+        _ => 0,
+    };
+    if elements == 0 {
+        let null = fb.module().constant(Constant::Null { ty })?;
+        let null = fb.module().const_value(null)?;
+        return fb.select(never, null, value);
+    }
+    let mut folded = Vec::with_capacity(elements as usize);
+    for k in 0..elements {
+        let element = fb.composite_extract(value, &[k])?;
+        folded.push(fold_never_pushed(fb, never, element)?);
+    }
+    fb.composite_construct(ty, &folded)
 }
 
 #[cfg(test)]
@@ -795,7 +821,7 @@ mod tests {
                     if !address_fits(step, scale, index_type) {
                         continue;
                     }
-                    let (bytes, align) = Control::push_bytes(step, scale, index_type);
+                    let (bytes, align) = Control::push_bytes(step, scale, index_type, false);
                     let case = format!("{step:?} {scale} {index_type:?}");
                     assert!(bytes <= TESSELLATION_BASE, "{case}");
                     assert_eq!(TESSELLATION_BASE % align, 0);

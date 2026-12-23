@@ -66,13 +66,17 @@ const OK: [&str; 7] = [
 ];
 
 fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("handles.ll")) {
+    engine_fixture("handles")
+}
+
+fn engine_fixture(name: &str) -> Option<Vec<u8>> {
+    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
         Ok(b) => Some(b),
         Err(AssembleError::Missing(why)) => {
             eprintln!("SKIPPED: {why}");
             None
         }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected handles: {why}"),
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
     }
 }
 
@@ -323,10 +327,20 @@ fn a_selected_lod_query_queries_every_candidate_before_its_switch() {
 /// through `sampler` (`%s`, the runtime sampler argument, or `@__air_sampler_state`, a constexpr
 /// one), with the bias, offset and `min_lod_clamp` operands given as AIR text.
 fn chosen_sample(sampler: &str, bias: &str, offset: &str, clamp: &str) -> Option<Vec<u8>> {
+    chosen_sample_through(0x007b_ff00_0008_0892, sampler, bias, (offset, clamp))
+}
+
+/// [`chosen_sample`], its constexpr sampler's words' first `state`.
+fn chosen_sample_through(
+    state: u64,
+    sampler: &str,
+    bias: &str,
+    (offset, clamp): (&str, &str),
+) -> Option<Vec<u8>> {
     assemble(
         "chosen_sample",
         &format!(
-            r#"@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601020050, i64 0], align 8
+            r#"@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 {state}, i64 0], align 8
 
 define <4 x float> @chosen_sample(<4 x float> %pos, ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(2) %s) {{
   %x = extractelement <4 x float> %pos, i64 0
@@ -2108,6 +2122,55 @@ fn dynamic_argument_buffer_elements_are_heap_lookups() {
     }
 }
 
+/// An argument buffer of an array of them, read at a constant element index past the first
+/// (`engine/argument_buffer_elements.ll`), holds the members the first one does: its texture and
+/// sampler are heap handles, whether the array is a parameter's or one that another argument
+/// buffer points to, and beside an element the thread picks they join one class. A profile without
+/// the heap's features refuses them naming the features.
+#[test]
+fn an_argument_buffers_constant_element_past_the_first_is_a_heap_lookup() {
+    let Some(bc) = engine_fixture("argument_buffer_elements") else {
+        return;
+    };
+    // The entry and its handle loads.
+    for (entry, loads) in [
+        ("ab_second_element", 1),
+        ("ab_second_and_picked", 2),
+        ("ab_nested_second_element", 1),
+    ] {
+        let mut compiled = 0;
+        let mut wrong = Vec::new();
+        for (stem, p) in committed_profiles().expect("profiles") {
+            match compile(&bc, entry, &p) {
+                Ok(a) => {
+                    assert!(has_sampled_heap(&p), "{stem} {entry}");
+                    let (t, _) = link_and_validate(&a, &p)
+                        .unwrap_or_else(|e| panic!("{stem} {entry}: L3: {e}"));
+                    assert_eq!(lookups(&a, "access.handle.lookup"), loads, "{stem} {entry}");
+                    assert!(texture_slots(&a).is_empty(), "{stem} {entry}");
+                    assert_eq!(bindings_of(&t, is_heap), one_heap(&a), "{stem} {entry}");
+                    compiled += 1;
+                }
+                Err(e) => {
+                    let u = unsupported(e);
+                    if has_sampled_heap(&p) {
+                        wrong.push(format!("{stem}: {u:?}"));
+                        continue;
+                    }
+                    assert_eq!(u.feature, Feature::ArgumentBufferTextures, "{stem} {entry}");
+                    assert!(matches!(u.needs, Needs::AnyOf(_)), "{stem}: {:?}", u.needs);
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{entry} is refused:\n{}",
+            wrong.join("\n")
+        );
+        assert!(compiled > 0, "{entry}: no committed profile has its heap");
+    }
+}
+
 const OP_TYPE_IMAGE: u16 = 25;
 
 /// The `(Dim, Depth, Sampled)` operands of every `OpTypeImage` of a module.
@@ -2137,6 +2200,9 @@ fn an_argument_buffer_depth_texture_reads_through_the_float_class() {
                 assert_eq!(lookups(&a, "access.handle.lookup"), 2, "{stem}");
                 assert_eq!(uses(&a, heap_read(&p)), 1, "{stem}");
                 assert_eq!(uses(&a, "texture.write.heap"), 1, "{stem}");
+                // A depth texel is the device's: no map of an extended-range texture's codes, whose
+                // first product is by this word (`extended_unorm`'s `KH`).
+                assert!(!a.module.words.contains(&0x3b00_8000), "{stem}");
                 assert_eq!(
                     bindings_of(&t, is_heap).len(),
                     2 + usize::from(!p.fields().descriptors.null_descriptor),
@@ -3887,5 +3953,49 @@ fn an_argument_sampler_is_read_through_the_identity_sampler_arrays() {
         desc.features.remove(&lacking);
         let got = arrays(desc);
         assert!(got.is_err(), "{lacking:?}: {got:?}");
+    }
+}
+
+/// A fragment's implicit-level sample of a texture chosen between two slots, one of them bound to a
+/// padded 10-bit plane (`LoweringInputs::extended_range`), which the shader filters itself
+/// (`sampler::extended`): the plane's arm takes its level from the derivatives the switch hoists, as
+/// the other's sample does, so no derivative lies inside the switch. Through the runtime sampler and
+/// a constexpr one of a linear filter and a nearest mip filter, with and without a bias, on every
+/// committed profile.
+#[test]
+fn a_chosen_sample_of_a_padded_plane_hoists_its_derivatives() {
+    use crate::lower::select::LowerInputs;
+    use crate::metal::format::ExtendedRange;
+    use crate::pipeline::sym::{SlotRef, Stage};
+    let zero = "0.000000e+00";
+    for (sampler, bias) in [
+        ("%s", zero),
+        ("%s", "5.000000e-01"),
+        ("@__air_sampler_state", zero),
+    ] {
+        let linear = 0x007b_ff00_0008_2a92;
+        let offset = ("zeroinitializer", zero);
+        let Some(bc) = chosen_sample_through(linear, sampler, bias, offset) else {
+            return;
+        };
+        for (stem, p) in committed_profiles().expect("profiles") {
+            for (index, form) in [(0, ExtendedRange::R10X6), (1, ExtendedRange::Rg10X12)] {
+                let what = format!("{stem}: {form:?} at slot {index}, {sampler} bias {bias}");
+                let mut inputs = LowerInputs::new();
+                inputs.extended_range.insert(
+                    SlotRef {
+                        stage: Stage::Fragment,
+                        class: SlotClass::Texture,
+                        index,
+                    },
+                    form,
+                );
+                let a = crate::pipeline::testing::compile_with(&bc, "chosen_sample", &p, &inputs)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+                assert_eq!((count(&a, OP_DPDX), count(&a, OP_DPDY)), (1, 1), "{what}");
+                assert_no_tangled_in_a_switch(&a);
+            }
+        }
     }
 }

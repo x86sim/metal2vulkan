@@ -164,8 +164,15 @@ pub enum Fragment {
         /// The `uint2` overload (`.v2i32`) rather than the `float2` one (`.v2f32`).
         integer: bool,
     },
-    /// `air.get_num_samples.i32`: `i32 (i32)`, the rasterization sample count.
-    NumSamples,
+    /// `air.get_num_samples.i32`: `i32 (i32)`, the rasterization sample count; without `operand`,
+    /// Metal 1.1 to 2.0's `i32 ()`, the same count.
+    NumSamples {
+        /// Whether the declaration takes the operand.
+        operand: bool,
+    },
+    /// `air.get_sample_position.v2f32`: `<2 x float> (i32 index, i32)`, where sample `index` of the
+    /// render pass lies in its pixel, from the top left corner.
+    SamplePosition,
     /// `air.quad_is_helper_thread` and `air.simd_is_helper_thread`: `i1 ()`, whether the calling
     /// thread is a helper. Apple's compiler takes both in every stage, and Metal answers them alike
     /// for every thread (measured): a fragment function's helper, one rasterization runs only to
@@ -193,10 +200,18 @@ impl Fragment {
                 to_physical: false,
                 integer: true,
             },
-            "get_num_samples.i32" => Fragment::NumSamples,
+            "get_num_samples.i32" => Fragment::NumSamples { operand: true },
+            "get_sample_position.v2f32" => Fragment::SamplePosition,
             "quad_is_helper_thread" | "simd_is_helper_thread" => Fragment::IsHelperThread,
             _ => return None,
         })
+    }
+
+    /// The other declaration the same name may have: Metal 1.1 to 2.0's sample count without the
+    /// operand.
+    pub(super) fn alternative(self) -> Option<Fragment> {
+        (self == Fragment::NumSamples { operand: true })
+            .then_some(Fragment::NumSamples { operand: false })
     }
 
     /// The typed signature.
@@ -210,7 +225,17 @@ impl Fragment {
                     &[v2, Operand::Ptr(AddrSpace::Constant), num(Elem::I32, 1)],
                 )
             }
-            Fragment::NumSamples => Signature::new(num(Elem::I32, 1), &[num(Elem::I32, 1)]),
+            Fragment::NumSamples { operand } => {
+                let i32s = num(Elem::I32, 1);
+                match operand {
+                    true => Signature::new(i32s, &[i32s]),
+                    false => Signature::new(i32s, &[]),
+                }
+            }
+            Fragment::SamplePosition => {
+                let i32s = num(Elem::I32, 1);
+                Signature::new(num(Elem::F32, 2), &[i32s, i32s])
+            }
             Fragment::IsHelperThread => Signature::new(num(Elem::I1, 1), &[]),
         }
     }
@@ -367,18 +392,24 @@ pub enum GlobalVar {
     SimdgroupsPerThreadgroup,
     /// `[[dispatch_simdgroups_per_threadgroup]]`: `air.get_dispatch_simdgroups_per_threadgroup`.
     DispatchSimdgroupsPerThreadgroup,
+    /// `[[dispatch_quadgroups_per_threadgroup]]`: `air.get_dispatch_quadgroups_per_threadgroup`.
+    DispatchQuadgroupsPerThreadgroup,
     /// `[[thread_index_in_quadgroup]]`: `air.get_thread_index_in_quadgroup`.
     ThreadIndexInQuadgroup,
     /// `[[quadgroup_index_in_threadgroup]]`: `air.get_quadgroup_index_in_threadgroup`.
     QuadgroupIndexInThreadgroup,
     /// `[[quadgroups_per_threadgroup]]`: `air.get_quadgroups_per_threadgroup`.
     QuadgroupsPerThreadgroup,
+    /// `[[grid_origin]]`: `air.get_stage_in_grid_origin`.
+    StageInGridOrigin,
+    /// `[[grid_size]]`: `air.get_stage_in_grid_size`.
+    StageInGridSize,
 }
 
 impl GlobalVar {
     /// Every global built-in with its AIR name (after `air.`, before the type) and whether it is
     /// a vector (`uint3`) read one lane at a time.
-    pub const ALL: [(GlobalVar, &'static str, bool); 15] = [
+    pub const ALL: [(GlobalVar, &'static str, bool); 18] = [
         (GlobalVar::ThreadPositionInGrid, "get_global_id", true),
         (GlobalVar::ThreadPositionInThreadgroup, "get_local_id", true),
         (GlobalVar::ThreadgroupPositionInGrid, "get_group_id", true),
@@ -416,6 +447,11 @@ impl GlobalVar {
             false,
         ),
         (
+            GlobalVar::DispatchQuadgroupsPerThreadgroup,
+            "get_dispatch_quadgroups_per_threadgroup",
+            false,
+        ),
+        (
             GlobalVar::ThreadIndexInQuadgroup,
             "get_thread_index_in_quadgroup",
             false,
@@ -430,6 +466,12 @@ impl GlobalVar {
             "get_quadgroups_per_threadgroup",
             false,
         ),
+        (
+            GlobalVar::StageInGridOrigin,
+            "get_stage_in_grid_origin",
+            true,
+        ),
+        (GlobalVar::StageInGridSize, "get_stage_in_grid_size", true),
     ];
 
     /// The entry-parameter built-in the variable reads.
@@ -449,9 +491,14 @@ impl GlobalVar {
             GlobalVar::DispatchSimdgroupsPerThreadgroup => {
                 Builtin::DispatchSimdgroupsPerThreadgroup
             }
+            GlobalVar::DispatchQuadgroupsPerThreadgroup => {
+                Builtin::DispatchQuadgroupsPerThreadgroup
+            }
             GlobalVar::ThreadIndexInQuadgroup => Builtin::ThreadIndexInQuadgroup,
             GlobalVar::QuadgroupIndexInThreadgroup => Builtin::QuadgroupIndexInThreadgroup,
             GlobalVar::QuadgroupsPerThreadgroup => Builtin::QuadgroupsPerThreadgroup,
+            GlobalVar::StageInGridOrigin => Builtin::StageInGridOrigin,
+            GlobalVar::StageInGridSize => Builtin::StageInGridSize,
         }
     }
 

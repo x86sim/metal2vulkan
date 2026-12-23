@@ -30,8 +30,9 @@
 //! queries, ray intersection (`air.intersect`), tensor descriptors, indirect commands, OpenCL C's
 //! vector data loads and stores, MSL 4.1's generic-pointer space queries, and the
 //! closed `llvm.*` set with the AGX family. Every other `air.*` name (names whose declarations have not been observed) stays
-//! unknown, as does every other `llvm.*` name. [`UNDECODED`] lists the known families and names
-//! among them (`llvm.trap` the one `llvm.*` name), and the intrinsic census of the
+//! unknown, as does every other `llvm.*` name. [`UNDECODED`] lists the families and names
+//! among them this crate tells apart (`llvm.trap` the one `llvm.*` name), not every one Metal's
+//! headers declare, and the intrinsic census of the
 //! `bitcode-reader` audit reports every unknown name with row counts. [`UNDECODED_FEATURES`] names
 //! the undecoded families that belong to a typed feature not implemented yet (intersection function
 //! tables), so their calls are refused as that feature.
@@ -78,7 +79,7 @@ pub use objects::{
 #[cfg(test)]
 pub use sig::ImmKind;
 pub use sig::{HandleKind, ImageDim, ImageShape, Immediates, Operand, Signature};
-pub use simd::{Group, GroupOp, GroupScope, IsUniform, SimdgroupSize};
+pub use simd::{Group, GroupOp, GroupScope, IsUniform, MaskVote, SimdgroupSize};
 pub use stage::Imageblock;
 pub use stage::{AbsentAccess, BoolReduce, Derivative, DerivativeOp, Fragment, FunctionConstant};
 pub use stage::{GlobalBuiltin, GlobalVar, WorkItem};
@@ -121,6 +122,9 @@ pub enum AirIntrinsic {
     Sync(Sync),
     /// A simdgroup or quad operation: `air.{simd,quad}_<op>[.<s|u>].<type>`.
     Group(Group),
+    /// `air.simd_vote_{all,any}.i64` and `air.quad_vote_{all,any}`: whether a vote mask names
+    /// every thread, or any, of its group.
+    MaskVote(MaskVote),
     /// `air.is_uniform.<type>`: whether a value is the same across the simdgroup.
     IsUniform(IsUniform),
     /// `air.get_simdgroup_size.<i16|i32>`: the simdgroup's execution width.
@@ -204,6 +208,7 @@ impl AirIntrinsic {
             .or_else(|| Derivative::parse(rest).map(A::Derivative))
             .or_else(|| BoolReduce::parse(rest).map(A::BoolReduce))
             .or_else(|| Group::parse(rest).map(A::Group))
+            .or_else(|| MaskVote::parse(rest).map(A::MaskVote))
             .or_else(|| IsUniform::parse(rest).map(A::IsUniform))
             .or_else(|| SimdgroupSize::parse(rest).map(A::SimdgroupSize))
             .or_else(|| GlobalBuiltin::parse(rest).map(A::GlobalBuiltin))
@@ -227,7 +232,8 @@ impl AirIntrinsic {
     /// 64-bit atomic min or max without its result, the AIR 2.9 form of an atomic or a barrier,
     /// the AIR 2.7 form of a simdgroup-matrix block load or store, the AIR 2.5 kernel or vertex
     /// buffer setter without its attribute stride, the AIR 2.9 form of a tensor's extent or
-    /// strided initialization).
+    /// strided initialization, the AIR 2.3 form of an asynchronous copy without its alignment, the
+    /// sample count of Metal 1.1 to 2.0 without its operand).
     fn alternative(self) -> Option<AirIntrinsic> {
         match self {
             AirIntrinsic::Texture(t) => t.alternative().map(AirIntrinsic::Texture),
@@ -236,6 +242,8 @@ impl AirIntrinsic {
             AirIntrinsic::SimdMatrix(m) => m.alternative().map(AirIntrinsic::SimdMatrix),
             AirIntrinsic::IndirectCommand(c) => c.alternative().map(AirIntrinsic::IndirectCommand),
             AirIntrinsic::Tensor(t) => t.alternative().map(AirIntrinsic::Tensor),
+            AirIntrinsic::AsyncCopy(a) => a.alternative().map(AirIntrinsic::AsyncCopy),
+            AirIntrinsic::Fragment(f) => f.alternative().map(AirIntrinsic::Fragment),
             _ => None,
         }
     }
@@ -255,6 +263,7 @@ impl AirIntrinsic {
             AirIntrinsic::Sampler(s) => s.signature(),
             AirIntrinsic::Sync(s) => s.signature(),
             AirIntrinsic::Group(g) => g.signature(),
+            AirIntrinsic::MaskVote(v) => v.signature(),
             AirIntrinsic::IsUniform(u) => u.signature(),
             AirIntrinsic::SimdgroupSize(s) => s.signature(),
             AirIntrinsic::GlobalBuiltin(g) => g.signature(),
@@ -431,7 +440,8 @@ pub enum DeclClass {
 const ROUTINE_PREFIX: &[u8] = b"___metal_";
 
 /// The Metal runtime routine a declaration named `name` is, when the math family models it:
-/// `___metal_frexp_*` or `___metal_ilogb_*`.
+/// `___metal_frexp_*`, `___metal_ilogb_*`, `___metal_extract_bits_*`, `___metal_insert_bits_*` or
+/// `___metal_reverse_bits_*`.
 fn routine(name: &[u8]) -> Option<Math> {
     let rest = name.strip_prefix(ROUTINE_PREFIX)?;
     Math::parse_routine(std::str::from_utf8(rest).ok()?)
@@ -446,7 +456,7 @@ pub(crate) fn is_routine_family(name: &[u8]) -> bool {
 
 /// Whether a declaration named `name` is an intrinsic: its name has the `air.` or the `llvm.`
 /// prefix of the stable ABI, or it is a Metal runtime routine the math family models (`frexp`,
-/// `ilogb`). Any other declaration is an ordinary function.
+/// `ilogb`, the bit-field functions). Any other declaration is an ordinary function.
 pub fn is_intrinsic_name(name: &[u8]) -> bool {
     name.starts_with(b"air.") || name.starts_with(b"llvm.") || routine(name).is_some()
 }

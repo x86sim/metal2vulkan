@@ -1,6 +1,6 @@
 //! A texture an argument buffer holds: a `half` read, sample or gather of it rounds its texel
-//! through the device's conversion. An extended-range member of an argument buffer is the
-//! runtime's refusal (its known gaps), so no read here decodes one.
+//! through the device's conversion. Under padded_handles each may read a
+//! single-level 10-bit plane through the same argument.
 
 use super::*;
 
@@ -140,18 +140,21 @@ fn heap_half_texels_round_by_the_device_s_conversion() {
     let entry = EntryRef::Name("k");
     let inputs = LowerInputs::new();
     let cases = [
-        ("read", half_read_kernel()),
+        ("read", half_read_kernel(), 2),
         (
             "nearest sample",
             sampling_kernel(Sampling::HalfSample(words(false, false))),
+            1,
         ),
         (
             "gather",
             sampling_kernel(Sampling::HalfGather(words(false, false))),
+            4,
         ),
         (
             "linear sample",
             sampling_kernel(Sampling::HalfSample(words(true, false))),
+            4,
         ),
     ];
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -162,15 +165,37 @@ fn heap_half_texels_round_by_the_device_s_conversion() {
         .expect("device")
         .profile()
         .clone();
-    for (name, source) in &cases {
+    for (name, source, fetches) in &cases {
         let Some(bc) = assemble("heap_half", source) else {
             return;
         };
-        {
-            let what = name.to_string();
+        for padded in [false, true] {
+            let mut inputs = inputs.clone();
+            inputs.padded_handles = padded;
+            let what = format!("{name}, padded handles {padded}");
             let a = compile_bitcode(&bc, entry, &consts, &p, &inputs, &mut meter(), SPIRV_WORDS)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            if padded {
+                assert!(
+                    a.precision.contains(&PrecisionNote::DevicePackConversion),
+                    "{what}"
+                );
+                // A read has one fetch per image class. For a constexpr
+                // sampler only its chosen footprint needs any fetches.
+                let n =
+                    crate::pipeline::testing::count_op(&a.module.words, crate::spv::Op::ImageFetch);
+                assert_eq!(n, *fetches, "{what}");
+                let (plan, _) = typed_module_with(&bc, "k", &p, &inputs).unwrap();
+                assert!(
+                    plan.families
+                        .texture
+                        .heap
+                        .values()
+                        .any(|h| h.padded.is_some()),
+                    "{what}"
+                );
+            }
             assert!(
                 a.precision.contains(&PrecisionNote::NativeHalfConversion),
                 "{what}: {:?}",
@@ -183,4 +208,57 @@ fn heap_half_texels_round_by_the_device_s_conversion() {
             );
         }
     }
+}
+
+/// Under `LoweringInputs::padded_handles` a function of any stage that reads, samples or writes
+/// plain 2D textures through handles (`pph_accesses`) takes a padded plane's codes, and one that
+/// reaches none compiles as without it, on every committed profile. The two interface bits a
+/// runtime chooses the content by tell a reader from a writer.
+#[test]
+fn padded_handles_change_only_the_functions_that_reach_textures_through_handles() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../metal2vulkan-validation/fixtures/public/engine/pph_accesses.ll");
+    let bc = match llvm_assemble(&path) {
+        Ok(bc) => bc,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(e) => panic!("pph_accesses: {e:?}"),
+    };
+    let consts = FunctionConstantValues::defaults();
+    let mut ran = 0;
+    for (stem, p) in crate::spirv::testing::committed_profiles().expect("profiles") {
+        for (entry, reads, writes) in [
+            ("pph_handle", true, false),
+            ("pph_fragment", true, false),
+            ("pph_write", false, true),
+            ("pph_slot", false, false),
+            ("pph_vertex", false, false),
+        ] {
+            let what = format!("{entry} on {stem}");
+            let compiled = |padded| {
+                let mut inputs = LowerInputs::new();
+                inputs.padded_handles = padded;
+                let entry = EntryRef::Name(entry);
+                compile_bitcode(&bc, entry, &consts, &p, &inputs, &mut meter(), SPIRV_WORDS)
+            };
+            let Ok(plain) = compiled(false) else {
+                continue;
+            };
+            let padded = compiled(true).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for a in [&plain, &padded] {
+                assert_eq!(a.interface.handle_float_images, reads, "{what}");
+                assert_eq!(a.interface.handle_float_writes, writes, "{what}");
+                link_and_validate(a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            let same = plain.module.words == padded.module.words;
+            assert_eq!(same, !(reads || writes), "{what}");
+            let filters = crate::pipeline::PrecisionNote::BicubicFilterArithmetic;
+            assert!(!plain.precision.contains(&filters), "{what}");
+            assert_eq!(padded.precision.contains(&filters), reads, "{what}");
+            ran += 1;
+        }
+    }
+    assert!(ran > 0);
 }

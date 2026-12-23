@@ -5,8 +5,10 @@
 //! or a control-point field) is pulled: a tessellation evaluation shader has no fixed-function
 //! vertex input. So the projection is each read attribute's descriptor entry as it stands
 //! (`VertexFetch::pulled`), after the numeric-class check a vertex function's projection makes
-//! (`link::vertex`): a float-class format read into an integer value, or an unnormalized integer
-//! format read into a float one, is not a conversion whose Metal meaning is established. Which step
+//! (`fetch::class_match`): an unnormalized 8- or 16-bit integer format converts into a `float`
+//! attribute, as Metal's does (an Apple M3 Max reads a control point's and a patch input's `UChar4`
+//! as a plain vertex function's), a 32-bit one there is an invalid descriptor, and a float-class
+//! format read into an integer attribute is refused. Which step
 //! functions the evaluation shader fetches is `lower::tessellation`'s. The pipeline's
 //! `VertexInputState` lists every attribute pulled and no fixed-function binding
 //! ([`vertex_input_state`]).
@@ -57,14 +59,11 @@ use crate::budget::Meter;
 use crate::device::requirements::{Requirements, VkFeature, VkLimit};
 use crate::device::DeviceProfile;
 use crate::error::{
-    Capability, DescriptorError, Error, Feature, LowerFamily, RuntimeInput, TessellationCause,
-    Unsupported,
+    Capability, DescriptorError, Error, Feature, RuntimeInput, TessellationCause, Unsupported,
 };
-use crate::lower::stage_io::fetch::encoding;
+use crate::lower::stage_io::fetch::{class_match, encoding};
 use crate::metal::TessellationPartitionMode as Partition;
-use crate::pipeline::artifact::{
-    PrecisionNote, Reconvergence, SpecializationLayout, StageModule, StrategyCensus,
-};
+use crate::pipeline::artifact::{PrecisionNote, StageModule};
 use crate::pipeline::descriptor::{TessellationDescriptor, VertexDescriptor};
 use crate::pipeline::graphics::TessellationState;
 use crate::pipeline::interface::{
@@ -75,7 +74,7 @@ use crate::pipeline::lower_inputs::{VertexFetch, VertexFetchProjection};
 use crate::pipeline::stage_io::{IoNumeric, StageBuiltin};
 use crate::pipeline::sym::Stage;
 use crate::pipeline::vertex::{PulledAttribute, VertexInputState, VertexStride};
-use crate::spirv::serialize::{SymbolTable, ENTRY_NAME};
+use crate::spirv::serialize::SymbolTable;
 use crate::vk;
 
 use control::Control;
@@ -103,12 +102,7 @@ pub fn patch_fetch_projection(
                 layout: attr.buffer_index,
             }),
         )?;
-        let float = encoding(attr.format)?.is_float();
-        if float != (numeric == IoNumeric::Float) {
-            return Err(
-                Unsupported::not_implemented(Feature::Lowering(LowerFamily::Tessellation)).into(),
-            );
-        }
+        class_match(encoding(attr.format)?, numeric == IoNumeric::Float, a)?;
         out.attributes.insert(a, VertexFetch::pulled(attr, layout));
     }
     Ok(out)
@@ -171,6 +165,9 @@ pub struct ControlPlan {
     /// profile with `shaderDrawParameters`, whose evaluation stage reads `[[base_instance]]`
     /// there).
     pub base_instance: bool,
+    /// Whether the stages read their command's record: the evaluation stage pushes the records'
+    /// address (`LoweringInputs::indirect_records`).
+    pub records: bool,
 }
 
 impl ControlPlan {
@@ -187,6 +184,7 @@ impl ControlPlan {
             control_points: self.stage.control_points,
             index_type: self.desc.control_point_index_type,
             base_instance: self.base_instance,
+            records: self.records,
         }
     }
 
@@ -196,18 +194,20 @@ impl ControlPlan {
             self.desc.factor_step_function,
             self.desc.factor_scale_enabled,
             self.desc.control_point_index_type,
+            self.records,
         )
     }
 
     /// The control stage's push fields at `push_offset`, as the pipeline interface's placement of
     /// a vertex-stage range (the control stage belongs to Metal's vertex stage).
-    pub fn placement(&self, push_offset: u32) -> Option<PushPlacement> {
+    pub fn placement(&self, push_offset: u32) -> PushPlacement {
         let fields = control::address_fields(
             self.desc.factor_step_function,
             self.desc.factor_scale_enabled,
             self.desc.control_point_index_type,
+            self.records,
         );
-        Some(PushPlacement {
+        PushPlacement {
             stage: Stage::Vertex,
             fields: (fields.into_iter())
                 .map(|(field, at)| PlacedField {
@@ -221,7 +221,7 @@ impl ControlPlan {
             push_range: Some((push_offset, self.push_bytes().0)),
             argument_table_size: 0,
             tail_word: None,
-        })
+        }
     }
 
     /// The pipeline's `TessellationState` with the control stage's push fields at `push_offset`.
@@ -238,11 +238,11 @@ impl ControlPlan {
 }
 
 /// Check the descriptor's tessellation state `desc` (`None`: Metal's defaults) of a pipeline
-/// whose evaluation stage is `stage` and whose `maxVertexAmplificationCount` is `amplification`
+/// whose evaluation stage is `stage`, reading its command's record or not (`records`), and whose `maxVertexAmplificationCount` is `amplification`
 /// on profile `p` (see the module docs).
 pub fn control_plan(
     desc: Option<&TessellationDescriptor>,
-    stage: TessellationStage,
+    (stage, records): (TessellationStage, bool),
     amplification: u32,
     p: &DeviceProfile,
 ) -> Result<ControlPlan, Error> {
@@ -285,6 +285,7 @@ pub fn control_plan(
         desc,
         stage,
         base_instance: f.draw_parameters,
+        records,
     })
 }
 
@@ -395,29 +396,7 @@ pub fn synthesized_stages(
     ];
     let mut out = Vec::with_capacity(modules.len());
     for (module, stage) in modules {
-        let stats = crate::spirv::verify::verify(&module, p, m)?;
-        let module = crate::spirv::serialize::serialize(module)?;
-        let words = crate::spirv::serialize::relocate(&module, table)?;
-        out.push((
-            StageModule {
-                stage,
-                entry_point: ENTRY_NAME.to_owned(),
-                spirv: words.into(),
-                specialization: SpecializationLayout::default(),
-                required_subgroup_size: None,
-                stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
-                reconvergence: Reconvergence::Guaranteed,
-                precision_notes: Vec::new(),
-                strategies: StrategyCensus::default(),
-                rounded_colors: Vec::new(),
-                own_pixel_textures: Vec::new(),
-                in_place_colors: Vec::new(),
-                in_place_textures: Vec::new(),
-                private_bytes: 0,
-                stats,
-            },
-            module.requirements,
-        ));
+        out.push(super::synthesized(module, stage, table, p, m)?);
     }
     Ok(out)
 }

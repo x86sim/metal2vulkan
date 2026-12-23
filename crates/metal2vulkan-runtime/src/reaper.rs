@@ -102,7 +102,7 @@ pub(crate) enum Free {
         backing: Backing,
         bytes: u64,
     },
-    /// A dropped texture's view of its image's shadow.
+    /// A dropped texture's view of its image's shadow, or of the stencil beside its depth.
     ShadowView(vk::ImageView),
     /// A dropped texture's view of its alpha plane over a surface, its element of set 2
     /// (`crate::texture`'s `Planes`).
@@ -114,6 +114,9 @@ pub(crate) enum Free {
     LevelViews(Vec<vk::ImageView>),
     /// A dropped swizzled target's fetch-tail element and unswizzled attachment-fetch view.
     Fetched(u32, vk::ImageView),
+    /// A dropped texture's element past set 2's textures and its view of its alpha plane there
+    /// (`crate::texture`'s `PlaneFetch`).
+    PlaneFetched(u32, vk::ImageView),
     /// A dropped texture's resolve image (`crate::texture`'s `Resolved`), its attachment views
     /// and its memory of `bytes`, freed as a texture's are; the resolve images gauges fall with
     /// it.
@@ -201,6 +204,13 @@ impl Reaper {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn stopping(&self) -> bool {
         lock(&self.state).stop
+    }
+
+    /// For the device tests: whether the reaper has done every job given so far and waits.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn idle(&self) -> bool {
+        let state = lock(&self.state);
+        state.asleep && state.jobs.is_empty()
     }
 
     /// Tells the reaper to end once its queue is empty, its last write of the pipeline cache's
@@ -369,6 +379,11 @@ pub(crate) fn free(core: &Core, object: Free) {
             core.arrays.vacate_fetched(device, el);
             device.destroy_image_view(view, None);
         },
+        // SAFETY: as above, of set 2.
+        Free::PlaneFetched(el, view) => unsafe {
+            core.arrays.vacate_plane_fetch(device, el);
+            device.destroy_image_view(view, None);
+        },
         Free::Resolved {
             views,
             image,
@@ -452,8 +467,8 @@ enum Next {
     Jobs(VecDeque<Job>),
     /// Look at the pipeline cache, creation being quiet.
     Look,
-    /// Write a lowering, refusal or record to the store.
-    Write(String, Vec<u8>),
+    /// Change the cache directory.
+    Change(crate::cache::Change),
     /// End: the reaper was told to, and its queue is empty; the pipeline cache's blob is written
     /// last, by the stop's deadline.
     End(Option<Instant>),
@@ -492,8 +507,8 @@ pub(crate) fn run(core: Arc<Core>) {
                     break Next::Jobs(std::mem::take(&mut state.jobs));
                 }
                 // Before the end, so a teardown writes every lowering handed over.
-                if let Some((file, bytes)) = core.caches.next_write() {
-                    break Next::Write(file, bytes);
+                if let Some(change) = core.caches.next_change() {
+                    break Next::Change(change);
                 }
                 if state.stop {
                     break Next::End(state.until);
@@ -524,7 +539,7 @@ pub(crate) fn run(core: Arc<Core>) {
             }
             // SAFETY: the caches are the core's device's.
             Next::Look => unsafe { core.caches.look(&core.device, &core.counters) },
-            Next::Write(file, bytes) => core.caches.write_kept(&file, &bytes, &core.counters),
+            Next::Change(change) => core.caches.change(change, &core.counters),
             Next::End(until) => {
                 // SAFETY: the caches are the core's device's.
                 unsafe { core.caches.last_write(&core.device, &core.counters, until) };

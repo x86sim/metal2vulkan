@@ -361,8 +361,9 @@ and the (name id, value) answer pairs.
   decoder), made through the runtime's surface call. They have no Metal counterpart: an IOSurface
   needs no hand-over between APIs. The records:
   - `m2v.newExportedSurface` (receiver: the device; `[handle, pitchMultiple, startMultiple,
-    planes]`) makes one (`Device::new_exported_surface`). `handle` is `"DmaBuf"`, `"OpaqueFd"` or
-    `"OpaqueWin32"`, the multiples are those the host asked of each plane's row pitch and first
+    planes]`) makes one (`Device::new_exported_surface`). `handle` is `"DmaBuf"`, `"OpaqueFd"`,
+    `"OpaqueWin32"` or `"Opaque"` (the playing host's own opaque handle: an fd on Unix, an NT handle
+    on Windows), the multiples are those the host asked of each plane's row pitch and first
     byte, and each plane is a map `{pixelFormat, width, height, usage, rowsBelow}`: its texture's
     format, size and usage, and the rows of room the host asked below it. Its result is the
     surface.
@@ -383,8 +384,9 @@ and the (name id, value) answer pairs.
 - **Encoder commands** are Metal's selectors on the encoder: every render, tile, compute, blit and
   resource-state call. An indirect command buffer's contents are `indirectRenderCommandAtIndex:`
   records on it, `[index, commands]`.
-- **Uploads and downloads:** `replaceRegion:...` carries its bytes; `didModifyRange:`,
-  `synchronizeResource:` and `synchronizeTexture:slice:level:` sit where they were made;
+- **Uploads and downloads:** `replaceRegion:...` carries its bytes; `didModifyRange:`, a
+  texture's `didModifyData`, `synchronizeResource:` and `synchronizeTexture:slice:level:` sit where
+  they were made;
   `getBytes:...` has a nil destination and may answer `sha256`.
 - **Commits:** the order of `commit` records is the global commit order. A command buffer's queue is
   the receiver of the call that made it; each queue keeps its own order, and an event wait may hold
@@ -459,9 +461,12 @@ and the (name id, value) answer pairs.
 - **Creation descriptors** are a map argument of their creation call. Option setters are a list of
   `{Setter: raw}` applied in order to the options of Metal's new descriptor: `ResourceOptions`,
   `ResourceOptionsOr` (bits or'ed in), `StorageMode`, `HazardTrackingMode`.
-  - `newBufferWithDescriptor:`: `{length, options, pinnedGpuAddress, contents, noCopy,
-    deallocator, zeroFrom}`.
-  - `newHeapWithDescriptor:`: `{size, heapType, options, pinnedGpuAddress}`.
+  - `newBufferWithDescriptor:`: `{length, options, pinnedGpuAddress, pinBlock, contents, noCopy,
+    deallocator, zeroFrom}`. `pinBlock` is the host's own number of the memory block the pinned
+    address lies in (nil without a pin), no object of the stream: a player does not read it, and a
+    stream recorded before the recorder wrote it lacks it.
+  - `newHeapWithDescriptor:`: `{size, heapType, options, pinnedGpuAddress, pinBlock}`, the last as
+    above.
   - `newSamplerStateWithDescriptor:`: `{minFilter, magFilter, lodAverage, compareFunction,
     sAddressMode, tAddressMode, rAddressMode, mipFilter, maxAnisotropy, normalizedCoordinates,
     supportArgumentBuffers, reductionMode, lodMinClamp, lodMaxClamp, lodBias, borderColor,
@@ -518,7 +523,7 @@ and the (name id, value) answer pairs.
 | `front`, `back` | `frontFaceStencil`, `backFaceStencil` |
 | `heapType` | `type` |
 | `options` | the setters of `resourceOptions`, `storageMode` and `hazardTrackingMode` |
-| `pinnedGpuAddress`, `contents`, `noCopy`, `deallocator`, `zeroFrom` | the host's buffer creation: a pin, the bytes a copied buffer starts with or a no-copy Managed one's at its making (section 5), no-copy host memory and its deallocator, and the bytes known zero from an offset |
+| `pinnedGpuAddress`, `pinBlock`, `contents`, `noCopy`, `deallocator`, `zeroFrom` | the host's buffer creation: a pin and the number of the block it lies in, the bytes a copied buffer starts with or a no-copy Managed one's at its making (section 5), no-copy host memory and its deallocator, and the bytes known zero from an offset |
 | `openGlModeEnabled`, `openClMode` | `openGLModeEnabled`, `openCLModeEnabled` |
 | `znear`, `zfar` | `MTLViewport`'s `znear` and `zfar` |
 | `rotation`, `isDrawable`, `framebufferOnly`, `protectionOptions`, `writeSwizzleEnabled` | Apple's texture descriptor properties of those names |
@@ -656,7 +661,12 @@ contract (below) where the surface is made, and each check matches where the sta
   binding, a residency declaration, a blit, an index, indirect or visibility result buffer, a pass's
   attachment, a texture over the buffer or a view of one), with the bytes written there by then, as
   Metal on a discrete Mac GPU takes it; a commit that does not name the buffer takes nothing of it,
-  and a buffer no encoder names keeps the GPU copy's last bytes. The report's `managed` line says
+  and a buffer no encoder names keeps the GPU copy's last bytes. Where the device keeps a GPU copy,
+  the runtime may take the whole buffer with the range (its README, Memory blocks and buffers), with
+  the bytes the stream last wrote outside it, which may be older than the program's, as the announce
+  invariant covers the range's chunks alone; beside the CPU copy the player keeps itself, the
+  range's bytes alone reach the GPU copy, so a program that leaves changed bytes unnamed may draw
+  differently on the two. The report's `managed` line says
   which form played and from what, counts the Managed buffers and the no-copy ones whose contents
   came from first use, not from create, and says where a two-copy recording played as one copy.
 - **Which copy a read takes.** A check or dump of a buffer the play keeps two copies of (a two-copy
@@ -789,8 +799,9 @@ contract (below) where the surface is made, and each check matches where the sta
   covered: a `didModifyRange:` announces a range, and the first commit of a command buffer whose
   encoders name the object takes it with the bytes written there by then (an indirect command
   buffer's command takes it where it is encoded), as the play's two copies take it (the Managed
-  buffers item above); what the GPU reads there Metal leaves undefined, and the play takes one rule,
-  the GPU copy's bytes as the making and the announcements left them. Where the stream has no
+  buffers item above); what the GPU reads there Metal leaves undefined, and the count takes one
+  rule, the GPU copy's bytes as the making and the ranges announced left them, though the runtime may
+  have taken the whole buffer with a range (section 5). Where the stream has no
   identity record, a no-copy buffer's writes before its first use reach its GPU copy (section 5) and
   are not counted; the line ends `; writes before first use served (no identity record)`. Where the
   guest device's identity record keeps one copy, the line is `managed reads on two copies: none
@@ -942,12 +953,7 @@ contract (below) where the surface is made, and each check matches where the sta
     buffer, an offset off a multiple of 8 or past the buffer, at a byte of the buffer's allocation
     off a multiple of 8, or one the encoder took before), whose mode stays as it was
     (`skipped_render_commands`, and a line for each gap, or `Refused(KIND)` for each kind of
-    refusal, with its first frame and call). `setTessellationFactorScale:` at Metal's default of
-    1 plays as nothing, and at any other scale is a skipped render command
-    (`TessellationFactorScale`): Metal reads the scale only in a patch draw through a
-    post-tessellation pipeline state that enables it, and the runtime refuses every such state
-    (`RenderPipeline { kind: Tessellation }`), which the report counts as a skipped render
-    pipeline state;
+    refusal, with its first frame and call);
   - blit commands that name a skipped object (`skipped_blits`), and by kind:
     `synchronizeTexture:slice:level:` (`skipped_texture_syncs`), and the pieces of a copy from
     the guest's RAM that are not whole 4-byte words at a 4-byte offset, into a buffer with no
@@ -979,21 +985,17 @@ contract (below) where the surface is made, and each check matches where the sta
   frame's `gpu_busy`. A command buffer released uncommitted makes none of its copies.
 
   Textures over a buffer play as the runtime's (`Buffer::new_texture`) and texture views as its
-  views (`Texture::new_texture_view`). A tiled texture over a buffer of one level plays as the
-  first form's texture over the buffer, and one of more than one level, which the runtime takes no
-  form of, plays as an ordinary texture of the descriptor that takes, at its first use, a copy of the buffer's bytes from the
-  offset, rows `bytesPerRow` apart, into its first level and makes its later levels from the first
-  as `generateMipmapsForTexture:` makes them (a format whose mipmaps the runtime refuses or cannot
-  filter keeps them). The take is a blit encoder of a command buffer of the backend's own,
-  committed on the queue of the command buffer whose encoder (a command, or a render pass's
-  attachment) named the texture or a view of it first since its making, just before it and after
-  its copies from the guest's RAM, so what an earlier encoder of that command buffer writes into
-  the bytes or the texture lands after the take. A `replaceRegion` of such a texture's first level, which writes
-  the bytes and asks for another take, is refused. The stand-in is counted apart from the stream's
-  work: `tiled_textures`, `tiled_takes`, `tiled_take_bytes` (the first level's bytes),
-  `tiled_mipmap_generations`, `tiled_levels_kept`, and its GPU time `tiled_gpu_nanos`, in no
-  frame's `gpu_busy`, as the guest RAM's is; the report's `tiled textures over a buffer` line
-  gives them. Where the runtime cannot make a texture the program made, the backend makes an
+  views (`Texture::new_texture_view`). A tiled texture over a buffer, of one level or more, plays
+  as the runtime's (`Buffer::new_tiled_texture`): an image that takes the buffer's bytes, and makes
+  its later levels from the first, at its first use and at the first after each `didModifyData` or
+  `replaceRegion` of it, as Metal's does. Those takes are the stream's own work: they count in
+  `tiled_fills` and `tiled_fill_bytes`, in `bytes_copied` and in the frames' `gpu_busy`, and never
+  in `over_copies`; the report's `tiled textures over buffers` line gives them. A stream recorded
+  by a program that made such a texture by the public call plays the public texture, copied at each
+  use where the device's linear image does not take its rows. A tiled texture Metal refuses (over a
+  Private buffer, or a Managed one with a GPU copy of its own), whose make answered nil in the
+  recording, is none here, counted (`textures_refused_as_recorded`).
+  Where the runtime cannot make a texture the program made, the backend makes an
   ordinary texture of the same descriptor in its place, so that the IDs and addresses the program
   wrote name a live texture, and counts it: a texture over a buffer or a view the runtime answers
   with a typed gap (`substituted_gap_textures`), but one the recording's run refused, which has
@@ -1273,7 +1275,7 @@ bytes and those held, the Private takes' bytes and those held, the textures' own
 bytes, the staging bytes, the translator's entries and their bytes, and the bytes
 of the blocks the backend holds for the stream by class, `shared_block_bytes` and
 `private_block_bytes`; at the ends of frames 100 and 200, the gauges once they hold still: read
-every 10 ms until no release waits and two reads in a row agree on every kind the gauge records
+every 10 ms until in two reads in a row no release waits and they agree on every kind the gauge records
 below carry, for at most 2 seconds, a wait of the player's own that no frame's time holds, and
 with them the play's own objects of each of those kinds, `buffers_held`, `textures_held`,
 `samplers_held` and `events_held`: the stream's live ones the backend made, and the backend's own

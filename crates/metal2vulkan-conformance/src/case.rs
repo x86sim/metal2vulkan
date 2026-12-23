@@ -15,6 +15,7 @@
 //! the call and reading the typed refusal.
 
 use crate::allowance::Allowance;
+use crate::indirect_commands::RenderCommandStep;
 use crate::recording::ShaderRef;
 use crate::transcript::{Node, NodeName, Observed, Sites, Transcript, Value};
 use crate::verdict::device_gap_of;
@@ -3270,18 +3271,21 @@ pub struct FragmentFilled {
     pub bytes: Vec<u8>,
 }
 
-/// One execution of a kernel-encoded indirect command buffer over a range a buffer holds, which
-/// the GPU writes first: the one shape of indirect command buffer both sides build, plain or
-/// indexed triangle draws or plain or indexed patch draws that inherit the pipeline state and bind
-/// their own buffers, encoded by a kernel through the buffer's `gpuResourceID`.
+/// One execution of an indirect command buffer over a range a buffer holds, which the GPU writes
+/// first: the one shape of indirect command buffer both sides build, plain or indexed triangle
+/// draws or plain or indexed patch draws that inherit the pipeline state, and the encoder's buffers
+/// or bind their own, encoded by a kernel through the buffer's `gpuResourceID`, by the CPU, or by
+/// both.
 #[derive(Clone, Copy, Debug)]
 pub struct EncodedRange<'a> {
     /// The library of the kernel and of the drawing functions.
     pub library: Handle,
-    /// The kernel: thread `t` encodes command `t`, through the `command_buffer` member of the
-    /// argument buffer at its buffer 0, which holds the indirect command buffer's
-    /// `gpuResourceID` alone.
-    pub kernel: &'a str,
+    /// What the CPU encodes, in order, before the command buffer that runs the kernel is made.
+    pub host: &'a [HostCall],
+    /// The kernel, where one encodes: thread `t` encodes command `t`, through the
+    /// `command_buffer` member of the argument buffer at its buffer 0, which holds the indirect
+    /// command buffer's `gpuResourceID` alone.
+    pub kernel: Option<&'a str>,
     /// The kernel's buffers 1 and up, in order.
     pub buffers: &'a [Handle],
     /// The commands the indirect command buffer holds, which the kernel's threads encode.
@@ -3290,6 +3294,9 @@ pub struct EncodedRange<'a> {
     pub command_types: IndirectCommandType,
     /// `maxVertexBufferBindCount` and `maxFragmentBufferBindCount`.
     pub bind_counts: [u32; 2],
+    /// The buffers the encoder binds before the execution, whose commands inherit them
+    /// (`inheritBuffers`); `None` for commands that draw with the buffers they bind.
+    pub inherited: Option<&'a [InheritedBuffer]>,
     /// The pipeline the commands inherit: these vertex and fragment functions over one color
     /// attachment of `format`, with `supportIndirectCommandBuffers`.
     pub vertex: &'a str,
@@ -3312,6 +3319,73 @@ pub struct EncodedRange<'a> {
     pub offset: u64,
     /// How the GPU writes the range before the execution reads it.
     pub written: RangeWrite<'a>,
+    /// The copies of the encoded commands the GPU makes before the execution; `None` executes the
+    /// buffer the kernel encoded.
+    pub copied: Option<CommandCopies<'a>>,
+}
+
+/// One call of the CPU's on an indirect command buffer ([`EncodedRange::host`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostCall {
+    /// `indirectRenderCommandAtIndex:` of `command`, and the calls on it.
+    Command {
+        command: u32,
+        steps: Vec<RenderCommandStep>,
+    },
+    /// `resetWithRange:` of `count` commands from `first`.
+    Reset { first: u32, count: u32 },
+}
+
+/// A buffer an encoder binds for commands that inherit its buffers ([`EncodedRange::inherited`]).
+#[derive(Clone, Copy, Debug)]
+pub struct InheritedBuffer {
+    /// Whether it is the fragment function's; else it is the vertex function's.
+    pub fragment: bool,
+    pub buffer: Handle,
+    pub offset: u64,
+    pub index: u32,
+}
+
+/// Copies of [`EncodedRange`]'s commands, made after the kernel encoded them and before the
+/// range's write, in the command buffer of the execution.
+#[derive(Clone, Copy, Debug)]
+pub struct CommandCopies<'a> {
+    /// Whether the copies land in the encoded buffer itself; else they land in a second buffer of
+    /// the same descriptor and count, its commands fresh, which the pass executes in its place.
+    pub within: bool,
+    pub by: CommandCopier<'a>,
+}
+
+/// What makes [`CommandCopies`].
+#[derive(Clone, Copy, Debug)]
+pub enum CommandCopier<'a> {
+    /// `copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:` of `count` commands
+    /// from `first`, to `to` and up.
+    Blit { first: u32, count: u32, to: u32 },
+    /// The kernel `function` of `library` over `count` threads: buffer 0 an argument buffer of two
+    /// `command_buffer`s, the copies' destination and their source, and buffer 1 `copies`.
+    Kernel {
+        library: Handle,
+        function: &'a str,
+        copies: Handle,
+        count: u32,
+    },
+    /// The `vertex void` function `function` of `library` in a rasterization-disabled pipeline
+    /// over a pass of its own, the same buffers at its vertex buffers 0 and 1, `drawPrimitives:` of
+    /// `count` points.
+    Vertex {
+        library: Handle,
+        function: &'a str,
+        copies: Handle,
+        count: u32,
+    },
+}
+
+/// A side's state of the function that makes [`CommandCopies`].
+#[derive(Clone, Debug)]
+pub enum CopyState<K, V> {
+    Kernel(K),
+    Vertex(V),
 }
 
 /// How [`EncodedRange`]'s range is written by the GPU, in the command buffer of the execution.

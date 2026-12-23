@@ -610,30 +610,40 @@ fn metal_frexp_and_ilogb_routines_decode() {
     for (name, f, elem, lanes) in [
         (
             "___metal_frexp_float_pthreadint32",
-            MathFn::Frexp,
+            MathFn::Frexp { denormals: false },
             Elem::F32,
             1,
         ),
         (
             "___metal_frexp_half_pthreadint32",
-            MathFn::Frexp,
+            MathFn::Frexp { denormals: false },
             Elem::F16,
             1,
         ),
         (
             "___metal_frexp_v3float_pthreadv3int32",
-            MathFn::Frexp,
+            MathFn::Frexp { denormals: false },
             Elem::F32,
             3,
         ),
         (
             "___metal_frexp_v16half_pthreadv16int32",
-            MathFn::Frexp,
+            MathFn::Frexp { denormals: false },
             Elem::F16,
             16,
         ),
-        ("___metal_ilogb_float", MathFn::Ilogb, Elem::F32, 1),
-        ("___metal_ilogb_v4half", MathFn::Ilogb, Elem::F16, 4),
+        (
+            "___metal_ilogb_float",
+            MathFn::Ilogb { denormals: false },
+            Elem::F32,
+            1,
+        ),
+        (
+            "___metal_ilogb_v4half",
+            MathFn::Ilogb { denormals: false },
+            Elem::F16,
+            4,
+        ),
     ] {
         let m = routine(name).unwrap_or_else(|| panic!("{name}"));
         assert_eq!((m.f, m.ty), (f, NumTy { elem, lanes }), "{name}");
@@ -657,6 +667,49 @@ fn metal_frexp_and_ilogb_routines_decode() {
         let args = [x, c.i32(mode)];
         let got = bind(template, &args, &c.table).expect("bind");
         assert_eq!(matches!(got, Bound::Air(_)), bound, "mode {mode}");
+    }
+}
+
+/// Metal 1.2 and 2.0 name the bit-field functions as runtime routines. Each spelling at each
+/// integer type of up to 32 bits and 4 lanes is the function its `air.` spelling is, with the same
+/// signature; another width, a half-named or a mismatched type stays an ordinary function.
+#[test]
+fn metal_bit_field_routines_are_the_air_functions() {
+    for (function, args, signs) in [
+        ("extract_bits", 1, ["s.", "u."]),
+        ("insert_bits", 2, ["s.", "u."]),
+        ("reverse_bits", 1, ["", ""]),
+    ] {
+        for width in [8, 16, 32] {
+            for lanes in 1..=4 {
+                for (sign, prefix) in signs.into_iter().zip(["", "u"]) {
+                    let vector = match lanes {
+                        1 => String::new(),
+                        _ => format!("v{lanes}"),
+                    };
+                    let ty = format!("_{vector}{prefix}int{width}");
+                    let name = format!("___metal_{function}{}", ty.repeat(args));
+                    let twin = air(&format!("air.{function}.{sign}{vector}i{width}"));
+                    let mut t = TypeTable::new();
+                    let decl = fn_ty(&mut t, &twin.signature());
+                    let got = classify(name.as_bytes(), sym(), decl, &t);
+                    assert_eq!(got, Some(DeclClass::Air(twin)), "{name}");
+                    assert!(is_intrinsic_name(name.as_bytes()), "{name}");
+                }
+            }
+        }
+    }
+    for name in [
+        "___metal_extract_bits_int64",
+        "___metal_extract_bits_float",
+        "___metal_extract_bits_",
+        "___metal_insert_bits_int32",
+        "___metal_insert_bits_int32_uint32",
+        "___metal_insert_bits_int32_int32_int32",
+        "___metal_reverse_bits_v1int32",
+        "___metal_reverse_bits_uuint32",
+    ] {
+        assert!(!is_intrinsic_name(name.as_bytes()), "{name}");
     }
 }
 

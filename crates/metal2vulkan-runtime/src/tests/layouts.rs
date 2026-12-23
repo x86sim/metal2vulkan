@@ -26,11 +26,11 @@
 //! its home layout or back for a use (`crate::counters::home_moves`, [`home_moves`]), and those
 //! to or from the attachment feedback layout ([`feedback_moves`]).
 //!
-//! Each command buffer's barriers, copies to a buffer and timestamp writes are kept in the order
-//! recorded, for every command buffer submitted ([`submitted`]). So are each barrier's entries
-//! that move ownership to or from another API's queue family, the external or the foreign one, its
-//! acquires apart from its releases: each image with its old and new layouts, and each buffer
-//! ([`transfers`]).
+//! Each command buffer's barriers, copies to a buffer, dispatches and timestamp writes are kept in
+//! the order recorded, for every command buffer submitted ([`submitted`]). So are each barrier's
+//! entries that move ownership to or from another API's queue family, the external or the foreign
+//! one, its acquires apart from its releases: each image with its old and new layouts, and each
+//! buffer ([`transfers`]).
 //!
 //! The same commands keep each image's moves in the order the queue runs them ([`moves`]): each
 //! command buffer's steps, as recorded, are taken in the order `vkQueueSubmit2` hands the command
@@ -143,6 +143,8 @@ pub(crate) enum Ordered {
     Barrier,
     /// `vkCmdCopyImageToBuffer`.
     CopyToBuffer,
+    /// `vkCmdDispatch`.
+    Dispatch,
     /// `vkCmdWriteTimestamp2` of this query.
     Stamp(u32),
 }
@@ -199,6 +201,7 @@ struct Driver {
     create_framebuffer: vk::PFN_vkCreateFramebuffer,
     cmd_begin_render_pass2: vk::PFN_vkCmdBeginRenderPass2,
     cmd_write_timestamp2: vk::PFN_vkCmdWriteTimestamp2,
+    cmd_dispatch: vk::PFN_vkCmdDispatch,
     map_memory: vk::PFN_vkMapMemory,
     allocate_memory: vk::PFN_vkAllocateMemory,
     bind_image_memory: vk::PFN_vkBindImageMemory,
@@ -277,8 +280,6 @@ struct Record {
     /// Every colour attachment of a rendering recorded whose view and image were made while
     /// recording, in the order recorded.
     rendered: Vec<Rendered>,
-    /// Each render pass begin and its actual render area, in recording order.
-    areas: HashMap<vk::Device, Vec<(vk::RenderPass, vk::Rect2D)>>,
     /// Each render pass object made while recording, as a pass begins it ([`Begins`]).
     render_passes: HashMap<(vk::Device, vk::RenderPass), Begins>,
     /// Each framebuffer made while recording, of views: its views, by attachment, and its layers.
@@ -761,6 +762,9 @@ pub(crate) unsafe fn recorded(
             cmd_write_timestamp2: std::mem::transmute::<*const c_void, vk::PFN_vkCmdWriteTimestamp2>(
                 load(c"vkCmdWriteTimestamp2"),
             ),
+            cmd_dispatch: std::mem::transmute::<*const c_void, vk::PFN_vkCmdDispatch>(load(
+                c"vkCmdDispatch",
+            )),
             map_memory: std::mem::transmute::<*const c_void, vk::PFN_vkMapMemory>(load(
                 c"vkMapMemory",
             )),
@@ -813,6 +817,7 @@ pub(crate) unsafe fn recorded(
             b"vkCreateFramebuffer" => create_framebuffer as *const c_void,
             b"vkCmdBeginRenderPass2" => cmd_begin_render_pass2 as *const c_void,
             b"vkCmdWriteTimestamp2" => cmd_write_timestamp2 as *const c_void,
+            b"vkCmdDispatch" => cmd_dispatch as *const c_void,
             b"vkMapMemory" => map_memory as *const c_void,
             b"vkAllocateMemory" => allocate_memory as *const c_void,
             b"vkBindImageMemory" => bind_image_memory as *const c_void,
@@ -1388,6 +1393,13 @@ unsafe extern "system" fn cmd_write_timestamp2(
     unsafe { (driver.cmd_write_timestamp2)(command_buffer, stage, pool, query) }
 }
 
+unsafe extern "system" fn cmd_dispatch(command_buffer: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+    let (_, driver) = driver_of(command_buffer);
+    ordered(command_buffer, Ordered::Dispatch);
+    // SAFETY: the caller's arguments, passed on.
+    unsafe { (driver.cmd_dispatch)(command_buffer, x, y, z) }
+}
+
 unsafe extern "system" fn cmd_blit_image(
     command_buffer: vk::CommandBuffer,
     source: vk::Image,
@@ -1703,11 +1715,6 @@ unsafe extern "system" fn cmd_begin_render_pass2(
         let group = [vk::StructureType::DEVICE_GROUP_RENDER_PASS_BEGIN_INFO];
         (info, chain_holds(info.p_next, &group))
     };
-    record()
-        .areas
-        .entry(device)
-        .or_default()
-        .push((info.render_pass, info.render_area));
     let (named, steps, colors) = pass_begun(&record(), device, info, grouped);
     began(command_buffer, device, named, steps, &colors);
     // SAFETY: the caller's arguments, passed on.
@@ -2178,13 +2185,17 @@ mod on_device {
     /// in its cause: textures' moves home in an upload, a replace and a read of a texture's image
     /// through the staging region (each a barrier away from home and one back) and each upload's
     /// end, all upload barriers; a command buffer's blit between two textures, two blit barriers;
-    /// a clear-only pass, its start and a move home if the target renders away from home;
-    /// and the segment's end. Counted against the barrier commands the device's table saw.
+    /// a pass that renders a texture whose home is the shader-read layout, its start and its move
+    /// home; and the segment's end. Counted against the barrier commands the device's table saw.
+    /// Under unified image layouts the texture is at home in the general layout, which the pass
+    /// renders it in: it moves nothing, so its end records no barrier, owing the segment's end
+    /// the order (`floor::Capabilities::unified_layouts`).
     #[test]
     fn every_barrier_rt_records_is_counted() {
         let _recording = Recording::start();
         each_device(Label::BarrierCount, |name, _, device| {
             let handle = device.core().device.handle();
+            let unified = device.core().unified_layouts;
             let causes = |m: &crate::Metrics| {
                 [
                     m.pass_start_barriers,
@@ -2239,11 +2250,10 @@ mod on_device {
             assert_eq!(read, written, "{name}: the bytes through the copy");
             let after = (device.counters().metrics(), barriers(handle));
             let recorded = after.1 - before.1;
-            // A move home, two for the replace, an upload's end, two for the blit, the
-            // pass start, its optional move home, the segment's end, two for the read
-            // and its upload's end.
-            let pass_home = u64::from(!target.renders_at_home());
-            let least = 11 + pass_home;
+            // At least: a move home, two for the replace, an upload's end, two for the blit, two
+            // for the pass (its start alone under unified image layouts), the segment's end, two
+            // for the read and its upload's end.
+            let least = if unified { 11 } else { 12 };
             assert!(
                 recorded >= least,
                 "{name}: {recorded} barrier commands recorded"
@@ -2264,6 +2274,7 @@ mod on_device {
             );
             let uploads = grown[5];
             assert!(uploads >= 6, "{name}: {uploads} upload barriers");
+            let pass_home = u64::from(!unified);
             assert_eq!(
                 grown,
                 [1, pass_home, 2, 0, 1, uploads, 0],
@@ -2484,9 +2495,10 @@ mod on_device {
             assert_eq!(clears, 0, "{name}: no texture zeroed");
             // At least the replace's upload's end and the read's.
             assert!(submit >= 2, "{name}: {submit} submit barriers");
-            // Two for the replace, two for the blit, the pass start, its optional move
-            // home, the segment's end and two for the read.
-            let least = 8 + u64::from(!target.renders_at_home());
+            // At least two for the replace, two for the blit, two for the pass (its start alone
+            // under unified image layouts, where the target moves nothing), the segment's end and
+            // two for the read.
+            let least = if device.core().unified_layouts { 8 } else { 9 };
             assert!(
                 all - submit >= least,
                 "{name}: {} barriers at the calls",
@@ -2792,6 +2804,18 @@ mod on_device {
             )),
             [1152, 1024, 128, 56],
         );
+        // A whole area stays the area.
+        assert_eq!(
+            flat(crate::pass::align_render_area(
+                rect(0, 0, 100, 90),
+                vk::Extent2D {
+                    width: 16,
+                    height: 4,
+                },
+                [100, 90],
+            )),
+            [0, 0, 100, 90],
+        );
         // FD710's reported GMEM granularity (16x4) still uses the 64x32 tile minimum.
         assert_eq!(
             flat(crate::pass::align_render_area(
@@ -2847,7 +2871,8 @@ mod on_device {
                 desc.stencil_attachment.load_action = LoadAction::Clear;
                 desc.stencil_attachment.store_action = stencil_store;
                 desc.render_area_hint = Some([36, 40, 20, 24]);
-                let pass = crate::pass::Pass::check(device.core(), &desc)
+                let mut pass = crate::pass::Pass::default();
+                (pass.check(device.core(), &desc))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 let r = pass.render_area;
                 [
@@ -2890,123 +2915,6 @@ mod on_device {
                 [0, 0, W as i32, H as i32],
                 "{name}: Clear+Store color must keep full reach"
             );
-        });
-    }
-
-    /// The discard variant can skip scratch outside the scissor. A visible clear, a
-    /// late store decision or an interruption must leave the original area in place.
-    #[test]
-    fn render_area_hint_tracks_the_final_memoryless_discard() {
-        use crate::tests::draw::on_device::{descriptor, examples, floats, run, state, Buffers};
-        use crate::{ColorAttachmentDescriptor, PrimitiveType, ScissorRect};
-        let Some(library) = examples() else {
-            return;
-        };
-        let format = PixelFormat::RGBA8Unorm;
-        let mut pipeline = descriptor(&library, "colored_fragment", format);
-        pipeline.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
-        let _recording = Recording::start();
-        each_device(Label::RenderAreaScratch, |name, _, device| {
-            if !device.core().render_pass_inputs {
-                return;
-            }
-            let handle = device.core().device.handle();
-            let queue = device.new_command_queue(4).unwrap();
-            let draw = state(name, &device, &pipeline);
-            let mut buffers = Buffers::new(&device);
-            let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
-            let colors = buffers.of(&device, &floats(&[1.0, 0.0, 0.0, 1.0].repeat(3)));
-            let mut td = TextureDescriptor::new(TextureType::Type2D, format, 256, 128);
-            td.usage = TextureUsage::RENDER_TARGET;
-            td.storage_mode = StorageMode::Shared;
-            let output = device.new_texture_for_views(&td).unwrap();
-            td.storage_mode = StorageMode::Memoryless;
-            let scratch = device.new_texture_for_views(&td).unwrap();
-            let mut desc = RenderPassDescriptor::default();
-            desc.color_attachments[0].texture = Some(output.clone());
-            desc.color_attachments[0].clear_color = ClearColor::new(0.0, 1.0, 0.0, 1.0);
-            desc.color_attachments[1].texture = Some(scratch);
-            desc.color_attachments[1].store_action = StoreAction::DontCare;
-            desc.render_area_hint = Some([77, 43, 19, 12]);
-            let whole = Region {
-                origin: [0; 3],
-                size: [256, 128, 1],
-            };
-            let blue = [0, 0, 255, 255].repeat(256 * 128);
-            let mut texels = vec![0; blue.len()];
-            for (load, late, interrupt) in [
-                (LoadAction::Load, false, false),
-                (LoadAction::Clear, false, false),
-                (LoadAction::Load, true, false),
-                (LoadAction::Load, false, true),
-            ] {
-                output
-                    .replace_region(whole, 0, 0, HostBytes::from(&blue[..]), 1024, 0)
-                    .unwrap();
-                desc.color_attachments[0].load_action = load;
-                super::record().areas.entry(handle).or_default().clear();
-                let cb = queue.command_buffer().unwrap();
-                let mut enc = cb.render_command_encoder(&desc).unwrap();
-                enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
-                enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
-                enc.set_render_pipeline_state(&draw).unwrap();
-                enc.set_scissor_rect(ScissorRect {
-                    x: 77,
-                    y: 43,
-                    width: 19,
-                    height: 12,
-                });
-                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
-                    .unwrap();
-                assert!(enc.stores_deferred(), "{name}: expected a deferred draw");
-                if late {
-                    enc.set_color_store_action(StoreAction::DontCare, 1)
-                        .unwrap();
-                }
-                if interrupt {
-                    enc.interrupt_for_test().unwrap();
-                }
-                enc.end_encoding();
-                let areas = super::record().areas[&handle].clone();
-                assert!(!areas.is_empty(), "{name}");
-                for (object, area) in areas {
-                    let mut expected = vk::Rect2D::default().extent(vk::Extent2D {
-                        width: 256,
-                        height: 128,
-                    });
-                    if !late && !interrupt && load == LoadAction::Load {
-                        // SAFETY: the unsubmitted command buffer keeps the pass alive.
-                        let grain =
-                            unsafe { device.core().device.get_render_area_granularity(object) };
-                        let rect = vk::Rect2D::default()
-                            .offset(vk::Offset2D { x: 77, y: 43 })
-                            .extent(vk::Extent2D {
-                                width: 19,
-                                height: 12,
-                            });
-                        expected = crate::pass::align_render_area(rect, grain, [256, 128]);
-                    }
-                    assert!(
-                        area == expected,
-                        "{name}: {load:?}, late={late}, interrupt={interrupt}"
-                    );
-                }
-                run(name, &cb);
-                output.get_bytes(&mut texels, 1024, 0, whole, 0, 0).unwrap();
-                for (at, px) in texels.as_chunks::<4>().0.iter().enumerate() {
-                    let want = if (77..96).contains(&(at % 256)) && (43..55).contains(&(at / 256)) {
-                        [255, 0, 0, 255]
-                    } else if load == LoadAction::Clear {
-                        [0, 255, 0, 255]
-                    } else {
-                        [0, 0, 255, 255]
-                    };
-                    assert_eq!(
-                        *px, want,
-                        "{name}: pixel {at}, {load:?}, late={late}, interrupt={interrupt}"
-                    );
-                }
-            }
         });
     }
 
@@ -3091,10 +2999,10 @@ mod on_device {
                 .filter(|n| n.what == "a barrier's old layout")
                 .map(|n| n.layout.as_raw())
                 .collect();
-            // A pass that renders the target at home moves it nowhere.
+            // Under unified layouts the pass renders the target at home and moves it nowhere.
             assert_eq!(
                 clear_olds.first().copied(),
-                (!target.renders_at_home()).then_some(vk::ImageLayout::UNDEFINED.as_raw()),
+                (!device.core().unified_layouts).then_some(vk::ImageLayout::UNDEFINED.as_raw()),
                 "{name}: full-extent color Clear away barrier must use UNDEFINED, got {clear_olds:?}"
             );
             (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))

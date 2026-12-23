@@ -6,10 +6,13 @@
 //!   `StageSource::Function` stage, take each `StageSource::Compiled` stage as it is (link and
 //!   relocate only: no decode, no lowering), link the stages, and relocate each module.
 //! - [`Device::compute_pipeline_key`] needs no decode. [`Device::render_pipeline_key`] decodes and
-//!   specializes a `Function` vertex stage (no lowering): its key includes the vertex-fetch
-//!   projection over the attributes it reads, and [`RenderPipelineKeys`] hands those inputs out so
-//!   the stage can be compiled on its own. It decodes a `Function` fragment stage only when a color
-//!   attachment has a signed-integer format: the fragment's key includes the ones it writes.
+//!   specializes each `Function` stage and selects a vertex stage's lowering, for the push bytes
+//!   its fragment stage's follow; it emits no module but a fragment function's where the
+//!   pipeline's private masks drop a sample. The vertex stage's key
+//!   includes the vertex-fetch projection over the attributes it reads, and [`RenderPipelineKeys`]
+//!   hands those inputs out so the stage can be compiled on its own; the fragment stage's includes
+//!   the signed-integer attachments it writes, the colors it writes that the pipeline has no
+//!   attachment for, and the indices it reads of its vertex function's.
 //!
 //! Every entry point runs under `catch_unwind`: a panic is `Internal(Panic)`. A compute pipeline's
 //! kernel compiles under its stage-input descriptor (`LoweringInputs::stage_input`), which a
@@ -30,7 +33,7 @@ use crate::error::{
     Attachment, ComputePipelineProblem, DescriptorError, Error, Feature, InternalError,
     InternalKind, MeshPipelineProblem, MetalAnswer, RuntimeInput, Unsupported,
 };
-use crate::library::{CompiledFunction, FunctionArtifact, FunctionCompileKey};
+use crate::library::{CompiledFunction, FunctionArtifact, FunctionCompileKey, FunctionStage};
 use crate::lower::select::LowerInputs;
 use crate::lower::simd::workgroup::arena_bytes;
 use crate::metal::PixelFormat;
@@ -107,20 +110,26 @@ pub struct RenderPipelineKeys {
 impl Device {
     /// The key a compile of `f` under `inp` produces, without decoding: the function's AIR hash and
     /// entry name, its constant values as supplied, this device's profile fingerprint, the
-    /// canonical lowering inputs, and its linked functions.
+    /// canonical lowering inputs, and its linked functions. An
+    /// [`object_payload`](LoweringInputs::object_payload) no larger than the function's own is the
+    /// compile's to drop, which only its decode shows: the key given with one is not the compile's,
+    /// so give it only where it exceeds the payload the function declares.
     pub fn function_compile_key(
         &self,
         f: &FunctionDescriptor,
         inp: &LoweringInputs,
     ) -> FunctionCompileKey {
         let info = f.function.info();
+        // What the compile settles by the stage alone (`given_inputs`).
+        let mut given = inp.clone();
+        given.open_cl_mode &= info.stage == FunctionStage::Kernel;
         let dynamic = dynamic_order(&f.function, &f.linked, &f.libraries);
         function_key(
             &info.air_hash,
             info.name,
             &f.constants,
             &self.profile_fingerprint(),
-            inp,
+            &given,
             (&linked_keys(&f.linked), &dynamic.key()),
         )
     }
@@ -450,7 +459,8 @@ impl Device {
                             Some(&varyings),
                             &uniform,
                         );
-                        let compiled = self.stage(source, inputs, &mut Meter::new(b))?;
+                        let compiled =
+                            self.fragment_stage(source, inputs, Some(entries), &mut Meter::new(b))?;
                         pass.sample_mask = crate::pipeline::private_state::shader_sample_mask(
                             d,
                             compiled.artifact(),
@@ -670,8 +680,6 @@ impl Device {
         })
     }
 
-    /// A stage from its source: compiled now under `inputs`, or taken as compiled (link and
-    /// relocate only) when it was compiled for this device's profile.
     /// [`Device::stage`] of a render pipeline's fragment stage `src`, reading a `Function`
     /// stage's specialized entry from `entries` where the pipeline made one there
     /// (`reads_primitive_id_varying`).
@@ -690,6 +698,8 @@ impl Device {
         }
     }
 
+    /// A stage from its source: compiled now under `inputs`, or taken as compiled (link and
+    /// relocate only) when it was compiled for this device's profile.
     fn stage(
         &self,
         src: &StageSource,
@@ -955,7 +965,12 @@ impl Device {
         }
         let compiled: Vec<&CompiledFunction> = std::iter::once(&vertex).chain(&fragment).collect();
         let artifacts: Vec<&FunctionArtifact> = compiled.iter().map(|c| c.artifact()).collect();
-        let linked = link(&artifacts, &LinkInputs::render_variant(d, v), p)?;
+        // A vertex function lowered apart under `VariantKey::pulled_attributes` links as it was
+        // lowered.
+        let mut linked_as = v.clone();
+        linked_as.pulled_attributes |= matches!(d.vertex, StageSource::Compiled(_))
+            && pulls_every_attribute(vertex.artifact());
+        let linked = link(&artifacts, &LinkInputs::render_variant(d, &linked_as), p)?;
         let mut stages = Vec::with_capacity(compiled.len());
         for (i, c) in compiled.iter().enumerate() {
             stages.push(stage_module(c, &linked, i)?);
@@ -1240,9 +1255,6 @@ fn invariant(detail: &str) -> Error {
     ))
 }
 
-/// The lowering inputs a `Function` kernel of compute pipeline `d` compiles under: its
-/// stage-input descriptor, its `maxCallStackDepth` when not Metal's default, 1, and its OpenCL
-/// mode.
 /// The lowering inputs a `Function` tile function of tile pipeline `d` compiles under: its color
 /// attachments' pixel formats, and its `maxCallStackDepth` when not Metal's default, 1.
 fn tile_inputs(d: &TileRenderPipelineDescriptor) -> LoweringInputs {
@@ -1578,6 +1590,17 @@ fn refuse_stencil_bits(fragment: Option<&CompiledFunction>) -> Result<(), Error>
     }
 }
 
+/// Whether vertex function `a` reads attributes and fetches every one of them itself
+/// (`VertexFetch::Pulled`).
+fn pulls_every_attribute(a: &FunctionArtifact) -> bool {
+    use crate::pipeline::lower_inputs::VertexFetch;
+    let attributes = a.interface.io.attributes();
+    !attributes.is_empty()
+        && attributes
+            .values()
+            .all(|(_, fetch)| matches!(fetch, VertexFetch::Pulled { .. }))
+}
+
 /// The stage of artifact `a` has the call stack its pipeline's `maxCallStackDepth` for it,
 /// `given`, sizes: a `Compiled` stage whose stack was sized for another depth is
 /// `InvalidDescriptor(MaxCallStackDepth)` (a `Function` stage is compiled under `given`).
@@ -1775,7 +1798,7 @@ fn uniform_written(a: &FunctionArtifact) -> std::collections::BTreeSet<VaryingKe
 /// The indices `a` writes when it is a vertex or mesh function, each of which its fragment stage
 /// reads from the raw varying `a` writes it to: it declares that varying's role among its outputs
 /// (`IoRole::ViewportIndex`, `IoRole::RenderTargetArrayIndex`), in every variant; and the
-/// primitive ID (`IoRole::PrimitiveId`).
+/// primitive ID (`IoRole::PrimitiveId`) and the indirect command (`IoRole::IndirectCommand`).
 fn raw_indices_written(a: &FunctionArtifact) -> RawIndices {
     let writes = |role: IoRole| {
         matches!(a.interface.stage, Stage::Vertex | Stage::Mesh)
@@ -1785,6 +1808,7 @@ fn raw_indices_written(a: &FunctionArtifact) -> RawIndices {
         viewport: writes(IoRole::ViewportIndex),
         layer: writes(IoRole::RenderTargetArrayIndex),
         primitive_id: writes(IoRole::PrimitiveId),
+        command: writes(IoRole::IndirectCommand),
     }
 }
 

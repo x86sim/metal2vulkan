@@ -308,7 +308,6 @@ surface! {
         struct UnwrittenFragmentInputs N;
     }
     "pipeline" => metal2vulkan::pipeline {
-        fn heap_sampler_capacity;
         fn heap_unused_while_pending;
         const SECOND_PLANE_SET;
         const OCCUPANCY_BINDING;
@@ -343,6 +342,7 @@ surface! {
         enum SampleAspect E;
         struct SampleBytes E;
         enum SampleWrite E;
+        enum TexelBytes E;
         struct VisibilityResults E;
         enum YCbCrDraw E;
         enum ConvertedLayout N;
@@ -428,6 +428,8 @@ surface! {
         enum StorageImageClass N;
         enum VertexFetch N;
         struct VertexFetchProjection N;
+        enum XrSrgbSamplers N;
+        struct XrSrgbState N;
         struct FunctionHandle O;
         struct IndirectDrawLayout O;
         struct RenderPipelineKeys N;
@@ -471,6 +473,7 @@ surface! {
         enum Dispatch N;
         enum DrawCall N;
         fn alpha_test_code;
+        fn tessellation_factor_scale;
         struct IndexBufferRef N;
         struct SamplerDescriptor N;
         struct StageInRegion N;
@@ -480,35 +483,11 @@ surface! {
         enum RateMapError N;
         const MAX_SCREEN_EXTENT;
         enum UnpinnedCompile N;
-        fn clamped_depth;
         struct AstcDecode N;
-        enum AstcTexels N;
         struct PvrtcDecode N;
         enum EtcDecode N;
-        enum EtcTexels N;
         fn function_table_entry_offset;
         fn function_table_header;
-        mod indirect_commands;
-    }
-    "bind::indirect_commands" => metal2vulkan::bind::indirect_commands {
-        enum Action E;
-        struct Bindings O;
-        struct BufferBinding E;
-        enum BufferStage E;
-        struct CommandBuffer O;
-        enum CommandBufferError E;
-        enum CommandDescriptor E;
-        struct CommandRecord E;
-        enum ComputeDispatch E;
-        struct Inheritance E;
-        enum RecordError E;
-        struct RecordView<'static> O;
-        struct RenderDraws E;
-        enum StateSource E;
-        const BINDING_COUNT;
-        const COMMAND_BUFFER_HEADER_BYTES;
-        const COMMAND_BYTES;
-        const THREADGROUP_BUFFER_ARGUMENT_COUNT;
     }
     "cache" => metal2vulkan::cache {
         type Hash256;
@@ -608,7 +587,7 @@ surface! {
         fn ycbcr_clear;
         fn extended_unorm_clear;
         fn extended_unorm_exchanged;
-        fn normalized_color;
+        fn clear_converted;
         fn second_plane;
         fn second_plane_clear;
         fn second_plane_attachments;
@@ -1718,7 +1697,6 @@ fn scanned_modules() -> Vec<&'static str> {
         "reflection",
         "pipeline",
         "bind",
-        "bind::indirect_commands",
         "cache",
         "metal",
         "metal::format",

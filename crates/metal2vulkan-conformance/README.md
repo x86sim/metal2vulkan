@@ -86,6 +86,18 @@ not a reading: it moves on every host under every load.
 
 It is off by default, and it has its own line of the exit status.
 
+```sh
+conformance repeat                            # each case against itself, on devices seconds old
+```
+
+A driver can answer wrongly for a fraction of a second while a device is young, and a replay passes
+that moment with one case in hand. `repeat` takes the cases that draw or work on a texture, a few
+on each device, and repeats them until the device is 10 seconds old, eight devices at once. An
+answer that is not the case's first on that device fails the command and is printed with its site
+and the device's age. It compares with no recording, so a case that answers wrongly every time is
+the replay's to find, and it leaves out the sites whose known-gaps row lists several answers for
+the venue.
+
 ## The known-gaps ledger
 
 `known-gaps-rt.tsv` holds the gaps we have written down as open. Each row is an **open bug with a todo
@@ -329,6 +341,8 @@ one.
 | `texture_fills`, `sample_fills` | Which bytes a texture fill, and a multisample sample fill, changed | carried; the per-format digests are the probes' own truncating formatter's, on an Apple M4 |
 | `texture_fills`' heap runs | Every byte of the heap one two-plane fill changed, where the per-format digest elided the run | run on Metal, through the fill's SPI selector |
 | `two_plane_heap_blits` | What a blit moved between two-plane textures placed in a heap | run on Metal |
+| `heap_plane_targets` | What a fragment function reads, through programmable blending, of an `RGB10A8_2P_XR10` target placed in a heap over a texture rendered just before it, twice in one command buffer | run on Metal |
+| `resolve_read_only` | Every byte of the buffer under a shader-read-only texture that a pass resolved four samples into, and a blit's read of the texture in the same command buffer | run on Metal |
 | `two_plane_copies` | What a blit or a fill moved across a two-plane surface's rows | run on Metal where the case fills nothing; carried where it does (`fillTexture:` is Apple SPI) |
 | `mesh_draws` | The texels each mesh threadgroup's primitive drew, and the grids Metal draws nothing for | run on Metal |
 | `mesh_barriers` | Whether a reader draw sees a writer draw's words across a memory barrier | run on Metal |
@@ -338,6 +352,7 @@ one.
 | `texture_view_casts` | A cube viewed as a 2D array (every level and face, and some) and as a 2D texture, a 2D texture as a 2D array, and six slices of a square 2D array as a cube: the view rendered into and the parent sampled, then the parent rendered into and the view sampled, and the view's type, levels and array length | run on Metal |
 | `indirect_private_types` | An indirect render command's read-back for each primitive type | carried; the getters are private |
 | `pixel_samplers` | A pixel-coordinate sampler's samples, through a slot, an argument buffer, a normalized control and a constexpr sampler | run on Metal |
+| `slot_argument_samplers` | A bound texture sampled and gathered, and one of two bound textures sampled, through the sampler an argument buffer holds | run on Metal |
 | `pixel_downscales` | A linear downscale by eight through a pixel-coordinate sampler, at seven texture sizes | run on Metal |
 | `chroma_pairs` | What a copy of a 4:2:2 chroma-pair texture moved, and what a kernel's `read()` of one answers | run on Metal |
 | `ycbcr_textures` | What Metal says about every two-plane YCbCr format's descriptors, and its `read()` of a `420v` surface's texels | the descriptors run on Metal; the texels carried, a YCbCr texture needs an IOSurface |
@@ -364,7 +379,9 @@ one.
 | `unmatched_varyings` | Whether a render pipeline links whose fragment input reads a varying at another numeric class, bit width or component count than its vertex function writes it, or at a key no output writes, and the bits such an input reads where it links | run on Metal |
 | `shared_exponent_draws` | The `RGB9E5Float` word a draw stores for a `half4` output converted from a `float4`, a `half4` output loaded as it is (every bit pattern), and a `float4` output, with and without fast math | run on Metal |
 | `storage_alias_writes` | The bytes a kernel's and a fragment function's `access::write` store into a `BGRA8Unorm`, `A8Unorm`, `BGR10A2Unorm`, `RGBX8Unorm`, `RGBX16Float`, `BGR10_XR` and `BGRA10_XR` texture, the formats the runtime writes through a storage alias where the device does not store them | run on Metal |
+| `usage_flags` | What a render pass leaves in a private texture made without `RenderTarget` usage (`ShaderRead`, `ShaderWrite` and `PixelFormatView` alone, in `BGRA8Unorm`, `RGBA16Float` and `R32Float`, and a slice of a 2D array and a face of a cube): a clear and a draw, then a load and a draw; and what a fragment function and a kernel read of a texture of `RenderTarget` usage alone, at a texture slot and through an argument buffer, after each of two passes into it, and a fragment function's reads of one of `BGR10_XR`, `BGR10_XR_sRGB`, `BGRA10_XR` and `RGB10A8_2P_XR10`, alpha included | run on Metal |
 | `vertex_attachment_reads` | What a vertex function reads of the texture its own pass renders at colour 0, at the level and slice the pass renders, handed to the fragment stage and written to colour 1: beside the pass's earlier draws, a barrier over the render targets after the fragment stage and before the vertex stage, a clear, the fragment function reading the same texels, the reading pipeline's colour 0 write mask none, a level the pass does not render, and an `RGBA8Unorm` target of managed storage and shader-write and pixel-format-view usage read through vertex texture slot 4 and fragment slot 0 in a draw of 16-bit indices; and the target's texels after the pass | run on Metal |
+| `write_after_read` | Whether a draw that reads colour 0 at its own pixels, fetched or through its texture, and stores what it read anywhere but there reads what lay there before the next draw's colour, by its early tests and what it writes | run on Metal |
 
 A carried answer is our own measurement of this chip, stated in the shape the case emits, and its
 case forbids re-recording with the reason why. Record mode refuses such a case rather than

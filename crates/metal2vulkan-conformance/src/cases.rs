@@ -36,9 +36,11 @@
 //! `tests::the_runtime_side_forwards_every_field_of_a_pipeline_spec`.
 
 pub mod alpha_coverage_pairs;
+pub mod alpha_to_one_formats;
 pub mod argument_encoder_crossings;
 pub mod argument_encoders;
 pub mod astc_textures;
+pub mod attached_depth_reads;
 pub mod attribute_formats;
 pub mod attribute_strides;
 pub mod bicubic_texel_classes;
@@ -114,6 +116,7 @@ pub mod half_write_nans;
 pub mod handler_waits;
 pub mod heap_facts;
 pub mod heap_metal_sizes;
+pub mod heap_plane_targets;
 pub mod host_detach;
 pub mod host_page_writes;
 pub mod imageblock_sizes;
@@ -140,6 +143,7 @@ pub mod nearest_positions;
 pub mod norm_storage_writes;
 pub mod one_level_filters;
 pub mod padded_blends;
+pub mod padded_plane_handles;
 pub mod pass_attachment_pairs;
 pub mod pass_bound_pairs;
 pub mod pass_bytes;
@@ -172,12 +176,14 @@ pub mod render_draw_forms;
 pub mod render_pass_descriptors;
 pub mod render_residency;
 pub mod render_state;
+pub mod resolve_read_only;
 pub mod resolve_then_load;
 pub mod resource_facts;
 pub mod rgb10a2_srgb;
 pub mod rotated_planes;
 pub mod rotated_targets;
 pub mod sample_fills;
+pub mod sample_position_reads;
 pub mod sample_positions;
 pub mod sampler_bind_clamps;
 pub mod sampler_crossings;
@@ -190,6 +196,7 @@ pub mod shared_exponent_draws;
 pub mod shared_exponent_storage;
 pub mod signed_remainders;
 pub mod simdgroup_lockstep;
+pub mod slot_argument_samplers;
 pub mod snorm_tile_store;
 pub mod sparse_heaps;
 pub mod sparse_mappings;
@@ -201,6 +208,7 @@ pub mod srgb_storage_fragment_writes;
 pub mod srgb_storage_writes;
 pub mod stage_in_regions;
 pub mod stage_in_unread;
+pub mod stencil_beside_depth_samples;
 pub mod stencil_resolve_pairs;
 pub mod stencil_resolved_sample;
 pub mod storage_alias_writes;
@@ -231,6 +239,7 @@ pub mod two_plane_heap_blits;
 pub mod two_plane_samples;
 pub mod two_plane_usages;
 pub mod unmatched_varyings;
+pub mod usage_flags;
 pub mod vector_word_phases;
 pub mod vertex_attachment_reads;
 pub mod vertex_attribute_strides;
@@ -240,17 +249,20 @@ pub mod vertex_formats;
 pub mod vertex_step_rate;
 pub mod vertex_stride_binds;
 pub mod viewport_cuts;
+pub mod viewport_maps;
 pub mod visibility;
 pub mod visibility_fetches;
 pub mod visible_tables;
 pub mod wide_int_attributes;
 pub mod wide_points;
+pub mod write_after_read;
 pub mod xr10_surface_planes;
 pub mod ycbcr_converted_targets;
 pub mod ycbcr_gathers;
 pub mod ycbcr_minify;
 pub mod ycbcr_plane_samples;
 pub mod ycbcr_plane_targets;
+pub mod ycbcr_ten_bit_codes;
 pub mod ycbcr_textures;
 
 use crate::case::Case;
@@ -476,6 +488,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
     for case in extended_range_gamut::masked() {
         cases.push(Box::new(case));
     }
+    for case in alpha_to_one_formats::all() {
+        cases.push(Box::new(case));
+    }
     for case in extended_range_gradients::draws() {
         cases.push(Box::new(case));
     }
@@ -489,6 +504,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.push(Box::new(texture_buffer_fills::groups()));
     cases.push(Box::new(texture_buffer_fills::long_fills()));
     cases.push(Box::new(two_plane_heap_blits::heap_blits()));
+    cases.push(Box::new(heap_plane_targets::HeapPlaneTargets));
     cases.push(Box::new(two_plane_copies::row_blits()));
     cases.push(Box::new(two_plane_copies::announced_row_blits()));
     cases.push(Box::new(two_plane_copies::pad_fills()));
@@ -610,6 +626,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.extend(ycbcr_gathers::all());
     cases.extend(ycbcr_plane_samples::all());
     cases.extend(ycbcr_plane_targets::all());
+    cases.extend(ycbcr_ten_bit_codes::all());
     cases.extend(ycbcr_converted_targets::all());
     cases.extend(xr10_surface_planes::all());
     cases.extend(compute_threadgroups::all());
@@ -648,6 +665,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.extend(tiled_textures::all());
     cases.extend(fresh_contents::all());
     cases.extend(sample_positions::all());
+    cases.extend(sample_position_reads::all());
     cases.extend(
         fetch_ordered::all()
             .into_iter()
@@ -696,6 +714,8 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.extend(sampler_bind_clamps::all());
     cases.extend(sampler_crossings::boxed());
     cases.extend(one_level_filters::all());
+    cases.extend(slot_argument_samplers::all());
+    cases.extend(padded_plane_handles::all());
     cases.extend(render_chains::boxed());
     cases.extend(compute_render_chains::boxed());
     cases.extend(draw_state_changes::boxed());
@@ -707,14 +727,19 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.extend(depth_stencil_space::all());
     cases.extend(depth_resolve_pairs::all());
     cases.extend(stencil_resolve_pairs::all());
+    cases.extend(stencil_beside_depth_samples::all());
     cases.extend(stencil_resolved_sample::all());
     cases.extend(layered_targets::all());
     cases.extend(pass_attachment_pairs::all());
     cases.extend(pass_bound_pairs::all());
     cases.extend(pass_sequence_actions::all());
+    cases.push(Box::new(resolve_read_only::ResolveReadOnly));
     cases.extend(resolve_then_load::all());
     cases.extend(pass_start_reads::all());
+    cases.extend(attached_depth_reads::all());
     cases.extend(vertex_attachment_reads::all());
+    cases.extend(usage_flags::all());
+    cases.extend(write_after_read::all());
     cases.push(Box::new(pass_unattached_colors::PassUnattachedColor));
     cases.push(Box::new(pass_unattached_between::PassUnattachedBetween));
     cases.extend(render_residency::all());
@@ -734,6 +759,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     cases.push(Box::new(function_constants_half3::FunctionConstantsHalf3));
     cases.push(Box::new(bicubic_texel_classes::BicubicTexelClasses));
     cases.extend(viewport_cuts::all());
+    cases.extend(viewport_maps::all());
     cases
 }
 

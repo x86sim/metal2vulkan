@@ -371,6 +371,37 @@ fn a_compiled_stage_answers_its_slot_writes_without_decoding() {
     );
 }
 
+/// A function's compile key is its compile's, whatever its stage: the inputs a compile settles by
+/// the stage alone (OpenCL mode a kernel's) are the key's too,
+/// so the artifact a consumer stored loads under the key it asked for.
+#[test]
+fn a_function_compile_key_is_its_compile_s_in_every_stage() {
+    let (Some(mesh), Some(kernel)) = (fixture("mesh_order"), fixture("store_const")) else {
+        return;
+    };
+    let mut open_cl = LoweringInputs::new();
+    open_cl.open_cl_mode = true;
+    for (stem, bc, entry) in [
+        ("amd-780m-radv", &mesh, "mesh_order_object"),
+        ("amd-780m-radv", &mesh, "mesh_order_mesh"),
+        ("amd-780m-radv", &kernel, "store_const"),
+    ] {
+        let dev = device(stem);
+        let library = Library::from_air(bc).expect("library");
+        let f = FunctionDescriptor::new(library.function(entry).expect("function"));
+        for inp in [&LoweringInputs::new(), &open_cl] {
+            let what = format!("{entry}, OpenCL mode {}", inp.open_cl_mode);
+            let compiled = (dev.compile_function(&f, inp, &Budget::standard()))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let key = dev.function_compile_key(&f, inp);
+            assert_eq!(compiled.key(), &key, "{what}");
+            let bytes = compiled.to_bytes();
+            crate::library::CompiledFunction::from_bytes_for_key(&bytes, &key, &dev)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        }
+    }
+}
+
 /// A `Compiled` stage is link and relocate only. The pipeline meter does no work (no decode, no
 /// lowering), and the result equals the `Function` path's.
 #[test]
@@ -514,29 +545,31 @@ fn function_keys_cover_their_inputs() {
     let multisampled = a.function_compile_key(&fd, &multisampled);
     assert_ne!(with_true, multisampled);
     assert_ne!(signed(&[0]), multisampled);
-    // So is OpenCL mode, which binds the hidden buffers and honors `air.convert`'s suffixes: a
-    // pipeline of either mode never takes the other's translation.
+    // So is a kernel's OpenCL mode, which binds the hidden buffers and honors `air.convert`'s
+    // suffixes: a pipeline of either mode never takes the other's translation. No other stage's
+    // compile reads it.
     let mut cl = LoweringInputs::new();
     cl.open_cl_mode = true;
-    let cl = a.function_compile_key(&fd, &cl);
-    assert_ne!(with_true, cl);
-    assert_ne!(multisampled, cl);
+    assert_eq!(with_true, a.function_compile_key(&fd, &cl));
+    let Some(bc) = fixture("store_const") else {
+        return;
+    };
+    let kernel = FunctionDescriptor::new(
+        Library::from_air(&bc)
+            .expect("library")
+            .function("store_const")
+            .expect("function"),
+    );
+    assert_ne!(
+        a.function_compile_key(&kernel, &none),
+        a.function_compile_key(&kernel, &cl)
+    );
     // So is the raw viewport index's varying.
     let mut viewport = LoweringInputs::new();
     viewport.viewport_index_varying = true;
     let viewport = a.function_compile_key(&fd, &viewport);
     assert_ne!(with_true, viewport);
     assert_ne!(multisampled, viewport);
-    // So is a flat variant, and a flat variant of the call's threadgroups.
-    let mut plain_flat = LoweringInputs::new();
-    plain_flat.flat_grid = true;
-    assert_ne!(with_true, a.function_compile_key(&fd, &plain_flat));
-    let mut call_flat = plain_flat.clone();
-    call_flat.call_threadgroups = true;
-    assert_ne!(
-        a.function_compile_key(&fd, &plain_flat),
-        a.function_compile_key(&fd, &call_flat)
-    );
     // So is the raw render target slice index's varying.
     let mut layer = LoweringInputs::new();
     layer.render_target_array_index_varying = true;
@@ -590,6 +623,72 @@ fn function_keys_cover_their_inputs() {
     assert_ne!(writes(&[(0, unorm)]), bgr10);
     assert_ne!(bgr10, unorm_colors(&[(1, metal::PixelFormat::BGR10XR)]));
     assert_ne!(bgr10, unorm_colors(&[(0, metal::PixelFormat::BGRA10XR)]));
+    // So are the slots bound to a `BGR10_XR_sRGB` texture, each slot, and whether one may be
+    // reached through a handle: a function lowered for neither is never taken for one that is.
+    let xr_srgb = |slots: &[u32], handles| {
+        let mut i = LoweringInputs::new();
+        i.xr_srgb_slots = (slots.iter())
+            .map(|&index| crate::pipeline::sym::SlotRef {
+                stage: crate::pipeline::sym::Stage::Vertex,
+                class: crate::pipeline::sym::SlotClass::Texture,
+                index,
+            })
+            .collect();
+        i.xr_srgb_handles = handles;
+        a.function_compile_key(&fd, &i)
+    };
+    // And the state such a slot is sampled under, where there is one: without a slot it is not read.
+    let state = |slots: &[u32], state| {
+        let mut i = LoweringInputs::new();
+        i.xr_srgb_slots = (slots.iter())
+            .map(|&index| crate::pipeline::sym::SlotRef {
+                stage: crate::pipeline::sym::Stage::Vertex,
+                class: crate::pipeline::sym::SlotClass::Texture,
+                index,
+            })
+            .collect();
+        i.xr_srgb_state = state;
+        a.function_compile_key(&fd, &i)
+    };
+    use crate::pipeline::{XrSrgbSamplers, XrSrgbState};
+    let common = XrSrgbState {
+        channels: true,
+        one_level: true,
+        samplers: XrSrgbSamplers::Common,
+    };
+    let unfiltered = XrSrgbState {
+        samplers: XrSrgbSamplers::Unfiltered,
+        ..common
+    };
+    assert_eq!(state(&[], common), with_true);
+    assert_eq!(state(&[0], XrSrgbState::default()), xr_srgb(&[0], false));
+    // A padded photo plane needs its own lowering even alongside an XR handle.
+    let padded = |xr| {
+        let mut i = LoweringInputs::new();
+        i.padded_handles = true;
+        i.xr_srgb_handles = xr;
+        a.function_compile_key(&fd, &i)
+    };
+    let mut uncoded = LoweringInputs::new();
+    uncoded.no_extended_slots = true;
+    let mut unhandled = LoweringInputs::new();
+    unhandled.no_extended_handles = true;
+    let keys = [
+        with_true,
+        padded(false),
+        padded(true),
+        xr_srgb(&[0], false),
+        xr_srgb(&[1], false),
+        xr_srgb(&[], true),
+        xr_srgb(&[0], true),
+        state(&[0], common),
+        state(&[0], unfiltered),
+        a.function_compile_key(&fd, &uncoded),
+        a.function_compile_key(&fd, &unhandled),
+    ];
+    for (i, key) in keys.iter().enumerate() {
+        assert!(!keys[..i].contains(key), "{i}");
+    }
 }
 
 /// A key without the emulated-simdgroups input and the later ones hashes the inputs as it did
@@ -629,19 +728,17 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", viewport_index_varying: false", "")
                 .replace(", max_call_stack_depth: None", "")
                 .replace(", open_cl_mode: false", "")
-                .replace(", flat_grid: false", "")
-                .replace(", call_threadgroups: false", "")
                 .replace(", render_target_array_index_varying: false", "")
                 .replace(", primitive_id_varying: false", "")
                 .replace(", primitive_id_indices: None", "")
                 .replace(", quad_primitive_ids: false", "")
                 .replace(", private_list: false", "")
                 .replace(", indirect_range: false", "")
+                .replace(", indirect_records: false", "")
                 .replace(", amplification_draws: None", "")
                 .replace(", color_writes: {}", "")
                 .replace(", primitive_varyings: {}", "")
                 .replace(", absent_varyings: {}", "")
-                .replace(", folded_groups: false", "")
                 .replace(", partial_threadgroups: false", "")
                 .replace(", extended_range: {}", "")
                 .replace(", extended_range_colors: {}", "")
@@ -651,7 +748,6 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", kept_imageblock_bytes: None", "")
                 .replace(", depth_clamp_range: false", "")
                 .replace(", rotated_weights: false", "")
-                .replace(", addressed_function_tables: false", "")
                 .replace(", unattached_colors: {}", "")
                 .replace(", sample_mask: None", "")
                 .replace(", alpha_test: None", "")
@@ -659,6 +755,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", read_only_tests: false", "")
                 .replace(", rotated_colors: {}", "")
                 .replace(", alpha_in_red_colors: {}", "")
+                .replace(", opaque_color: false", "")
                 .replace(", rotated_factors: {}", "")
                 .replace(", threadgroup_size_matches_tile_size: false", "")
                 .replace(", rotated_blends: {}", "")
@@ -670,6 +767,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", tessellation: None", "")
                 .replace(", region_viewports: false", "")
                 .replace(", depth_range_fold: false", "")
+                .replace(", viewport_fold: false", "")
                 .replace(", push_base: 0", "")
                 .replace(", word_bound_buffers: {}", "")
                 .replace(", uniform_constant_buffers: false", "")
@@ -680,7 +778,16 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", chroma_handles: false", "")
                 .replace(", two_plane_slots: {}", "")
                 .replace(", two_plane_handles: false", "")
+                .replace(", xr_srgb_slots: {}", "")
+                .replace(
+                    ", xr_srgb_state: XrSrgbState { channels: false, one_level: false, \
+                     samplers: Any }",
+                    "",
+                )
+                .replace(", xr_srgb_handles: false", "")
                 .replace(", padded_handles: false", "")
+                .replace(", no_extended_slots: false", "")
+                .replace(", no_extended_handles: false", "")
                 .replace(", input_attachments: {}", "")
                 .replace(", kept_colors: {}", "")
                 .replace(", tile_image_attachments: false", "")
@@ -2913,7 +3020,8 @@ fn the_interface_states_whether_the_function_writes_textures() {
 /// argument buffer's texture: a read (`argument_buffer_read`) and a write
 /// (`argument_buffer_array_write`), the argument buffer's own words being a bound slot. Through an
 /// address the function loads from a buffer: loads and stores (`ob2_loaded_pointer`) and an
-/// atomic, which reads and writes (`rd_tally_fragment`). Of these, the argument buffer's textures
+/// atomic, which reads and writes (`rd_tally_fragment`). Through the resource ID of an argument
+/// buffer's visible-function table: its words (`argument_table_dispatch`). Of these, the argument buffer's textures
 /// reached through their storage images: the write, and a read of an `access::read_write`
 /// texture (`abt_frag_storage`); a sample of one is not (`abt_frag_sample`). Reaching one with no
 /// read or write of its texels (`unbound_handles`): a bound texture sampled with an argument
@@ -2965,6 +3073,11 @@ fn the_interface_states_what_the_function_reaches_beyond_its_bound_slots() {
             "rd_tally_fragment",
             (true, true, false, true),
         ),
+        (
+            "uni_argument_tables",
+            "argument_table_dispatch",
+            (true, false, false, true),
+        ),
     ] {
         let Some(bc) = fixture(stem) else {
             return;
@@ -3004,8 +3117,7 @@ fn the_interface_states_what_the_function_reaches_beyond_its_bound_slots() {
 /// without a texel read or write through a texture loaded from it: a sampler beside a bound
 /// texture, a width query, a null test (of the handle, and of it merged with the null texture), a
 /// fence and a level-of-detail calculation. The analysis a compile runs states the reach of each,
-/// and no unbound read or write. It is read from the analysis, before selection, since a bound
-/// texture sampled through an argument buffer's sampler is refused there (`ArgumentBufferTextures`).
+/// and no unbound read or write.
 #[test]
 fn an_operation_through_a_handle_from_memory_reaches_beyond_the_bound_slots() {
     let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
@@ -3231,6 +3343,72 @@ fn a_pipeline_for_indirect_command_buffers_pulls_its_stage_in() {
     }
 }
 
+/// A vertex function lowered apart under `VariantKey::pulled_attributes` and given to
+/// `compile_render_pipeline` as its compiled stage links as it was lowered: its attribute pulled,
+/// at its layout's stride, static or per bind, with no fixed-function binding or attribute, where
+/// the same descriptor's own lowering fetches it in fixed function. Every stage passes L3.
+#[test]
+fn a_vertex_function_lowered_to_pull_its_stage_in_links_so() {
+    use crate::pipeline::compile::StageEntries;
+    use crate::pipeline::VertexStride;
+    let Some(bc) = fixture("icb_render_stride_template") else {
+        return;
+    };
+    let vertex = Library::from_air(&bc)
+        .expect("library")
+        .function("icb_render_stride_template")
+        .expect("vertex");
+    let budget = Budget::standard();
+    for stem in ["moltenvk-m3", "runtime-typical"] {
+        let dev = device(stem);
+        for (stride, pulled) in [
+            (Some(8), VertexStride::Static(8)),
+            (None, VertexStride::PerBind),
+        ] {
+            let function = FunctionDescriptor::new(vertex.clone());
+            let mut d = RenderPipelineDescriptor::new(StageSource::Function(function.clone()));
+            d.rasterization_enabled = false;
+            // The attribute's layout at buffer 1: buffer 0 is the function's `out`.
+            let mut v = VertexDescriptor::new();
+            v.layouts
+                .insert(1, VertexBufferLayoutDescriptor::new(stride));
+            v.attributes.insert(
+                0,
+                VertexAttributeDescriptor::new(metal::VertexFormat::UInt, 0, 1),
+            );
+            d.vertex_descriptor = Some(v);
+            for pull in [false, true] {
+                let what = format!("{stem}, stride {stride:?}, pulled {pull}");
+                let mut variant = crate::cache::VariantKey::new();
+                variant.pulled_attributes = pull;
+                let keys = dev
+                    .render_variant_key(&d, &variant, &budget, &StageEntries::new())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let inputs = keys.vertex_inputs.expect("vertex inputs");
+                let lowered = dev
+                    .compile_function(&function, &inputs, &budget)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let mut apart = d.clone();
+                apart.vertex = StageSource::Compiled(lowered);
+                let p = dev
+                    .compile_render_pipeline(&apart, &budget)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let input = &p.vertex_input;
+                let fixed = usize::from(!pull);
+                assert_eq!(input.bindings.len(), fixed, "{what}");
+                assert_eq!(input.attributes.len(), fixed, "{what}");
+                assert_eq!(input.pulled.len(), 1 - fixed, "{what}");
+                if pull {
+                    assert_eq!(input.pulled[0].stride, pulled, "{what}");
+                }
+                for stage in &p.stages {
+                    l3(&stage.spirv, &p.requirements, &dev);
+                }
+            }
+        }
+    }
+}
+
 /// A vertex function that writes `[[viewport_array_index]]` depends on the draw's viewport count,
 /// which its push window holds (`PushField::ViewportCount`), and writes the index as written to a
 /// flat varying (`IoRole::ViewportIndex`). In its pipeline a fragment
@@ -3353,4 +3531,41 @@ fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
             Some(Error::NeedsInput(RuntimeInput::ViewportIndex))
         );
     }
+}
+
+/// `fpv_swz_sample`, one sample of a slot lowered for `BGR10_XR_sRGB`, filters decoded texels under
+/// a stage bound of its module's weight with that filter; under one an instruction less it keeps
+/// the device's filter of the codes, lighter, so the filter takes no function past the bound.
+#[test]
+fn a_filter_of_decoded_texels_passes_no_stage_bound() {
+    use super::{compile_bounded, EntryRef, Request, StageBounds, SPIRV_WORDS};
+    use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
+    use crate::pipeline::PrecisionNote;
+    let Some(bc) = fixture("fpv_swizzled_reads") else {
+        return;
+    };
+    let mut inputs = LoweringInputs::new();
+    inputs.xr_srgb_slots.insert(SlotRef {
+        stage: Stage::Kernel,
+        class: SlotClass::Texture,
+        index: 0,
+    });
+    let consts = FunctionConstantValues::defaults();
+    let entry = EntryRef::Name("fpv_swz_sample");
+    let (_, p) = (crate::spirv::testing::committed_profiles().expect("profiles"))
+        .into_iter()
+        .next()
+        .expect("a profile");
+    let compiled = |compiled: u64| {
+        let r = Request::bitcode(&bc, entry, &consts, &[], &inputs);
+        let bounds = (SPIRV_WORDS, StageBounds { compiled });
+        let mut m = Meter::new(&Budget::default());
+        let (a, ..) = compile_bounded(&r, &p, &mut m, bounds, |_| ()).expect("the kernel");
+        assert!(a.precision.contains(&PrecisionNote::SrgbTexelDecode));
+        a.stats.entry_weight
+    };
+    let weight = compiled(StageBounds::MEASURED.compiled);
+    assert_eq!(compiled(weight), weight);
+    let kept = compiled(weight - 1);
+    assert!(kept < weight, "{kept} beside {weight}");
 }

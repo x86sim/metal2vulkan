@@ -11,7 +11,9 @@
 //!   [`Lat::Fc`]: the constant is undefined, and so is every pure operation on it but these: an
 //!   `and` with zero, an `or` with all ones and a `mul` by zero are that constant, a `select` on
 //!   an undefined condition is its false arm, and `air.normalize_function_constant_predicate`
-//!   makes it 0. A branch on an undefined condition takes its false way (its zero case or
+//!   makes it 0. An `insertelement`, `insertvalue` or `shufflevector` of one and of constants leaves
+//!   only the lanes or members it fills undefined, so it is the constant with zero there
+//!   ([`Folder::parts`]). A branch on an undefined condition takes its false way (its zero case or
 //!   default), and a pure instruction computing one is replaced by its type's zero (a pointer is
 //!   kept), so a use that survives (a store of it, a call argument, a return value) reads zero.
 //!   An operation that also reads a value only the run knows, and a PHI, keep what the run
@@ -66,7 +68,7 @@ use crate::ir::{Arena, BlockId, Body, Call, Callee, Const, ConstId, ConstTable, 
 use crate::ir::{ArgIdx, BinOp, FastMath, GlobalId, Idx, InstId, InstKind, Type, TypeId, Value};
 
 use super::const_loads;
-use super::fold::{FloatClass, Folder};
+use super::fold::{FloatClass, Folder, Parts};
 use super::rewrite::{apply, filled, invariant, scoped, BodyEdit};
 
 /// What an undefined value is undefined by: the unsupplied function constant of this index, or
@@ -88,6 +90,16 @@ pub(super) struct FcState {
     /// static initializer derived from an unsupplied one, whose reads are tainted the same way but
     /// which `air.is_function_constant_defined` may not name.
     pub decl: bool,
+    /// A global a static initializer left undefined in part: its other parts hold values and its
+    /// undefined ones zero, so it is read as any constant global, and a read of it names `index`.
+    pub partial: bool,
+}
+
+impl FcState {
+    /// Whether the global has no value at all, so that every read of it is undefined.
+    pub(super) fn undefined(&self) -> bool {
+        !self.supplied && !self.partial
+    }
 }
 
 /// The SCCP lattice: `Top`, then each constant and the undefined value (`Fc`, one more value, of
@@ -420,18 +432,32 @@ fn is_defined_arg(
     Some(g)
 }
 
-/// What leaves a constant with `value` undefined: its global's state when it is the address of
-/// an unsupplied constant or of a global derived from one, otherwise the lowest among its
-/// operands' (`operand` gives an operand's). [`Solver`]'s rule.
-fn const_taint(
-    value: &Const,
+/// Per constant, the [`Undefined`] of the global of `fcs` it is the address of where `named` takes
+/// that global's state, otherwise the lowest among its operands'.
+fn const_taints(
+    consts: &ConstTable,
     fcs: &HashMap<GlobalId, FcState>,
-    operand: impl Fn(ConstId) -> Option<Undefined>,
-) -> Option<Undefined> {
-    match value {
-        Const::GlobalAddr(g) => fcs.get(g).and_then(|f| (!f.supplied).then_some(f.index)),
-        v => v.children().iter().filter_map(|&ch| operand(ch)).min(),
+    named: impl Fn(&FcState) -> bool,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<Vec<Option<Undefined>>, Error> {
+    let mut taint = filled(m, held, consts.len(), None)?;
+    for (c, k) in consts.iter() {
+        m.tick(1)?;
+        let t = match &k.value {
+            Const::GlobalAddr(g) => fcs.get(g).filter(|f| named(f)).map(|f| f.index),
+            v => {
+                let operands = v.children().iter();
+                operands
+                    .filter_map(|ch| taint.get(ch.index()).copied().flatten())
+                    .min()
+            }
+        };
+        if let Some(slot) = taint.get_mut(c.index()) {
+            *slot = t;
+        }
     }
+    Ok(taint)
 }
 
 /// Whether `kind` is `air.normalize_function_constant_predicate`, which SCCP folds, an undefined
@@ -757,6 +783,9 @@ struct Solver<'b> {
     users: Vec<InstId>,
     /// Per constant present when SCCP started: the unsupplied function constant it depends on.
     taint: Vec<Option<Undefined>>,
+    /// Per constant present when SCCP started: what leaves the global it addresses undefined in
+    /// part ([`FcState::partial`]). Empty where no global is.
+    part: Vec<Option<Undefined>>,
     val: Vec<Lat>,
     /// The sets of constants `val` and the PHIs' slots name.
     sets: Sets,
@@ -845,23 +874,19 @@ impl<'b> Solver<'b> {
                 }
             });
         }
-        let consts = &cx.folder.consts;
-        let mut taint = filled(m, held, consts.len(), None)?;
-        for (c, k) in consts.iter() {
-            m.tick(1)?;
-            let t = const_taint(&k.value, cx.fcs, |ch| {
-                taint.get(ch.index()).copied().flatten()
-            });
-            if let Some(slot) = taint.get_mut(c.index()) {
-                *slot = t;
-            }
-        }
+        let consts = &*cx.folder.consts;
+        let taint = const_taints(consts, cx.fcs, FcState::undefined, m, held)?;
+        let part = match cx.fcs.values().any(|f| f.partial) {
+            true => const_taints(consts, cx.fcs, |f| f.partial, m, held)?,
+            false => Vec::new(),
+        };
         Ok(Solver {
             body,
             block_of,
             user_start,
             users,
             taint,
+            part,
             val: filled(m, held, n, Lat::Top)?,
             sets: Sets::default(),
             exec: filled(m, held, body.blocks.len(), false)?,
@@ -1087,6 +1112,51 @@ impl<'b> Solver<'b> {
             .make(answers.get_mut(..choices).unwrap_or(&mut []), m, held)
     }
 
+    /// The lattice value of an `insertelement`, `insertvalue` or `shufflevector` over `ops`: an
+    /// undefined operand beside constants leaves undefined only the lanes or members it fills
+    /// ([`Folder::parts`]); every other one is [`Solver::pure`]'s.
+    fn placed(
+        &mut self,
+        ops: &[Value],
+        cx: &mut Context<'_>,
+        m: &mut Meter,
+        held: &mut usize,
+        fold: impl Fn(&mut Folder<'_>, &[ConstId], &mut Meter) -> Result<Option<ConstId>, Error>,
+    ) -> Result<Lat, Error> {
+        let mut by: Option<Undefined> = None;
+        let mut top = false;
+        let mut parts = Vec::with_capacity(ops.len());
+        for &v in ops {
+            match self.lat(v) {
+                Lat::Const(c) => parts.push(Ok(c)),
+                Lat::Fc(i) => {
+                    by = Some(by.map_or(i, |j| j.min(i)));
+                    parts.push(Err(self.value_ty(v, cx)?));
+                }
+                Lat::Top => top = true,
+                Lat::Set(_) | Lat::Bottom => return self.pure(ops, cx, m, held, fold),
+            }
+        }
+        match by {
+            _ if top => Ok(Lat::Top),
+            None => self.pure(ops, cx, m, held, fold),
+            Some(by) => Ok(match cx.folder.parts(&parts, m, fold)? {
+                Parts::Known(c) => Lat::Const(c),
+                Parts::Undefined | Parts::Unfolded => Lat::Fc(by),
+            }),
+        }
+    }
+
+    /// The type of `v`, an instruction's value or a constant.
+    fn value_ty(&self, v: Value, cx: &Context<'_>) -> Result<TypeId, Error> {
+        match v {
+            Value::Inst(i) => self.body.insts.get(i).map(|inst| inst.ty),
+            Value::Const(c) => cx.folder.consts.ty(c),
+            Value::Arg(_) => None,
+        }
+        .ok_or_else(|| invariant("an undefined value without a type"))
+    }
+
     /// `a op b` with one operand undefined, where the other can decide it: that operand when it
     /// does ([`Folder::absorbs`]), and unknown while it is. `None` for every other pair.
     fn absorbed(&self, op: BinOp, a: Value, b: Value, cx: &Context<'_>) -> Option<Lat> {
@@ -1216,7 +1286,7 @@ impl<'b> Solver<'b> {
                 })?
             }
             InstKind::InsertElement { vec, elt, idx } => {
-                self.pure(&[*vec, *elt, *idx], cx, m, held, |f, c, m| match c {
+                self.placed(&[*vec, *elt, *idx], cx, m, held, |f, c, m| match c {
                     [v, e, x] => f.insert_element(ty, *v, *e, *x, m),
                     _ => Ok(None),
                 })?
@@ -1228,14 +1298,14 @@ impl<'b> Solver<'b> {
                 })?
             }
             InstKind::InsertValue { agg, val, indices } => {
-                self.pure(&[*agg, *val], cx, m, held, |f, c, m| match c {
+                self.placed(&[*agg, *val], cx, m, held, |f, c, m| match c {
                     [a, v] => f.insert_value(*a, *v, indices, m),
                     _ => Ok(None),
                 })?
             }
             InstKind::FNeg { v, .. } => self.pure(&[*v], cx, m, held, never)?,
             InstKind::ShuffleVector { a, b, mask } => {
-                self.pure(&[*a, *b], cx, m, held, |f, c, m| match c {
+                self.placed(&[*a, *b], cx, m, held, |f, c, m| match c {
                     [x, y] => f.shuffle(ty, *x, *y, mask, m),
                     _ => Ok(None),
                 })?
@@ -1623,6 +1693,19 @@ impl<'b> Solver<'b> {
                     }
                     _ => {}
                 }
+                if !self.part.is_empty() {
+                    // A global undefined in part folds as any constant one: the use of its address
+                    // names what leaves it so.
+                    let mut found = Vec::new();
+                    inst.kind.for_each_value(|v| {
+                        if let Value::Const(c) = v {
+                            found.extend(self.part.get(c.index()).copied().flatten());
+                        }
+                    });
+                    for k in found {
+                        read(&mut reads, k, m)?;
+                    }
+                }
                 let replaced = edit.replace.get(i.index()).is_some_and(Option::is_some);
                 match (&inst.kind, replaced) {
                     // A `select` decided on an undefined condition reads it.
@@ -1630,6 +1713,15 @@ impl<'b> Solver<'b> {
                         if let Lat::Fc(k) = self.lat(*c) {
                             read(&mut reads, k, m)?;
                         }
+                    }
+                    // A constant with a lane or member read as zero from an undefined operand.
+                    (
+                        InstKind::InsertElement { .. }
+                        | InstKind::InsertValue { .. }
+                        | InstKind::ShuffleVector { .. },
+                        true,
+                    ) if matches!(lat, Lat::Const(_)) => {
+                        self.reads_of(b, &inst.kind, &mut reads, m)?;
                     }
                     // An undefined value kept as itself (an address) reads nothing until its own
                     // kept uses do.

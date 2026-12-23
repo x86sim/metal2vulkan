@@ -16,11 +16,12 @@ use crate::archives::{
 };
 use crate::argument_encoders::{ArgumentDescriptorSpec, ArgumentWrite, EncoderFacts};
 use crate::case::{
-    Answer, ArgumentSlot, Bindings, CommandDraw, CoordinateProbe, EncodedRange, Failure,
-    FragmentFill, FragmentFilled, Handle, MappedCoordinates, MeshCommand, MeshFunctions,
-    MeshReflectionSpec, MeshStep, PassOutcome, RangeWrite, RateMapFacts, RateMapForm, RateMapLayer,
-    RateMapRequest, SamplerSpec, ShaderSource, Side, StageInRegion, StageInput, TextureRole,
-    TextureSpec, TileFacts, TilePipelineSpec, TileStep, Venue,
+    Answer, ArgumentSlot, Bindings, CommandCopier, CommandCopies, CommandDraw, CoordinateProbe,
+    CopyState, EncodedRange, Failure, FragmentFill, FragmentFilled, Handle, HostCall,
+    MappedCoordinates, MeshCommand, MeshFunctions, MeshReflectionSpec, MeshStep, PassOutcome,
+    RangeWrite, RateMapFacts, RateMapForm, RateMapLayer, RateMapRequest, SamplerSpec, ShaderSource,
+    Side, StageInRegion, StageInput, TextureRole, TextureSpec, TileFacts, TilePipelineSpec,
+    TileStep, Venue,
 };
 use crate::command_buffer_facts::CommandBufferFacts;
 use crate::compute_descriptors::{
@@ -89,7 +90,7 @@ use crate::transcript::Value;
 use crate::values::{PurgeableState, SparsePageSize, VisibilityResultType};
 use crate::visible_tables::{
     Asked, Binding, Entry, HandleFacts, LinkedList as SpecLinkedList, Made as MadeTable, Maker,
-    TableFacts, TableOutcome, TableSpec, Writes,
+    TableFacts, TableOutcome, TableSpec, Writes, FRAGMENT_VERTEX,
 };
 use metal2vulkan::library::LibraryType;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
@@ -2411,8 +2412,12 @@ impl Side for MetalSide {
                 descriptor.setVertexFunction(Some(&entry));
                 descriptor.setVertexLinkedFunctions(Some(&linked));
                 // The caller's vertex function returns nothing and the state has no fragment
-                // function, so the state rasterizes nothing and declares no attachment.
+                // function, so the state rasterizes nothing; it names an attachment only for a
+                // case that draws with it, into a pass that has one.
                 descriptor.setRasterizationEnabled(false);
+                if spec.runs() {
+                    draws_into_target(&descriptor);
+                }
                 let state = self
                     .device
                     .newRenderPipelineStateWithDescriptor_error(&descriptor)
@@ -2423,6 +2428,24 @@ impl Side for MetalSide {
                         )
                     })?;
                 MetalMaker::Render(state, MTLRenderStages(stage.stages().as_raw() as usize))
+            }
+            Maker::DrawingFragment => {
+                let descriptor = MTLRenderPipelineDescriptor::new();
+                let vertex = named(&caller, FRAGMENT_VERTEX)?;
+                descriptor.setVertexFunction(Some(&vertex));
+                descriptor.setFragmentFunction(Some(&entry));
+                descriptor.setFragmentLinkedFunctions(Some(&linked));
+                draws_into_target(&descriptor);
+                let state = self
+                    .device
+                    .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                    .map_err(|error| {
+                        Failure::named(
+                            "NewRenderPipelineState",
+                            error.localizedDescription().to_string(),
+                        )
+                    })?;
+                MetalMaker::Render(state, MTLRenderStages::Fragment)
             }
         };
         let registry = self.device.registryID();
@@ -2530,12 +2553,6 @@ impl Side for MetalSide {
                 MadeTable::answered(facts),
             ));
         };
-        let MetalMaker::Compute(state) = &maker else {
-            return Err(Failure::named(
-                "NoDispatch",
-                "a render stage's table has no dispatch in this family".to_owned(),
-            ));
-        };
         let out = self
             .device
             .newBufferWithLength_options(
@@ -2543,24 +2560,70 @@ impl Side for MetalSide {
                 MTLResourceOptions::StorageModeShared,
             )
             .ok_or_else(|| Failure::named("NewBuffer", "returned nil".to_owned()))?;
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
-        let encoder = command_buffer
-            .computeCommandEncoder()
-            .ok_or_else(|| Failure::named("ComputeCommandEncoder", "returned nil".to_owned()))?;
-        encoder.setComputePipelineState(state);
-        // SAFETY: the buffer is `threads * 4` bytes, which is what the kernel writes at slot 0,
-        // and the encoder outlives the call.
-        unsafe { encoder.setBuffer_offset_atIndex(Some(&out), 0, 0) };
-        if let (Binding::Bound, Some(table)) = (spec.binding, &table) {
-            // SAFETY: the table is this state's own and `TABLE_INDEX` is the index the fixture
-            // declares its `visible_function_table` at; the encoder outlives the call.
-            unsafe { encoder.setVisibleFunctionTable_atBufferIndex(Some(table), TABLE_INDEX) };
-        }
-        encoder.dispatchThreadgroups_threadsPerThreadgroup(size([threads, 1, 1]), size([1, 1, 1]));
-        encoder.endEncoding();
+        let bound: Option<&ProtocolObject<dyn MTLVisibleFunctionTable>> =
+            (table.as_deref()).filter(|_| spec.binding == Binding::Bound);
+        let command_buffer = match &maker {
+            MetalMaker::Compute(state) => {
+                let command_buffer = self
+                    .queue
+                    .commandBuffer()
+                    .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+                let encoder = command_buffer.computeCommandEncoder().ok_or_else(|| {
+                    Failure::named("ComputeCommandEncoder", "returned nil".to_owned())
+                })?;
+                encoder.setComputePipelineState(state);
+                // SAFETY: the buffer is `threads * 4` bytes, which is what the kernel writes at
+                // slot 0, the table is this state's own, `TABLE_INDEX` is the index the fixture
+                // declares its `visible_function_table` at, and the encoder outlives the calls.
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(&out), 0, 0);
+                    if bound.is_some() {
+                        encoder.setVisibleFunctionTable_atBufferIndex(bound, TABLE_INDEX);
+                    }
+                }
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    size([threads, 1, 1]),
+                    size([1, 1, 1]),
+                );
+                encoder.endEncoding();
+                command_buffer
+            }
+            MetalMaker::Render(state, stage) => {
+                let target = self.render_target(threads, 1)?;
+                let (command_buffer, encoder) = self.pass(&[target])?;
+                let encoder: &ProtocolObject<dyn MTLRenderCommandEncoder> = &encoder;
+                encoder.setRenderPipelineState(state);
+                // SAFETY: as the dispatch's bindings, each at the stage whose function the case's
+                // entry is; the draw's vertices are the points the vertex caller writes a word
+                // for each of, or the three of the fragment caller's own triangle.
+                unsafe {
+                    if *stage == MTLRenderStages::Fragment {
+                        encoder.setFragmentBuffer_offset_atIndex(Some(&out), 0, 0);
+                        if bound.is_some() {
+                            encoder
+                                .setFragmentVisibleFunctionTable_atBufferIndex(bound, TABLE_INDEX);
+                        }
+                        encoder.drawPrimitives_vertexStart_vertexCount(
+                            MTLPrimitiveType::Triangle,
+                            0,
+                            3,
+                        );
+                    } else {
+                        encoder.setVertexBuffer_offset_atIndex(Some(&out), 0, 0);
+                        if bound.is_some() {
+                            encoder.setVertexVisibleFunctionTable_atBufferIndex(bound, TABLE_INDEX);
+                        }
+                        encoder.drawPrimitives_vertexStart_vertexCount(
+                            MTLPrimitiveType::Point,
+                            0,
+                            threads as NSUInteger,
+                        );
+                    }
+                }
+                encoder.endEncoding();
+                command_buffer
+            }
+        };
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
         let status = Value::unit_variant(status_word(command_buffer.status()));
@@ -4646,13 +4709,18 @@ impl Side for MetalSide {
                     .newRenderPipelineStateWithDescriptor_error(&descriptor)
                     .map_err(|error| Failure::named("NewRenderPipelineState", error.to_string()))
             };
-        let kernel_function = function(self, run.library, run.kernel)?;
         let vertex_function = function(self, run.library, run.vertex)?;
         let fragment_function = function(self, run.library, run.fragment)?;
-        let kernel = self
-            .device
-            .newComputePipelineStateWithFunction_error(&kernel_function)
-            .map_err(|error| Failure::named("NewComputePipelineState", error.to_string()))?;
+        let kernel = match run.kernel {
+            None => None,
+            Some(name) => {
+                let function = function(self, run.library, name)?;
+                let state = (self.device).newComputePipelineStateWithFunction_error(&function);
+                Some(state.map_err(|error| {
+                    Failure::named("NewComputePipelineState", error.to_string())
+                })?)
+            }
+        };
         let state = render_state(&vertex_function, Some(&*fragment_function))?;
         let writer = match run.written {
             RangeWrite::Copied { .. } => None,
@@ -4670,26 +4738,90 @@ impl Side for MetalSide {
             run.command_types.as_raw() as usize,
         ));
         descriptor.setInheritPipelineState(true);
-        descriptor.setInheritBuffers(false);
+        descriptor.setInheritBuffers(run.inherited.is_some());
         descriptor.setMaxVertexBufferBindCount(run.bind_counts[0] as usize);
         descriptor.setMaxFragmentBufferBindCount(run.bind_counts[1] as usize);
-        // SAFETY: the kernel's threads encode exactly `commands` commands, each inside the count.
-        let icb = unsafe {
-            self.device
-                .newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
-                    &descriptor,
-                    run.commands as usize,
-                    MTLResourceOptions::StorageModeShared,
+        let commands = || {
+            // SAFETY: the kernels' threads encode or copy commands inside the count alone.
+            unsafe {
+                self.device
+                    .newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
+                        &descriptor,
+                        run.commands as usize,
+                        MTLResourceOptions::StorageModeShared,
+                    )
+            }
+            .ok_or_else(|| {
+                Failure::named(
+                    "NewIndirectCommandBuffer",
+                    format!("{} commands returned nil", run.commands),
                 )
+            })
+        };
+        let icb = commands()?;
+        for call in run.host {
+            // SAFETY: the case's commands and ranges lie in the buffer's.
+            match call {
+                HostCall::Command { command, steps } => {
+                    let encoded: Retained<ProtocolObject<dyn MTLIndirectRenderCommand>> =
+                        unsafe { icb.indirectRenderCommandAtIndex(*command as usize) };
+                    for step in steps {
+                        self.encode_render_command(&encoded, step)?;
+                    }
+                }
+                HostCall::Reset { first, count } => unsafe {
+                    icb.resetWithRange(NSRange::new(*first as usize, *count as usize));
+                },
+            }
         }
-        .ok_or_else(|| {
-            Failure::named(
-                "NewIndirectCommandBuffer",
-                format!("{} commands returned nil", run.commands),
-            )
-        })?;
+        // The buffer the pass executes: the encoded one, or the one its commands are copied into.
+        let executed = match run.copied {
+            Some(CommandCopies { within: false, .. }) => commands()?,
+            Some(CommandCopies { within: true, .. }) | None => icb.clone(),
+        };
+        let copier = match run.copied.map(|copied| copied.by) {
+            None | Some(CommandCopier::Blit { .. }) => None,
+            Some(CommandCopier::Kernel {
+                library,
+                function: name,
+                copies,
+                count,
+            }) => {
+                let copying = function(self, library, name)?;
+                let state = self
+                    .device
+                    .newComputePipelineStateWithFunction_error(&copying)
+                    .map_err(|error| {
+                        Failure::named("NewComputePipelineState", error.to_string())
+                    })?;
+                Some((CopyState::Kernel(state), copies, count))
+            }
+            Some(CommandCopier::Vertex {
+                library,
+                function: name,
+                copies,
+                count,
+            }) => {
+                let copying = function(self, library, name)?;
+                let state = render_state(&copying, None)?;
+                Some((CopyState::Vertex(state), copies, count))
+            }
+        };
         let arguments = self.buffer(&icb.gpuResourceID().to_raw().to_le_bytes())?;
         let arguments = Retained::from(self.held(arguments)?);
+        let copier = match copier {
+            None => None,
+            Some((state, copies, count)) => {
+                let mut ids = executed.gpuResourceID().to_raw().to_le_bytes().to_vec();
+                ids.extend(icb.gpuResourceID().to_raw().to_le_bytes());
+                let ids = self.buffer(&ids)?;
+                let buffers = [
+                    Retained::from(self.held(ids)?),
+                    Retained::from(self.held(copies)?),
+                ];
+                Some((state, buffers, count as usize))
+            }
+        };
         let retained = |side: &Self, handles: &[Handle]| {
             (handles.iter())
                 .map(|handle| side.held(*handle).map(Retained::from))
@@ -4724,33 +4856,121 @@ impl Side for MetalSide {
             .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
 
         // The kernel encodes the commands, one thread a command.
-        let compute = command_buffer
-            .computeCommandEncoder()
-            .ok_or_else(|| Failure::named("ComputeCommandEncoder", "returned nil".to_owned()))?;
-        compute.setComputePipelineState(&kernel);
-        // SAFETY: each buffer is at least as long as the kernel's binding reads, and the encoder
-        // outlives the calls.
-        unsafe {
-            compute.setBuffer_offset_atIndex(Some(&arguments), 0, 0);
-            for (index, buffer) in buffers.iter().enumerate() {
-                compute.setBuffer_offset_atIndex(Some(buffer), 0, index + 1);
+        if let Some(kernel) = &kernel {
+            let compute = command_buffer.computeCommandEncoder().ok_or_else(|| {
+                Failure::named("ComputeCommandEncoder", "returned nil".to_owned())
+            })?;
+            compute.setComputePipelineState(kernel);
+            // SAFETY: each buffer is at least as long as the kernel's binding reads, and the
+            // encoder outlives the calls.
+            unsafe {
+                compute.setBuffer_offset_atIndex(Some(&arguments), 0, 0);
+                for (index, buffer) in buffers.iter().enumerate() {
+                    compute.setBuffer_offset_atIndex(Some(buffer), 0, index + 1);
+                }
+            }
+            compute.useResource_usage(ProtocolObject::from_ref(&*icb), MTLResourceUsage::Write);
+            let threads = run.commands as usize;
+            compute.dispatchThreads_threadsPerThreadgroup(
+                MTLSize {
+                    width: threads,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: threads.min(64),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            compute.endEncoding();
+        }
+
+        if let Some(CommandCopies {
+            by: CommandCopier::Blit { first, count, to },
+            ..
+        }) = run.copied
+        {
+            let blit = command_buffer
+                .blitCommandEncoder()
+                .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil".to_owned()))?;
+            // SAFETY: the case's ranges lie in both buffers' commands.
+            unsafe {
+                blit.copyIndirectCommandBuffer_sourceRange_destination_destinationIndex(
+                    &icb,
+                    NSRange::new(first as usize, count as usize),
+                    &executed,
+                    to as usize,
+                );
+            }
+            blit.endEncoding();
+        }
+        let copy_uses = [
+            (&icb, MTLResourceUsage::Read),
+            (&executed, MTLResourceUsage::Write),
+        ];
+        match &copier {
+            None => {}
+            Some((CopyState::Kernel(kernel), buffers, count)) => {
+                let compute = command_buffer.computeCommandEncoder().ok_or_else(|| {
+                    Failure::named("ComputeCommandEncoder", "returned nil".to_owned())
+                })?;
+                compute.setComputePipelineState(kernel);
+                for (index, buffer) in buffers.iter().enumerate() {
+                    // SAFETY: each buffer is at least as long as the kernel's binding reads, and
+                    // the encoder outlives the call.
+                    unsafe { compute.setBuffer_offset_atIndex(Some(buffer), 0, index) };
+                }
+                for (commands, usage) in copy_uses {
+                    compute.useResource_usage(ProtocolObject::from_ref(&**commands), usage);
+                }
+                compute.dispatchThreads_threadsPerThreadgroup(
+                    MTLSize {
+                        width: *count,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: (*count).min(64),
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                compute.endEncoding();
+            }
+            Some((CopyState::Vertex(state), buffers, count)) => {
+                let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+                // SAFETY: attachment 0 is inside the eight every Metal pass holds.
+                let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+                color.setTexture(Some(&target));
+                let encoder = command_buffer
+                    .renderCommandEncoderWithDescriptor(&pass)
+                    .ok_or_else(|| {
+                        Failure::named("RenderCommandEncoder", "returned nil".to_owned())
+                    })?;
+                for (commands, usage) in copy_uses {
+                    encoder.useResource_usage_stages(
+                        ProtocolObject::from_ref(&**commands),
+                        usage,
+                        MTLRenderStages::Vertex,
+                    );
+                }
+                encoder.setRenderPipelineState(state);
+                // SAFETY: each buffer is at least as long as the function's binding reads, and the
+                // encoder outlives the calls.
+                unsafe {
+                    for (index, buffer) in buffers.iter().enumerate() {
+                        encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, index);
+                    }
+                    encoder.drawPrimitives_vertexStart_vertexCount(
+                        MTLPrimitiveType::Point,
+                        0,
+                        *count,
+                    );
+                }
+                encoder.endEncoding();
             }
         }
-        compute.useResource_usage(ProtocolObject::from_ref(&*icb), MTLResourceUsage::Write);
-        let threads = run.commands as usize;
-        compute.dispatchThreads_threadsPerThreadgroup(
-            MTLSize {
-                width: threads,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: threads.min(64),
-                height: 1,
-                depth: 1,
-            },
-        );
-        compute.endEncoding();
 
         if let RangeWrite::Copied { from } = run.written {
             let from = self.held(from)?;
@@ -4809,11 +5029,23 @@ impl Side for MetalSide {
             );
         }
         encoder.setRenderPipelineState(&state);
+        for bound in run.inherited.unwrap_or_default() {
+            let buffer = Some(self.held(bound.buffer)?);
+            let (offset, index) = (bound.offset as usize, bound.index as usize);
+            // SAFETY: each buffer holds from its offset what the function reads of it, and the
+            // side keeps it past the command buffer.
+            unsafe {
+                match bound.fragment {
+                    true => encoder.setFragmentBuffer_offset_atIndex(buffer, offset, index),
+                    false => encoder.setVertexBuffer_offset_atIndex(buffer, offset, index),
+                }
+            }
+        }
         // SAFETY: the range lies at the offset of the range buffer, a multiple of 4, and the
         // commands' state inherits the pipeline set just above.
         unsafe {
             encoder.executeCommandsInBuffer_indirectBuffer_indirectBufferOffset(
-                &icb,
+                &executed,
                 &range,
                 run.offset as usize,
             );
@@ -5456,20 +5688,7 @@ impl Side for MetalSide {
                 false,
             )
         };
-        let mut usage = MTLTextureUsage::RenderTarget;
-        if spec.shader_read {
-            usage |= MTLTextureUsage::ShaderRead;
-        }
-        if spec.shader_write {
-            usage |= MTLTextureUsage::ShaderWrite;
-        }
-        if spec.pixel_format_view {
-            usage |= MTLTextureUsage::PixelFormatView;
-        }
-        if spec.unknown_usage {
-            usage = MTLTextureUsage::Unknown;
-        }
-        descriptor.setUsage(usage);
+        descriptor.setUsage(target_usage(spec));
         descriptor.setStorageMode(match (spec.shared, spec.managed) {
             (true, _) => MTLStorageMode::Shared,
             (false, true) => MTLStorageMode::Managed,
@@ -5500,18 +5719,24 @@ impl Side for MetalSide {
             // both on every device; the descriptor is this call's own.
             unsafe { descriptor.setSampleCount(spec.samples as usize) };
         }
-        let texture = self
-            .device
-            .newTextureWithDescriptor(&descriptor)
-            .ok_or_else(|| {
-                Failure::named(
-                    "NewTextureWithDescriptor",
-                    format!(
-                        "a {:?} {}x{} target at {} samples of {:?} returned nil",
-                        spec.format, spec.size[0], spec.size[1], spec.samples, spec.shape
-                    ),
-                )
-            })?;
+        let made = match &spec.heap {
+            // SAFETY: the offset is the case's own, a multiple of the placement's alignment, and the
+            // heap holds the target from there, which the case states.
+            Some(place) => unsafe {
+                self.held_heap(place.heap)?
+                    .newTextureWithDescriptor_offset(&descriptor, place.offset as usize)
+            },
+            None => self.device.newTextureWithDescriptor(&descriptor),
+        };
+        let texture = made.ok_or_else(|| {
+            Failure::named(
+                "NewTextureWithDescriptor",
+                format!(
+                    "a {:?} {}x{} target at {} samples of {:?} returned nil",
+                    spec.format, spec.size[0], spec.size[1], spec.samples, spec.shape
+                ),
+            )
+        })?;
         Ok(keep(&mut self.textures, texture))
     }
 
@@ -7971,20 +8196,7 @@ impl MetalSide {
                 false,
             )
         };
-        let mut usage = MTLTextureUsage::RenderTarget;
-        if spec.shader_read {
-            usage |= MTLTextureUsage::ShaderRead;
-        }
-        if spec.shader_write {
-            usage |= MTLTextureUsage::ShaderWrite;
-        }
-        if spec.pixel_format_view {
-            usage |= MTLTextureUsage::PixelFormatView;
-        }
-        if spec.unknown_usage {
-            usage = MTLTextureUsage::Unknown;
-        }
-        descriptor.setUsage(usage);
+        descriptor.setUsage(target_usage(spec));
         // A texture over a buffer holds the buffer's own bytes, so its storage is the buffer's.
         descriptor.setStorageMode(MTLStorageMode::Shared);
         let texture = buffer
@@ -8034,20 +8246,7 @@ impl MetalSide {
                 false,
             )
         };
-        let mut usage = MTLTextureUsage::RenderTarget;
-        if spec.shader_read {
-            usage |= MTLTextureUsage::ShaderRead;
-        }
-        if spec.shader_write {
-            usage |= MTLTextureUsage::ShaderWrite;
-        }
-        if spec.pixel_format_view {
-            usage |= MTLTextureUsage::PixelFormatView;
-        }
-        if spec.unknown_usage {
-            usage = MTLTextureUsage::Unknown;
-        }
-        descriptor.setUsage(usage);
+        descriptor.setUsage(target_usage(spec));
         descriptor.setStorageMode(MTLStorageMode::Shared);
         let framebuffer_only = objc2::sel!(setFramebufferOnly:);
         let rotation = objc2::sel!(setRotation:);
@@ -8186,6 +8385,22 @@ fn queried_descriptor(query: &HeapTextureQuery) -> Retained<MTLTextureDescriptor
     descriptor.setStorageMode(storage_mode(query.storage).0);
     descriptor.setAllowGPUOptimizedContents(query.gpu_optimized);
     descriptor
+}
+
+/// The usage a render target's descriptor states.
+fn target_usage(spec: &TargetSpec) -> MTLTextureUsage {
+    if spec.unknown_usage {
+        return MTLTextureUsage::Unknown;
+    }
+    [
+        (spec.rendered, MTLTextureUsage::RenderTarget),
+        (spec.shader_read, MTLTextureUsage::ShaderRead),
+        (spec.shader_write, MTLTextureUsage::ShaderWrite),
+        (spec.pixel_format_view, MTLTextureUsage::PixelFormatView),
+    ]
+    .into_iter()
+    .filter(|(stated, _)| *stated)
+    .fold(MTLTextureUsage::empty(), |all, (_, usage)| all | usage)
 }
 
 /// What a texture Metal laid over a buffer answers of itself: every getter the runtime's `Texture`
@@ -12208,6 +12423,13 @@ type AskedHandle<'a> = (
     &'a str,
     Option<Retained<ProtocolObject<dyn MTLFunctionHandle>>>,
 );
+
+/// `descriptor`'s colour attachment 0 in the format of [`Side::render_target`]'s target.
+fn draws_into_target(descriptor: &MTLRenderPipelineDescriptor) {
+    // SAFETY: attachment 0 is inside the eight every Metal pipeline descriptor holds.
+    let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setPixelFormat(TARGET_PIXEL_FORMAT);
+}
 
 /// The pipeline state a case's handles and table come from, on this side: a compute state, or a
 /// render state and the one stage the case asks about.

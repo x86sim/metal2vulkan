@@ -1,10 +1,12 @@
 //! Command queues, command buffers and events, under a device cfg on every device of the cfg's
 //! kind: states, handlers and refusals; holds per segment; the host floor; host values racing GPU
-//! signals; listeners; abandon; quiesce and its second call; teardown from a handler, waited for,
+//! signals; listeners; abandon; quiesce and its second call, with a group held for room, and with
+//! threads waiting for a queue's place; teardown from a handler, waited for,
 //! and with work held, which holds no handle of the device; refusals of what has started; a loss; a released block kept until its last
 //! command buffer retires; a block whose last handle drops freed once its last command buffer
 //! retires; a block's clones, one dropped giving nothing back, and a handle outliving its
-//! device; the thread gauge holding the device's four threads as it is made; a command buffer
+//! device; a queue keeping the emptied records of at most 64 retired command buffers, whatever its
+//! maximum; the thread gauge holding the device's four threads as it is made; a command buffer
 //! joining a held group only within the group's expected GPU run; the uploads of two commits
 //! whose command buffers join one submission taking the submit thread's barriers once; each
 //! member of a group sent member by member signalling its own progress value, and its writes to
@@ -65,7 +67,7 @@ fn every_encoder_moves_what_its_command_buffer_records_into_within_its_bound() {
         (
             "a compute encoder, as its making returns it",
             std::mem::size_of::<Result<ComputeCommandEncoder, crate::Error>>(),
-            448 + 64,
+            464 + 64,
         ),
         (
             "a render encoder, as its making returns it",
@@ -92,8 +94,8 @@ fn every_encoder_moves_what_its_command_buffer_records_into_within_its_bound() {
 }
 
 /// A span from a scheduling to a GPU start lies under the GPU spans kept as their union clipped
-/// to it: overlapping spans count once, one outside it not at all, one of no length is not kept,
-/// and past `SPANS_KEPT` the oldest are no longer kept.
+/// to it, whatever order they came in: overlapping spans count once, one outside it not at all,
+/// one of no length is not kept, and past `SPANS_KEPT` spans apart the oldest are no longer kept.
 #[test]
 fn a_span_counts_the_part_under_the_latest_gpu_spans_once() {
     let mut spans = Spans::new();
@@ -113,14 +115,22 @@ fn a_span_counts_the_part_under_the_latest_gpu_spans_once() {
     assert_eq!(spans.covered(25, 65), 20);
     assert_eq!(spans.covered(40, 60), 0);
     assert_eq!(spans.covered(100, 100), 0);
+    // One that joins three into one, out of their order.
+    spans.push((65, 95));
+    assert_eq!(spans.covered(0, 500), 30 + 140 + 100);
+    // One earlier than them all, and one within another.
+    spans.push((2, 4));
+    spans.push((310, 320));
+    assert_eq!(spans.covered(0, 500), 2 + 30 + 140 + 100);
     for at in 0..SPANS_KEPT as u64 {
-        spans.push((1_000 + at, 1_001 + at));
+        spans.push((1_000 + 2 * at, 1_001 + 2 * at));
     }
     assert_eq!(spans.covered(0, 1_000), 0, "the first spans no longer kept");
-    assert_eq!(
-        spans.covered(1_000, 1_000 + SPANS_KEPT as u64),
-        SPANS_KEPT as u64
-    );
+    let kept = SPANS_KEPT as u64;
+    assert_eq!(spans.covered(1_000, 1_000 + 2 * kept), kept);
+    spans.push((10, 20));
+    assert_eq!(spans.covered(0, 1_000), 0, "one before every span kept");
+    assert_eq!(spans.covered(0, 1_000 + 2 * kept), kept);
 }
 
 /// A command buffer's span from its GPU end to its handlers splits at the round's host times,
@@ -233,8 +243,9 @@ fn draws_push_only_words_between_the_first_and_last_change() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::buffer::BufferObject;
-    use crate::device::lock;
+    use crate::device::{lock, Core};
     use crate::floor::{buffer_memory_bits, choose, BelowFloor};
+    use crate::memory::{AheadHold, IdleClockHold};
     use crate::submit::{GROUP_RUN, IN_FLIGHT, UNSEEN_JOINS};
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::tests::labels::Label;
@@ -244,7 +255,7 @@ pub(crate) mod on_device {
         DispatchType, Error, Fence, Gauges, Instance, MemoryClass, Metrics, Refusal, SharedEvent,
     };
     use ash::vk;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -305,6 +316,36 @@ pub(crate) mod on_device {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// The pool held with a wholly free unit in each class ([`stocked`]), until its holds drop.
+    /// A test that needs the makes ahead of need to go on keeps its `clock` alone.
+    pub(crate) struct Stocked<'a> {
+        /// The idle clock: the device is never quiet, and what becomes idle stays.
+        pub(crate) clock: IdleClockHold<'a>,
+        /// The block-maker thread's makes ahead of need.
+        pub(crate) ahead: AheadHold<'a>,
+    }
+
+    /// Waits until the device made its internals and holds a wholly free unit of each class, and
+    /// holds the pool there, so its allocations move only with the test's own calls.
+    ///
+    /// The idle clock is held first. A device quiet for a second gives back the unit of a class
+    /// that holds no block and makes no other before its next event, so a wait for the units with
+    /// the clock running never ends on a host that runs the test or the block-maker thread a
+    /// second late. A class whose make failed (a card whose memory others hold) gets none before
+    /// its next take, so a failed make is tried again.
+    pub(crate) fn stocked(core: &Core) -> Stocked<'_> {
+        let pool = &core.pool;
+        pool.await_internals();
+        let clock = pool.hold_idle_clock();
+        within("a wholly free unit in each class", || {
+            pool.retry_failed();
+            pool.await_pass();
+            pool.stocked(MemoryClass::Private) && pool.stocked(MemoryClass::Shared)
+        });
+        let ahead = pool.hold_ahead();
+        Stocked { clock, ahead }
     }
 
     /// The matrix's leak records: each kind's live count once the device is gone.
@@ -427,15 +468,26 @@ pub(crate) mod on_device {
         /// `VK_EXT_shader_stencil_export`: the device draws a fragment function's `[[stencil]]`
         /// output by bits (`depth_stencil::BitDraws`).
         StencilExport,
+        /// `VK_EXT_attachment_feedback_loop_layout`: the device renders through render pass
+        /// objects, and a draw reads an attachment of its pass in place through its input
+        /// attachment, or through a copy (`crate::render_pass`).
+        FeedbackLoop,
+        /// `VK_EXT_device_generated_commands`: the device runs an indirect command buffer's
+        /// commands as multi-draws over their records (`crate::indirect::Form::Draws`).
+        GeneratedCommands,
     }
 
     impl Without {
         /// The extensions the view leaves out.
         fn extensions(self) -> &'static [&'static std::ffi::CStr] {
             const STENCIL_EXPORT: &[&std::ffi::CStr] = &[ash::ext::shader_stencil_export::NAME];
+            const FEEDBACK_LOOP: &[&std::ffi::CStr] =
+                &[ash::ext::attachment_feedback_loop_layout::NAME];
             match self {
                 Without::Calibration => &crate::floor::CALIBRATED_TIMESTAMP_EXTENSIONS,
                 Without::StencilExport => STENCIL_EXPORT,
+                Without::FeedbackLoop => FEEDBACK_LOOP,
+                Without::GeneratedCommands => &[crate::dgc::NAME],
             }
         }
 
@@ -444,6 +496,8 @@ pub(crate) mod on_device {
             match self {
                 Without::Calibration => ", without calibration",
                 Without::StencilExport => ", without stencil export",
+                Without::FeedbackLoop => ", without the feedback loop",
+                Without::GeneratedCommands => ", without generated commands",
             }
         }
 
@@ -452,6 +506,8 @@ pub(crate) mod on_device {
             match self {
                 Without::Calibration => test.uncalibrated(),
                 Without::StencilExport => test.without_stencil_export(),
+                Without::FeedbackLoop => test.without_feedback_loop(),
+                Without::GeneratedCommands => test.without_generated_commands(),
             }
         }
 
@@ -466,8 +522,10 @@ pub(crate) mod on_device {
     /// extensions, once more opened through the view of a device that lists none of them
     /// (`DeviceOptions::without`). The second run's name is the device's with
     /// [`Without::named`]'s words after it, and its label [`Without::label`]: the test's with
-    /// [`UNCALIBRATED`](crate::tests::labels::UNCALIBRATED) or
-    /// [`WITHOUT_STENCIL_EXPORT`](crate::tests::labels::WITHOUT_STENCIL_EXPORT) after it.
+    /// [`UNCALIBRATED`](crate::tests::labels::UNCALIBRATED),
+    /// [`WITHOUT_STENCIL_EXPORT`](crate::tests::labels::WITHOUT_STENCIL_EXPORT),
+    /// [`WITHOUT_FEEDBACK_LOOP`](crate::tests::labels::WITHOUT_FEEDBACK_LOOP) or
+    /// [`WITHOUT_GENERATED_COMMANDS`](crate::tests::labels::WITHOUT_GENERATED_COMMANDS) after it.
     pub(crate) fn each_device_and_without(
         test: Label,
         without: Without,
@@ -820,7 +878,7 @@ pub(crate) mod on_device {
             // SAFETY: the progress semaphore is the device's.
             let held = unsafe { core.device.get_semaphore_counter_value(progress) }
                 .unwrap_or_else(|error| panic!("{name}: the progress counter: {error}"));
-            let wait = |value| crate::complete::reached_by_wait(&core.device, progress, value);
+            let wait = |value| crate::complete::reached_by_wait(&core, progress, value);
             assert_eq!(
                 wait(held),
                 Ok(true),
@@ -935,6 +993,37 @@ pub(crate) mod on_device {
             }
             drop((local, foreign, other));
             drop((a, b, arena, queue, single, event, device));
+        });
+    }
+
+    /// A queue of a maximum far past 64 keeps the emptied records of at most 64 of its retired
+    /// command buffers for its next ones: of 100 live at once then completed, and of 100 dropped
+    /// uncommitted. The next command buffers take those kept, and a queue of 64 keeps one for each
+    /// place.
+    #[test]
+    fn every_device_keeps_the_records_of_64_retired_command_buffers_a_queue() {
+        each_device(Label::QueueRecords, |name, _, device| {
+            for (max, live) in [(u32::MAX, 100), (64, 64)] {
+                let queue = device.new_command_queue(max).expect("a queue");
+                for commits in [true, false] {
+                    let what = format!("{name}, a maximum of {max}, committed: {commits}");
+                    let made: Vec<_> = (0..live)
+                        .map(|_| queue.command_buffer().expect("a command buffer"))
+                        .collect();
+                    assert_eq!(queue.live_for_test(), (live, 0), "{what}: all live");
+                    if commits {
+                        for command_buffer in &made {
+                            command_buffer.commit().expect("a commit");
+                        }
+                        for command_buffer in &made {
+                            finished(&what, command_buffer);
+                        }
+                    }
+                    drop(made);
+                    within(&what, || queue.live_for_test().0 == 0);
+                    assert_eq!(queue.live_for_test(), (0, 64), "{what}: records kept");
+                }
+            }
         });
     }
 
@@ -1866,8 +1955,8 @@ pub(crate) mod on_device {
     /// start and kernel end, as Metal's do; one with commands spans its two timestamps' own span,
     /// one without is one time; through pairs of timestamp queries its command buffers reuse.
     /// The device's form shows in its counts: calibrations with clock calibration, pairings at
-    /// completions without. (Each command buffer of one submission starting no earlier than the
-    /// one before ends is the group test's.)
+    /// completions without. (Each command buffer of one submission starting on the GPU no earlier
+    /// than the one before ends is the group test's.)
     #[test]
     fn every_device_times_command_buffers_on_the_host_clock() {
         each_device_in_both_time_forms(Label::CommandTimes, |name, _, device| {
@@ -2090,13 +2179,106 @@ pub(crate) mod on_device {
         });
     }
 
-    /// A command buffer's GPU times never begin before its kernel start, by however much a
+    /// The command buffers of one round of the completion thread keep on the host's clock the
+    /// order and the gaps they had on the GPU's, by however much the pairing that places them is
+    /// late: on a device with clock calibration, each calibration here read a second late, which
+    /// the first placed would move to its own end at the completion seen, and each after it
+    /// again, so all would end there; on one without, whose pairing is the round's latest end, as
+    /// the device's clocks give it. A completed handler of a first command buffer holds the
+    /// completion thread until three behind it have completed on the GPU, which the thread then
+    /// sees together, a period after the pairing before.
+    #[test]
+    fn every_device_keeps_the_gpus_order_among_the_command_buffers_of_a_round() {
+        each_device_in_both_time_forms(Label::CommandTimesRound, |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let buffer = arena.buffer();
+            let queue = queue(&device);
+            let core = device.core();
+            let first = queue.command_buffer().expect("a command buffer");
+            fill(&first, &buffer, 1);
+            let (entered, handling) = mpsc::channel();
+            let (open, gate) = mpsc::channel::<()>();
+            first
+                .add_completed_handler(move |_| {
+                    entered.send(()).expect("the test waits");
+                    // Ends too where the test fails and drops its end.
+                    let _ = gate.recv_timeout(PATIENCE);
+                })
+                .expect("a completed handler");
+            first.commit().expect("a commit");
+            (handling.recv_timeout(PATIENCE)).expect("the first one's completed handler");
+            first.queue().set_run_for_test(BODY_RUN);
+            core.calibration_shift
+                .store(1_000_000_000, Ordering::Relaxed);
+            lock(&core.stamped).clear();
+            let pairings = || {
+                let metrics = device.counters().metrics();
+                metrics.calibrations + metrics.completion_pairings
+            };
+            let paired = pairings();
+            let reached = || {
+                // SAFETY: the progress semaphore is the device's.
+                unsafe { (core.device).get_semaphore_counter_value(core.done.progress) }
+                    .expect("the progress counter")
+            };
+            let before = reached();
+            // Each a submission of its own, with a progress value of its own.
+            let round: Vec<CommandBuffer> = (2..5)
+                .map(|word| {
+                    let submissions = || device.counters().metrics().submissions;
+                    let sent = submissions();
+                    let command_buffer = queue_fill(&queue, &buffer, word);
+                    within("its submission", || submissions() > sent);
+                    command_buffer
+                })
+                .collect();
+            within("the three to complete on the GPU", || {
+                reached() >= before + 3
+            });
+            // The round pairs the clocks again.
+            thread::sleep(Duration::from_nanos(
+                crate::times::CALIBRATION_PERIOD * 3 / 2,
+            ));
+            open.send(()).expect("the handler waits");
+            for command_buffer in &round {
+                finished(name, command_buffer);
+            }
+            assert_eq!(pairings() - paired, 1, "{name}: one round, one pairing");
+            let pairs: Vec<_> = (lock(&core.stamped).iter())
+                .filter(|pair| !pair.own)
+                .copied()
+                .collect();
+            let placed: Vec<(u64, u64)> = (round.iter())
+                .map(|cb| (cb.gpu_start_time(), cb.gpu_end_time()))
+                .collect();
+            println!("{name}: a round of three: ticks {pairs:?}, placed {placed:?}");
+            assert_eq!((pairs.len(), placed.len()), (3, 3), "{name}: each placed");
+            for (pair, (start, end)) in pairs.iter().zip(&placed) {
+                let span = core.ticks.span(pair.start, pair.end);
+                assert_eq!(end - start, span, "{name}: the span of {start} {end}");
+            }
+            for (pairs, placed) in pairs.windows(2).zip(placed.windows(2)) {
+                // From one's end to the next's start, each time a whole nanosecond.
+                let ran = core.ticks.nanos(pairs[0].end, pairs[1].start);
+                let gap = placed[1].0 as f64 - placed[0].1 as f64;
+                assert!(
+                    (gap - ran).abs() <= 2.0,
+                    "{name}: {ran} ns apart on the GPU, placed {gap} ns apart: {placed:?}"
+                );
+            }
+            drop((round, first, queue, buffer, arena, device));
+        });
+    }
+
+    /// A command buffer's GPU times never begin before its kernel end, by however much a
     /// pairing's host time leads its GPU tick, and stay apart by their timestamps' own span: on a
     /// device with clock calibration, each calibration here read a second early, whose placed
     /// times would fall a second before their commits; on one without, whose pairing is a
-    /// completion seen after its end, as the device's clocks give it.
+    /// completion seen after its end, as the device's clocks give it. One an event's signal parts,
+    /// whose first commands may go before it is scheduled, begins no earlier than its kernel start
+    /// and ends no earlier than its kernel end.
     #[test]
-    fn every_device_places_gpu_times_no_earlier_than_their_kernel_start() {
+    fn every_device_places_gpu_times_no_earlier_than_their_kernel_times() {
         each_device_in_both_time_forms(Label::CommandTimesEarly, |name, _, device| {
             let mut arena = Arena::new(&device);
             let buffer = arena.buffer();
@@ -2142,16 +2324,34 @@ pub(crate) mod on_device {
                 (8, 8),
                 "{name}: every one placed"
             );
+            let kernel = |cb: &CommandBuffer| (cb.kernel_start_time(), cb.kernel_end_time());
             for (((start, end, handled), span), command_buffer) in
                 ends.iter().zip(&spans).zip(&committed)
             {
-                let kernel_start = command_buffer.kernel_start_time();
+                let (from, to) = kernel(command_buffer);
                 assert!(
-                    0 < kernel_start && kernel_start <= *start && start <= end && end <= handled,
-                    "{name}: kernel start {kernel_start}, GPU {start}..{end}, handler {handled}"
+                    0 < from && from <= to && to <= *start && start <= end && end <= handled,
+                    "{name}: kernel {from}..{to}, GPU {start}..{end}, handler {handled}"
                 );
                 assert_eq!(end - start, *span, "{name}: the span of {start} {end}");
             }
+            // By a pairing of its own.
+            thread::sleep(Duration::from_nanos(
+                crate::times::CALIBRATION_PERIOD * 3 / 2,
+            ));
+            let event = shared_event(&device);
+            let parted = queue.command_buffer().expect("a command buffer");
+            fill(&parted, &buffer, 8);
+            (parted.encode_signal_event(event.as_event(), 1)).expect("a signal");
+            fill(&parted, &buffer, 9);
+            parted.commit().expect("a commit");
+            finished(name, &parted);
+            let (from, to) = kernel(&parted);
+            let (start, end) = (parted.gpu_start_time(), parted.gpu_end_time());
+            assert!(
+                0 < from && from <= to && from <= start && start <= end && to <= end,
+                "{name}: parted: kernel {from}..{to}, GPU {start}..{end}"
+            );
             if core.calibrated.is_some() {
                 let read = device.counters().metrics().calibrations - calibrations;
                 assert!(read >= 1, "{name}: no calibration read a second early");
@@ -2215,6 +2415,73 @@ pub(crate) mod on_device {
             assert_eq!(others(counters), 0, "{name}: the other form's pairings");
             assert_eq!(word(&buffer), 31, "{name}");
             drop((burst, buffer, arena, queue, device));
+        });
+    }
+
+    /// A pairing taken at a completion the thread saw late holds for its period all the same. The
+    /// completion thread is held in a listener until 150 ms after the first command buffer
+    /// completed on the GPU, so the device's first pairing, taken as the thread goes on, trails
+    /// that command buffer's end by as much, and the second's completion, seen soon after its end,
+    /// moves the pairing's host time back by the difference. The third's completion then takes
+    /// another only where 100 ms passed since the first was taken.
+    #[test]
+    fn every_device_without_calibration_keeps_a_pairing_its_period_though_a_completion_moves_it() {
+        let options = || DeviceOptions {
+            without: &crate::floor::CALIBRATED_TIMESTAMP_EXTENSIONS,
+            ..DeviceOptions::default()
+        };
+        each_device_with(Label::CommandPairingPeriod, options, |name, _, device| {
+            const HELD: u64 = crate::times::CALIBRATION_PERIOD * 3 / 2;
+            let core = device.core();
+            let counters = device.counters();
+            let mut arena = Arena::new(&device);
+            let buffer = arena.buffer();
+            let queue = queue(&device);
+            let (entered, inside) = mpsc::channel::<()>();
+            let (resume, parked) = mpsc::channel::<()>();
+            let event = shared_event(&device);
+            event
+                .notify_listener(1, move |_| {
+                    let _ = entered.send(());
+                    let _ = parked.recv();
+                })
+                .expect("a listener");
+            event.set_signaled_value(1);
+            (inside.recv_timeout(PATIENCE)).expect("the listener");
+            let submissions = counters.metrics().submissions;
+            let first = queue_fill(&queue, &buffer, 1);
+            within(name, || counters.metrics().submissions > submissions);
+            (core.done.wait(core, core.work.progress())).expect("the first's submission");
+            let completed = host_time();
+            thread::sleep(Duration::from_nanos(HELD));
+            let taken = Instant::now();
+            drop(resume);
+            finished(name, &first);
+            assert!(
+                first.gpu_end_time() >= completed + HELD,
+                "{name}: the first is placed where the thread saw it"
+            );
+            assert_eq!(counters.completion_pairings(), 1, "{name}: the first's");
+            let second = queue_fill(&queue, &buffer, 2);
+            finished(name, &second);
+            let third = queue_fill(&queue, &buffer, 3);
+            finished(name, &third);
+            let periods = taken.elapsed().as_nanos() as u64 / crate::times::CALIBRATION_PERIOD + 1;
+            let pairings = counters.completion_pairings();
+            println!(
+                "{name}: {pairings} pairings in {:?}; GPU ends {} {} {}",
+                taken.elapsed(),
+                first.gpu_end_time(),
+                second.gpu_end_time(),
+                third.gpu_end_time()
+            );
+            assert!(
+                (1..=periods).contains(&pairings),
+                "{name}: {pairings} pairings in {:?}",
+                taken.elapsed()
+            );
+            assert_eq!(word(&buffer), 3, "{name}");
+            drop((first, second, third, event, queue, buffer, arena, device));
         });
     }
 
@@ -2747,17 +3014,20 @@ pub(crate) mod on_device {
     /// oldest submission, so it has room for two.
     const LONG_RUN: u64 = 20_000_000;
 
-    /// Two queues behind the busy gate ([`Busy::new`]), so nothing they submit completes until
-    /// it opens: A, its expected run [`LONG_RUN`], commits five command buffers, then B, its run
-    /// [`BODY_RUN`], one. Each copies the cursor's word to its own word of the log, then fills
-    /// the cursor with its number, 1 to 5 for A's and 6 for B's, so the log names the command
-    /// buffer that ran just before each (0 for none). `encode(number, command_buffer, after)`
-    /// encodes before (`after` false) and after that copy and fill. A's held work is checked
-    /// before `body` runs and B commits: A1 and A2 submitted, the rest each scheduled with its
-    /// scheduled handler run, `held` saying whether A holds a group and how many A holds for room,
-    /// not yet in a group (`Metrics::held_for_room`): A3 in a group and A4 and A5 for room, or,
-    /// where A3 signals an event, A3 to A5 for room. B's is staged, or held for an event's value,
-    /// before the gate opens. Returns the log of A1 to B1 once each completed.
+    /// Two queues behind the busy gate ([`Busy::new`]), so nothing they submit completes until it
+    /// opens. Neither submits anything ahead of it: the submit thread takes in what completed only
+    /// as a pass begins, so an earlier command buffer's submission, seen complete here, could still
+    /// fill a place of A's in a pass that a loaded host leaves running. A, its expected run
+    /// [`LONG_RUN`], commits five command buffers, then B, its run [`BODY_RUN`], one. Each copies
+    /// the cursor's word to its own word of the log, then fills the cursor with its number, 1 to 5
+    /// for A's and 6 for B's, so the log names the command buffer that ran just before each (0 for
+    /// none). `encode(number, command_buffer, after)` encodes before (`after` false) and after that
+    /// copy and fill. A's held work is checked before `body` runs and B commits: A1 and A2
+    /// submitted, the rest each scheduled with its scheduled handler run, `held` saying whether A
+    /// holds a group and how many A holds for room, not yet in a group (`Metrics::held_for_room`):
+    /// A3 in a group and A4 and A5 for room, or, where A3 signals an event, A3 to A5 for room. B's
+    /// is staged, or held for an event's value, before the gate opens. Returns the log of A1 to B1
+    /// once each completed.
     pub(crate) fn two_queues(
         name: &str,
         device: &Device,
@@ -2769,11 +3039,8 @@ pub(crate) mod on_device {
         let (log, cursor) = (arena.buffer(), arena.buffer());
         let (a, b) = (queue(device), queue(device));
         for (queue, run) in [(&a, LONG_RUN), (&b, BODY_RUN)] {
-            let first = queue.command_buffer().expect("a command buffer");
-            (first.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
-            first.commit().expect("a commit");
-            finished(name, &first);
-            first.queue().set_run_for_test(run);
+            let probe = queue.command_buffer().expect("a command buffer");
+            probe.queue().set_run_for_test(run);
         }
         let busy = Busy::new(device);
         let scheduled = Arc::new(AtomicUsize::new(0));
@@ -2820,6 +3087,73 @@ pub(crate) mod on_device {
         // SAFETY: the buffer is alive and 256 bytes long, and no command writes it now.
         let words = |at: usize| unsafe { contents.cast::<u32>().as_ptr().add(at).read_volatile() };
         (1..=6).map(|at| words(at) & 0xff).collect()
+    }
+
+    /// Keeps the submit thread in one pass (`crate::submit`), begun before [`OnePass::new`]
+    /// returns, until this drops, as a host that wakes the thread late can: it takes every commit
+    /// made meanwhile, and nothing that completes. A thread of its own commits one command buffer
+    /// after another, each on a new queue, so each goes at once, and each with a scheduled handler,
+    /// which the pass runs before that submission, that returns once the next is committed.
+    struct OnePass {
+        stop: Arc<AtomicBool>,
+        commits: Option<thread::JoinHandle<()>>,
+    }
+
+    impl OnePass {
+        fn new(device: &Device) -> OnePass {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (begun, begins) = mpsc::channel::<()>();
+            let (device, stopped) = (device.clone(), Arc::clone(&stop));
+            let commits = thread::spawn(move || {
+                let mut last: Option<mpsc::Sender<()>> = None;
+                while !stopped.load(Ordering::SeqCst) {
+                    let (entered, enters) = mpsc::channel::<()>();
+                    let (release, released) = mpsc::channel::<()>();
+                    let next = queue(&device).command_buffer().expect("a command buffer");
+                    (next.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
+                    (next.add_scheduled_handler(move |_| {
+                        let _ = entered.send(());
+                        let _ = released.recv();
+                    }))
+                    .expect("a handler");
+                    next.commit().expect("a commit");
+                    // The handler before returns as its sender drops.
+                    drop(last.replace(release));
+                    enters.recv().expect("the pass runs the handler");
+                    let _ = begun.send(());
+                }
+            });
+            begins.recv().expect("the pass begins");
+            OnePass {
+                stop,
+                commits: Some(commits),
+            }
+        }
+    }
+
+    impl Drop for OnePass {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(Err(panic)) = self.commits.take().map(thread::JoinHandle::join) {
+                if !thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+    }
+
+    /// [`two_queues`] finds A's work held as it says where one pass of the submit thread runs from
+    /// before its first commit until that check ([`OnePass`]), so the thread takes in none of
+    /// what completes meanwhile. The log is that of
+    /// [`every_device_runs_a_queues_command_buffer_ahead_of_another_queues_backlog`].
+    #[test]
+    fn every_device_holds_a_queues_backlog_alike_in_a_pass_begun_before_it() {
+        each_device(Label::CommandTwoQueuesOnePass, |name, _, device| {
+            let pass = OnePass::new(&device);
+            let encode = |_: u32, _: &CommandBuffer, _: bool| {};
+            let log = two_queues(name, &device, (true, 2), encode, |_, _| drop(pass));
+            assert_eq!(log, [0, 1, 6, 3, 4, 2], "{name}: the one run before each");
+        });
     }
 
     /// One queue's command buffer committed after another queue's backlog runs ahead of all but
@@ -3711,8 +4045,11 @@ pub(crate) mod on_device {
     /// and GPU times: a group held behind three running submissions takes three command buffers,
     /// then one ended by an abandon while enqueued and committed after them, which sends it; they
     /// complete in that order, the ended one `NotRun` with no times. The other three, each the
-    /// same work, run back to back: each starts no earlier than the one before ends, where one
-    /// shared end less each one's duration would overlap them.
+    /// same work, run back to back: on the GPU's own counter each starts no earlier than the one
+    /// before ends ([`starts_after`](crate::tests::gpu_span::starts_after)), where one shared end
+    /// less each one's duration would overlap them, and its times are its own two timestamps'
+    /// span apart. The placed times of two command buffers are not compared: a placement that
+    /// moves the pairing of the clocks may overlap them (`Calibration::place`).
     #[test]
     fn every_device_retires_a_group_in_commit_order_each_with_its_own_times() {
         each_device(Label::CommandGroupOrder, |name, _, device| {
@@ -3801,10 +4138,20 @@ pub(crate) mod on_device {
                     // Apple-GPU driver does, outside a render pass).
                     assert!(0 < start && start <= end, "{name}: {times:?}");
                 }
-                for pair in times.windows(2) {
+                // The last three command buffers retired with timestamps: the ended one has none.
+                let core = device.core();
+                let stamped = lock(&core.stamped).clone();
+                let pairs: Vec<_> = stamped.into_iter().filter(|pair| !pair.own).collect();
+                let pairs = &pairs[pairs.len() - times.len()..];
+                for (pair, &(start, end)) in pairs.iter().zip(&times) {
+                    let span = core.ticks.span(pair.start, pair.end);
+                    assert_eq!(end - start, span, "{name}: {times:?}, {pairs:?}");
+                }
+                for pair in pairs.windows(2) {
                     assert!(
-                        pair[0].1 <= pair[1].0,
-                        "{name}: each starts no earlier than the one before ends: {times:?}"
+                        crate::tests::gpu_span::starts_after(&core.ticks, pair[0], pair[1]),
+                        "{name}: each starts no earlier than the one before ends: {pairs:?}, placed \
+                         {times:?}"
                     );
                 }
                 let after = device.counters().metrics().submissions - before;
@@ -4148,23 +4495,14 @@ pub(crate) mod on_device {
                     "{name}"
                 );
             }
-            // An abandoned buffer retires without being scheduled. Both waits must still end.
-            thread::scope(|scope| {
-                let scheduled = scope.spawn(|| enqueued.wait_until_scheduled());
-                let completed = scope.spawn(|| enqueued.wait_until_completed());
-                within(name, || enqueued.waiters() == 2);
-                enqueued.commit().expect("a commit");
-                within(name, || scheduled.is_finished() && completed.is_finished());
-                scheduled
-                    .join()
-                    .expect("scheduled waiter")
-                    .expect("scheduled");
-                completed
-                    .join()
-                    .expect("completion waiter")
-                    .expect("completed");
-            });
+            // No scheduling on this queue: retirement must end both waits.
+            let (scheduled, completed) = both_waits(name, &enqueued);
+            enqueued.commit().expect("a commit");
+            within(name, || scheduled.is_finished() && completed.is_finished());
+            scheduled.join().expect("the scheduled wait");
+            completed.join().expect("the completion wait");
             assert_eq!(enqueued.error(), Some(CommandBufferError::NotRun), "{name}");
+            assert_eq!(enqueued.wait_counts(), (0, 2), "{name}: both waits ended");
             let mut lines = log.lines();
             lines.sort();
             assert_eq!(
@@ -4607,6 +4945,89 @@ pub(crate) mod on_device {
             assert_eq!(word(&a), 9, "{name}");
             assert!(!device.quiesce(PATIENCE), "{name}: a later call's answer");
             drop((a, arena, queue, command_buffer, device));
+            within("the teardown", || counters.gauges() == Gauges::default());
+        });
+    }
+
+    /// Quiesce in the scheduled handler of a command buffer its queue holds, with no room for it:
+    /// the submit thread runs the handler after its pass staged the group, and once the handler
+    /// returns it submits what is ready before it ends ([`Device::quiesce`]). So the held command
+    /// buffer runs and completes, and its completed handler with it, and the device tears down with
+    /// nothing left.
+    #[test]
+    fn every_device_runs_a_held_command_buffer_whose_scheduled_handler_quiesces() {
+        each_device(Label::ScheduledQuiesceHeld, |name, _, device| {
+            let counters = device.counters();
+            let mut arena = Arena::new(&device);
+            let a = arena.buffer();
+            let queue = queue(&device);
+            behind_busy(name, &device, &queue, |busy, _, _| {
+                let held = queue.command_buffer().expect("a command buffer");
+                fill(&held, &a, 9);
+                let (answered, answer) = mpsc::channel();
+                let quiescing = device.clone();
+                held.add_scheduled_handler(move |_| {
+                    let _ = answered.send(quiescing.quiesce(PATIENCE * 10));
+                })
+                .expect("a handler");
+                let (completed, completion) = mpsc::channel();
+                held.add_completed_handler(move |held| {
+                    let _ = completed.send(held.error());
+                })
+                .expect("a handler");
+                held.commit().expect("a commit");
+                let idle = (answer.recv_timeout(PATIENCE))
+                    .expect("the handler's answer, before its deadline");
+                assert!(!idle, "{name}: false in a scheduled handler");
+                busy.open();
+                assert_eq!(
+                    completion.recv_timeout(PATIENCE),
+                    Ok(None),
+                    "{name}: the held command buffer ran, its completed handler with it"
+                );
+                finished(name, &held);
+                assert_eq!(word(&a), 9, "{name}: its fill");
+            });
+            drop((a, arena, queue, device));
+            within("the teardown", || counters.gauges() == Gauges::default());
+        });
+    }
+
+    /// Two threads wait in [`CommandQueue::command_buffer`] for the one place of a queue whose
+    /// command buffer is never committed. Quiesce ends both waits: each call returns
+    /// [`Error::Quiesced`], as every later call that needs a runtime thread does.
+    #[test]
+    fn every_device_ends_the_waits_for_a_queue_s_place_at_a_quiesce() {
+        const WAITERS: u32 = 2;
+        each_device(Label::QueueRoomQuiesce, |name, _, device| {
+            let counters = device.counters();
+            let queue = device.new_command_queue(1).expect("a queue");
+            let open = queue.command_buffer().expect("a command buffer");
+            let (answered, answers) = mpsc::channel();
+            let waiters: Vec<_> = (0..WAITERS)
+                .map(|_| {
+                    let (queue, answered) = (queue.clone(), answered.clone());
+                    thread::spawn(move || {
+                        let _ = answered.send(queue.command_buffer().err());
+                    })
+                })
+                .collect();
+            within("both threads' waits", || {
+                queue.waiting_for_test() == WAITERS
+            });
+            assert!(device.quiesce(PATIENCE), "{name}: idle within the timeout");
+            for _ in 0..WAITERS {
+                let answer = (answers.recv_timeout(PATIENCE))
+                    .unwrap_or_else(|_| panic!("{name}: a thread still waits past the quiesce"));
+                assert!(
+                    matches!(answer, Some(Error::Quiesced)),
+                    "{name}: {answer:?}"
+                );
+            }
+            for waiter in waiters {
+                waiter.join().expect("a waiting thread");
+            }
+            drop((open, queue, device));
             within("the teardown", || counters.gauges() == Gauges::default());
         });
     }
@@ -6213,7 +6634,7 @@ pub(crate) mod on_device {
                     println!(
                         "{name}: the hold not staged: the busy work's last value {busy_last} not \
                          seen complete behind the gate in {SEEN:?}; {}",
-                        core.done.stall(&core.device)
+                        core.done.stall(core)
                     );
                     gate.open();
                 }
@@ -6258,8 +6679,20 @@ pub(crate) mod on_device {
         });
     }
 
-    /// Both kinds of wait can begin before enqueue and commit. Each returns once its own
-    /// condition holds, and the write is visible after completion.
+    /// Start both waits before the commit. Wait for each thread with a deadline before joining.
+    fn both_waits(
+        name: &str,
+        cb: &CommandBuffer,
+    ) -> (thread::JoinHandle<()>, thread::JoinHandle<()>) {
+        let (s, c) = (cb.clone(), cb.clone());
+        let scheduled = thread::spawn(move || s.wait_until_scheduled().expect("scheduled"));
+        let completed = thread::spawn(move || c.wait_until_completed().expect("completed"));
+        within(name, || cb.wait_counts().0 == 2);
+        (scheduled, completed)
+    }
+
+    /// Neither wait needs a notification at enqueue or commit. Each needs one once its own
+    /// handlers have returned. Hold each handler until its sender drops, even on a panic.
     #[test]
     fn every_device_wakes_a_wait_begun_before_the_commit() {
         each_device(Label::CommandWaitBeforeCommit, |name, _, device| {
@@ -6268,41 +6701,41 @@ pub(crate) mod on_device {
             let queue = queue(&device);
             let command_buffer = queue.command_buffer().expect("a command buffer");
             fill(&command_buffer, &written, 7);
-            let park = Arc::new(std::sync::Barrier::new(2));
-            let parked = Arc::clone(&park);
+            let (schedule, first) = mpsc::channel::<()>();
+            let (finish, last) = mpsc::channel::<()>();
+            command_buffer
+                .add_scheduled_handler(move |_| {
+                    let _ = first.recv();
+                })
+                .expect("a scheduled handler");
             command_buffer
                 .add_completed_handler(move |_| {
-                    parked.wait();
-                    parked.wait();
+                    let _ = last.recv();
                 })
-                .expect("a handler");
-            thread::scope(|scope| {
-                let waiter = scope.spawn(|| command_buffer.wait_until_completed());
-                let scheduled = scope.spawn(|| command_buffer.wait_until_scheduled());
-                within(name, || command_buffer.waiters() == 2);
-                command_buffer.enqueue().expect("enqueue");
-                command_buffer.commit().expect("a commit");
-                park.wait();
-                let mut release = Release::of(&park);
-                within(name, || scheduled.is_finished());
-                assert_eq!(
-                    command_buffer.waiters(),
-                    1,
-                    "{name}: completion still waits"
-                );
-                release.now();
-                scheduled
-                    .join()
-                    .expect("scheduled waiter")
-                    .expect("scheduled");
-                (waiter.join().expect("the waiter")).expect("the wait");
+                .expect("a completed handler");
+
+            let (scheduled, completed) = both_waits(name, &command_buffer);
+            command_buffer.enqueue().expect("an enqueue");
+            command_buffer.commit().expect("a commit");
+            within(name, || {
+                command_buffer.status() == CommandBufferStatus::Scheduled
             });
+            let scheduling = command_buffer.wait_counts();
+            drop(schedule);
+            within(name, || {
+                scheduled.is_finished() && command_buffer.status() == CommandBufferStatus::Completed
+            });
+            scheduled.join().expect("the scheduled wait");
+            let completing = command_buffer.wait_counts();
+            drop(finish);
+            within(name, || completed.is_finished());
+            completed.join().expect("the completion wait");
+            let done = command_buffer.wait_counts();
             assert_eq!(
-                command_buffer.status(),
-                CommandBufferStatus::Completed,
-                "{name}"
+                (scheduling, completing, done),
+                ((2, 0), (1, 1), (0, 2)),
+                "{name}: (threads waiting, notifications) at each handler and after both"
             );
-            assert_eq!(command_buffer.waiters(), 0, "{name}: the wait left");
             assert_eq!(word(&written), 7, "{name}: the write done");
             drop((command_buffer, queue));
             drop((written, arena, device));

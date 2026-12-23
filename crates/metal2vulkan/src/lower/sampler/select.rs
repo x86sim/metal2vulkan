@@ -7,8 +7,7 @@ use crate::air::ir::{BinOp, Const, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::device::requirements::{VkFeature, VkLimit};
 use crate::error::{
-    ArgumentBufferCause, Capability, Error, Feature, InternalError, InternalKind, LowerFamily,
-    Unsupported,
+    Capability, Error, Feature, InternalError, InternalKind, LowerFamily, Unsupported,
 };
 use crate::lower::access::handle::HandleTarget;
 use crate::lower::select::SelectCx;
@@ -20,9 +19,10 @@ use crate::memory::handles::Candidate;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::{ImageAccess, SamplerRef, SlotClass, SlotRef, Stage};
 
+use super::routine::{Padded, PlaneTaps, Shape};
 use super::{
     BiasReach, BindingKey, CubeFootprint, HeapKey, HeapSamplerKey, Lod, MinLevel, Offset, Pixel,
-    PixelPosition, SampleOp, Sampling, Source,
+    PixelPosition, SampleOp, Sampling, SlotSamplerKey, Source,
 };
 
 fn refuse() -> Error {
@@ -304,19 +304,10 @@ pub fn select_sampling(
         // it; it reads no image and has no tangled instruction. x86Sim: whatever samples it, an
         // argument buffer's sampler too (a texture read through a literal address,
         // `memory::provenance`'s loads through null).
-        return Ok(TextureStrategy::Switch(Box::new(Switch {
-            handles: Vec::new(),
-            arms: Vec::new(),
-            null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
-            prelude: Prelude::Nothing,
-        })));
+        return null_texture(cx, at, inst);
     }
-    // A static texture sampled through an argument buffer's sampler would pair the slot's own
-    // image with the heap sampler; it is not implemented.
-    if crate::lower::access::handle::heap_sampler_target(cx, smp)?.is_some() {
-        return Err(
-            Unsupported::argument_buffer(ArgumentBufferCause::HeapSamplerOnSlotTexture).into(),
-        );
+    if let Some(handle) = crate::lower::access::handle::heap_sampler_target(cx, smp)? {
+        return select_slot_sampler(cx, call, texture, handle);
     }
     let sampler = crate::lower::access::handle::sampler_target(cx, smp, m)?;
     // A sampling through the absent sampler is the absent read too.
@@ -378,6 +369,58 @@ pub fn select_sampling(
     })))
 }
 
+/// The sampling `inst` of the null texture: zero, no image read.
+fn null_texture(cx: &SelectCx<'_>, at: InstId, inst: &Inst) -> Result<TextureStrategy, Error> {
+    Ok(TextureStrategy::Switch(Box::new(Switch {
+        handles: Vec::new(),
+        arms: Vec::new(),
+        null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
+        prelude: Prelude::Nothing,
+    })))
+}
+
+/// Select sampling call `call` of texture slot `texture` through the sampler of heap handle
+/// `sampler`, an argument buffer's. Several candidate slots are a switch-at-use over them, planned
+/// as [`select_sampling`] plans one: such a sampler has no bias of its own, as a runtime sampler
+/// slot's has none.
+fn select_slot_sampler(
+    cx: &mut SelectCx<'_>,
+    call: Call<'_>,
+    texture: HandleTarget,
+    sampler: ValueId,
+) -> Result<TextureStrategy, Error> {
+    let Call { at, inst, t, args } = call;
+    let sampler = SamplerArg::Heap(sampler);
+    let (handle, textures) = match texture {
+        HandleTarget::Null => return null_texture(cx, at, inst),
+        HandleTarget::One(Candidate::Texture(index)) => {
+            return select_slot(cx, call, index, sampler, None)
+        }
+        HandleTarget::One(_) => return Err(cx.invariant("a texture operand of a sampler")),
+        HandleTarget::Switch { handle, cands } => (handle, cands),
+    };
+    let ops = Operands { t, args };
+    let (hoist, queries) = tangled(cx, &ops, textures.len())?;
+    let mut arms = Vec::with_capacity(textures.len());
+    for c in &textures {
+        let one = match *c {
+            Candidate::Texture(index) => {
+                select_slot(cx, call, index, sampler, Some(hoist.is_some()))?
+            }
+            Candidate::Absent => AbsentArgument::select(cx, at, inst)?,
+            _ => return Err(cx.invariant("a texture operand with a sampler candidate")),
+        };
+        arms.push((vec![c.handle()], one));
+    }
+    let prelude = prelude(cx, (hoist, queries), &arms, &ops, &[])?;
+    Ok(TextureStrategy::Switch(Box::new(Switch {
+        handles: vec![handle],
+        arms,
+        null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
+        prelude,
+    })))
+}
+
 /// How sampling call `ops` sits in a switch-at-use of `combinations` arms: the gradients a
 /// fragment's implicit-LOD sample hoists before the switch, and whether a fragment's LOD query
 /// runs every arm's query before it (up to [`super::LOD_QUERY_CANDIDATES`] combinations, past
@@ -430,20 +473,22 @@ fn prelude(
 ) -> Result<Prelude, Error> {
     // The gradients are hoisted only for arms that sample with them: an arm through a nearest
     // pixel sampler fetches and needs none.
-    let hoist = hoist.filter(|_| {
-        arms.iter().any(|(_, s)| {
-            matches!(s, TextureStrategy::Sampling(x) if matches!(
-                x.op,
-                SampleOp::Sample {
-                    lod: Lod::Hoisted,
-                    ..
-                }
-            ))
-        })
+    let device = arms.iter().any(|(_, s)| {
+        matches!(s, TextureStrategy::Sampling(x) if matches!(
+            x.op,
+            SampleOp::Sample {
+                lod: Lod::Hoisted,
+                ..
+            }
+        ))
     });
+    let fetched = arms
+        .iter()
+        .any(|(_, s)| matches!(s, TextureStrategy::ExtendedSample(e) if e.level.implicit()));
+    let hoist = hoist.filter(|_| device || fetched);
     // The hoisted derivatives are the whole bias's, but the device's own sample where the sample
-    // takes no bias, as Metal's sampler takes it.
-    if let Some(h) = &hoist {
+    // takes no bias, as Metal's sampler takes it. An arm the shader filters states its own notes.
+    if let Some(h) = hoist.as_ref().filter(|_| device) {
         if hoist_is_metals(cx, h, ops, samplers)? {
             cx.families.sampler.device_sampling = true;
         } else {
@@ -523,9 +568,12 @@ fn select_heap_switch(
     smp_handle: ValueId,
     cands: &[Candidate],
 ) -> Result<TextureStrategy, Error> {
+    let counted = cx.families.sampler.offset_arms;
     if let Some(array) = select_heap_array(cx, call, heap, smp_handle, cands)? {
         return Ok(array);
     }
+    // The switch's arms count their own texel-offset arms.
+    cx.families.sampler.offset_arms = counted;
     let ops = Operands {
         t: call.t,
         args: call.args,
@@ -598,8 +646,11 @@ fn select_heap_array(
     // Each candidate's sampling, as the switch's arm would take it; the heap sampler uses they
     // add are dropped where the array replaces them.
     let before = cx.families.sampler.heap.clone();
+    // The array's one sampling emits one candidate's texel-offset arms, which each plans alike.
+    let counted = cx.families.sampler.offset_arms;
     let mut arms = Vec::with_capacity(order.len());
     for &c in &order {
+        cx.families.sampler.offset_arms = counted;
         let sampler = sampler_of(cx, c)?;
         match select_heap_arm(cx, call, heap, sampler, Some(false))? {
             TextureStrategy::Sampling(x) => arms.push(*x),
@@ -608,12 +659,16 @@ fn select_heap_array(
     }
     let elements = u32::try_from(arms.len())
         .map_err(|_| cx.invariant("constexpr sampler candidates past u32"))?;
-    // A candidate's sampling but for its sampler.
+    // A candidate's sampling but for its sampler, whose filters a padded plane's sample through the
+    // array reads from the chosen element's word.
     let shape = |x: &Sampling| -> Option<Sampling> {
         let mut y = x.clone();
         let Source::Heap { handle, key } = y.source else {
             return None;
         };
+        if matches!(y.op, SampleOp::Sample { .. }) {
+            y.padded = y.padded.map(|_| PlaneTaps::Either);
+        }
         y.source = Source::Heap {
             handle,
             key: HeapKey {
@@ -661,6 +716,9 @@ fn select_heap_array(
     let index =
         u32::try_from(index).map_err(|_| cx.invariant("constexpr sampler arrays past u32"))?;
     let mut x = one;
+    if let Some(taps) = x.padded {
+        note_plane(cx, &x.op, x.texel, taps);
+    }
     let Source::Heap { handle, key } = x.source else {
         return Err(cx.invariant("a heap sampling without its heap source"));
     };
@@ -1056,42 +1114,39 @@ fn select_slot(
     arm: Option<bool>,
 ) -> Result<TextureStrategy, Error> {
     match crate::lower::texture::extended_range(cx, ImageRef::Slot(index))? {
-        Some(form) => select_extended(cx, call, (index, form), sampler),
+        Some(form) => select_extended(cx, call, (index, form), sampler, arm),
         None => select_one(cx, call, ImageRef::Slot(index), sampler, arm)
             .map(|x| TextureStrategy::Sampling(Box::new(x))),
     }
 }
 
 /// Select sampling call `call` of texture slot `index`, whose variant binds the extended-range
-/// format `form`, through `sampler`: Metal's nearest or linear filter of the decoded texels,
-/// emulated by fetches of the raw texels on every device (`extended`). Built: a 2D or 2D array
-/// texture's sample or gradient sample without comparison (and a `BGR10_XR` or `BGRA10_XR`
-/// form's, or `_sRGB` twin's, 3D texture's sample), with a `float` or `half` result, a
-/// constant texel offset or none, and no `min_lod_clamp`, through a
-/// constexpr sampler with one filter for minification and magnification (nearest or linear), no
-/// anisotropy, and no mip filter, a nearest one, or a linear one of a form whose levels' blend is
-/// built (`ExtendedRange::blends_levels`) or of a bfloat form (its nearest one, as Metal's), or
-/// through a runtime sampler slot, whose bound word no check holds to the same (`extended`'s open
-/// gap). Its level is Metal's rule's
-/// (`extended::Level`): an explicit level or a kernel's bias exactly, a fragment function's
-/// implicit level and explicit gradients by Vulkan's level of detail, recorded
-/// (`PrecisionNote::DeviceSampleLevel`). A bfloat form's sample is nearest under either filter, as
-/// Metal's, and its gather of a component is built, the taps of the linear footprint; so is another
-/// form's gather, but a two-plane form's and a padded form's `half` one, at the base level. A
-/// `BGR10_XR`, `BGRA10_XR` or two-plane form's (or `_sRGB` twin's) 2D sample through a
-/// constexpr bicubic sampler is Metal's bicubic filter of the decoded texels
-/// (`extended`), under the bicubic filter's checks (`NotImplemented(SamplerBicubicFilter)`:
-/// `bicubic::check`), and refused there for a bfloat or padded form, a gather and a 2D array (not
-/// measured). Every other sampling of the slot is `NotImplemented(Format)`:
-/// a two-plane form's gather, or a padded form's `half` one, an LOD query, a comparison, a 1D or
-/// cube texture, another form's 3D texture, an anisotropic or mixed filter, a constexpr sampler's
-/// linear mip filter of a two-plane form or of `RGB10A2Unorm_sRGB`, its level bias of its own or
-/// empty clamp, and a dynamic offset.
+/// format `form`, through `sampler`: Metal's nearest or linear filter, or a gather, of the decoded
+/// texels, emulated by fetches of the raw texels on every device (`extended`). Built: a linear
+/// padded plane's (`ExtendedRange::linear_padded_plane`), a 2D texture's sample or gradient sample
+/// with a `float` or `half` result and its `float` gather, without comparison, with a constant
+/// texel offset or none, and no `min_lod_clamp`, through a constexpr sampler with one filter for
+/// minification and magnification (nearest or linear), no anisotropy, and any mip filter, or
+/// through a runtime sampler slot. Its level is Metal's rule's (`extended::Level`): an explicit
+/// level or a kernel's bias exactly, a fragment function's implicit level and explicit gradients by
+/// Vulkan's level of detail, recorded (`PrecisionNote::DeviceSampleLevel`).
+///
+/// Every other form's slot, and an array or a 3D texture's, is one the identity arrays hold no
+/// element of (`IdentityCause::TextureState`), refused so where the sampling is one Metal's answer
+/// is measured for. What it is not measured for is refused first, by its own cause: a sampling of a
+/// form through a constexpr bicubic sampler that the bicubic filter's checks refuse, or of a bfloat
+/// or padded form, a gather or an array (`NotImplemented(SamplerBicubicFilter)`), and
+/// `NotImplemented(Format)` for a two-plane form's gather or a padded form's `half` one, an LOD
+/// query, a comparison, a 1D or cube texture, another form's 3D texture than `BGR10_XR`'s,
+/// `BGRA10_XR`'s and their twins', an anisotropic or mixed filter, a constexpr sampler's linear mip
+/// filter of a two-plane form or of `RGB10A2Unorm_sRGB`, its level bias of its own or empty clamp,
+/// and a dynamic offset.
 fn select_extended(
     cx: &mut SelectCx<'_>,
     call: Call<'_>,
     (index, form): (u32, crate::metal::format::ExtendedRange),
     sampler: SamplerArg,
+    arm: Option<bool>,
 ) -> Result<TextureStrategy, Error> {
     use super::bicubic::TapAddress;
     use super::extended::{Level, LevelAt, Sample, State};
@@ -1134,6 +1189,7 @@ fn select_extended(
                 _ => None,
             };
             let at = match fragment {
+                true if arm == Some(true) => LevelAt::Hoisted,
                 true => LevelAt::Derived { bias, grad: None },
                 false => LevelAt::Explicit(bias),
             };
@@ -1215,102 +1271,83 @@ fn select_extended(
         SamplerArg::Static(r, _) => super::bicubic::state(r)?,
         SamplerArg::Heap(_) => None,
     };
-    let cubic = match cubic {
-        None => None,
+    let slot = cx
+        .families
+        .texture
+        .slots
+        .get(&index)
+        .ok_or_else(|| cx.invariant("an unplanned texture slot"))?
+        .slot;
+    if let Some(s) = cubic {
         // Measured on the six `BGR10_XR`, `BGRA10_XR` and two-plane forms' 2D samples alone.
-        Some(_) if form.bfloat() || form.padded() || gather.is_some() || shape.array || volume => {
+        if form.bfloat() || form.padded() || gather.is_some() || shape.array || volume {
             return Err(bicubic_refused());
         }
-        Some(s) => {
-            super::bicubic::check(&s, shape.dim, (false, false, false), true)?;
-            Some(super::bicubic::plan(&s, index, shape.dim, offset.clone())?)
-        }
-    };
-    // The level a sample reads by its sampler's mip filter (`extended::Level`): a gather and a
-    // bicubic sample read the base level, as Metal's do.
+        super::bicubic::check(&s, shape.dim, (false, false, false), true)?;
+        super::bicubic::check_offset(&s, offset.as_deref())?;
+        return Err(crate::lower::select::refuse_texture_state(slot));
+    }
+    // The one slot the identity arrays hold an element of (`texture::identity_class`).
+    let plane = form.linear_padded_plane() && !volume && !shape.array;
+    // The level a sample reads by its sampler's mip filter (`extended::Level`): a gather reads the
+    // base level, as Metal's does.
     let mut level = Level::Base;
-    let state = match &cubic {
-        // The bicubic filter's addressing, which places a constant offset (below).
-        Some(b) => State::Constant {
-            linear: false,
-            address: b.address.clone(),
-            border: b.border,
-            pixel: b.pixel,
-        },
-        None => match sampler {
-            SamplerArg::Static(SamplerRef::Constexpr(words), _) => {
-                let s = super::state_of(words)?;
-                let linear = match (s.min_filter, s.mag_filter) {
-                    (Filter::Linear, Filter::Linear) => true,
-                    (Filter::Nearest, Filter::Nearest) => false,
-                    _ => return Err(refused()),
-                };
-                // Metal's linear filter of a bfloat texture reads the nearest texel,
-                // and a gather follows no filter.
-                let linear = linear && !form.bfloat() && gather.is_none();
-                if s.max_anisotropy > 1 {
+    let state = match sampler {
+        SamplerArg::Static(SamplerRef::Constexpr(words), _) => {
+            let s = super::state_of(words)?;
+            let linear = match (s.min_filter, s.mag_filter) {
+                (Filter::Linear, Filter::Linear) => true,
+                (Filter::Nearest, Filter::Nearest) => false,
+                _ => return Err(refused()),
+            };
+            // A gather follows no filter.
+            let linear = linear && gather.is_none();
+            if s.max_anisotropy > 1 {
+                return Err(refused());
+            }
+            if gather.is_none() && s.mip_filter != MipFilter::None {
+                let Some(stated) = super::extended::Stated::of(&s, form) else {
                     return Err(refused());
-                }
-                if gather.is_none() && s.mip_filter != MipFilter::None {
-                    let Some(stated) = super::extended::Stated::of(&s, form) else {
-                        return Err(refused());
-                    };
-                    // A level from derivatives or gradients is Vulkan's level of detail.
-                    if matches!(at_level, LevelAt::Derived { .. }) {
-                        cx.precision.insert(PrecisionNote::DeviceSampleLevel);
-                    }
-                    level = Level::Stated {
-                        stated,
-                        at: at_level,
-                    };
-                }
-                let axes = if volume { 3 } else { 2 };
-                let address = [s.address_s, s.address_t, s.address_r]
-                    .into_iter()
-                    .take(axes)
-                    .map(|m| match m {
-                        AddressMode::ClampToEdge => TapAddress::Edge,
-                        AddressMode::Repeat => TapAddress::Repeat,
-                        AddressMode::MirroredRepeat => TapAddress::Mirror,
-                        AddressMode::ClampToZero | AddressMode::ClampToBorder => TapAddress::Border,
-                    })
-                    .collect();
-                State::Constant {
-                    linear,
-                    address,
-                    border: s.border_color,
-                    pixel: s.coordinates == Coordinates::Pixel,
-                }
-            }
-            // The function reads the word's filter, coordinates, address modes, and border color;
-            // a sample its mip filter and the levels its clamp leaves, and under a linear mip
-            // filter the slot's `SamplerMinLevel` specialization.
-            SamplerArg::Static(SamplerRef::Slot(n), _) => {
-                let Some(s) = cx.families.sampler.slots.get_mut(&n) else {
-                    return Err(cx.invariant("an unplanned sampler slot"));
                 };
-                s.linear = true;
-                // A direct linear padded plane has exactly one level. Every mip
-                // filter and clamp selects that level, without specializing the sampler.
-                let plane = form.linear_padded_plane() && shape.dim == ImageDim::D2 && !shape.array;
-                if gather.is_none() && !plane {
-                    s.fetch_levels = true;
-                    s.min_level |= form.blends_levels() && !form.linear_padded_plane();
-                    level = Level::Word {
-                        sampler: n,
-                        at: at_level,
-                    };
-                    // A level from derivatives or gradients is Vulkan's level of detail, where
-                    // the word states a mip filter.
-                    if matches!(at_level, LevelAt::Derived { .. }) {
-                        cx.precision.insert(PrecisionNote::DeviceSampleLevel);
-                    }
-                }
-                State::Slot { sampler: n }
+                level = Level::Stated {
+                    stated,
+                    at: at_level,
+                };
             }
-            SamplerArg::Heap(_) => return Err(refused()),
-        },
+            let address = [s.address_s, s.address_t]
+                .into_iter()
+                .map(|m| match m {
+                    AddressMode::ClampToEdge => TapAddress::Edge,
+                    AddressMode::Repeat => TapAddress::Repeat,
+                    AddressMode::MirroredRepeat => TapAddress::Mirror,
+                    AddressMode::ClampToZero | AddressMode::ClampToBorder => TapAddress::Border,
+                })
+                .collect();
+            State::Constant {
+                linear,
+                address,
+                border: s.border_color,
+                pixel: s.coordinates == Coordinates::Pixel,
+            }
+        }
+        // The function reads the word's filter, coordinates, address modes, and border color. The
+        // plane has exactly one level, which every mip filter and clamp selects: the level asked
+        // for only chooses between the word's filters.
+        SamplerArg::Static(SamplerRef::Slot(n), _) => {
+            if gather.is_none() && !matches!(at_level, LevelAt::Explicit(None)) {
+                level = Level::Filter { at: at_level };
+            }
+            State::Slot { sampler: n }
+        }
+        SamplerArg::Heap(_) => return Err(refused()),
     };
+    if !plane {
+        return Err(crate::lower::select::refuse_texture_state(slot));
+    }
+    // A level from derivatives or gradients is Vulkan's level of detail.
+    if level.at().is_some_and(LevelAt::takes_slopes) {
+        cx.precision.insert(PrecisionNote::DeviceSampleLevel);
+    }
     // An offset on an axis that may repeat or mirror is placed by Metal's rule, which reads a
     // view's parent's base-level size, state of the bound texture the identity domains refuse
     // (`SlotPlan::offset_base`).
@@ -1332,74 +1369,104 @@ fn select_extended(
         s.offset_base |= offset_base;
     }
     cx.families.arith.converts(form);
-    let filters = !form.bfloat() && gather.is_none();
-    // A linear filter's sum of the decoded taps is the device's arithmetic, as a bicubic
-    // sample's is (its 2D routine), not Metal's datapath: a constexpr sampler's that filters, and
-    // a runtime sampler slot's where the word bound there may filter, as a
-    // word that reads one texel of one level takes that texel alone.
+    // A linear filter's sum of the decoded taps, and a linear mip filter's blend of two levels, are
+    // the device's arithmetic, not Metal's datapath: a constexpr sampler's that filters, and a
+    // runtime sampler slot's where the word bound there may filter.
+    let filters = match (&state, level) {
+        (_, Level::Stated { stated, .. }) if stated.linear => true,
+        (State::Constant { linear, .. }, _) => *linear,
+        (State::Slot { .. }, _) => gather.is_none(),
+    };
     if filters {
-        let note = PrecisionNote::BicubicFilterArithmetic;
-        match state {
-            State::Constant { linear: false, .. } => {}
-            State::Constant { .. } => {
-                cx.precision.insert(note);
-            }
-            State::Slot { .. } => {
-                cx.precision.insert(note);
-            }
-        }
-    }
-    if cubic.is_some() {
-        cx.families
-            .sampler
-            .bicubic_routines
-            .insert(super::bicubic::routines::Routine::Plane);
         cx.precision.insert(PrecisionNote::BicubicFilterArithmetic);
-    }
-    // A linear mip filter's blend of two levels: a runtime sampler slot's where the word bound
-    // there states one.
-    match level {
-        Level::Base => {}
-        Level::Stated { stated, .. } => {
-            if stated.linear {
-                cx.precision.insert(PrecisionNote::BicubicFilterArithmetic);
-            }
-        }
-        Level::Word { .. } => {
-            if form.blends_levels() {
-                cx.precision.insert(PrecisionNote::BicubicFilterArithmetic);
-            }
-        }
     }
     let coord = ops
         .get(TexRole::Coord)
         .ok_or_else(|| cx.invariant("a sampling call without a coordinate"))?;
-    let layer = match shape.array {
-        true => {
-            let l = ops
-                .get(TexRole::Layer)
-                .ok_or_else(|| cx.invariant("an array sample without its layer"))?;
-            Some(id(cx, l)?)
-        }
-        false => None,
-    };
     let sample = Sample {
         texture: index,
         form,
         state,
-        cubic,
         gather,
         offset,
         coord: id(cx, coord)?,
-        layer,
-        volume,
         level,
         half,
         result: cx.lowered_repr(Value::Inst(at), inst.ty)?,
     };
+    if sample.level.implicit() {
+        let value = id(cx, Value::Inst(at))?;
+        cx.tangled.insert(value);
+        cx.derivatives.insert(value);
+    }
     // Its routine, counted once in the module (`routine::Extended`).
     super::routine::note_extended(&mut cx.families.sampler, &sample);
     Ok(TextureStrategy::ExtendedSample(Box::new(sample)))
+}
+
+/// The texels sampling `op` through sampler `sampler` reads of a padded plane, by the sampler's
+/// filters; `None` for an operation that reads none.
+fn plane_taps(op: &SampleOp, sampler: SamplerArg) -> Result<Option<PlaneTaps>, Error> {
+    use crate::metal::sampler::SamplerWord;
+    Ok(Some(match op {
+        SampleOp::Gather {
+            component,
+            dref: None,
+            ..
+        } => PlaneTaps::Gather(*component),
+        SampleOp::PixelFetch { .. } => PlaneTaps::Nearest,
+        SampleOp::Sample { dref: None, .. } => match sampler {
+            SamplerArg::Static(SamplerRef::Constexpr(words), _) => {
+                match super::constexpr::word(words)?.0 & SamplerWord::LINEAR {
+                    0 => PlaneTaps::Nearest,
+                    SamplerWord::LINEAR => PlaneTaps::Linear,
+                    _ => PlaneTaps::Either,
+                }
+            }
+            SamplerArg::Static(SamplerRef::Slot(_), _) | SamplerArg::Heap(_) => PlaneTaps::Either,
+        },
+        // A bicubic sampler reaches no handle's texture (`bicubic::check`).
+        _ => return Ok(None),
+    }))
+}
+
+/// Record what sampling `op` of a padded plane through a handle, its texel read as `form`, takes for
+/// `taps`: its routine, and the notes of a filter's arithmetic and of a level from gradients, which
+/// chooses between two filters.
+fn note_plane(cx: &mut SelectCx<'_>, op: &SampleOp, form: Option<TexelForm>, taps: PlaneTaps) {
+    if matches!(taps, PlaneTaps::Linear | PlaneTaps::Either) {
+        cx.precision.insert(PrecisionNote::BicubicFilterArithmetic);
+    }
+    let slopes = matches!(
+        op,
+        SampleOp::Sample {
+            lod: Lod::Implicit { .. } | Lod::Grad(..) | Lod::Hoisted,
+            ..
+        }
+    );
+    if taps == PlaneTaps::Either && slopes {
+        cx.precision.insert(PrecisionNote::DeviceSampleLevel);
+    }
+    let offset = match op {
+        SampleOp::Sample { offset, .. }
+        | SampleOp::Gather { offset, .. }
+        | SampleOp::PixelFetch { offset } => offset.is_some(),
+        _ => false,
+    };
+    let shape = Shape::Padded(Padded {
+        taps,
+        half: form.is_some_and(|f| f.conv == TexelConv::F16),
+        offset,
+    });
+    super::routine::note(&mut cx.families.sampler, shape);
+}
+
+/// A heap element's `float` sample or gather of a colour texture without a comparison maps an
+/// extended-range texture's codes where its word names one (`AccessPlan::heap_extended`).
+fn heap_extended(cx: &mut SelectCx<'_>, integer: bool, compare: bool, depth: bool) {
+    if !integer && !compare && !depth {
+        cx.families.access.reads_float_handles(cx.inputs);
+    }
 }
 
 /// Select sampling call `inst` (sample, gather, or LOD query) of `image` (a texture slot, or a
@@ -1407,16 +1474,6 @@ fn select_extended(
 /// decoded as `t`. `arm` is set for an arm of a switch-at-use: with `Some(true)`, a fragment
 /// implicit-LOD sample reads the gradients its switch hoisted, so that the arms share one emulation
 /// (SEMANTICS 1012, `Sampling::shared_shape`).
-/// A heap element's `float` sample or gather of a colour texture without a comparison maps an
-/// extended-range texture's codes where its word names one (`AccessPlan::heap_extended`).
-fn heap_extended(cx: &mut SelectCx<'_>, integer: bool, compare: bool, depth: bool) {
-    if !integer && !compare && !depth {
-        cx.families.access.heap_extended = true;
-        cx.families.access.heap_chroma = cx.inputs.chroma_handles;
-        cx.families.access.heap_two_plane = cx.inputs.two_plane_handles;
-    }
-}
-
 fn select_one(
     cx: &mut SelectCx<'_>,
     call: Call<'_>,
@@ -1751,14 +1808,7 @@ fn select_one(
             .is_some_and(|s| cx.inputs.chroma_pairs.contains(&s.slot)),
         ImageRef::Heap { .. } => cx.inputs.chroma_handles,
     };
-    let padded = cx.stage == Stage::Kernel
-        && cx.inputs.padded_handles
-        && matches!(image, ImageRef::Heap { .. });
-    if padded && plane && !integer && matches!(op, SampleOp::Bicubic(_)) {
-        return Err(bicubic_refused());
-    }
-    if (decodes || padded) && plane && !integer && matches!(op, SampleOp::Sample { dref: None, .. })
-    {
+    if decodes && plane && !integer && matches!(op, SampleOp::Sample { dref: None, .. }) {
         let nearest = match sampler {
             SamplerArg::Static(SamplerRef::Constexpr(words), _) => {
                 super::state_of(words)?.mag_filter != crate::air::abi::Filter::Linear
@@ -1768,6 +1818,42 @@ fn select_one(
         if !nearest {
             cx.precision.insert(PrecisionNote::BicubicFilterArithmetic);
         }
+    }
+    // A `BGR10_XR_sRGB` texture's sample through a sampler that may filter takes the filter of its
+    // decoded texels in the function (`xr_srgb`), at Vulkan's level of detail where the level comes
+    // from derivatives: a `float` 2D or 2D array colour texture at a slot
+    // `LoweringInputs::xr_srgb_slots` names, at most `xr_srgb::MOST_SITES` of them.
+    let colors = shape.dim == ImageDim::D2 && !shape.ms && !integer && !shape.depth;
+    let srgb = match image {
+        ImageRef::Slot(index) => (cx.families.texture.slots.get(&index)).is_some_and(|s| s.xr_srgb),
+        ImageRef::Heap { .. } => false,
+    };
+    match &op {
+        SampleOp::Sample {
+            dref: None, lod, ..
+        } if srgb && colors => {
+            let state = cx.inputs.xr_srgb_state;
+            let filters = match sampler {
+                SamplerArg::Static(SamplerRef::Constexpr(words), _) => {
+                    super::xr_srgb::decodes(super::constexpr::word(words)?.0)
+                }
+                SamplerArg::Static(SamplerRef::Slot(_), _) => super::xr_srgb::slots_filter(state),
+                // The filter in the function branches on the sampler's word, which each invocation
+                // may read from another argument buffer: a level from derivatives has no such
+                // branch. The sample keeps the device's filter of the codes
+                // (`PrecisionNote::SrgbTexelDecode`), as a texture of a handle's does.
+                SamplerArg::Heap(_) => false,
+            };
+            if filters {
+                let derived = matches!(lod, Lod::Implicit { .. } | Lod::Hoisted | Lod::Grad(..));
+                let filter = &mut cx.families.sampler.decoded_filter;
+                let filter = filter.get_or_insert_default();
+                filter.state = state;
+                filter.sites += 1;
+                filter.derived |= derived;
+            }
+        }
+        _ => {}
     }
     // A texture of a format Metal holds in two planes, where the function reads its texture so: a
     // `float` 2D colour texture at a slot `LoweringInputs::two_plane_slots` names or reached
@@ -1817,6 +1903,15 @@ fn select_one(
             }
             _ => {}
         }
+    }
+    // A padded plane a handle may name: its texels by the sampler's filters, in the routine its
+    // sites call (`extended`).
+    let padded = match image.heap() && !integer && crate::lower::texture::padded_shape(cx, shape) {
+        true => plane_taps(&op, sampler)?,
+        false => None,
+    };
+    if let Some(taps) = padded {
+        note_plane(cx, &op, form, taps);
     }
     // An argument buffer's sampler is scaled behind its handle's pixel-coordinate flag.
     let pixel = match sampler {
@@ -1885,14 +1980,6 @@ fn select_one(
         };
         s.compare |= compare;
         s.coordinates |= pixel != Pixel::None;
-        // A cube's gradients whose footprint the word chooses read its anisotropy.
-        s.anisotropy |= matches!(
-            op,
-            SampleOp::Sample {
-                lod: Lod::CubeGrad(_, _, CubeFootprint::Word),
-                ..
-            }
-        );
     }
     if let SampleOp::Bicubic(b) = &op {
         cx.families.sampler.bicubic.insert(b.texture);
@@ -1985,10 +2072,10 @@ fn select_one(
                 key,
             }
         }
-        (ImageRef::Slot(_), SamplerArg::Heap(_)) => {
-            return Err(
-                Unsupported::argument_buffer(ArgumentBufferCause::HeapSamplerOnSlotTexture).into(),
-            )
+        (ImageRef::Slot(texture), SamplerArg::Heap(sampler)) => {
+            let key = SlotSamplerKey { texture, compare };
+            cx.families.sampler.slot_samplers.insert(key);
+            Source::SlotSampler { key, sampler }
         }
     };
     // A depth comparison, the device's, reads the texture's depth image, which Vulkan may hold
@@ -2031,6 +2118,7 @@ fn select_one(
     let clamp_reference = clamps_reference(cx, comparison, sampler)?;
     let sampling = Sampling {
         source,
+        padded,
         op,
         coord: id(cx, coord)?,
         lanes,
@@ -2084,6 +2172,8 @@ fn clamps_reference(
     let clamps = mask & bit != 0;
     if clamps {
         compares.clamped |= bit;
+        // The clamp takes a NaN as 0 by `OpIsNan` (`emit::reference`).
+        cx.families.arith.tests_nan();
     }
     Ok(clamps)
 }

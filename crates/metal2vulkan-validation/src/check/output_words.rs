@@ -378,6 +378,7 @@ fn params_facts(
                         | Builtin::SimdgroupsPerThreadgroup
                         | Builtin::QuadgroupsPerThreadgroup
                         | Builtin::DispatchSimdgroupsPerThreadgroup
+                        | Builtin::DispatchQuadgroupsPerThreadgroup
                 ))
             );
             let resource = matches!(
@@ -1497,6 +1498,7 @@ fn writes_through(callee: &Callee) -> bool {
                 | AirIntrinsic::Sampler(_)
                 | AirIntrinsic::Sync(_)
                 | AirIntrinsic::Group(_)
+                | AirIntrinsic::MaskVote(_)
                 | AirIntrinsic::IsUniform(_)
                 | AirIntrinsic::SimdgroupSize(_)
                 | AirIntrinsic::GlobalBuiltin(_)
@@ -1581,6 +1583,7 @@ fn callee_families(callee: &Callee) -> Families {
             | AirIntrinsic::Fragment(Fragment::IsHelperThread) => one(F::Group),
             AirIntrinsic::Interpolate(_) => one(F::StageInput),
             AirIntrinsic::BoolReduce(_)
+            | AirIntrinsic::MaskVote(_)
             | AirIntrinsic::FunctionConstant(_)
             | AirIntrinsic::WorkItem(_)
             | AirIntrinsic::PointerSpace(_) => Families::NONE,

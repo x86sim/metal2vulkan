@@ -59,7 +59,7 @@ order, and a lower one never overrides a higher one.
    its identity, environment and policy-switch items for `metal2vulkan-runtime`, where the
    driver-bug table is `src/driver_bugs.rs`, made with its first row. One form means one form per
    Vulkan capability: where the floor cannot require a feature, that feature's query may choose a
-   second form, for the twenty-eight below only. A second form chosen by anything else is not allowed.
+   second form, for the thirty-one below only. A second form chosen by anything else is not allowed.
    Each form's mechanics, its figures and the known gaps it records are in the runtime README's
    sections its row links; its row carries its ruling date.
 
@@ -90,9 +90,12 @@ order, and a lower one never overrides a higher one.
    | Rows of a texture over a buffer (ruled 12-14) | the linear image's row pitch for the format (the layout the device reports, or its refusal of the explicit layout) differing from the texture's, with the texture-buffer format row, and unified memory or a device-local copy | [Textures](crates/metal2vulkan-runtime/README.md#textures) |
    | The shader's blend for a 32-bit float target without native blending (ruled 12-20, widened 12-21) | `R32_SFLOAT`, `R32G32_SFLOAT` or `R32G32B32A32_SFLOAT` as a colour attachment without `COLOR_ATTACHMENT_BLEND`, with ordered colour input reads within a draw on a device without the attachment feedback loop, or coherent colour reads on a device with it | [Render encoders](crates/metal2vulkan-runtime/README.md#render-encoders) |
    | Memoryless textures on transient memory (ruled 12-20) | a lazily allocated memory type (`VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT`) the texture's transient image can use | [Textures](crates/metal2vulkan-runtime/README.md#textures), [Known gaps of textures](crates/metal2vulkan-runtime/README.md#known-gaps-of-textures) |
-   | Vertex attributes the vertex shader fetches (ruled 12-20) | a layout past `maxVertexInputBindingStride` or `maxVertexInputAttributeOffset`, or one the portability subset's vertex rules refuse | [Render pipeline states](crates/metal2vulkan-runtime/README.md#render-pipeline-states) |
+   | Vertex attributes the vertex shader fetches (ruled 12-20, widened 12-21) | a layout past `maxVertexInputBindingStride` or `maxVertexInputAttributeOffset`, or one the portability subset's vertex rules refuse; or an attribute whose scaled format (`USCALED` or `SSCALED`) the device's format query does not offer as a vertex buffer | [Render pipeline states](crates/metal2vulkan-runtime/README.md#render-pipeline-states) |
    | ASTC textures held as their decode (asked for 12-23) | the format query: no ASTC format of the footprint and profile is sampled; Apple's 4x2 and 8x4 footprints, which Vulkan has no format of, on every device | [ASTC textures](crates/metal2vulkan-runtime/README.md#astc-textures) |
    | The unswizzled fetch tail of set 1 (ruled 12-20) | the update-after-bind limits holding set 1 with the tail, and the descriptor-set layout support query taking it | [Set 1 and index grants](crates/metal2vulkan-runtime/README.md#set-1-and-index-grants) |
+   | The shader's blend for a `BGR10_XR` or `BGRA10_XR` target whose destination factor needs a second output from the shader (the source's colour or one minus it; on `BGRA10_XR` also the source's alpha or one minus it), without dual-source blending (ruled 12-20, widened 12-22) | `dualSrcBlend` absent, with the attachment feedback loop or ordered colour input reads within a draw; absent with neither, the `FramebufferFetch` refusal | [Known gaps of textures](crates/metal2vulkan-runtime/README.md#known-gaps-of-textures) |
+   | Indirect commands as plain indirect draws over their records (ruled 12-22) | `VK_EXT_device_generated_commands` with `VK_KHR_maintenance5` absent, with `multiDrawIndirect` and `drawIndirectCount`, and the floor's `shaderDrawParameters` and `drawIndirectFirstInstance`; absent without those, the `Extension` refusal | [Indirect command buffers](crates/metal2vulkan-runtime/README.md#indirect-command-buffers), [Draws over the records](crates/metal2vulkan-runtime/README.md#draws-over-the-records), [Known gaps of indirect command buffers](crates/metal2vulkan-runtime/README.md#known-gaps-of-indirect-command-buffers) |
+   | Capture and replay (ruled 12-22) | the device's `bufferDeviceAddressCaptureReplay`, and no driver-bug row `DriverBug::CaptureReplay`; for an import of dma-bufs, whose buffer is then a sparse one, also the external buffer query for a dma-buf and a sparse buffer made with the capture-replay flag | [Capture and replay](crates/metal2vulkan-runtime/README.md#capture-and-replay), [Replaying a block's address](crates/metal2vulkan-runtime/README.md#replaying-a-blocks-address), [Imported blocks](crates/metal2vulkan-runtime/README.md#imported-blocks) |
 
 3. **Native-like speed.** Structure decides speed: driver-owned memory, optimal images in real
    layouts, direct addresses (for a compute function's buffer arguments, bound buffers where
@@ -363,13 +366,14 @@ When chasing a hang, read the whole nextest output; do not pipe it through `head
 - Every check fans out: one leg per GPU, each on a different node at the same time, plus lavapipe
   and the Windows host. Macs record Metal reference results. CPU-only jobs go to nodes whose GPU
   is leased.
-- At each named pin (Git workflow), the replay matrix runs and attaches its results to the sha.
+- The replay matrix runs in each full round (Git workflow) and attaches its results to the sha.
 - Deterministic metrics come first: submissions, passes, barriers, bytes copied and pipelines per
   frame, and CPU instructions per draw and dispatch. Timing is judged only as a cross-GPU outlier.
 - Leaks: live gauges per resource kind, zero at device drop, flat between loop iterations 100
   and 200, and a fill-past-capacity test for every cache.
-- Every fixed regression adds its replay snippet or its budget.
-- Lanes are cut by feature, never by vendor; at most six agents.
+- Every fixed regression adds a test that runs on a GPU, red before the fix and green after. Where
+  no such test can hold it, it adds its replay snippet or its budget, and the commit says why.
+- Lanes are cut by feature, never by vendor; at most fifteen agents.
 
 ## Code style
 
@@ -427,13 +431,17 @@ When chasing a hang, read the whole nextest output; do not pipe it through `head
     change to when memory is made or freed always takes one card per vendor;
   - authored cases or a classification change: the census leg, green;
   - a translator change: a states-only play.
-- **Checks run per named pin.** A pin is a `development` sha that gets a full round on every lab
-  card before it is pushed: fmt, clippy in every configuration, Rustdoc, the suites on each card,
-  the public-surface table, the replay matrix and the compute harness. CI runs on each push. The
-  golden tables and the compile census are re-blessed only at named pins, on `development`, not in
-  the change.
-- **Fix forward.** Every failure a pin's round or CI reports is a work item for the change's
-  owner, fixed by a new commit. Never amend, rebase published history, squash, force-push or
+- **A full round runs at most about once a day**, on the newest `development` commit, and covers
+  everything landed since the last one: fmt, clippy in every configuration, Rustdoc, the suites on
+  each card, the public-surface table, the replay matrix and the compute harness. A push does not
+  wait for a round: what proves a change is its landing legs and its own tests on real cards. CI
+  runs on each push.
+- **Every gap a round, a replay or a guest finds gets a test that runs on a GPU**, small and
+  deterministic, in the suite a landing runs, so the next one is found at the change that makes it.
+- **Pins.** A pin is a `development` sha named for a push. The golden tables and the compile census
+  are re-blessed only at named pins, on `development`, not in the change.
+- **Fix forward.** Every failure a round or CI reports is a work item for the change's owner,
+  fixed by a new commit. Never amend, rebase published history, squash, force-push or
   revert by rewriting history. Never use `git stash`.
 
 ## The loop
@@ -443,9 +451,9 @@ When chasing a hang, read the whole nextest output; do not pipe it through `head
 3. **Change** it, keeping product paths free of env gates and name keys.
 4. **Test** it with the test or measurable check it needs.
 5. **Document** it where a durable contract changed.
-6. **Commit and land** on `development` by rebase and fast-forward, then fix forward what the
-   pin's round and CI report.
+6. **Commit and land** on `development` by rebase and fast-forward, then fix forward what CI
+   and the next round report.
 
-**Done** means landed on `development`, its pin's round and CI green for it, claims matching
-evidence, translations in the touched scope within 20 seconds and 500 MiB, and capability audits
+**Done** means landed on `development`, its landing legs, its real-card tests and CI green, claims
+matching evidence, translations in the touched scope within 20 seconds and 500 MiB, and capability audits
 still closed.

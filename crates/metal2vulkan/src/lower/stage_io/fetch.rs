@@ -49,7 +49,8 @@
 //! the zero range (`pulled`), and decoded ([`Encoding`]): integers zero- or sign-extended by the
 //! format's signedness, normalized integers by the device's product of the code and its maximum's
 //! reciprocal (`c · float(1 / (2^b - 1))`, signed `max(c · float(1 / (2^(b-1) - 1)), -1)`, within
-//! one `f32` ulp of Metal's correctly rounded quotient: `PrecisionNote::DeviceVertexConversion`),
+//! one `f32` ulp of Metal's correctly rounded quotient: `PrecisionNote::DeviceVertexConversion`)
+//! but a `UInt1010102Normalized` 10-bit field, read as that quotient ([`ten_bit_quotient`]),
 //! `half` bits by the device's widening (`narrow::from_bits`), and the packed 10:10:10:2, 11:11:10
 //! float, and 9:9:9:5 shared-exponent formats by their layouts. Missing components read as `(0, 0,
 //! 0, 1)` and extra ones are dropped. A float format then rounds to a narrow float parameter; an
@@ -647,7 +648,7 @@ pub fn fetch_from(
     decode(fb, encoding, form, raw)
 }
 
-fn u32_scalar() -> Form {
+pub(super) fn u32_scalar() -> Form {
     Form {
         held: Held::Int {
             bits: 32,
@@ -686,7 +687,8 @@ fn field(fb: &mut FunctionBuilder<'_>, w: SValue, at: u32, width: u32) -> BResul
 /// the correctly rounded quotient `c / (2^b - 1)` (signed `max(c / (2^(b-1) - 1), -1)`), and an
 /// `Int1010102Normalized` 10-bit field's this same product; the product is within one `f32` ulp of
 /// the quotient, exact at 0, at the maximum and at -1 ([`decode_notes`] records
-/// `PrecisionNote::DeviceVertexConversion` where it can differ).
+/// `PrecisionNote::DeviceVertexConversion` where it can differ). A 2-bit field's is exact at every
+/// code; a `UInt1010102Normalized` 10-bit field takes [`ten_bit_quotient`] instead.
 fn normalized(fb: &mut FunctionBuilder<'_>, c: SValue, bits: u8, signed: bool) -> BResult<SValue> {
     let (v, d, op) = if signed {
         let field = u32_scalar().with(Held::Int {
@@ -707,6 +709,35 @@ fn normalized(fb: &mut FunctionBuilder<'_>, c: SValue, bits: u8, signed: bool) -
     }
     let minus_one = ops::fsplat(fb, f32_scalar(), -1.0)?;
     fb.glsl(GlslOp::FMax, &[q, minus_one])
+}
+
+/// `2^-20 + 2^-40`, exact in `f32`: the reciprocal of `1023 · 1025 = 2^20 - 1` but for `2^-40` of
+/// it, relatively.
+const RECIPROCAL_OF_1023_TIMES_1025: f32 = ((1u32 << 20) + 1) as f32 / (1u64 << 40) as f32;
+
+/// The float of a `UInt1010102Normalized` 10-bit field `c` (zero-extended in a `u32`): Metal's
+/// fetch, the correctly rounded quotient `c / 1023`, where the product [`normalized`] takes reads
+/// 24 of the 1,024 codes one `f32` ulp low. It is `float(1025 · c)` times
+/// [`RECIPROCAL_OF_1023_TIMES_1025`], one `OpFMul` decorated `NoContraction`: `c / 1023` is
+/// `1025 · c / (2^20 - 1)`.
+///
+/// Vulkan rounds `OpFMul` correctly (to nearest even under `RoundingModeRTE`, else in the device's
+/// rounding mode) and `OpFDiv` only within 2.5 ulp (the specification's "Precision and Operation
+/// of SPIR-V Instructions"), so a division is not exact. `1025 · c` is less than `2^21`, so its
+/// conversion is exact, and the product before its rounding lies within `2^-40` of the quotient,
+/// relatively, where the quotient lies more than `2^-35` from any midpoint between two `f32`s
+/// (1023 is odd: `c / 1023` is no dyadic fraction but at 0 and 1023); its one rounding to nearest
+/// is the quotient's. A sum of `c`'s products with two parts of `1 / 1023` is that value too, but
+/// Intel's Windows driver for the UHD Graphics 630 (101.2140) joins the products into one, whose
+/// rounding is the miss, whatever their `NoContraction`; one product leaves nothing to join.
+fn ten_bit_quotient(fb: &mut FunctionBuilder<'_>, c: SValue) -> BResult<SValue> {
+    let k = k32(fb, 1025)?;
+    let n = fb.binary(BinOp::IMul, c, k)?;
+    let ft = ops::ty(fb, f32_scalar())?;
+    let f = fb.convert(ConvOp::ConvertUToF, n, ft)?;
+    let r = u64::from(RECIPROCAL_OF_1023_TIMES_1025.to_bits());
+    let r = ops::splat(fb, f32_scalar(), r)?;
+    fb.binary_with(BinOp::FMul, f, r, Contraction::Forbidden)
 }
 
 /// The `f32` of half bits `h`: the device's widening of them (`narrow::from_bits`), the `half`'s
@@ -778,7 +809,10 @@ fn components(fb: &mut FunctionBuilder<'_>, e: Encoding, raw: SValue) -> BResult
         Encoding::Rgb10A2 { signed } => {
             for (at, width) in [(0, 10u8), (10, 10), (20, 10), (30, 2)] {
                 let c = field(fb, raw, at, u32::from(width))?;
-                out.push(normalized(fb, c, width, signed)?);
+                out.push(match (width, signed) {
+                    (10, false) => ten_bit_quotient(fb, c)?,
+                    _ => normalized(fb, c, width, signed)?,
+                });
             }
         }
         Encoding::Rg11B10Float => {
@@ -835,18 +869,19 @@ pub(crate) fn decode_notes(cx: &mut SelectCx<'_>, encoding: Encoding, form: Form
 }
 
 /// Whether the normalized product ([`normalized`]) of a field of `encoding`, read into `form`,
-/// differs from Metal's fetch at some code. Into a `float`, every normalized encoding's but
-/// `Int1010102Normalized`'s, whose 10-bit fields Metal computes as this product and whose 2-bit
-/// field's product is exact: an 8-bit unsigned field's at 126 of its 256 codes, one ulp high (127
-/// as `0x3EFEFF00` where Metal reads `0x3EFEFEFF`), and one ulp toward zero a signed 8-bit
-/// field's at 16 codes, a 10-bit unsigned one's at 24, and a 16-bit one's at 512 unsigned and
-/// 1,536 signed. Into a `half`, a 16-bit field's, its `float` rounded to `half` again, one `half`
-/// ulp from Metal's quotient rounded once at codes 65455 and 65519 unsigned, 32759 and -32759
-/// signed; an 8-, 10- or 2-bit field's product rounds to Metal's `half` at every code.
+/// differs from Metal's fetch at some code. Into a `float`, every normalized encoding's but the
+/// packed 10:10:10:2 ones' (Metal computes `Int1010102Normalized`'s 10-bit fields as this product,
+/// a `UInt1010102Normalized` one is read as Metal's quotient ([`ten_bit_quotient`]), and a 2-bit
+/// field's product is exact): an 8-bit unsigned field's at 126 of its 256 codes, one ulp high (127
+/// as `0x3EFEFF00` where Metal reads `0x3EFEFEFF`), and one ulp toward zero a signed 8-bit field's
+/// at 16 codes and a 16-bit one's at 512 unsigned and 1,536 signed. Into a `half`, a 16-bit
+/// field's, its `float` rounded to `half` again, one `half` ulp from Metal's quotient rounded once
+/// at codes 65455 and 65519 unsigned, 32759 and -32759 signed; an 8-, 10- or 2-bit field's product
+/// rounds to Metal's `half` at every code.
 fn product_differs(encoding: Encoding, form: Form) -> bool {
     match form.float_fmt() {
         Some(FloatFmt::F32) => {
-            encoding.is_normalized() && encoding != Encoding::Rgb10A2 { signed: true }
+            encoding.is_normalized() && !matches!(encoding, Encoding::Rgb10A2 { .. })
         }
         Some(FloatFmt::Half) => matches!(
             encoding,
@@ -919,8 +954,21 @@ pub fn decode(
     fb.composite_construct(t, &lanes)
 }
 
-/// Load the `u32` builtin of stage-IO object `index`.
+/// The `u32` builtin of stage-IO object `index` as Metal states it: the command's, where the
+/// function reads its draw's from a command's record (`super::record`), else the draw's own.
 pub(super) fn load_builtin(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    index: usize,
+) -> BResult<SValue> {
+    match super::record::builtin_value(cx, fb, index)? {
+        Some(v) => Ok(v),
+        None => load_raw_builtin(cx, fb, index),
+    }
+}
+
+/// Load the `u32` builtin of stage-IO object `index`, the Vulkan draw's.
+pub(super) fn load_raw_builtin(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     index: usize,
@@ -1076,7 +1124,8 @@ fn within_reach(
 /// `encoding` (missing ones `(0, 0, 0, 1)`), each as an `f64` for a float format or the
 /// sign-extended `u32` bits for an integer one. They are Metal's but a normalized field's, which
 /// is the device's product of its code and its maximum's reciprocal ([`normalized`]), within one
-/// `f32` ulp of Metal's correctly rounded quotient.
+/// `f32` ulp of Metal's correctly rounded quotient, and an unsigned 10-bit field's that quotient
+/// ([`ten_bit_quotient`]).
 #[cfg(test)]
 pub(crate) fn reference(encoding: Encoding, bytes: &[u8]) -> [f64; 4] {
     use crate::lower::arith::legal::f16_to_f64;
@@ -1094,6 +1143,9 @@ pub(crate) fn reference(encoding: Encoding, bytes: &[u8]) -> [f64; 4] {
         if signed {
             let d = ((1u32 << (bits - 1)) - 1) as f32;
             f64::from(((sx(v, bits) as f32) * (1.0 / d)).max(-1.0))
+        } else if bits == 10 {
+            // The `f64` quotient's rounding to `f32` is the correctly rounded one.
+            f64::from((f64::from(v) / 1023.0) as f32)
         } else {
             let d = ((1u64 << bits) - 1) as f32;
             f64::from((v as f32) * (1.0 / d))

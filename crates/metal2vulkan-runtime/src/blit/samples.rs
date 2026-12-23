@@ -19,8 +19,11 @@
 //!   ([`Metrics::stencil_bit_draws`](crate::Metrics::stencil_bit_draws)), the form a pipeline
 //!   state's stencil output takes there.
 //! - Into the buffer: one dispatch of the runtime's own kernel (`OwnKernel::SamplesToBytes`), one
-//!   invocation a sample, which reads it through the texture's element of set 1's sampled-image
-//!   array, its image at home, and stores its unit at its device address.
+//!   invocation a sample, which reads it through an element of set 1's sampled-image array, its
+//!   image at home, and stores its unit at its device address. The element is the texture's own,
+//!   but of the stencil beside a depth: its index's second, which names a view of the stencil from
+//!   the first such copy ([`TextureObject::stencil_element`]). A 32-bit float depth, whose copy in
+//!   is not built, goes out as the bits of the `float` the device's fetch reads.
 //!
 //! Each copy counts in [`Metrics::sample_copies`](crate::Metrics::sample_copies), and its
 //! pipelines, made once a device, in
@@ -32,7 +35,7 @@ use crate::counters::{home_moves, Metric};
 use crate::error::{Error, Gap, Refusal, TextureBytesCause};
 use crate::hazard::Access;
 use crate::over::Reached;
-use crate::own::DrawKey;
+use crate::own::{sample_write, DrawKey, SampleRun};
 use crate::pipeline::PUSH_STAGES;
 use crate::record::{memory_barrier, Reach};
 use crate::texture::{place, Attachment, Placed, Region, Texture, TextureObject};
@@ -59,24 +62,18 @@ impl Samples {
     /// The parameter block of the runtime's own work over the copy ([`SampleBytes`]): the
     /// texture's element `element` and the bit `bit` in it.
     fn block(&self, element: u32, bit: u32) -> [u8; SampleBytes::BYTES as usize] {
-        let mut block = [0; SampleBytes::BYTES as usize];
-        let mut put = |at: u32, bytes: &[u8]| {
-            block[at as usize..][..bytes.len()].copy_from_slice(bytes);
-        };
-        put(SampleBytes::ADDRESS_AT, &self.first.to_le_bytes());
-        put(SampleBytes::ROW_AT, &self.row.to_le_bytes());
-        put(SampleBytes::ORIGIN_AT, &self.placed.origin[0].to_le_bytes());
-        put(
-            SampleBytes::ORIGIN_AT + 4,
-            &self.placed.origin[1].to_le_bytes(),
-        );
-        put(SampleBytes::WIDTH_AT, &self.placed.size[0].to_le_bytes());
-        put(SampleBytes::SAMPLES_AT, &self.samples.to_le_bytes());
-        put(SampleBytes::TEXTURE_AT, &element.to_le_bytes());
-        put(SampleBytes::BIT_AT, &bit.to_le_bytes());
-        put(SampleBytes::LAYER_AT, &self.slice.to_le_bytes());
-        put(SampleBytes::HEIGHT_AT, &self.placed.size[1].to_le_bytes());
-        block
+        let ([x, y, _], [width, height, _]) = (self.placed.origin, self.placed.size);
+        SampleRun {
+            address: self.first,
+            row: self.row,
+            origin: [x, y],
+            size: [width, height],
+            samples: self.samples,
+            element,
+            slice: self.slice,
+            bit,
+        }
+        .block()
     }
 }
 
@@ -84,19 +81,20 @@ impl Samples {
 enum Work {
     /// The kernel into the buffer, and the texture's element it reads.
     Dispatch(vk::Pipeline, u32),
-    /// The draw into the texture, its write and the attachment it renders.
-    Draw(vk::Pipeline, SampleWrite, Attachment),
+    /// The draw into the texture, what it is made for and the attachment it renders.
+    Draw(vk::Pipeline, DrawKey, Attachment),
 }
 
 /// The aspect a copy of `option` moves of a multisample texture of `side`, and the unit it moves
-/// a sample as: a plane option's aspect, `None`'s the format's one aspect.
+/// a sample as, into the texture where `into_image`: a plane option's aspect, `None`'s the
+/// format's one aspect.
 ///
 /// Err: [`Gap::TextureBytes`] for a plane option of a format without its aspect, `None` of a
-/// format of depth and stencil both, a colour format, and a depth but a 16-bit unsigned
-/// normalized one.
+/// format of depth and stencil both, a colour format, a 24-bit depth, and into a 32-bit float
+/// depth.
 fn aspect(
     side: &Side<'_>,
-    option: BlitOption,
+    (option, into_image): (BlitOption, bool),
 ) -> Result<(vk::ImageAspectFlags, SampleAspect), Error> {
     use vk::ImageAspectFlags as A;
     let pixel_format = side.descriptor.pixel_format;
@@ -122,9 +120,10 @@ fn aspect(
     match (aspect, side.format) {
         (A::STENCIL, _) => Ok((aspect, SampleAspect::Stencil)),
         (_, vk::Format::D16_UNORM) => Ok((aspect, SampleAspect::Depth16)),
-        (_, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT) => {
-            Err(refused(TextureBytesCause::MultisampleFloatDepth))
-        }
+        (_, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT) => match into_image {
+            true => Err(refused(TextureBytesCause::MultisampleFloatDepth)),
+            false => Ok((aspect, SampleAspect::Depth32)),
+        },
         _ => Err(refused(TextureBytesCause::PackedDepth)),
     }
 }
@@ -134,13 +133,12 @@ fn aspect(
 /// into the buffer the texture's element its kernel reads. `None` where it copies nothing.
 ///
 /// Err: [`Gap::TextureBytes`] as [`aspect`] says; of [`TextureBytesCause::MultisampleUnrendered`]
-/// into a texture whose image takes no depth and stencil attachment usage, of
-/// [`TextureBytesCause::MultisampleUnread`] out of one with no sampled element, and of
-/// [`TextureBytesCause::MultisampleStencilBesideDepth`] out of the stencil of one whose element
-/// reads its depth; [`Refusal::TextureRegion`]; [`Refusal::BufferCopyLayout`] for an offset or a
-/// row stride that is no whole number of units, a row stride below the region's row, or a region
-/// past the buffer's end; [`Refusal::AliasingCopy`] for a texture placed in a heap whose memory
-/// meets the region's bytes.
+/// into a texture whose image takes no depth and stencil attachment usage, and of
+/// [`TextureBytesCause::MultisampleUnread`] out of one with no sampled element;
+/// [`Refusal::TextureRegion`]; [`Refusal::BufferCopyLayout`] for an offset or a row stride that is
+/// no whole number of units, a row stride below the region's row, or a region past the buffer's
+/// end; [`Refusal::AliasingCopy`] for a texture placed in a heap whose memory meets the region's
+/// bytes; [`Error::Vulkan`] where the view of its stencil cannot be made.
 fn check(
     texture: &Texture,
     (at, size): (TexturePlace, [u32; 3]),
@@ -158,21 +156,15 @@ fn check(
             cause,
         })
     };
-    let (vk_aspect, aspect) = aspect(&side, option)?;
-    // The texture's element reads its depth where its format has one, else its stencil.
+    let (vk_aspect, aspect) = aspect(&side, (option, into_image))?;
+    // The texture's own element reads its depth where its format has one, else its stencil.
     let metal = formats::aspects(pixel_format).map(A::from);
-    let read = match metal.is_some_and(|metal| metal.contains(A::DEPTH)) {
-        true => A::DEPTH,
-        false => A::STENCIL,
-    };
+    let beside = vk_aspect == A::STENCIL && metal.is_some_and(|metal| metal.contains(A::DEPTH));
     match into_image {
         true if !texture.depth_stencil_target() => {
             return Err(refused(TextureBytesCause::MultisampleUnrendered))
         }
         true => {}
-        false if read != vk_aspect => {
-            return Err(refused(TextureBytesCause::MultisampleStencilBesideDepth))
-        }
         false if !texture.has_sampled_element() => {
             return Err(refused(TextureBytesCause::MultisampleUnread))
         }
@@ -231,13 +223,16 @@ fn check(
     if side.bound.is_some_and(|bound| bound.meets(bytes)) {
         return Err(Error::Refused(Refusal::AliasingCopy { pixel_format }));
     }
-    // Allocate any lazy unswizzled fetch-tail slot only after region, layout and alias checks pass.
-    let element = match into_image {
-        true => None,
-        false => Some(
-            (texture.sampled_element()?).ok_or(refused(TextureBytesCause::MultisampleUnread))?,
-        ),
+    // Any lazy element, the unswizzled fetch tail's or the stencil's, only after the region, layout
+    // and alias checks pass.
+    let element = match (into_image, beside) {
+        (true, _) => None,
+        (false, true) => Some(texture.stencil_element()?),
+        (false, false) => Some(texture.sampled_element()?),
     };
+    let element = element
+        .map(|element| element.ok_or(refused(TextureBytesCause::MultisampleUnread)))
+        .transpose()?;
     let samples = Samples {
         aspect,
         placed,
@@ -280,21 +275,12 @@ impl BlitCommandEncoder {
             None => {
                 let [level, layer] = [samples.placed.level, samples.placed.layer];
                 let attachment = texture.attachment_view(level, layer, None, 1)?;
-                let write = match samples.aspect {
-                    SampleAspect::Depth16 => SampleWrite::Depth16,
-                    SampleAspect::Stencil
-                        if core.translator.profile().fragment().stencil_export =>
-                    {
-                        SampleWrite::StencilExport
-                    }
-                    SampleAspect::Stencil => SampleWrite::StencilBit,
-                };
                 let key = DrawKey {
-                    write,
+                    write: sample_write(&core, samples.aspect),
                     format: attachment.format,
                     samples: attachment.samples,
                 };
-                Work::Draw(core.own.draw(&core, key)?, write, attachment)
+                Work::Draw(core.own.draw(&core, key)?, key, attachment)
             }
         };
         let building = self.building();
@@ -315,13 +301,13 @@ impl BlitCommandEncoder {
             false => (Access::Read, Access::Write),
         };
         if building.aliased() {
-            building.places(
+            building.places(|| {
                 [
                     (texture.object().placement(), into),
                     (buffer.object().placement(), out),
                 ]
-                .into_iter(),
-            )?;
+                .into_iter()
+            })?;
         }
         let overs = match into_image {
             true => [
@@ -344,8 +330,8 @@ impl BlitCommandEncoder {
             building.wrote_host();
         }
         match into_image {
-            true => building.wrote_shared_texture(texture),
-            false => building.wrote_shared_buffer(buffer),
+            true => building.wrote_texture(texture),
+            false => building.wrote_buffer(buffer),
         }
         let earlier = [memory_barrier(Reach::Commands)];
         let device = &core.device;
@@ -379,7 +365,8 @@ impl BlitCommandEncoder {
                 building.count(Metric::BlitBarriers);
                 building.barrier(command, Reach::Commands, Metric::BlitBarriers);
             }
-            Work::Draw(pipeline, write, attachment) => {
+            Work::Draw(pipeline, key, attachment) => {
+                let depth = key.write == SampleWrite::Depth16;
                 building.hold_attachment_view(&attachment);
                 let stage = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
@@ -398,14 +385,7 @@ impl BlitCommandEncoder {
                     .dst_access_mask(
                         vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                     )];
-                // Each draw's bit (8 for none), stencil reference and write mask: for a stencil
-                // written by bits the draw that clears it, then one a bit.
-                let draws: Vec<(u32, u32, u32)> = match write {
-                    SampleWrite::StencilBit => std::iter::once((8, 0, 0xff))
-                        .chain((0..8).map(|bit| (bit, 0xff, 1 << bit)))
-                        .collect(),
-                    _ => vec![(8, 0, 0xff)],
-                };
+                let draws = key.draws();
                 let mut blocks = Vec::with_capacity(draws.len());
                 for &(bit, ..) in &draws {
                     blocks.push(building.write_ring_placed(&samples.block(0, bit))?.address);
@@ -428,9 +408,9 @@ impl BlitCommandEncoder {
                 let info = vk::RenderingInfo::default()
                     .render_area(area)
                     .layer_count(1);
-                let info = match write {
-                    SampleWrite::Depth16 => info.depth_attachment(&target),
-                    _ => info.stencil_attachment(&target),
+                let info = match depth {
+                    true => info.depth_attachment(&target),
+                    false => info.stencil_attachment(&target),
                 };
                 let [level_width, level_height] = attachment.extent;
                 let viewport = vk::Viewport {
@@ -463,7 +443,7 @@ impl BlitCommandEncoder {
                     device.cmd_set_viewport(command, 0, &[viewport]);
                     device.cmd_set_scissor(command, 0, &[area]);
                     for (&(_, reference, mask), &block) in draws.iter().zip(&blocks) {
-                        if write != SampleWrite::Depth16 {
+                        if !depth {
                             device.cmd_set_stencil_reference(command, faces, reference);
                             device.cmd_set_stencil_write_mask(command, faces, mask);
                         }

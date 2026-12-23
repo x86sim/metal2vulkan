@@ -81,8 +81,8 @@ impl CommandWrites {
     pub const IMAGEBLOCK_SIZE: u32 = 1 << 12;
     /// `reset` of a compute or a render command.
     pub const RESET: u32 = 1 << 13;
-    /// `copy_command`: a compute command's record from another command buffer's, its pipeline
-    /// included.
+    /// `copy_command` of a compute or a render command: a command's record from another command
+    /// buffer's, its pipeline included.
     pub const COPY: u32 = 1 << 14;
     /// Every operation bit.
     pub const ALL_OPERATIONS: u32 = (1 << 15) - 1;
@@ -130,6 +130,7 @@ impl CommandWrites {
     fn of(op: IndirectCommand, call: &Call, parts: &ModuleParts) -> CommandWrites {
         use IndirectCommand as C;
         let operations = match op {
+            C::Size => return CommandWrites::NONE,
             C::DrawPrimitives => CommandWrites::DRAW,
             C::DrawIndexedPrimitives { .. } => CommandWrites::DRAW_INDEXED,
             C::DrawPatches { .. } | C::DrawIndexedPatches { .. } => CommandWrites::DRAW_PATCHES,
@@ -151,7 +152,7 @@ impl CommandWrites {
             C::SetStageInRegion => CommandWrites::STAGE_IN_REGION,
             C::SetImageblockSize => CommandWrites::IMAGEBLOCK_SIZE,
             C::ResetComputeCommand | C::ResetRenderCommand => CommandWrites::RESET,
-            C::CopyComputeCommand => CommandWrites::COPY,
+            C::CopyComputeCommand | C::CopyRenderCommand => CommandWrites::COPY,
         };
         // Both draws take the primitive type after the command and its index.
         let primitive_types = match op {
@@ -165,6 +166,7 @@ impl CommandWrites {
             _ => 0,
         };
         let kinds = match op {
+            C::Size => 0,
             C::Dispatch { .. }
             | C::SetComputePipeline
             | C::ComputeBarrier { .. }
@@ -187,6 +189,7 @@ impl CommandWrites {
             | C::SetRenderState(_)
             | C::SetObjectThreadgroupMemoryLength
             | C::ResetRenderCommand
+            | C::CopyRenderCommand
             | C::SetBuffer { .. } => CommandWrites::RENDER_COMMANDS,
         };
         CommandWrites {

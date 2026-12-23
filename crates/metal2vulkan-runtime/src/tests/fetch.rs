@@ -12,19 +12,23 @@
 pub(crate) mod on_device {
     use crate::floor::ATTACHMENT_READ_EXTENSIONS;
     use crate::tests::blit::on_device::settled;
-    use crate::tests::command::on_device::{each_device, each_device_with};
+    use crate::tests::command::on_device::{
+        each_device, each_device_and_without, each_device_with, Without,
+    };
     use crate::tests::draw::on_device::{
         descriptor, examples, floats, library, read, readable, run, state, Buffers, SIDE,
     };
+    use crate::tests::indirect::on_device::{commands, ok};
     use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device,
         DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexBuffer,
-        IndexClass, IndexType, Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec,
-        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource,
-        StorageMode, SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace,
-        TextureType, TextureUsage, VisibilityResultMode,
+        IndexClass, IndexType, IndirectCommandBufferDescriptor, IndirectCommandType, Instance,
+        Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec, PrimitiveType, Refusal, Region,
+        RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StorageMode, SurfaceForm,
+        SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        VisibilityResultMode,
     };
     use metal2vulkan::metal::{BlendFactor, ColorWriteMask};
     use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
@@ -79,7 +83,10 @@ pub(crate) mod on_device {
         /// Through the attachment feedback loop.
         Loop,
         /// In place, through the attachment's input attachment.
-        InPlace { ordered: bool },
+        InPlace,
+        /// The same, by a pipeline whose fragments Vulkan orders after the colour writes of every
+        /// earlier fragment at the pixel (`Core::raster_order`).
+        Ordered,
         /// In place, through coherent `VK_EXT_shader_tile_image` reads.
         TileImage,
         /// Through a copy into the image's shadow.
@@ -90,8 +97,8 @@ pub(crate) mod on_device {
         fn name(self) -> &'static str {
             match self {
                 Form::Loop => "the feedback loop",
-                Form::InPlace { ordered: true } => "the ordered input attachment, in place",
-                Form::InPlace { ordered: false } => "the input attachment, in place",
+                Form::InPlace => "the input attachment, in place",
+                Form::Ordered => "the input attachment, in place and ordered",
                 Form::TileImage => "shader tile image, in place",
                 Form::Copy => "copies into the shadow",
             }
@@ -102,30 +109,20 @@ pub(crate) mod on_device {
     /// device without the loop, the input attachment usage, where the read may go in place
     /// (`inputs`).
     fn form(device: &Device, looped: bool, inputs: bool) -> Form {
-        match (
-            device.core().tile_image_color_read,
-            device.core().render_pass_inputs,
-            looped,
-            inputs,
-        ) {
-            (true, _, _, true) => Form::TileImage,
-            (_, true, _, true) => Form::InPlace {
-                ordered: device.core().raster_order,
-            },
-            (_, _, true, _) => Form::Loop,
-            (_, _, false, true) => Form::InPlace {
-                ordered: device.core().raster_order,
-            },
-            (_, _, false, false) => Form::Copy,
+        match (device.core().tile_image_color_read, looped, inputs) {
+            (true, _, true) => Form::TileImage,
+            (_, true, _) => Form::Loop,
+            (_, false, true) if device.core().raster_order => Form::Ordered,
+            (_, false, true) => Form::InPlace,
+            (_, false, false) => Form::Copy,
         }
     }
 
     /// Whether a fetch of `color` on `device` reads in place where the function's read may:
     /// through coherent tile-image reads on a feedback-loop device, or through input attachments
-    /// on a device using render-pass inputs.
+    /// on a device without the feedback loop.
     fn inputs(device: &Device, color: &Texture) -> bool {
-        device.core().tile_image_color_read
-            || (device.core().render_pass_inputs && color.takes_input())
+        device.core().tile_image_color_read || (!device.core().feedback_loop && color.takes_input())
     }
 
     /// A pass over `color`, cleared to `clear`, of `draws` draws of the triangle over the whole
@@ -286,7 +283,7 @@ pub(crate) mod on_device {
                 u64::from(draws),
             ),
             // Without rasterization order every draw pays a barrier.
-            Form::InPlace { ordered: false } => (
+            Form::InPlace => (
                 Counted {
                     barriers: later,
                     in_place_reads: later,
@@ -295,9 +292,9 @@ pub(crate) mod on_device {
                 },
                 0,
             ),
-            // An ordered input attachment pays only for the load. A coherent tile-image
-            // read needs no barrier. Neither adds a barrier beyond the first draw.
-            Form::InPlace { ordered: true } | Form::TileImage => (
+            // Reads Vulkan orders after every earlier fragment's colour writes need no barriers;
+            // every draw in place.
+            Form::Ordered | Form::TileImage => (
                 Counted {
                     in_place_reads: later,
                     ..none
@@ -384,7 +381,7 @@ pub(crate) mod on_device {
             return;
         };
         each_device(Label::FetchScissors, |name, _, device| {
-            if !device.core().render_pass_inputs || device.core().raster_order {
+            if device.core().feedback_loop || device.core().raster_order {
                 return;
             }
             device.grant_indices(IndexClass::Texture, 4096, 1).unwrap();
@@ -1383,7 +1380,7 @@ done:
         ) else {
             return;
         };
-        each_device(Label::Fetch, |name, _, device| {
+        each_device_and_without(Label::Fetch, Without::FeedbackLoop, |name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, DRAWS.len() as u32))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let looped = device.core().feedback_loop;
@@ -1418,7 +1415,7 @@ done:
             }
             let draws = DRAWS[1];
             let form = form(&device, looped, reads);
-            if matches!(form, Form::InPlace { .. }) {
+            if form == Form::InPlace {
                 assert_eq!(counts[0].in_pass_barriers, 1, "{name}: load to first read");
             }
             let (want, loop_reads) = more(form, draws, 16);
@@ -1547,6 +1544,102 @@ done:
         });
     }
 
+    /// An execution of indirect commands over a range a buffer holds fetches the colour as the draws
+    /// before it left it, as the same commands over a range the CPU gives do, and as Metal orders a
+    /// colour's read after every earlier fragment of the pass: a draw, an execution of one command
+    /// and a draw, each a fetch of the whole target, count three. In the view of a device without
+    /// the attachment feedback loop's extensions, over a target laid in a buffer whose image takes
+    /// no input attachment usage (`Core::linear_inputs_refused`), each fetch reads a copy of the
+    /// colour, which the execution's own draw has to make again: the kernel that counts its
+    /// commands runs between the draw before it and it.
+    #[test]
+    fn an_execution_of_a_held_range_fetches_what_the_draw_before_it_drew() {
+        let fragment = "exf_fetch_count";
+        let Some(mut d) = fetching(fragment, fragment, PixelFormat::RGBA32Uint) else {
+            return;
+        };
+        d.support_indirect_command_buffers = true;
+        let options = || DeviceOptions {
+            without: ATTACHMENT_READ_EXTENSIONS,
+            ..DeviceOptions::default()
+        };
+        each_device_with(Label::FetchHeldRange, options, |name, _, device| {
+            let mut one = IndirectCommandBufferDescriptor::new();
+            one.command_types = IndirectCommandType::DRAW;
+            one.inherit_pipeline_state = true;
+            one.inherit_buffers = true;
+            let Some(commands) = commands(name, &device, &one, 1) else {
+                return;
+            };
+            let command = ok(name, commands.indirect_render_command(0));
+            ok(
+                name,
+                command.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
+            );
+            let state = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let positions = buffers.of(&device, &floats(&whole));
+            let colors = buffers.of(&device, &floats(&[0.0; 12]));
+            let range = buffers.of(&device, &[0, 1u32].map(u32::to_le_bytes).concat());
+            let format = PixelFormat::RGBA32Uint;
+            let answer = ok(name, device.minimum_linear_texture_alignment(format));
+            let pitch = (u64::from(SIDE) * 16).next_multiple_of(answer.max(1));
+            let (at, bytes) = (65_536, u64::from(SIDE) * pitch + 65_536);
+            let block = ok(name, device.take_block(MemoryClass::Shared, at + bytes));
+            let laid = ok(name, device.new_buffer(block.id, at, bytes, None));
+            let mut t = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
+            t.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            t.storage_mode = crate::StorageMode::Shared;
+            ok(name, device.grant_indices(IndexClass::Texture, 4096, 1));
+            let refused = &device.core().linear_inputs_refused;
+            refused.store(true, std::sync::atomic::Ordering::Relaxed);
+            let color = match laid.new_texture_in_place(&t, Some(4096), 0, pitch) {
+                Err(Error::Refused(Refusal::TextureNotInPlace { .. })) => {
+                    println!("SKIPPED: {name}: renders no RGBA32Uint texture in a buffer");
+                    return;
+                }
+                color => ok(name, color),
+            };
+            assert!(!color.takes_input(), "{name}: the input usage was refused");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let counted = |held: bool| {
+                let before = device.counters().metrics().attachment_read_copies;
+                let mut p = RenderPassDescriptor::default();
+                let c = &mut p.color_attachments[0];
+                c.texture = Some(color.clone());
+                c.load_action = LoadAction::Clear;
+                c.clear_color = ClearColor {
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 1.0,
+                };
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut e = ok(name, command_buffer.render_command_encoder(&p));
+                ok(name, e.set_vertex_buffer(Some(&positions), 0, 0));
+                ok(name, e.set_vertex_buffer(Some(&colors), 0, 1));
+                ok(name, e.set_render_pipeline_state(&state));
+                ok(name, e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                ok(
+                    name,
+                    match held {
+                        true => e.execute_commands_in_buffer_with_range(&commands, &range, 0),
+                        false => e.execute_commands_in_buffer(&commands, 0..1),
+                    },
+                );
+                ok(name, e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                e.end_encoding();
+                run(name, &command_buffer);
+                let copies = device.counters().metrics().attachment_read_copies - before;
+                assert!(copies > 0, "{name}: no fetch read a copy");
+                read(&color, 16)
+            };
+            assert_eq!(counted(false), counted_texels(3), "{name}: the CPU's range");
+            assert_eq!(counted(true), counted_texels(3), "{name}: a held range");
+        });
+    }
+
     /// Overlapping instances accumulate exactly, including terms too small to change
     /// a half at 1.0 and negative terms that take the final sum below zero.
     fn check_r32_add(name: &str, device: &Device, library: &Library, ordered: bool) {
@@ -1621,6 +1714,12 @@ done:
             );
             assert_eq!(counted.copies, 0, "{name}");
             assert_eq!(counted.interrupts, 0, "{name}");
+            // The clear's alone: no fragment wrote it, so the pipeline's order does not reach it.
+            assert_eq!(
+                counted.in_pass_barriers,
+                u64::from(ordered),
+                "{name}: {draws} draws' barriers inside the rendering"
+            );
             let bytes = read(&color, 4);
             assert_eq!(bytes.len(), (SIDE * SIDE * 4) as usize);
             assert!(
@@ -1693,6 +1792,11 @@ done:
 
             // RG32Float premultiplied over (`One + OneMinusSourceAlpha`, `Add`), 2 draws x 2 instances.
             let rg = readable(&device, PixelFormat::RG32Float, 1, 4097);
+            #[cfg(m2v_cpu_icd)]
+            assert!(
+                rg.takes_input(),
+                "{name}: lavapipe takes an RG32Float input"
+            );
             if rg.takes_input() {
                 let mut d = descriptor(&library, "colored_fragment", PixelFormat::RG32Float);
                 let c = d.color_attachments[0].as_mut().unwrap();
@@ -1731,11 +1835,18 @@ done:
                     "{name}: RG32Float One + OneMinusSourceAlpha exact"
                 );
                 println!("{name}: RG32Float shader blend exact, {counted:?}");
+            } else {
+                println!("SKIPPED: {name}: RG32Float takes no input attachment usage");
             }
 
             // RGBA32Float source-over (`SourceAlpha + OneMinusSourceAlpha` RGB, `One + OneMinusSourceAlpha` A)
             // and `Max` blend op.
             let rgba = readable(&device, PixelFormat::RGBA32Float, 1, 4098);
+            #[cfg(m2v_cpu_icd)]
+            assert!(
+                rgba.takes_input(),
+                "{name}: lavapipe takes an RGBA32Float input"
+            );
             if rgba.takes_input() {
                 let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA32Float);
                 let c = d.color_attachments[0].as_mut().unwrap();
@@ -1813,6 +1924,8 @@ done:
                     "{name}: RGBA32Float Max exact"
                 );
                 println!("{name}: RGBA32Float shader blend + Max exact, {counted:?}");
+            } else {
+                println!("SKIPPED: {name}: RGBA32Float takes no input attachment usage");
             }
         });
     }

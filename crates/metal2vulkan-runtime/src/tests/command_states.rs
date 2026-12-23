@@ -1,0 +1,1212 @@
+//! What the CPU sets of an indirect command buffer's commands beside their records
+//! (`crate::command_states`), on each device: their own pipeline state and their primitive type.
+
+use std::sync::Arc;
+
+use metal2vulkan::metal::{IndexType, PrimitiveType};
+
+use crate::command_states::{CommandStates, Primitives, Uncommitted};
+
+/// A command a command buffer not yet committed executes keeps its type, however many other command
+/// buffers executed the buffer's commands since, whose reads the buffer's list does not keep.
+#[test]
+fn a_command_is_held_by_the_command_buffers_not_yet_committed_alone() {
+    let states = CommandStates::new(4, 1, true);
+    let live = Arc::new(Uncommitted);
+    assert_eq!(states.runs(&live, 0..2).len(), 1);
+    for _ in 0..1_000 {
+        let committed = Arc::new(Uncommitted);
+        for range in [0..4, 1..2, 0..4] {
+            assert_eq!(states.runs(&committed, range).len(), 1);
+        }
+    }
+    let listed = states.listed();
+    assert!(listed <= 16, "{listed} reads listed for one command buffer");
+    let points = Primitives::new(PrimitiveType::Point, None);
+    let set = |command| states.set_primitives((command, 4), points);
+    assert!(set(1).is_err(), "a command the live command buffer reads");
+    assert!(matches!(set(3), Ok(true)), "a command it does not read");
+    drop(live);
+    assert!(matches!(set(1), Ok(false)), "after its commit");
+    assert_eq!(states.runs(&Arc::new(Uncommitted), 0..4).len(), 4);
+}
+
+/// Strips whose indices have two types, which restart at two indices, are two runs, and a strip with
+/// no indices is one of either; what is no strip restarts at none. A command keeps its indices' type
+/// while a command buffer not yet committed executes it.
+#[test]
+fn an_execution_run_s_strips_have_one_index_type() {
+    let states = CommandStates::new(6, 1, true);
+    let (half, word) = (Some(IndexType::UInt16), Some(IndexType::UInt32));
+    let strip = PrimitiveType::TriangleStrip;
+    for (command, primitive_type, indices) in [
+        (0, strip, None),
+        (1, strip, half),
+        (2, strip, None),
+        (3, strip, word),
+        (4, PrimitiveType::Line, half),
+        (5, PrimitiveType::Line, word),
+    ] {
+        let primitives = Primitives::new(primitive_type, indices);
+        assert!(states.set_primitives((command, 6), primitives).is_ok());
+    }
+    let live = Arc::new(Uncommitted);
+    let runs: Vec<_> = (states.runs(&live, 0..6).iter())
+        .map(|run| (run.commands.clone(), run.primitives.restarts))
+        .collect();
+    assert_eq!(runs, [(0..3, half), (3..4, word), (4..6, None)]);
+    let set = |indices| states.set_primitives((1, 6), Primitives::new(strip, indices));
+    assert!(matches!(set(half), Ok(false)), "the type it has");
+    assert!(set(word).is_err(), "another, of a command executed");
+    drop(live);
+    assert!(set(word).is_ok(), "after its commit");
+    assert_eq!(states.runs(&Arc::new(Uncommitted), 1..4).len(), 1);
+}
+
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod on_device {
+    use std::ops::Range;
+
+    use metal2vulkan::metal::ColorWriteMask;
+    use metal2vulkan_devtools::engine_dir;
+
+    use crate::tests::command::on_device::{finished, shared_event, within};
+    use crate::tests::draw::on_device::{floats, library, pass, read, run, state, target, Buffers};
+    use crate::tests::indirect::on_device::{
+        commands, descriptor, direct, drawn, each_form, encode, encode_on_cpu, first, flagged,
+        function, generates, kernel, marks, ok, quad, want, words, Scene, N,
+    };
+    use crate::tests::labels::Label;
+    use crate::{
+        Buffer, ColorAttachmentDescriptor, CullMode, Device, DispatchType, Error, Gap, IndexBuffer,
+        IndexType, IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandType,
+        IndirectCommandsKind, Library, PixelFormat, PrimitiveType, RecordedDraw, Refusal,
+        RenderCommandEncoder, RenderPipelineDescriptor, RenderPipelineState, Resource,
+        ResourceUsage, TextureUsage,
+    };
+
+    /// Commands of indexed draws that set their own pipeline state.
+    fn own() -> IndirectCommandBufferDescriptor {
+        let mut d = descriptor(3, 1);
+        d.inherit_pipeline_state = false;
+        d
+    }
+
+    /// The scene's state, writing the channels of `mask`.
+    fn masked(
+        name: &str,
+        device: &Device,
+        library: &Library,
+        mask: ColorWriteMask,
+    ) -> RenderPipelineState {
+        let mut d = RenderPipelineDescriptor::new(function(library, "icb_indexed_vertex"));
+        d.fragment = Some(function(library, "icb_indexed_fragment"));
+        let mut color = ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint);
+        color.write_mask = mask;
+        d.color_attachments[0] = Some(color);
+        d.support_indirect_command_buffers = true;
+        state(name, device, &d)
+    }
+
+    /// The scene's two states: all four channels, and red alone.
+    fn states(name: &str, device: &Device, library: &Library) -> [RenderPipelineState; 2] {
+        [
+            masked(name, device, library, ColorWriteMask::ALL),
+            masked(name, device, library, ColorWriteMask::RED),
+        ]
+    }
+
+    /// Sets command `i`'s state to `states[of[i]]`.
+    fn set(
+        name: &str,
+        commands: &IndirectCommandBuffer,
+        states: &[RenderPipelineState; 2],
+        of: &[usize],
+    ) {
+        for (i, &at) in (0..).zip(of) {
+            let command = ok(name, commands.indirect_render_command(i));
+            ok(name, command.set_render_pipeline_state(&states[at]));
+        }
+    }
+
+    /// The commands of `range` drawn direct, each with its state of `states[of[i]]`.
+    fn each_direct(
+        name: &str,
+        e: &mut RenderCommandEncoder,
+        s: &Scene,
+        states: &[RenderPipelineState; 2],
+        of: &[usize],
+        range: Range<u32>,
+    ) {
+        for i in range {
+            ok(name, e.set_render_pipeline_state(&states[of[i as usize]]));
+            direct(name, e, (s, &s.xy, 0), i, 4 * i as i32);
+        }
+    }
+
+    /// Four commands a kernel encodes, whose states the CPU set, draw as their draws direct each
+    /// with its state: one execution a run of neighbouring commands of one state, over every range
+    /// the CPU gives and every range a buffer holds, one past the commands' end among them, under
+    /// one rendering interruption for a buffer's range. A direct draw after them draws with the
+    /// encoder's own state, which an encoder that set none needs none of.
+    #[test]
+    fn every_device_draws_commands_with_their_own_states() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        each_form(Label::IcbOwnStates, |name, _, device| {
+            let Some(commands) = commands(name, &device, &own(), N) else {
+                return;
+            };
+            let states = states(name, &device, &indexed);
+            let encoder = kernel(name, &device, &indexed, "icb_indexed_16");
+            let mut buffers = Buffers::new(&device);
+            let s = Scene::new(&device, &mut buffers, &commands);
+            encode(name, &device, &encoder, &commands, (&s, &s.xy, 0), N);
+            let metrics = || {
+                let m = device.counters().metrics();
+                [
+                    m.indirect_executions,
+                    m.indirect_state_runs,
+                    m.rendering_interrupts,
+                ]
+            };
+            let since = |before: [u64; 3]| {
+                let after = metrics();
+                [0, 1, 2].map(|at| after[at] - before[at])
+            };
+            for (of, runs) in [([0, 0, 0, 0], 1), ([0, 1, 1, 0], 3), ([1, 0, 1, 0], 4)] {
+                set(name, &commands, &states, &of);
+                for (first, end) in [(0, N), (1, 3), (0, 1), (2, N), (3, 3)] {
+                    let within = (first..end)
+                        .zip(first + 1..end)
+                        .filter(|&(a, b)| of[a as usize] != of[b as usize])
+                        .count() as u64
+                        + u64::from(first < end);
+                    let before = metrics();
+                    let executed = drawn(name, &device, &states[1], |e| {
+                        ok(name, e.execute_commands_in_buffer(&commands, first..end))
+                    });
+                    assert_eq!(
+                        since(before),
+                        [1, within, 0],
+                        "{name}: {of:?} {first}..{end}"
+                    );
+                    let wanted = drawn(name, &device, &states[1], |e| {
+                        each_direct(name, e, &s, &states, &of, first..end)
+                    });
+                    assert_eq!(
+                        executed, wanted,
+                        "{name}: {of:?}, commands {first} to {end}"
+                    );
+                    let of_range: Vec<u32> = (first..end).collect();
+                    assert_eq!(marks(name, &executed), want(&of_range), "{name}: {of:?}");
+                }
+                for (location, length) in [(0, N), (1, 2), (2, 1), (3, 9), (0, 0), (N, 1)] {
+                    let range = buffers.of(&device, &words(&[location, length]));
+                    let before = metrics();
+                    let executed = drawn(name, &device, &states[1], |e| {
+                        ok(
+                            name,
+                            e.execute_commands_in_buffer_with_range(&commands, &range, 0),
+                        )
+                    });
+                    let [executions, drew, interrupts] = since(before);
+                    assert_eq!((executions, drew), (1, runs), "{name}: {of:?}");
+                    assert!(
+                        interrupts <= 1,
+                        "{name}: {of:?}: {interrupts} interruptions"
+                    );
+                    let end = location.saturating_add(length).min(N);
+                    let wanted = drawn(name, &device, &states[1], |e| {
+                        each_direct(name, e, &s, &states, &of, location.min(end)..end)
+                    });
+                    assert_eq!(
+                        executed, wanted,
+                        "{name}: {of:?}, the range {location} for {length} a buffer holds"
+                    );
+                }
+            }
+            // The encoder's own state draws after an execution, and one that has none executes.
+            let of = [0, 1, 1, 0];
+            set(name, &commands, &states, &of);
+            let mixed = drawn(name, &device, &states[1], |e| {
+                ok(name, e.execute_commands_in_buffer(&commands, 0..3));
+                direct(name, e, (&s, &s.xy, 0), 3, 12);
+            });
+            let wanted = drawn(name, &device, &states[1], |e| {
+                each_direct(name, e, &s, &states, &[0, 1, 1, 1], 0..N)
+            });
+            assert_eq!(mixed, wanted, "{name}: a direct draw after an execution");
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Uint,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut e = ok(
+                name,
+                command_buffer.render_command_encoder(&pass(&color, None)),
+            );
+            e.set_cull_mode(CullMode::None);
+            ok(name, e.execute_commands_in_buffer(&commands, 0..N));
+            match e.draw_primitives(crate::PrimitiveType::Triangle, 0, 3, 1, 0) {
+                Err(Error::Refused(Refusal::NoPipeline)) => {}
+                other => panic!("{name}: a draw with no state after an execution: {other:?}"),
+            }
+            e.end_encoding();
+            run(name, &command_buffer);
+            let wanted = drawn(name, &device, &states[1], |e| {
+                each_direct(name, e, &s, &states, &of, 0..N)
+            });
+            assert_eq!(read(&color, 16), wanted, "{name}: an encoder with no state");
+            println!("{name}: commands of two states draw as their draws direct, a run a state");
+        });
+    }
+
+    /// A command whose record a function resets, or encodes again, and a command a blit resets,
+    /// keep the state the CPU set: encoded again with no state set, each draws with it, in the
+    /// middle of a range whose states change there. The CPU's reset leaves a command no state, and
+    /// the commands around it one run.
+    #[test]
+    fn every_device_keeps_a_command_s_state_past_the_gpu_s_encoding() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        let Some(extras) = library(&engine_dir().join("icb_indexed_extras.ll")) else {
+            return;
+        };
+        each_form(Label::IcbOwnStatesKept, |name, _, device| {
+            let Some(commands) = commands(name, &device, &own(), N) else {
+                return;
+            };
+            let states = states(name, &device, &indexed);
+            let encoder = kernel(name, &device, &indexed, "icb_indexed_16");
+            let resetter = kernel(name, &device, &extras, "icb_extras_reset");
+            let mut buffers = Buffers::new(&device);
+            let s = Scene::new(&device, &mut buffers, &commands);
+            let of = [0, 1, 0, 0];
+            set(name, &commands, &states, &of);
+            let all = || {
+                drawn(name, &device, &states[1], |e| {
+                    ok(name, e.execute_commands_in_buffer(&commands, 0..N))
+                })
+            };
+            let directly = |drawing: &[u32]| {
+                drawn(name, &device, &states[1], |e| {
+                    for &i in drawing {
+                        each_direct(name, e, &s, &states, &of, i..i + 1);
+                    }
+                })
+            };
+            encode(name, &device, &encoder, &commands, (&s, &s.xy, 0), N);
+            assert_eq!(
+                all(),
+                directly(&[0, 1, 2, 3]),
+                "{name}: encoded after the states"
+            );
+            // A function resets command 1, whose state alone is red's, and encodes all again.
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut e = ok(
+                name,
+                command_buffer.compute_command_encoder(DispatchType::Serial),
+            );
+            ok(name, e.set_compute_pipeline_state(&resetter));
+            ok(name, e.set_buffer(Some(&s.arguments), 0, 0));
+            let first = buffers.of(&device, &words(&[1]));
+            ok(name, e.set_buffer(Some(&first), 0, 1));
+            let written = Resource::IndirectCommandBuffer(&commands);
+            ok(name, e.use_resource(written, ResourceUsage::WRITE));
+            ok(name, e.dispatch_threadgroups([1, 1, 1], [1, 1, 1]));
+            e.end_encoding();
+            run(name, &command_buffer);
+            assert_eq!(
+                all(),
+                directly(&[0, 2, 3]),
+                "{name}: command 1 reset by a function"
+            );
+            encode(name, &device, &encoder, &commands, (&s, &s.xy, 0), N);
+            assert_eq!(all(), directly(&[0, 1, 2, 3]), "{name}: encoded again");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = ok(name, command_buffer.blit_command_encoder());
+            ok(name, blit.reset_commands_in_buffer(&commands, 1..3));
+            blit.end_encoding();
+            run(name, &command_buffer);
+            assert_eq!(
+                all(),
+                directly(&[0, 3]),
+                "{name}: commands 1 and 2 reset by a blit"
+            );
+            encode(name, &device, &encoder, &commands, (&s, &s.xy, 0), N);
+            assert_eq!(
+                all(),
+                directly(&[0, 1, 2, 3]),
+                "{name}: encoded after the blit"
+            );
+            // The CPU's reset takes the state too: the commands around the reset one, of one
+            // state, are one run past it.
+            ok(name, commands.reset(1..2));
+            let runs = device.counters().metrics().indirect_state_runs;
+            assert_eq!(
+                all(),
+                directly(&[0, 2, 3]),
+                "{name}: command 1 reset by the CPU"
+            );
+            let ran = device.counters().metrics().indirect_state_runs - runs;
+            assert_eq!(ran, 1, "{name}: a command with no state ends no run");
+            println!("{name}: commands keep the states the CPU set past the GPU's encoding");
+        });
+    }
+
+    /// A command buffer keeps the states its executions draw with until it completes: held at an
+    /// event with both runs before it, it draws with the first states though the program then set
+    /// others and dropped its handles of the first.
+    #[test]
+    fn every_device_keeps_the_states_of_an_execution_until_it_completes() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        each_form(Label::IcbOwnStatesHeld, |name, _, device| {
+            let Some(commands) = commands(name, &device, &own(), N) else {
+                return;
+            };
+            let encoder = kernel(name, &device, &indexed, "icb_indexed_16");
+            let mut buffers = Buffers::new(&device);
+            let s = Scene::new(&device, &mut buffers, &commands);
+            encode(name, &device, &encoder, &commands, (&s, &s.xy, 0), N);
+            let of = [0, 1, 1, 0];
+            let first = states(name, &device, &indexed);
+            let wanted = drawn(name, &device, &first[0], |e| {
+                each_direct(name, e, &s, &first, &of, 0..N)
+            });
+            set(name, &commands, &first, &of);
+            let release = shared_event(&device);
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Uint,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            (command_buffer.encode_wait_for_event(release.as_event(), 1)).expect("a wait");
+            let mut e = ok(
+                name,
+                command_buffer.render_command_encoder(&pass(&color, None)),
+            );
+            e.set_cull_mode(CullMode::None);
+            ok(name, e.execute_commands_in_buffer(&commands, 0..N));
+            e.end_encoding();
+            command_buffer.commit().expect("a commit");
+            let held: Vec<_> = first.iter().map(RenderPipelineState::watched).collect();
+            let others = [
+                masked(name, &device, &indexed, ColorWriteMask::GREEN),
+                masked(name, &device, &indexed, ColorWriteMask::BLUE),
+            ];
+            set(name, &commands, &others, &of);
+            drop(first);
+            assert!(
+                held.iter().all(|state| state.strong_count() > 0),
+                "{name}: the command buffer keeps the states it draws with"
+            );
+            release.set_signaled_value(1);
+            finished(name, &command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+            assert_eq!(read(&color, 16), wanted, "{name}: the first states' draws");
+            drop(command_buffer);
+            within("the states' ends", || {
+                held.iter().all(|state| state.strong_count() == 0)
+            });
+            println!("{name}: an execution in flight kept states the program let go of");
+        });
+    }
+
+    /// What of a command's own state is refused, each by its cause: a state on a command that
+    /// inherits the encoder's; one made without `supportIndirectCommandBuffers`; another state
+    /// than a command has while a command buffer not yet committed executes it, where the same one
+    /// is taken and any is once the command buffer is committed or let go; a copy between a buffer
+    /// that inherits and one that does not; and a function's copy of commands while a buffer of
+    /// such commands lives, which runs once it is gone.
+    #[test]
+    fn every_device_refuses_a_command_s_state_by_its_cause() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        let Some(copier) = library(&engine_dir().join("icb_command_copies.ll")) else {
+            return;
+        };
+        each_form(Label::IcbOwnStatesRefused, |name, _, device| {
+            let Some(commands) = commands(name, &device, &own(), N) else {
+                return;
+            };
+            let refused =
+                |answer: Result<(), Error>, kind: IndirectCommandsKind, what: &str| match answer {
+                    Err(Error::Unsupported(Gap::IndirectCommandBuffers { kind: found }))
+                        if found == kind => {}
+                    other => panic!("{name}: {what}: {other:?}"),
+                };
+            let inheriting = ok(
+                name,
+                device.new_indirect_command_buffer(&descriptor(3, 1), N),
+            );
+            let states = states(name, &device, &indexed);
+            match ok(name, inheriting.indirect_render_command(0))
+                .set_render_pipeline_state(&states[0])
+            {
+                Err(Error::Refused(Refusal::InheritedPipelineState)) => {}
+                other => panic!("{name}: a state on a command that inherits one: {other:?}"),
+            }
+            let mut d = RenderPipelineDescriptor::new(function(&indexed, "icb_indexed_vertex"));
+            d.fragment = Some(function(&indexed, "icb_indexed_fragment"));
+            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
+            let unflagged = state(name, &device, &d);
+            refused(
+                ok(name, commands.indirect_render_command(0)).set_render_pipeline_state(&unflagged),
+                IndirectCommandsKind::UnflaggedState,
+                "a state made without supportIndirectCommandBuffers",
+            );
+            set(name, &commands, &states, &[0; N as usize]);
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Uint,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            for committed in [true, false] {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut e = ok(
+                    name,
+                    command_buffer.render_command_encoder(&pass(&color, None)),
+                );
+                ok(name, e.execute_commands_in_buffer(&commands, 0..2));
+                let at = |i| ok(name, commands.indirect_render_command(i));
+                let after = IndirectCommandsKind::StateAfterExecution;
+                refused(
+                    at(1).set_render_pipeline_state(&states[1]),
+                    after,
+                    "another state after an execution was encoded",
+                );
+                ok(name, at(1).set_render_pipeline_state(&states[0]));
+                at(1).reset();
+                refused(
+                    at(1).set_render_pipeline_state(&states[1]),
+                    after,
+                    "another state after a reset past an execution",
+                );
+                ok(name, at(2).set_render_pipeline_state(&states[1]));
+                e.end_encoding();
+                match committed {
+                    true => run(name, &command_buffer),
+                    false => drop(command_buffer),
+                }
+                ok(name, at(1).set_render_pipeline_state(&states[1]));
+                set(name, &commands, &states, &[0; N as usize]);
+            }
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = ok(name, command_buffer.blit_command_encoder());
+            for (from, to) in [(&commands, &inheriting), (&inheriting, &commands)] {
+                match blit.copy_indirect_command_buffer(from, 0..1, to, 0) {
+                    Err(Error::Refused(Refusal::CommandStates)) => {}
+                    other => panic!("{name}: a copy between two ways of state: {other:?}"),
+                }
+            }
+            blit.end_encoding();
+            run(name, &command_buffer);
+            // A function's copy: each dispatch looks, the second of one encoder too.
+            let copy = kernel(name, &device, &copier, "icb_copies_render");
+            let into = ok(
+                name,
+                device.new_indirect_command_buffer(&descriptor(3, 1), N),
+            );
+            let mut ids = into.gpu_resource_id().to_le_bytes().to_vec();
+            ids.extend(inheriting.gpu_resource_id().to_le_bytes());
+            let mut buffers = Buffers::new(&device);
+            let ids = buffers.of(&device, &ids);
+            let copies = buffers.of(&device, &words(&[0, 1]));
+            let mut own_ones = Some(commands);
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut e = ok(
+                name,
+                command_buffer.compute_command_encoder(DispatchType::Serial),
+            );
+            ok(name, e.set_compute_pipeline_state(&copy));
+            ok(name, e.set_buffer(Some(&ids), 0, 0));
+            ok(name, e.set_buffer(Some(&copies), 0, 1));
+            for (commands, usage) in [
+                (&inheriting, ResourceUsage::READ),
+                (&into, ResourceUsage::WRITE),
+            ] {
+                ok(
+                    name,
+                    e.use_resource(Resource::IndirectCommandBuffer(commands), usage),
+                );
+            }
+            let mut dispatch = || e.dispatch_threads([1, 1, 1], [1, 1, 1]);
+            let kind = IndirectCommandsKind::CommandCopies;
+            refused(dispatch(), kind, "a function's copy while own states live");
+            own_ones.take();
+            ok(name, dispatch());
+            let again = ok(name, device.new_indirect_command_buffer(&own(), 1));
+            refused(dispatch(), kind, "the next dispatch, with one alive again");
+            drop(again);
+            ok(name, dispatch());
+            e.end_encoding();
+            run(name, &command_buffer);
+            println!("{name}: a command's own state is refused by its cause");
+        });
+    }
+
+    /// A blit's copy gives each command its source's state: executed later in the same command
+    /// buffer, and in a later one, the copies draw as the commands they copy, and what the same
+    /// command buffer executed before the copy drew with the states it then had. A copy of another
+    /// state over a command another command buffer not yet committed executes is refused.
+    #[test]
+    fn every_device_copies_commands_with_their_states() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        each_form(Label::IcbOwnStatesCopied, |name, _, device| {
+            let Some(from) = commands(name, &device, &own(), N) else {
+                return;
+            };
+            let into = ok(name, device.new_indirect_command_buffer(&own(), N));
+            let states = states(name, &device, &indexed);
+            let encoder = kernel(name, &device, &indexed, "icb_indexed_16");
+            let mut buffers = Buffers::new(&device);
+            let s = Scene::new(&device, &mut buffers, &from);
+            encode(name, &device, &encoder, &from, (&s, &s.xy, 0), N);
+            let s_into = Scene::new(&device, &mut buffers, &into);
+            encode(name, &device, &encoder, &into, (&s_into, &s.xy, 0), N);
+            set(name, &from, &states, &[1, 1, 0, 1]);
+            set(name, &into, &states, &[0; N as usize]);
+            let colors = [(); 2].map(|()| {
+                target(
+                    &device,
+                    PixelFormat::RGBA32Uint,
+                    TextureUsage::RENDER_TARGET,
+                )
+            });
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            for (at, color) in colors.iter().enumerate() {
+                if at == 1 {
+                    let mut blit = ok(name, command_buffer.blit_command_encoder());
+                    ok(
+                        name,
+                        blit.copy_indirect_command_buffer(&from, 0..3, &into, 0),
+                    );
+                    blit.end_encoding();
+                }
+                let mut e = ok(
+                    name,
+                    command_buffer.render_command_encoder(&pass(color, None)),
+                );
+                e.set_cull_mode(CullMode::None);
+                ok(name, e.execute_commands_in_buffer(&into, 0..N));
+                e.end_encoding();
+            }
+            let other = queue.command_buffer().expect("a command buffer");
+            let mut blit = ok(name, other.blit_command_encoder());
+            match blit.copy_indirect_command_buffer(&from, 2..3, &into, 0) {
+                Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+                    kind: IndirectCommandsKind::StateAfterExecution,
+                })) => {}
+                answer => panic!("{name}: a copy over an uncommitted execution: {answer:?}"),
+            }
+            blit.end_encoding();
+            run(name, &command_buffer);
+            run(name, &other);
+            for (color, of) in colors.iter().zip([[0, 0, 0, 0], [1, 1, 0, 0]]) {
+                let wanted = drawn(name, &device, &states[0], |e| {
+                    each_direct(name, e, &s, &states, &of, 0..N)
+                });
+                assert_eq!(read(color, 16), wanted, "{name}: the states {of:?}");
+            }
+            let later = drawn(name, &device, &states[0], |e| {
+                ok(name, e.execute_commands_in_buffer(&into, 0..N))
+            });
+            assert_eq!(
+                later,
+                read(&colors[1], 16),
+                "{name}: a later command buffer"
+            );
+            println!("{name}: a blit's copies of commands drew with their states");
+        });
+    }
+
+    /// The scene's band `i` as a direct draw or a command's: bands 0 and 2 four vertices with no
+    /// index buffer, a triangle strip and a line strip, bands 1 and 3 six indices, lines and
+    /// triangles.
+    const TYPES: [PrimitiveType; N as usize] = [
+        PrimitiveType::TriangleStrip,
+        PrimitiveType::Line,
+        PrimitiveType::LineStrip,
+        PrimitiveType::Triangle,
+    ];
+
+    /// Commands of plain and indexed draws that inherit the encoder's pipeline state.
+    fn typed() -> IndirectCommandBufferDescriptor {
+        let mut d = descriptor(3, 1);
+        d.command_types = IndirectCommandType::DRAW | IndirectCommandType::DRAW_INDEXED;
+        d
+    }
+
+    /// The scene's indices of band `i`.
+    fn band(s: &Scene, i: u32) -> IndexBuffer<'_> {
+        IndexBuffer {
+            buffer: &s.indices,
+            offset: 2 * u64::from(first(i)),
+            index_type: IndexType::UInt16,
+        }
+    }
+
+    /// Command `i` of `commands` encoded by the CPU: the scene's buffers and band `i`'s draw.
+    fn encode_band(name: &str, commands: &IndirectCommandBuffer, s: &Scene, i: u32) {
+        encode_on_cpu(name, commands, s, i, true);
+        let command = ok(name, commands.indirect_render_command(i));
+        let (of, base) = (TYPES[i as usize], 4 * i);
+        let encoded = match i % 2 {
+            0 => command.draw_primitives(of, base, 4, 1, i),
+            _ => command.draw_indexed_primitives(of, 6, band(s, i), 1, base as i32, i),
+        };
+        ok(name, encoded);
+    }
+
+    /// Band `i` drawn direct.
+    fn direct_band(name: &str, e: &mut RenderCommandEncoder, s: &Scene, i: u32) {
+        let own = 4 * u64::from(i);
+        ok(name, e.set_vertex_buffer(Some(&s.marks), own, 0));
+        ok(name, e.set_vertex_buffer(Some(&s.frame), 0, 1));
+        ok(name, e.set_vertex_buffer(Some(&s.xy), 0, 2));
+        ok(name, e.set_fragment_buffer(Some(&s.tints), own, 0));
+        let (of, base) = (TYPES[i as usize], 4 * i);
+        let drew = match i % 2 {
+            0 => e.draw_primitives(of, base, 4, 1, i),
+            _ => e.draw_indexed_primitives(of, 6, band(s, i), 1, base as i32, i),
+        };
+        ok(name, drew);
+    }
+
+    /// Commands the CPU encodes of a triangle strip, lines, a line strip and triangles draw as
+    /// their draws direct, a run a type: over ranges the CPU gives and one a buffer holds, copied
+    /// by a blit into another buffer, and, encoded again as triangles, in one execution. An
+    /// indexed strip draws so too where the device runs generated commands, and is refused by name
+    /// where it draws over the records.
+    #[test]
+    fn every_device_draws_commands_of_several_primitive_types() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        each_form(Label::IcbPrimitiveTypes, |name, _, device| {
+            let Some(commands) = commands(name, &device, &typed(), N) else {
+                return;
+            };
+            let state = flagged(
+                name,
+                &device,
+                &indexed,
+                ("icb_indexed_vertex", "icb_indexed_fragment"),
+            );
+            let mut buffers = Buffers::new(&device);
+            let s = Scene::new(&device, &mut buffers, &commands);
+            for i in 0..N {
+                encode_band(name, &commands, &s, i);
+            }
+            let runs = || device.counters().metrics().indirect_state_runs;
+            let executed = |of: &IndirectCommandBuffer, range: Range<u32>| {
+                drawn(name, &device, &state, |e| {
+                    ok(name, e.execute_commands_in_buffer(of, range))
+                })
+            };
+            let directly = |range: Range<u32>| {
+                drawn(name, &device, &state, |e| {
+                    range.for_each(|i| direct_band(name, e, &s, i))
+                })
+            };
+            for (range, of) in [(0..N, 4), (1..3, 2), (2..3, 0)] {
+                let before = runs();
+                let drew = executed(&commands, range.clone());
+                assert_eq!(runs() - before, of, "{name}: the runs of {range:?}");
+                assert_eq!(drew, directly(range.clone()), "{name}: {range:?}");
+            }
+            let held = buffers.of(&device, &words(&[1, 2]));
+            let drew = drawn(name, &device, &state, |e| {
+                ok(
+                    name,
+                    e.execute_commands_in_buffer_with_range(&commands, &held, 0),
+                )
+            });
+            assert_eq!(drew, directly(1..3), "{name}: the range a buffer holds");
+            let copy = ok(name, device.new_indirect_command_buffer(&typed(), N));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = ok(name, command_buffer.blit_command_encoder());
+            ok(
+                name,
+                blit.copy_indirect_command_buffer(&commands, 0..N, &copy, 0),
+            );
+            blit.end_encoding();
+            run(name, &command_buffer);
+            assert_eq!(executed(&copy, 0..N), directly(0..N), "{name}: copied");
+            // A barrier begins a run, and changes no texel here: no draw wrote memory.
+            let last = ok(name, copy.indirect_render_command(3));
+            ok(
+                name,
+                copy.indirect_render_command(1)
+                    .and_then(|c| c.clear_barrier()),
+            );
+            ok(name, last.draw_primitives(TYPES[2], 12, 4, 1, 3));
+            for (barrier, of) in [(false, 3), (true, 4), (false, 3)] {
+                let set = match barrier {
+                    true => last.set_barrier(),
+                    false => last.clear_barrier(),
+                };
+                ok(name, set);
+                let before = runs();
+                let drew = executed(&copy, 0..N);
+                assert_eq!(runs() - before, of, "{name}: a barrier's run");
+                let wanted = drawn(name, &device, &state, |e| {
+                    (0..3).for_each(|i| direct_band(name, e, &s, i));
+                    ok(name, e.set_vertex_buffer(Some(&s.marks), 12, 0));
+                    ok(name, e.set_fragment_buffer(Some(&s.tints), 12, 0));
+                    ok(name, e.draw_primitives(TYPES[2], 12, 4, 1, 3));
+                });
+                assert_eq!(drew, wanted, "{name}: a barrier {barrier}");
+            }
+            // An indexed strip.
+            let command = ok(name, commands.indirect_render_command(3));
+            let strip = PrimitiveType::TriangleStrip;
+            let encoded = command.draw_indexed_primitives(strip, 4, band(&s, 3), 1, 12, 3);
+            match generates(name, &device) {
+                true => {
+                    ok(name, encoded);
+                    let wanted = drawn(name, &device, &state, |e| {
+                        (0..3).for_each(|i| direct_band(name, e, &s, i));
+                        ok(name, e.set_vertex_buffer(Some(&s.marks), 12, 0));
+                        ok(name, e.set_fragment_buffer(Some(&s.tints), 12, 0));
+                        ok(
+                            name,
+                            e.draw_indexed_primitives(strip, 4, band(&s, 3), 1, 12, 3),
+                        );
+                    });
+                    assert_eq!(executed(&commands, 0..N), wanted, "{name}: a strip");
+                }
+                false => match encoded {
+                    Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+                        kind: IndirectCommandsKind::Primitives { primitive_type },
+                    })) if primitive_type == strip => {}
+                    other => panic!("{name}: an indexed strip over the records: {other:?}"),
+                },
+            }
+            // Triangles again, and one execution.
+            (0..N).for_each(|i| encode_on_cpu(name, &commands, &s, i, true));
+            let before = runs();
+            let drew = executed(&commands, 0..N);
+            assert_eq!(runs(), before, "{name}: commands of triangles are one run");
+            let of_all: Vec<u32> = (0..N).collect();
+            assert_eq!(marks(name, &drew), want(&of_all), "{name}: triangles");
+            println!("{name}: commands of several primitive types draw as their draws direct");
+        });
+    }
+
+    /// The indices of four strips, each a band's two triangles whole: no restart, a restart in
+    /// 16-bit indices and one in 32-bit ones, and the 16-bit restart index as a vertex of 32-bit
+    /// ones, the band's last corner again ([`far_corners`]).
+    const STRIPS: [(IndexType, &[u32]); N as usize] = [
+        (IndexType::UInt16, &[0, 1, 2, 3]),
+        (IndexType::UInt16, &[0, 1, 2, 0xffff, 2, 1, 3]),
+        (IndexType::UInt32, &[0, 1, 2, 0xffff_ffff, 2, 1, 3]),
+        (IndexType::UInt32, &[0, 1, 2, 0xffff]),
+    ];
+
+    /// The bands' corners, four vertices each from vertex `4 * band` on, and each band's last one
+    /// at vertex `4 * band + 0xffff` too.
+    fn far_corners() -> Vec<u8> {
+        let corners: Vec<f32> = (0..N).flat_map(quad).collect();
+        let mut xy = vec![0.0; 2 * (0xffff + 4 * N as usize)];
+        xy[..corners.len()].copy_from_slice(&corners);
+        for band in 0..N as usize {
+            let last = 2 * (4 * band + 3);
+            let far = 2 * (4 * band + 0xffff);
+            xy[far..far + 2].copy_from_slice(&corners[last..last + 2]);
+        }
+        floats(&xy)
+    }
+
+    /// A strip a command's indices restart: at the all-ones index of their own type and at no
+    /// other, whatever index buffer the encoder bound before the execution, none or one of the
+    /// other type; and an indexed draw after the execution reads the buffer it names, the one the
+    /// draw before the execution bound. Neighbouring strips of one index type are one run, over a
+    /// range the CPU gives and one a buffer holds. Where the device draws over the records, each
+    /// strip is refused, and the command draws what it held.
+    #[test]
+    fn every_device_restarts_a_command_s_strip_at_its_own_indices() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        each_form(Label::IcbStripRestarts, |name, _, device| {
+            let Some(commands) = commands(name, &device, &descriptor(3, 1), N) else {
+                return;
+            };
+            let state = flagged(
+                name,
+                &device,
+                &indexed,
+                ("icb_indexed_vertex", "icb_indexed_fragment"),
+            );
+            let mut buffers = Buffers::sized(&device, 1 << 20);
+            let s = Scene::new(&device, &mut buffers, &commands);
+            let xy = buffers.of(&device, &far_corners());
+            let indices: Vec<Buffer> = STRIPS
+                .iter()
+                .map(|&(ty, indices)| match ty {
+                    IndexType::UInt16 => {
+                        let halves = indices.iter().flat_map(|&i| (i as u16).to_le_bytes());
+                        buffers.of(&device, &halves.collect::<Vec<u8>>())
+                    }
+                    IndexType::UInt32 => buffers.of(&device, &words(indices)),
+                })
+                .collect();
+            let strip = |of: u32| {
+                let (index_type, data) = STRIPS[of as usize];
+                let buffer = &indices[of as usize];
+                let bound = IndexBuffer {
+                    buffer,
+                    offset: 0,
+                    index_type,
+                };
+                (data.len() as u32, bound)
+            };
+            let drew_over = || device.counters().metrics().indirect_record_draws;
+            let of = PrimitiveType::TriangleStrip;
+            let generated = generates(name, &device);
+            let before = drew_over();
+            for i in 0..N {
+                encode_on_cpu(name, &commands, &s, i, true);
+                let command = ok(name, commands.indirect_render_command(i));
+                ok(name, command.set_vertex_buffer(Some(&xy), 0, 2));
+                let (count, bound) = strip(i);
+                let encoded = command.draw_indexed_primitives(of, count, bound, 1, 4 * i as i32, i);
+                match (generated, encoded) {
+                    (true, encoded) => ok(name, encoded),
+                    (
+                        false,
+                        Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+                            kind: IndirectCommandsKind::Primitives { primitive_type },
+                        })),
+                    ) if primitive_type == of => {}
+                    (false, other) => panic!("{name}: strip {i} over the records: {other:?}"),
+                }
+            }
+            let every: Vec<u32> = (0..N).collect();
+            let runs = || device.counters().metrics().indirect_state_runs;
+            let ran = runs();
+            let whole = drawn(name, &device, &state, |e| {
+                ok(name, e.execute_commands_in_buffer(&commands, 0..N))
+            });
+            let ran = runs() - ran;
+            if !generated {
+                assert_eq!(
+                    marks(name, &whole),
+                    want(&every),
+                    "{name}: the triangles held"
+                );
+                assert!(drew_over() > before, "{name}: drawn over the records");
+                println!("{name}: indexed strips refused over the records");
+                return;
+            }
+            // Strip `of` over band `band`, direct.
+            let direct = |e: &mut RenderCommandEncoder, of: u32, band: u32| {
+                let own = 4 * u64::from(band);
+                ok(name, e.set_vertex_buffer(Some(&s.marks), own, 0));
+                ok(name, e.set_vertex_buffer(Some(&s.frame), 0, 1));
+                ok(name, e.set_vertex_buffer(Some(&xy), 0, 2));
+                ok(name, e.set_fragment_buffer(Some(&s.tints), own, 0));
+                let (count, bound) = strip(of);
+                let (of, base) = (PrimitiveType::TriangleStrip, 4 * band as i32);
+                ok(
+                    name,
+                    e.draw_indexed_primitives(of, count, bound, 1, base, band),
+                );
+            };
+            let directly = |draws: &[(u32, u32)]| {
+                drawn(name, &device, &state, |e| {
+                    draws.iter().for_each(|&(of, band)| direct(e, of, band))
+                })
+            };
+            for i in 0..N {
+                let wanted = directly(&[(i, i)]);
+                assert_eq!(marks(name, &wanted), want(&[i]), "{name}: strip {i} direct");
+                let alone = drawn(name, &device, &state, |e| {
+                    ok(name, e.execute_commands_in_buffer(&commands, i..i + 1))
+                });
+                assert_eq!(alone, wanted, "{name}: strip {i} alone");
+                // A strip of the other type before the execution, and after it over another band.
+                let (other, band) = ((i + 2) % N, (i + 1) % N);
+                let between = drawn(name, &device, &state, |e| {
+                    direct(e, other, other);
+                    ok(name, e.execute_commands_in_buffer(&commands, i..i + 1));
+                    direct(e, other, band);
+                });
+                let wanted = directly(&[(other, other), (i, i), (other, band)]);
+                assert_eq!(between, wanted, "{name}: strip {i} between two draws");
+            }
+            let wanted = directly(&[(0, 0), (1, 1), (2, 2), (3, 3)]);
+            assert_eq!(whole, wanted, "{name}: the four strips");
+            let held = buffers.of(&device, &words(&[1, 2]));
+            let drew = drawn(name, &device, &state, |e| {
+                ok(
+                    name,
+                    e.execute_commands_in_buffer_with_range(&commands, &held, 0),
+                )
+            });
+            let wanted = directly(&[(1, 1), (2, 2)]);
+            assert_eq!(drew, wanted, "{name}: the range a buffer holds");
+            assert_eq!(ran, 2, "{name}: a run an index type");
+            assert_eq!(drew_over(), before, "{name}: none over the records");
+            println!("{name}: commands' strips restart at their own indices");
+        });
+    }
+
+    /// What of a command's primitive type and strides is refused, each by its cause: another type
+    /// while a command buffer not yet committed executes the command, where the same one is taken;
+    /// a function's writes of a buffer that holds a command of lines, and lines encoded while a
+    /// command buffer not yet committed declares such writes; a function's copy of commands while
+    /// the buffer lives; and a stride on a command of a buffer made without support for one.
+    #[test]
+    fn every_device_refuses_a_command_s_primitive_type_by_its_cause() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        each_form(Label::IcbPrimitiveTypesRefused, |name, _, device| {
+            let Some(commands) = commands(name, &device, &typed(), N) else {
+                return;
+            };
+            let refused =
+                |answer: Result<(), Error>, kind: IndirectCommandsKind, what: &str| match answer {
+                    Err(Error::Unsupported(Gap::IndirectCommandBuffers { kind: found }))
+                        if found == kind => {}
+                    other => panic!("{name}: {what}: {other:?}"),
+                };
+            let state = flagged(
+                name,
+                &device,
+                &indexed,
+                ("icb_indexed_vertex", "icb_indexed_fragment"),
+            );
+            let mut buffers = Buffers::new(&device);
+            let s = Scene::new(&device, &mut buffers, &commands);
+            let draw = |i: u32, of| {
+                let command = ok(name, commands.indirect_render_command(i));
+                command.draw_primitives(of, 4 * i, 4, 1, i)
+            };
+            let write = |e: &mut crate::ComputeCommandEncoder| {
+                let written = Resource::IndirectCommandBuffer(&commands);
+                e.use_resource(written, ResourceUsage::WRITE)
+            };
+            let indirect = device.core().indirect.as_ref().expect("a form");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let written = IndirectCommandsKind::WrittenByFunction;
+            {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut e = ok(
+                    name,
+                    command_buffer.compute_command_encoder(DispatchType::Serial),
+                );
+                ok(name, write(&mut e));
+                ok(name, draw(1, PrimitiveType::Triangle));
+                refused(draw(1, PrimitiveType::Line), written, "lines beside writes");
+                e.end_encoding();
+                run(name, &command_buffer);
+            }
+            ok(name, indirect.no_command_copies());
+            encode_band(name, &commands, &s, 1);
+            refused(
+                indirect.no_command_copies(),
+                IndirectCommandsKind::CommandCopies,
+                "a function's copy beside lines",
+            );
+            {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut e = ok(
+                    name,
+                    command_buffer.compute_command_encoder(DispatchType::Serial),
+                );
+                refused(write(&mut e), written, "writes of a buffer of lines");
+                ok(name, commands.reset(1..2));
+                ok(name, write(&mut e));
+                e.end_encoding();
+                run(name, &command_buffer);
+            }
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Uint,
+                TextureUsage::RENDER_TARGET,
+            );
+            {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut e = ok(
+                    name,
+                    command_buffer.render_command_encoder(&pass(&color, None)),
+                );
+                ok(name, e.set_render_pipeline_state(&state));
+                ok(name, e.execute_commands_in_buffer(&commands, 0..2));
+                refused(
+                    draw(1, PrimitiveType::Line),
+                    IndirectCommandsKind::StateAfterExecution,
+                    "lines after an execution was encoded",
+                );
+                ok(name, draw(1, PrimitiveType::Triangle));
+                ok(name, draw(2, PrimitiveType::Line));
+                e.end_encoding();
+                run(name, &command_buffer);
+            }
+            ok(name, draw(1, PrimitiveType::Line));
+            let command = ok(name, commands.indirect_render_command(0));
+            match command.set_vertex_buffer_with_attribute_stride(Some(&s.xy), 0, 8, 2) {
+                Err(Error::Refused(Refusal::CommandAttributeStride)) => {}
+                other => panic!("{name}: a stride with no support for one: {other:?}"),
+            }
+            drop((command, commands));
+            println!("{name}: a command's primitive type is refused by its cause");
+        });
+    }
+
+    /// Commands read back through a buffer hold what their encodings stated, on either form: the
+    /// CPU's of four primitive types and a barrier, as a function's of indexed triangles, copied by
+    /// a blit; a command reset, by the CPU or by a blit, has no draw; and a slot nothing binds has
+    /// no address. Bytes of another length are refused.
+    #[test]
+    fn every_device_reads_commands_back() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        each_form(Label::IcbReadBack, |name, _, device| {
+            let Some(commands) = commands(name, &device, &typed(), N) else {
+                return;
+            };
+            let mut buffers = Buffers::new(&device);
+            let s = Scene::new(&device, &mut buffers, &commands);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let length = commands.records_length(N);
+            // The commands of `range`, copied to byte 16 of a buffer after `before` was recorded.
+            let read = |commands: &IndirectCommandBuffer,
+                        range: Range<u32>,
+                        before: &dyn Fn(&mut crate::BlitCommandEncoder)| {
+                let mut own = Buffers::sized(&device, 16 + length);
+                let into = own.of(&device, &vec![0xee; 16 + length as usize]);
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut blit = ok(name, command_buffer.blit_command_encoder());
+                before(&mut blit);
+                let records = ok(
+                    name,
+                    blit.copy_indirect_commands_to_buffer(commands, range, &into, 16),
+                );
+                blit.end_encoding();
+                run(name, &command_buffer);
+                let contents = into.contents().expect("a Shared buffer");
+                let bytes: Vec<u8> = (16..16 + records.length() as usize)
+                    // SAFETY: the byte lies in the buffer, which no GPU work uses any more.
+                    .map(|at| unsafe { contents.add(at).read_volatile() })
+                    .collect();
+                assert!(
+                    records.commands(&bytes[1..]).is_err(),
+                    "{name}: short bytes"
+                );
+                ok(name, records.commands(&bytes))
+            };
+            let bound = |i: u32| {
+                let at = |buffer: &crate::Buffer, offset| Some(buffer.gpu_address() + offset);
+                let own = 4 * u64::from(i);
+                (
+                    vec![at(&s.marks, own), at(&s.frame, 0), at(&s.xy, 0)],
+                    vec![at(&s.tints, own)],
+                )
+            };
+            let nothing = |_: &mut crate::BlitCommandEncoder| {};
+            // None encoded.
+            for command in read(&commands, 0..N, &nothing) {
+                assert_eq!(command.draw, None, "{name}: a command never encoded");
+                assert_eq!(command.vertex_buffers, [None; 3], "{name}");
+                assert_eq!(command.fragment_buffers, [None], "{name}");
+            }
+            for i in 0..N {
+                encode_band(name, &commands, &s, i);
+            }
+            let last = ok(name, commands.indirect_render_command(3));
+            ok(name, last.set_barrier());
+            let want = |i: u32| match i % 2 {
+                0 => RecordedDraw::Primitives {
+                    primitive_type: TYPES[i as usize],
+                    vertex_start: 4 * i,
+                    vertex_count: 4,
+                    instance_count: 1,
+                    base_instance: i,
+                },
+                _ => RecordedDraw::IndexedPrimitives {
+                    primitive_type: TYPES[i as usize],
+                    index_count: 6,
+                    index_type: IndexType::UInt16,
+                    indices: Some(s.indices.gpu_address() + 2 * u64::from(first(i))),
+                    instance_count: 1,
+                    base_vertex: 4 * i as i32,
+                    base_instance: i,
+                },
+            };
+            for range in [0..N, 1..3] {
+                let read = read(&commands, range.clone(), &nothing);
+                assert_eq!(read.len(), range.len(), "{name}");
+                for (i, command) in range.zip(read) {
+                    assert_eq!(command.draw, Some(want(i)), "{name}: command {i}");
+                    let (vertex, fragment) = bound(i);
+                    assert_eq!(command.vertex_buffers, vertex, "{name}: command {i}");
+                    assert_eq!(command.fragment_buffers, fragment, "{name}: command {i}");
+                    assert_eq!(command.vertex_strides, [0; 3], "{name}: command {i}");
+                    assert_eq!(command.barrier, i == 3, "{name}: command {i}");
+                    assert!(command.render_pipeline_state.is_none(), "{name}");
+                }
+            }
+            // Reset by the CPU, and by a blit before the copy.
+            ok(name, commands.reset(0..1));
+            let reset = read(&commands, 0..N, &|blit| {
+                ok(name, blit.reset_commands_in_buffer(&commands, 2..3))
+            });
+            let drew: Vec<bool> = reset.iter().map(|command| command.draw.is_some()).collect();
+            assert_eq!(
+                drew,
+                [false, true, false, true],
+                "{name}: two commands reset"
+            );
+            // A function's commands, copied by a blit into another buffer first.
+            let own = ok(name, device.new_indirect_command_buffer(&own(), N));
+            let copy = ok(name, device.new_indirect_command_buffer(&self::own(), N));
+            let encoder = kernel(name, &device, &indexed, "icb_indexed_16");
+            let s = Scene::new(&device, &mut buffers, &own);
+            encode(name, &device, &encoder, &own, (&s, &s.xy, 0), N);
+            let states = states(name, &device, &indexed);
+            set(name, &own, &states, &[0, 1, 0, 1]);
+            let copied = read(&copy, 0..N, &|blit| {
+                ok(
+                    name,
+                    blit.copy_indirect_command_buffer(&own, 0..N, &copy, 0),
+                )
+            });
+            for (i, command) in (0..N).zip(copied) {
+                let wanted = RecordedDraw::IndexedPrimitives {
+                    primitive_type: PrimitiveType::Triangle,
+                    index_count: 6,
+                    index_type: IndexType::UInt16,
+                    indices: Some(s.indices.gpu_address() + 2 * u64::from(first(i))),
+                    instance_count: 1,
+                    base_vertex: 4 * i as i32,
+                    base_instance: i,
+                };
+                assert_eq!(command.draw, Some(wanted), "{name}: a function's {i}");
+                let state = command.render_pipeline_state.expect("a state");
+                assert!(state.is(&states[i as usize % 2]), "{name}: its state {i}");
+            }
+            println!("{name}: commands read back hold what their encodings stated");
+        });
+    }
+}

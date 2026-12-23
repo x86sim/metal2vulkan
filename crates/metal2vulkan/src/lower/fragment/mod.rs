@@ -19,6 +19,11 @@
 //!   specialization constant (`RuntimeFact::SampleCount`, default 1), which the binder sets to the
 //!   pipeline's `rasterizationSamples`. A call with another operand is refused: no other operand's
 //!   meaning is established.
+//! - **Sample positions** (`get_sample_position`): Vulkan has no instruction that reads where a
+//!   sample lies, so the function reads the sample's sixteenths from the words the binder pushes
+//!   (`PushField::SamplePositions`, `RuntimeFact::SamplePositions`). An index past the pass's
+//!   samples, undefined in Metal, reads one of the eight samples the words hold. Metal's header
+//!   spells the call with second operand 0; another is refused, as the count's is.
 //! - **Stencil output**: a `[[stencil]]` output is `FragStencilRefEXT` where the device has
 //!   `VK_EXT_shader_stencil_export` (`stage_io`). Without it the function stores no reference and
 //!   keeps a fragment only where its output holds the bit the draw pushes, and the consumer draws
@@ -49,17 +54,19 @@ mod interpolate;
 mod logic;
 mod rog;
 
-pub(crate) use color::{input_texel, plan_fetch, texture_decl};
+pub(crate) use color::{
+    alpha_plane, input_texel, plan_fetch, plane_alpha, texture_decl, AlphaPlane,
+};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, Fragment};
-use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Value};
+use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::error::{Attachment, Error, Feature, ImageblockCause, LowerFamily, Unsupported};
-use crate::lower::arith::legal::{form_on, Form};
+use crate::lower::arith::legal::{form_on, FloatFmt, Form, Held};
 use crate::lower::arith::ops;
 use crate::lower::emit::{EmitCx, FamilyDecls};
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
@@ -67,13 +74,13 @@ use crate::lower::stage_io;
 use crate::lower::strategy::FamilyStrategy;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::sym::{SpecKey, Stage};
+use crate::pipeline::sym::{PushField, SpecKey, Stage};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, KillForm};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{FuncId, GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ExecMode, IoDir, MemAccess, QuadDirection, StorageClass,
+    BinOp, ConstBits, Constant, ConvOp, ExecMode, IoDir, MemAccess, QuadDirection, StorageClass,
     Type as SType, UnOp,
 };
 
@@ -96,6 +103,8 @@ pub enum FragmentStrategy {
     Discard,
     /// `get_num_samples()`: the `SpecKey::SampleCount` constant in the result's form.
     NumSamples(Form),
+    /// `get_sample_position(index)`: the sample's sixteenths, from the pushed words.
+    SamplePosition(ValueId),
     /// `quad_is_helper_thread()` and `simd_is_helper_thread()`: in a fragment function
     /// `OpIsHelperInvocationEXT` where a discard demotes, else the `HelperInvocation` input, or a
     /// predicated discard's `discarded`; `false` in every other stage, as Metal answers there.
@@ -117,6 +126,7 @@ impl FamilyStrategy for FragmentStrategy {
         Cow::Borrowed(match self {
             FragmentStrategy::Discard => "fragment.discard",
             FragmentStrategy::NumSamples(_) => "fragment.num_samples",
+            FragmentStrategy::SamplePosition(_) => "fragment.sample_position",
             FragmentStrategy::IsHelperThread => "fragment.is_helper_thread",
             FragmentStrategy::Interpolate(_) => "fragment.interpolate",
             FragmentStrategy::Hoisted => "fragment.interpolate_hoisted",
@@ -132,6 +142,9 @@ impl FamilyStrategy for FragmentStrategy {
         match self {
             FragmentStrategy::Discard => 24,
             FragmentStrategy::NumSamples(_) => 16,
+            // The index's word and shift, each coordinate's byte, its float and its sixteenth, and
+            // their constants.
+            FragmentStrategy::SamplePosition(_) => 96,
             FragmentStrategy::IsHelperThread => 32,
             // An offset's move and clamp, and their constants, or a sample's mask; the read is
             // the parameter's use (`stage_io`).
@@ -143,16 +156,6 @@ impl FamilyStrategy for FragmentStrategy {
             FragmentStrategy::AtEverySample(_) => 96,
         }
     }
-}
-
-/// Channel remapping applied when a color attachment is read in place through its identity-swizzled
-/// input attachment or tile image (`FragmentPlan::in_place_colors`, `input::color_texel`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InPlaceSwizzle {
-    /// Image channels match Metal's RGBA order.
-    Identity,
-    /// `A8Unorm` held in `R8_UNORM`: move image red to alpha `(0, 0, 0, r)`.
-    AlphaInRed,
 }
 
 /// The fragment family's part of the per-function plan (`select::FamilyPlans`).
@@ -186,14 +189,22 @@ pub struct FragmentPlan {
     /// plane (`RGB10A8_2P_XR10`), through the second-plane array's element the consumer pushes
     /// for each (`PushField::FetchedPlane`), whose array the texture family declares.
     pub plane_fetches: BTreeSet<u32>,
-    /// The colors the function reads in place through their input attachments or tile images
-    /// (`LoweringInputs::input_attachments`, `color`, `extended_unorm_color`), each with the
-    /// channel remapping needed from the identity-swizzled attachment view to Metal's RGBA order.
-    pub in_place_colors: BTreeMap<u32, InPlaceSwizzle>,
+    /// The colors of `texture_fetches` the function reads in place through their input
+    /// attachments where bit 31 of the pushed word is set (`LoweringInputs::input_attachments`,
+    /// `color`), each with whether its image holds an `A8Unorm` attachment's alpha in red
+    /// (`LoweringInputs::alpha_in_red_colors`), which the read moves to alpha itself, as the
+    /// element's view's components do.
+    pub in_place_colors: BTreeMap<u32, bool>,
     /// Every input attachment the function declares, by color, with its image's numeric class:
     /// those of `in_place_colors` and those its in-place texture slots may read
     /// (`TexturePlan::in_place`), whose variables the texture family declares (`input`).
     pub inputs: BTreeMap<u32, crate::pipeline::sym::SampledType>,
+    /// The colors of `in_place_colors` whose read a blend the function computes needs in
+    /// rasterization order within a draw (`stage_io::extended_unorm_color`, without
+    /// the attachment feedback loop). The module requires
+    /// `VkFeature::RasterizationOrderColorAttachmentAccess`, so the consumer renders it only in a
+    /// subpass that orders its input reads, and reads each of them in place.
+    pub ordered_colors: BTreeSet<u32>,
     /// Whether `inputs` are tile images (`TileImageEXT` variables, `SPV_EXT_shader_tile_image`),
     /// read by `OpColorAttachmentReadEXT`, where otherwise they are input attachments
     /// (`LoweringInputs::tile_image_attachments`).
@@ -214,6 +225,9 @@ pub struct FragmentPlan {
     /// The function returns a `[[depth(...)]]` output (`StageIoPlan::depth_clamp`). Inside an
     /// interlocked body each return records a positive NaN depth as discarded.
     pub depth_output: bool,
+    /// Each return runs the pipeline's private alpha test (`StageIoPlan::alpha_test`). Inside an
+    /// interlocked body it records a failure as discarded.
+    pub alpha_test: bool,
 }
 
 impl FragmentPlan {
@@ -237,11 +251,13 @@ impl FragmentPlan {
 
     /// The function declares `discarded`: a predicated site, or inside an interlocked body a
     /// terminate-form site (which records the discard and returns to the entry) or a depth output
-    /// (whose returns record a positive NaN).
+    /// (whose returns record a positive NaN) or the private alpha test (whose returns record its
+    /// failure).
     pub fn records_discards(&self) -> bool {
         self.predicated()
             || (self.interlock.is_some()
                 && (self.depth_output
+                    || self.alpha_test
                     || self.discards.values().any(|f| *f == DiscardForm::Terminate)))
     }
 
@@ -287,6 +303,7 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     if cx.stage == Stage::Fragment && counts_active_lanes(cx) {
         cx.precision.insert(PrecisionNote::QuadsSplitByClipping);
     }
+    color::note_reads(cx);
     coverage::finish(cx)?;
     let interlock = if rog::declared(cx) {
         rog::mode(cx)?
@@ -471,6 +488,11 @@ pub fn loops_samples(cx: &SelectCx<'_>) -> bool {
     cx.families.fragment.coverage.is_some_and(|c| c.looped)
 }
 
+/// [`loops_samples`], of the plan.
+pub(crate) fn loops(plan: &Plan) -> bool {
+    plan.families.fragment.coverage.is_some_and(|c| c.looped)
+}
+
 /// The work before the body, in the function's first block: place the fragment's tile in the
 /// pass's tile memory.
 pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
@@ -505,7 +527,7 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
 /// pass order, not by a rule of the spec, which lets these reads stand anywhere.
 pub fn end_entry(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     let reads = !cx.plan.families.fragment.hoisted.is_empty()
-        || !cx.plan.families.stage_io.every_sample.is_empty();
+        || !(cx.plan.families.stage_io.every_sample.is_empty() || loops(cx.plan));
     if reads {
         fb.branch_to_new_block()
     } else {
@@ -740,8 +762,27 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
         Fragment::MapCoordinates { .. } => {
             Err(cx.invariant("a rasterization-rate map call canon compiles reached lowering"))
         }
-        Fragment::NumSamples if cx.stage == Stage::Fragment => num_samples(cx, inst, &call.args),
-        Fragment::NumSamples => Err(not_lowered()),
+        Fragment::NumSamples { .. } if cx.stage == Stage::Fragment => {
+            num_samples(cx, inst, &call.args)
+        }
+        Fragment::SamplePosition if cx.stage == Stage::Fragment => {
+            let &[index, zero] = &call.args[..] else {
+                return Err(cx.invariant("get_sample_position takes two operands"));
+            };
+            if !is_zero(cx, zero) {
+                return Err(not_lowered());
+            }
+            let ty = cx
+                .value_ty(index)
+                .ok_or_else(|| cx.invariant("a sample index without a type"))?;
+            cx.lowered_repr(index, ty)?;
+            let index =
+                (cx.values.id(index)).ok_or_else(|| cx.invariant("a sample index out of range"))?;
+            cx.facts.insert(RuntimeFact::SamplePositions);
+            cx.push.insert(PushField::SamplePositions);
+            Ok(FragmentStrategy::SamplePosition(index))
+        }
+        Fragment::NumSamples { .. } | Fragment::SamplePosition => Err(not_lowered()),
         Fragment::IsHelperThread => {
             if cx.stage == Stage::Fragment {
                 cx.families.fragment.helper_queries = true;
@@ -751,22 +792,31 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
     }
 }
 
-/// `get_num_samples()`: the call with operand 0, as Metal's header spells it, is the pipeline's
-/// rasterization sample count, read from the `SpecKey::SampleCount` constant. Another operand has
-/// no established meaning and is refused.
+/// Whether `operand` is the constant 0.
+fn is_zero(cx: &SelectCx<'_>, operand: Value) -> bool {
+    let Value::Const(c) = operand else {
+        return false;
+    };
+    matches!(
+        cx.entry.module.consts().get(c).map(|k| &k.value),
+        Some(Const::Int(0) | Const::Null)
+    )
+}
+
+/// `get_num_samples()`: the call with operand 0, as Metal's header spells it, or with none, as it
+/// did up to Metal 2.0, is the pipeline's rasterization sample count, read from the
+/// `SpecKey::SampleCount` constant. Another operand has no established meaning and is refused.
 fn num_samples(
     cx: &mut SelectCx<'_>,
     inst: &Inst,
     args: &[Value],
 ) -> Result<FragmentStrategy, Error> {
-    let zero = match args {
-        [Value::Const(c)] => matches!(
-            cx.entry.module.consts().get(*c).map(|k| &k.value),
-            Some(Const::Int(0) | Const::Null)
-        ),
+    let read = match args {
+        [] => true,
+        [operand] => is_zero(cx, *operand),
         _ => false,
     };
-    if !zero {
+    if !read {
         return Err(not_lowered());
     }
     let form = form_on(cx.entry, cx.profile, inst.ty)?;
@@ -775,6 +825,44 @@ fn num_samples(
     }
     cx.facts.insert(RuntimeFact::SampleCount);
     Ok(FragmentStrategy::NumSamples(form))
+}
+
+/// Where sample `index` of the pass lies, from `PushField::SamplePositions`: two samples a word,
+/// four words, so the index's low 3 bits name a sample and no other is read. A sixteenth of a small
+/// integer is exact.
+fn sample_position(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    index: SValue,
+) -> BResult<SValue> {
+    let k = |fb: &mut FunctionBuilder<'_>, n: u32| crate::memory::leaf::k32(fb, n);
+    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let words = cx.push_field(fb, PushField::SamplePositions)?;
+    let words = fb.composite_extract(words, &[0])?;
+    let (one, three, seven) = (k(fb, 1)?, k(fb, 3)?, k(fb, 7)?);
+    let index = fb.binary(BinOp::BitwiseAnd, index, seven)?;
+    let word = fb.binary(BinOp::ShiftRightLogical, index, one)?;
+    let word = fb.vector_extract_dynamic(words, word)?;
+    let half = fb.binary(BinOp::BitwiseAnd, index, one)?;
+    let four = k(fb, 4)?;
+    let shift = fb.binary(BinOp::ShiftLeftLogical, half, four)?;
+    let sample = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
+    let eight = fb.binary(BinOp::ShiftLeftLogical, one, three)?;
+    let y = fb.binary(BinOp::ShiftRightLogical, sample, eight)?;
+    let byte = k(fb, 0xff)?;
+    let sixteenth = Form {
+        held: Held::Float(FloatFmt::F32),
+        lanes: 1,
+    };
+    let sixteenth = ops::fsplat(fb, sixteenth, 0.0625)?;
+    let mut lanes = Vec::with_capacity(2);
+    for lane in [sample, y] {
+        let units = fb.binary(BinOp::BitwiseAnd, lane, byte)?;
+        let units = fb.convert(ConvOp::ConvertUToF, units, f32_)?;
+        lanes.push(fb.binary(BinOp::FMul, units, sixteenth)?);
+    }
+    let v2 = fb.module().ty(SType::Vector { elem: f32_, len: 2 })?;
+    fb.composite_construct(v2, &lanes)
 }
 
 /// Emit strategy `s` of instruction `at` into the open block.
@@ -822,6 +910,15 @@ pub fn emit(
             let c = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
             let x = fb.module().const_value(c)?;
             let x = ops::mask(fb, *form, x)?;
+            cx.define(result, x);
+            Ok(())
+        }
+        FragmentStrategy::SamplePosition(index) => {
+            let Some(result) = cx.plan.values.inst(at) else {
+                return Err(cx.fail(format!("{at:?} is out of range")));
+            };
+            let index = cx.operand(fb, *index)?;
+            let x = sample_position(cx, fb, index)?;
             cx.define(result, x);
             Ok(())
         }

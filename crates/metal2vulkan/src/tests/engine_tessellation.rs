@@ -18,8 +18,7 @@ use crate::budget::{Budget, SPIRV_WORDS};
 use crate::device::requirements::{VkFeature, VkProperty};
 use crate::device::{Device, DeviceDescription, DeviceProfile};
 use crate::error::{
-    Capability, Cause, DescriptorError, Error, Feature, LowerFamily, Needs, RuntimeInput,
-    TessellationCause,
+    Capability, Cause, DescriptorError, Error, Feature, Needs, RuntimeInput, TessellationCause,
 };
 use crate::library::{FunctionArtifact, FunctionConstantValues, Library};
 use crate::metal::{
@@ -319,6 +318,86 @@ fn control_points_and_patch_inputs_are_pulled() {
         let pulled: Vec<u32> = a.interface.io.pulled.iter().map(|x| x.index).collect();
         assert_eq!(pulled, [0, 2], "{stem}");
         link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+    }
+}
+
+/// An unnormalized 8- or 16-bit integer format is converted into a control point's or a patch
+/// input's `float` attribute, as into a plain vertex function's (an Apple M3 Max answers `UChar4`
+/// 129, 130, 3, 132 as those four floats for each of the three): `tess_triangle_points` with its
+/// `float4` position and its `float4` tint of `UChar4` and `Short2` compiles, converts and passes
+/// L3 on every profile with `tessellationShader`. A 32-bit integer format there is an invalid
+/// descriptor, as Metal refuses it.
+#[test]
+fn a_patch_input_of_a_narrow_integer_format_converts_into_a_float() {
+    use crate::spv::Op;
+    let Some(bc) = fixture() else { return };
+    let classes = BTreeMap::from([
+        (0, IoNumeric::Float),
+        (1, IoNumeric::Float),
+        (5, IoNumeric::Float),
+    ]);
+    let of = |attribute: u32, format| {
+        let mut d = descriptor();
+        let was = d.attributes[&attribute];
+        d.attributes.insert(
+            attribute,
+            VertexAttributeDescriptor::new(format, was.offset, was.buffer_index),
+        );
+        patch_fetch_projection(Some(&d), &classes)
+    };
+    let (with, _) = profiles();
+    for attribute in [0, 5] {
+        for (format, op) in [
+            (VertexFormat::UChar4, Op::ConvertUToF),
+            (VertexFormat::Short2, Op::ConvertSToF),
+        ] {
+            let what = format!("attribute {attribute} of {format:?}");
+            let projection = of(attribute, format).unwrap_or_else(|e| panic!("{what}: {e}"));
+            for (stem, p) in &with {
+                let a = compile(&bc, "tess_triangle_points", p, Some(projection.clone()))
+                    .unwrap_or_else(|e| panic!("{stem}: {what}: {e}"));
+                let (_, words) =
+                    link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: {what}: {e}"));
+                assert!(!instructions(&words, op).is_empty(), "{stem}: {what}");
+            }
+        }
+        let refused = Err(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
+            attribute,
+        }));
+        assert_eq!(of(attribute, VertexFormat::UInt), refused, "UInt");
+    }
+    // Through a linked pipeline, whose vertex input state projects the descriptor again.
+    let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
+        return;
+    };
+    let mut d = tessellation_pipeline(
+        &bc,
+        &fragments,
+        "tess_triangle_points",
+        Some("tess_fragment"),
+        Some(TessellationDescriptor::default()),
+    );
+    let narrow = [(0, VertexFormat::UChar4), (5, VertexFormat::Short2)];
+    for (attribute, format) in narrow {
+        let attributes = &mut d.vertex_descriptor.as_mut().expect("descriptor").attributes;
+        attributes.get_mut(&attribute).expect("attribute").format = format;
+    }
+    for (stem, _) in &with {
+        let p = (device(stem).compile_render_pipeline(&d, &Budget::standard()))
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let pulled = &p.vertex_input.pulled;
+        for (attribute, format) in narrow {
+            assert!(
+                pulled
+                    .iter()
+                    .any(|a| (a.attribute, a.format) == (attribute, format)),
+                "{stem}: attribute {attribute}"
+            );
+        }
+        let evaluation = &p.stages[2].spirv;
+        for op in [Op::ConvertUToF, Op::ConvertSToF] {
+            assert!(!instructions(evaluation, op).is_empty(), "{stem}: {op:?}");
+        }
     }
 }
 
@@ -867,11 +946,7 @@ fn the_patch_projection_pulls_every_attribute() {
     let float_as_uint = BTreeMap::from([(0, IoNumeric::Uint)]);
     assert_eq!(
         patch_fetch_projection(Some(&d), &float_as_uint),
-        Err(Error::Unsupported(
-            crate::error::Unsupported::not_implemented(Feature::Lowering(
-                LowerFamily::Tessellation
-            ))
-        ))
+        Err(crate::error::Unsupported::stage_io(crate::error::StageIoCause::AttributeClass).into())
     );
     let missing = BTreeMap::from([(9, IoNumeric::Float)]);
     assert_eq!(

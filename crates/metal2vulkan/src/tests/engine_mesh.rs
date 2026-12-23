@@ -406,9 +406,8 @@ fn pushed(p: &crate::pipeline::RenderPipeline, stage: crate::pipeline::sym::Stag
 /// An object function reads its draw's three group counts, Metal's
 /// `MTLDispatchThreadgroupsIndirectArguments`, at the address its draw pushes
 /// (`PushField::GroupCountsAddress`), and its threadgroup size, threads per grid and partial flag
-/// from its pushed region (`PushField::DispatchRegion`): no 32-byte record holds them
-/// (`PushField::ReplayRegionAddress`), so the counts need nothing beside them, as an indirect
-/// buffer holds them. On every committed profile with the mesh stages.
+/// from its pushed region (`PushField::DispatchRegion`): the counts need nothing beside them, as an
+/// indirect buffer holds them. On every committed profile with the mesh stages.
 #[test]
 fn an_object_function_reads_its_group_counts_at_an_address() {
     let Some(pipelines) = mesh_draws_pipelines() else {
@@ -419,16 +418,44 @@ fn an_object_function_reads_its_group_counts_at_an_address() {
             continue;
         }
         let fields = pushed(p, crate::pipeline::sym::Stage::Object);
-        for (field, held) in [
-            ("GroupCountsAddress", true),
-            ("DispatchRegion", true),
-            ("ReplayRegionAddress", false),
-        ] {
-            assert_eq!(
+        for field in ["GroupCountsAddress", "DispatchRegion"] {
+            assert!(
                 fields.iter().any(|f| f == field),
-                held,
                 "{stem}: {field} in {fields:?}"
             );
+        }
+    }
+}
+
+/// An object function runs its grid in one form of its own, so one asked for a kernel's
+/// partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) is refused, naming its
+/// cause, `OtherForm`, on every committed profile with the mesh stages.
+#[test]
+fn an_object_function_refuses_partial_threadgroups() {
+    let Some(bc) = fixture("mesh_draws") else {
+        return;
+    };
+    let mut inputs = LoweringInputs::new();
+    inputs.partial_threadgroups = true;
+    for (stem, p) in threadgroup_profiles().expect("committed profiles") {
+        if !lists_mesh_shader(&stem) {
+            continue;
+        }
+        let compiled = compile_bitcode(
+            &bc,
+            EntryRef::Name("mesh_draws_object"),
+            &FunctionConstantValues::defaults(),
+            &p,
+            &inputs,
+            &mut meter(),
+            SPIRV_WORDS,
+        );
+        match compiled {
+            Err(Error::Unsupported(u)) => {
+                assert_eq!(u.feature, Feature::PartialThreadgroups, "{stem}");
+                assert!(u.to_string().contains("OtherForm"), "{stem}: {u}");
+            }
+            other => panic!("{stem}: {:?}", other.map(|_| ())),
         }
     }
 }
@@ -784,4 +811,44 @@ fn index_stores(words: &[u32]) -> Result<usize, String> {
         }
     }
     Ok(stores)
+}
+
+/// Memory ordered at `thread_scope_simdgroup` in an object function: Metal's simdgroup is 32
+/// consecutive threads, which may span subgroups where the driver picks the size, so the fence is a
+/// `Workgroup` one on every committed profile that makes the function, as a kernel's is
+/// (`lower::sync::barrier::scope_on`).
+#[test]
+fn an_object_function_s_simdgroup_fence_orders_its_workgroup() {
+    let path = engine_dir().join("mesh_barrier.ll");
+    let text = std::fs::read_to_string(&path).expect("the fixture");
+    let entry = "  %5 = icmp eq i32 %2, 0\n  br i1 %5, label %6, label %13\n";
+    assert_eq!(text.matches(entry).count(), 1);
+    let text = text.replace(
+        entry,
+        &format!("  call void @air.atomic.fence(i32 1, i32 4, i32 4)\n{entry}"),
+    ) + "\ndeclare void @air.atomic.fence(i32, i32, i32)\n";
+    let bc = match crate::pipeline::testing::llvm_assemble_text(&text) {
+        Ok(bc) => bc,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected: {why}"),
+    };
+    let mut made = 0;
+    for (stem, p) in threadgroup_profiles().expect("profiles") {
+        let Ok(a) = compile(&bc, "mesh_barrier_object", &p) else {
+            continue;
+        };
+        let (_, words) = crate::pipeline::testing::link_standalone(&a, &p)
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let text = crate::spirv::testing::spirv_dis(&words);
+        let fences: Vec<&str> = (text.lines())
+            .filter_map(|l| l.trim().strip_prefix("OpMemoryBarrier "))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert_eq!(fences, ["%uint_2"], "{stem} ({:?})", a.subgroup);
+        made += 1;
+    }
+    assert!(made > 0, "no profile made the object function");
 }

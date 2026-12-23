@@ -245,22 +245,21 @@ pub enum ToolingRequirement {
     IndirectDrawTypes,
     /// An indirect command buffer of render commands that set their own pipeline state
     /// (`inheritPipelineState` false) or draw with the executing encoder's buffers
-    /// (`inheritBuffers` true) (`executor_contract::case_requirements`). The runtime builds commands
-    /// that inherit the pipeline state and bind their own buffers alone
-    /// (`metal2vulkan_runtime::Gap::IndirectCommandBuffers` of
-    /// `IndirectCommandsKind::CommandPipelines` or `IndirectCommandsKind::InheritedBuffers`),
-    /// known gaps its README states, which are its guard.
+    /// (`inheritBuffers` true) (`executor_contract::case_requirements`). The engine's candidate
+    /// maps neither. The runtime builds both.
     IndirectCommandInheritance,
     /// A command the host encodes into an indirect command buffer before its producer runs
-    /// (`executor_contract::case_requirements`, the command buffer's `commands`). The runtime has
-    /// no `indirectRenderCommandAtIndex:` or `indirectComputeCommandAtIndex:`: the CPU encodes no
-    /// command into its Private records, a known gap its README states, which is its guard.
+    /// (`executor_contract::case_requirements`, the command buffer's `commands`). The engine's
+    /// candidate maps none. The runtime encodes a render command on the CPU
+    /// (`metal2vulkan_runtime::IndirectRenderCommand`) and has no
+    /// `indirectComputeCommandAtIndex:`, a known gap its README states, which is its guard.
     HostEncodedIndirectCommands,
     /// A render or compute pipeline state an argument buffer holds
     /// (`executor_contract::case_requirements`, the case's `pipeline_states`). The runtime's
     /// pipeline states answer no `gpuResourceID`, so no call of it gives the word a program writes
-    /// into an argument buffer's pipeline-state field, and its indirect commands set no pipeline
-    /// state of their own (`IndirectCommandsKind::CommandPipelines`).
+    /// into an argument buffer's pipeline-state field, and a function that sets a command's
+    /// pipeline state from one is the translator's refusal
+    /// (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`).
     ArgumentBufferPipelineState,
     /// A texture a case binds at a texture slot its function samples through a bicubic constexpr
     /// sampler, of a pixel format the runtime has no bicubic treatment for

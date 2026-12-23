@@ -97,10 +97,7 @@ mod serde_round_trips {
         round_trip(&VariantKey {
             storage_images,
             emulated_simdgroups: true,
-            flat_grid: true,
-            call_threadgroups: true,
             amplification_draws: Some(AmplificationDraws::new(true, false)),
-            folded_groups: true,
             partial_threadgroups: true,
             extended_range: BTreeMap::from([(
                 slot(Stage::Kernel, SlotClass::Texture, 5),
@@ -112,12 +109,14 @@ mod serde_round_trips {
             depth_clamp_range: true,
             rotated_weights: true,
             line_band: Some(crate::pipeline::BandPrimitive::Triangles),
-            addressed_function_tables: true,
             primitive_id_indices: Some(metal::IndexType::UInt16),
             quad_primitive_ids: true,
             private_list: true,
             region_viewports: true,
             depth_range_fold: true,
+            viewport_fold: true,
+            indirect_records: true,
+            pulled_attributes: true,
             input_attachments: true,
             tile_image_attachments: true,
         });
@@ -172,8 +171,6 @@ mod serde_round_trips {
             viewport_index_varying: true,
             max_call_stack_depth: Some(8),
             open_cl_mode: true,
-            flat_grid: true,
-            call_threadgroups: true,
             render_target_array_index_varying: true,
             primitive_id_varying: true,
             primitive_id_indices: Some(crate::metal::IndexType::UInt16),
@@ -216,7 +213,6 @@ mod serde_round_trips {
                 VaryingKey::viewport_index(),
             ]),
             absent_varyings: BTreeSet::from([VaryingKey::user(b"generated(5colorDv4_f)")]),
-            folded_groups: true,
             partial_threadgroups: true,
             extended_range: BTreeMap::from([(
                 slot(Stage::Fragment, SlotClass::Texture, 2),
@@ -247,13 +243,13 @@ mod serde_round_trips {
             kept_imageblock_bytes: Some(12),
             depth_clamp_range: true,
             rotated_weights: true,
-            addressed_function_tables: true,
             unattached_colors: BTreeSet::from([5, 7]),
             sample_mask: Some([0b1010, 0b0010, 0b1000, 0]),
             alpha_test: Some(metal::CompareFunction::GreaterEqual),
             depth_compare_clamp_mask: 0x8000_0005,
             rotated_colors: BTreeSet::from([4]),
             alpha_in_red_colors: BTreeSet::from([4]),
+            opaque_color: true,
             rotated_factors: BTreeMap::from([(
                 4,
                 [
@@ -272,6 +268,8 @@ mod serde_round_trips {
             object_payload: Some(64),
             region_viewports: true,
             depth_range_fold: true,
+            viewport_fold: true,
+            indirect_records: true,
             push_base: 24,
             word_bound_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 2)]),
             uniform_constant_buffers: true,
@@ -281,7 +279,16 @@ mod serde_round_trips {
             chroma_handles: true,
             two_plane_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 3)]),
             two_plane_handles: true,
+            xr_srgb_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 4)]),
+            xr_srgb_state: crate::pipeline::XrSrgbState {
+                channels: true,
+                one_level: false,
+                samplers: crate::pipeline::XrSrgbSamplers::Common,
+            },
+            xr_srgb_handles: true,
             padded_handles: true,
+            no_extended_slots: true,
+            no_extended_handles: true,
             input_attachments: BTreeMap::from([(0, SampledType::Float), (2, SampledType::Uint)]),
             tile_image_attachments: true,
             kept_colors: BTreeSet::from([0]),
@@ -311,7 +318,7 @@ mod serde_round_trips {
                         stages: vk::ShaderStageFlags::FRAGMENT,
                         source: BindingSource::Synthetic {
                             stage: Stage::Fragment,
-                            binding: SyntheticBinding::FunctionTableDirectory,
+                            binding: SyntheticBinding::TileMemory,
                         },
                         flags: vk::DescriptorBindingFlags::empty(),
                         variables: 1,
@@ -474,6 +481,7 @@ mod serde_round_trips {
                 index: None,
             }],
             handle_float_images: true,
+            handle_float_writes: true,
             handle_image_writes: true,
         });
         round_trip(&RuntimeDependency {
@@ -485,7 +493,7 @@ mod serde_round_trips {
         round_trip(&SpecializationLayout {
             constants: vec![SpecConstant {
                 id: 0,
-                key: SpecKey::SamplerMinLevel(slot(Stage::Fragment, SlotClass::Sampler, 1)),
+                key: SpecKey::TgLength(1),
                 size: 4,
                 default: 0,
             }],

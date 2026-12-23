@@ -6,7 +6,9 @@
 //!   its submission, copies it in once, the host's writes between them reaching the image; a use
 //!   after a fill of the buffer takes the filled bytes, in the fill's command buffer or the next
 //!   one's; a blit's write to the texture is in the buffer for the host once the command buffer
-//!   completes.
+//!   completes, a blit of the whole texture taking no copy in first. A blit between two parts of
+//!   one texture takes its copy in, one of the whole texture onto itself copies nothing, and one
+//!   between two textures over the same bytes takes the first's texels.
 //! - Such textures' images are counted as each is made and, as each goes, by the copies it took:
 //!   three over one Shared buffer, copied 0, 5 and 11 times, fall one in each of the three counts.
 //! - Over a Managed buffer's device copy, where the device keeps one (and, on a device that keeps
@@ -307,17 +309,93 @@ pub(crate) mod on_device {
             );
             now.fill(0x3C);
 
-            // A blit's write goes back to the buffer at the segment's end: one copy in, one back.
+            // A blit's write goes back to the buffer at the segment's end, with no copy in, as it
+            // writes the texture whole.
             let source = plain(name, &device, &texels(0x5A));
             let before = copies(&device);
             run(name, &queue, |cb| blit(cb, &source, &texture));
-            assert_eq!(copies(&device) - before, 2, "{name}: in and back");
+            assert_eq!(copies(&device) - before, 1, "{name}: back alone");
             lay(&mut now, &texels(0x5A), 0, pitch);
             assert!(
                 held(&buffer) == now,
                 "{name}: the texture's write in the buffer"
             );
             drop((texture, scratch, source, buffer, queue));
+            (device.release_block(cpu)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        });
+    }
+
+    /// Blits whose source and destination are one storage, over a Shared buffer the host wrote. One
+    /// of a texture's left half onto its right takes the copy in the source reads, and its copy
+    /// back; one of the whole texture onto itself, every texel already its own, copies nothing.
+    /// Then in one command buffer a plain texture into the first of two textures over the same
+    /// bytes, whole, and the first into the second, whole: the first's copy back alone goes before
+    /// the second blit, and the second's after it, and both show the plain texture's texels.
+    #[test]
+    fn every_device_blits_within_the_bytes_of_one_buffer_with_the_copies_it_needs() {
+        each_device(Label::OverSelf, |name, _, device| {
+            let pitch = pitch(&device);
+            let cpu = (device.take_block(MemoryClass::Shared, 1))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let buffer = (device.new_buffer(cpu.id, 0, LEN, Some(0)))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut now: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+            write(&buffer, &now);
+            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 2)).expect("a grant");
+            let [first, second] = [4096, 4097].map(|index| {
+                let texture = (buffer.new_texture(&descriptor(), Some(index), 0, pitch))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(
+                    texture.copied_over().is_some(),
+                    "{name}: an image of its own"
+                );
+                texture
+            });
+            let queue = device.new_command_queue(4).expect("a queue");
+            let counted = |record: &dyn Fn(&CommandBuffer)| {
+                let before = copies(&device);
+                run(name, &queue, record);
+                copies(&device) - before
+            };
+            let halves = counted(&|cb| {
+                let mut encoder = cb.blit_command_encoder().expect("an encoder");
+                let from = TexturePlace::default();
+                let mut to = from;
+                to.origin[0] = WIDTH / 2;
+                (encoder.copy_from_texture(&first, from, [WIDTH / 2, HEIGHT, 1], &first, to))
+                    .expect("a copy");
+                encoder.end_encoding();
+            });
+            for row in 0..u64::from(HEIGHT) {
+                let at = (row * pitch) as usize;
+                now.copy_within(at..at + ROW as usize / 2, at + ROW as usize / 2);
+            }
+            assert!(held(&buffer) == now, "{name}: the left half on the right");
+            let itself = counted(&|cb| blit(cb, &first, &first));
+            assert!(held(&buffer) == now, "{name}: the texture onto itself");
+            let source = plain(name, &device, &texels(0x2D));
+            let scratch = plain(name, &device, &texels(0));
+            let chained = counted(&|cb| {
+                blit(cb, &source, &first);
+                blit(cb, &first, &second);
+                blit(cb, &second, &scratch);
+            });
+            println!(
+                "over self: {name}: copies: a half onto the other {halves}, the whole onto itself \
+                 {itself}, through two textures over the same bytes {chained}"
+            );
+            lay(&mut now, &texels(0x2D), 0, pitch);
+            assert!(held(&buffer) == now, "{name}: the texels in the buffer");
+            assert!(
+                image(name, &scratch) == texels(0x2D),
+                "{name}: the second's texels"
+            );
+            assert_eq!(
+                [halves, itself, chained],
+                [2, 0, 2],
+                "{name}: the copies of each"
+            );
+            drop((first, second, source, scratch, buffer, queue));
             (device.release_block(cpu)).unwrap_or_else(|e| panic!("{name}: {e}"));
         });
     }
@@ -1212,7 +1290,11 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
 
     /// A Shared buffer of `LEN` bytes in a block of its own, and a texture of `usage` over it at
     /// index 4096, one alignment past the device's own pitch: an image of its own.
-    fn copied(name: &str, device: &Device, usage: TextureUsage) -> (Block, Buffer, Texture) {
+    pub(crate) fn copied(
+        name: &str,
+        device: &Device,
+        usage: TextureUsage,
+    ) -> (Block, Buffer, Texture) {
         let cpu =
             (device.take_block(MemoryClass::Shared, 1)).unwrap_or_else(|e| panic!("{name}: {e}"));
         let buffer =
@@ -1858,23 +1940,25 @@ entry:
 
     /// The most user-space instructions a draw or a dispatch that writes two buffers may retire
     /// while a texture over a buffer in an image of its own lives past what the same command
-    /// retires while none lives: lavapipe's 314 for the dispatch (310 for the draw) in the lavapipe
-    /// image (llvmpipe, LLVM 23.1.1, 128 bits, on an AMD Zen 4), measured at the runtime of
-    /// 3c13d71e93, plus a tenth, rounded up. The work it holds is the runtime's own, the walk of the command's written slots and each
-    /// written span recorded for the segment (`over::Overs::after`): both arms make the same
-    /// Vulkan calls, though a driver's own instructions on the encoding thread for them may differ
-    /// between two arms that are alike (the RTX 5080 Laptop's two untracked dispatch arms under
-    /// 615.71.09: 8,651 and 8,564), which the test allows as the untracked arms' spread.
-    const TRACKED_TWO_WRITES_INSTRUCTIONS: u64 = 346;
+    /// retires while none lives: the most measured, 47 for the draw on an RTX 3090, an RTX 2080 and
+    /// an RTX 5080 Laptop GPU, plus a tenth, rounded up. Lavapipe measured 44 in the lavapipe image
+    /// (llvmpipe, LLVM 23.1.1, 128 bits, on an AMD Zen 4), and no device more than 7 for the
+    /// dispatch. The work it holds is the runtime's own, a look at what the command's last run left in its segment
+    /// (`Building::overs_after_again`), which walks none of its written slots: both arms make the
+    /// same Vulkan calls, though a driver's own instructions on the encoding thread for them may
+    /// differ between two arms that are alike (the RTX 5080 Laptop's two untracked dispatch arms
+    /// under 615.71.09 once: 8,651 and 8,564), which the test allows as the untracked arms' spread.
+    const TRACKED_TWO_WRITES_INSTRUCTIONS: u64 = 52;
 
     /// The user-space instructions a draw and a dispatch retire on the encoding thread, each
     /// writing two buffers ([`TWO_WRITES`]), binding no texture and meeting no texture over a
     /// buffer, 512 of each after one uncounted, all in one segment, on a device opened without the
     /// validation layer: while no texture over a buffer in an image of its own lives, their writes
     /// untracked (`over::Overs::untracked`), and while one lives over a block of its own that none
-    /// of their buffers lies in, each write's span recorded (`over::Overs::after`). The same
-    /// state, kernel and buffers in each arm; the untracked arm runs before the tracked one and
-    /// again after the texture is gone, each arm checking the words it wrote. Printed, and the
+    /// of their buffers lies in, the first run's spans recorded (`over::Overs::after`) and found
+    /// again by each run after it. The same state, kernel and buffers in each arm; the untracked
+    /// arm runs before the tracked one and again after the texture is gone, each arm checking the
+    /// words it wrote. Printed, and the
     /// tracked arm held to at most [`TRACKED_TWO_WRITES_INSTRUCTIONS`] past the lesser untracked
     /// count, and the untracked arms' spread (the greater less the lesser) beside it, a spread
     /// past the bar itself failing as a measure too noisy to read on the device, in an optimised

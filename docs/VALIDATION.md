@@ -124,9 +124,9 @@ the 2 GiB and 15 bytes the query needs there (the harness on lavapipe: `bound_di
 
 **The instruction budgets** are optimised-build figures. The runtime's device tests that hold a
 count of CPU instructions to a bar (the twelve-slot dispatch, the dispatch after its own
-`setBytes`, the stage-in region, the patch draw, the stream-shaped draw, a segment's encoding,
-the three texture-over-buffer tests and the three lock-budget tests;
-`scripts/instruction-budgets` lists them) measure only where `debug_assertions` is off, decided
+`setBytes`, the stage-in region, the patch draw, the stream-shaped draw, the small draws of one
+encoder, a segment's encoding, the three texture-over-buffer tests and the three lock-budget
+tests; `scripts/instruction-budgets` lists them) measure only where `debug_assertions` is off, decided
 when the test compiles (`crates/metal2vulkan-runtime/src/tests/budget.rs`). An unoptimised build
 counts other code: on lavapipe a dispatch of twelve slots retired about 74 000 or 82 000 instructions unoptimised, as
 the serde version in the lock moved, and about 3 150 optimised with either. So in an unoptimised build each
@@ -634,6 +634,14 @@ scripts/linux-gate --cpus N [--slot NAME] [--platform amd64|arm64] \
   forced width a Mesa shader cache directory of its own (`MESA_SHADER_CACHE_DIR`): llvmpipe keys
   its disk cache without the width (Mesa 26.2.4), and a cache shared between widths hands a shader
   texture functions of the other width, which read wrong texels or fault.
+  Where the forced width is not llvmpipe's default, each shader compile stores the default and then
+  the forced width in one global variable with no lock (Mesa 26.2.4), so a shader that another
+  thread builds at that moment can mix the two, and it reads wrong texels or crashes LLVM. On x86
+  with AVX, give a 128-bit run `GALLIUM_OVERRIDE_CPU_CAPS=sse4.1` too, as CI does: it takes AVX away
+  from llvmpipe, whose default is then 128 bits.
+  Without AVX, LLVM crashes as llvmpipe compiles for one device test
+  (`every_device_renders_extended_range_targets_as_metal_stores_them`), which CI runs at 128 bits on
+  its own, without the override. Give each of the two forms a cache of its own too.
 
 ## The private corpus
 

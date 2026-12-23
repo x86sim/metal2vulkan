@@ -11,6 +11,7 @@
 mod alias;
 mod arena;
 mod arrays;
+mod away;
 mod blit;
 mod block;
 mod bound;
@@ -19,6 +20,8 @@ mod cache;
 mod capture;
 mod coherence;
 mod command;
+mod command_records;
+mod command_states;
 mod complete;
 mod copy_out;
 mod counters;
@@ -29,6 +32,9 @@ mod device;
 mod dgc;
 mod driver_bugs;
 mod driver_guard;
+mod dynamic;
+mod either;
+mod encoded;
 mod encoder;
 mod error;
 mod event;
@@ -67,8 +73,10 @@ mod release;
 mod render;
 mod render_encoder;
 mod render_pass;
+mod replay;
 mod ring;
 mod sampler;
+mod settle;
 mod shadow;
 mod stage;
 mod staging;
@@ -80,17 +88,17 @@ mod tests;
 mod texture;
 mod tiled;
 mod times;
-mod unseen;
 mod visibility;
 mod vk12;
 
 pub use arrays::{IndexClass, IndexGrant, ResourceId};
 pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
 pub use block::Block;
-pub use buffer::{Buffer, MAX_BUFFER_LENGTH};
+pub use buffer::{Buffer, ModifiedRange, MAX_BUFFER_LENGTH, WHOLE_COPY_IN};
 pub use command::{
     CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss, RetainedSharedRanges,
 };
+pub use command_records::{CommandRecord, CommandRecords, RecordedDraw};
 pub use counters::{
     Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause, OverCopyKind, PlaneLayoutCause,
     SiteAllocations, Timed, VariantMake, VariantStart,
@@ -99,14 +107,16 @@ pub use counters::{
 pub use d3d11::D3d11Plane;
 pub use depth_stencil::DepthStencilState;
 pub use device::{Device, DeviceOptions, RawDevice};
+pub use encoded::{CommandFactors, CommandPatches, IndirectRenderCommand};
 pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage};
 pub use error::{
-    AttachmentReadCause, BufferTextureClass, ChromaPairsGap, ChromaPairsRule, DrawInputCause,
-    DrawKind, Error, Gap, IndirectCommandsKind, KernelInputKind, Limit, PartialThreadgroupsCause,
-    PartialThreadgroupsSite, Refusal, RefusalBasis, RenderPassKind, RenderPipelineKind,
-    SamplePositionsKind, StageGap, StageInKind, StorageElementCase, TextureBacking,
-    TextureBytesCause, TextureFormatCause, TextureViewKind, TwoPlaneGap, WorkGroupLimit,
-    YCbCrPlanesGap,
+    AttachmentReadCause, AttachmentUsageCause, BufferTextureClass, ChromaPairsGap, ChromaPairsRule,
+    DrawInputCause, DrawKind, Error, Gap, IndirectCommandsKind, KernelInputKind, Limit,
+    PartialThreadgroupsCause, PartialThreadgroupsSite, Refusal, RefusalBasis, RenderPassKind,
+    RenderPipelineKind, ReplayDiffers, ReplayGap, SamplePositionsKind, StageGap, StageInKind,
+    StorageElementCase, TextureBacking, TextureBytesCause, TextureContentsCause,
+    TextureContentsDiffers, TextureFormatCause, TextureViewKind, TwoPlaneGap, Unreplayable,
+    WorkGroupLimit, YCbCrPlanesGap, ZerosRefused,
 };
 pub use event::{Event, SharedEvent};
 pub use export::{Export, ExportHandle};
@@ -121,7 +131,9 @@ pub use host_bytes::HostBytes;
 pub use import::ImportHandle;
 pub use indirect::{IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandType};
 pub use instance::{Instance, PhysicalDevice};
-pub use memory::{AllocationId, AllocationInfo, BlockId, BlockInfo, BlockMappings, MemoryClass};
+pub use memory::{
+    AllocationId, AllocationInfo, BlockCaptureInfo, BlockId, BlockInfo, BlockMappings, MemoryClass,
+};
 /// `MTLLibrary`: the translator's, read from AIR or a metallib.
 /// `MTLSamplerDescriptor`: the translator's.
 pub use metal2vulkan::bind::SamplerDescriptor;
@@ -183,8 +195,8 @@ pub use positions::SamplePosition;
 pub use queue::CommandQueue;
 pub use render::RenderPipelineState;
 pub use render_encoder::{
-    IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect, Viewport,
-    VisibilityResultMode,
+    IndexBuffer, KeptWhole, PassCut, PatchIndexBuffers, RenderCommandEncoder, ScissorRect,
+    Viewport, VisibilityResultMode,
 };
 pub use sampler::SamplerState;
 pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
@@ -192,6 +204,7 @@ pub use surface::{
     PlaneLayout, PlaneSpec, Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,
 };
 pub use texture::{
-    HeapRange, Region, RestoreFence, SizeAndAlign, StorageMode, Texture, TextureDescriptor,
+    HeapRange, PlannedBuffer, PlannedMemory, Region, RestoreFence, SizeAndAlign, StorageMode,
+    Texture, TextureContentsInfo, TextureDescriptor,
 };
 pub use times::{host_time, HOST_DOMAIN};

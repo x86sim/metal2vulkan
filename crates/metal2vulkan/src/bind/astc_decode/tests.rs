@@ -4,7 +4,7 @@
 mod hdr;
 
 use super::kernel::astc_decode;
-use super::{AstcDecode, AstcTexels, Illegal};
+use super::{AstcDecode, Illegal, MOST_TEXELS};
 use crate::metal::PixelFormat;
 use crate::pipeline::AstcDecodeBlock;
 use crate::spirv::interp::{run, Buffer, Config, Resources};
@@ -74,8 +74,7 @@ fn void_extent_and_error_blocks_read_as_the_rules_say() {
         Some(Illegal::ReservedMode)
     );
     // Error blocks read magenta: every channel 0 or 1.
-    let mut out = vec![0; 64 * 16];
-    d.decode_into(AstcTexels::Float, &[0; 16], [8, 8, 1], &mut out);
+    let out = d.decode(&[0; 16], [8, 8, 1]);
     let first: Vec<f32> = out[..16]
         .as_chunks::<4>()
         .0
@@ -176,7 +175,7 @@ fn seeded_blocks_read_as_metal_read_them() {
             let pf = PixelFormat::try_from(raw).expect("an ASTC format");
             let d = AstcDecode::of(pf).expect("a decode");
             let size = [32 * d.width, 32 * d.height, 1];
-            let texels = d.decode(AstcTexels::Float, &blocks, size);
+            let texels = d.decode(&blocks, size);
             assert_eq!(fnv1a(&texels), digest, "{pf:?}");
             let valid = blocks
                 .as_chunks::<16>()
@@ -189,6 +188,33 @@ fn seeded_blocks_read_as_metal_read_them() {
     }
 }
 
+/// The texels the kernel writes of a region of `size` whose blocks are `blocks`, in tight rows, from
+/// the CPU's decode of each block: an `_HDR` format's halves; else 8-bit codes, a linear channel the
+/// code nearest its value and an sRGB format's `C >> 8`.
+fn twin(decode: AstcDecode, blocks: &[u8], [width, height]: [u32; 2]) -> Vec<u8> {
+    let [bw, bh] = decode.block_extent();
+    let decoded: Vec<_> = (blocks.as_chunks::<16>().0.iter())
+        .map(|block| {
+            (decode.block_values(block)).unwrap_or_else(|| vec![decode.error_texel(); MOST_TEXELS])
+        })
+        .collect();
+    let texels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+    texels
+        .flat_map(|(x, y)| {
+            let block = &decoded[(y / bh * width.div_ceil(bw) + x / bw) as usize];
+            let c = block[(y % bh * bw + x % bw) as usize];
+            match (decode.hdr, decode.srgb) {
+                (true, _) => c.map(u16::to_le_bytes).concat(),
+                (_, true) => c.map(|c| (c >> 8) as u8).to_vec(),
+                // The code nearest `k / 4095`: no `k` lies on a half code.
+                _ => c
+                    .map(|c| ((u32::from(c >> 4) * 255 + 2047) / 4095) as u8)
+                    .to_vec(),
+            }
+        })
+        .collect()
+}
+
 /// The 8-bit twin holds the code nearest each linear value (at most 1/510 off it) and an sRGB
 /// format's own codes `C >> 8`, whose alpha reads exactly.
 #[test]
@@ -196,9 +222,8 @@ fn the_eight_bit_twin_holds_the_nearest_codes() {
     let blocks = seeded_blocks(212, 256);
     for pf in [PixelFormat::ASTC8x8LDR, PixelFormat::ASTC8x8SRGB] {
         let d = AstcDecode::of(pf).expect("a decode");
-        let size = [16 * 8, 16 * 8, 1];
-        let exact = d.decode(AstcTexels::Float, &blocks, size);
-        let codes = d.decode(AstcTexels::Unorm8, &blocks, size);
+        let exact = d.decode(&blocks, [16 * 8, 16 * 8, 1]);
+        let codes = twin(d, &blocks, [16 * 8, 16 * 8]);
         assert_eq!(codes.len() * 4, exact.len());
         for (i, (&code, &value)) in codes.iter().zip(exact.as_chunks::<4>().0).enumerate() {
             let ch = i % 4;
@@ -238,7 +263,7 @@ fn the_astc_kernels_are_valid_on_every_committed_profile() {
 fn kernel_texels(decode: AstcDecode, blocks: &[u8], [width, height]: [u32; 2]) -> Vec<u8> {
     const BLOCK: u64 = 0x1000_0000;
     let texels = AstcDecodeBlock::BLOCKS_AT as usize + blocks.len();
-    let length = (width * height * decode.texel_bytes(AstcTexels::Unorm8)) as usize;
+    let length = (width * height * decode.texel_bytes()) as usize;
     let mut bytes = [width, height, texels as u32, 0]
         .map(u32::to_le_bytes)
         .concat();
@@ -351,9 +376,9 @@ fn assert_kernel_decodes(srgb: bool, hdr: bool) {
             across as u32 * decode.width - 1,
             down as u32 * decode.height - 1,
         ];
-        let want = decode.decode(AstcTexels::Unorm8, &blocks, [size[0], size[1], 1]);
+        let want = twin(decode, &blocks, size);
         let got = kernel_texels(decode, &blocks, size);
-        let bytes = decode.texel_bytes(AstcTexels::Unorm8) as usize;
+        let bytes = decode.texel_bytes() as usize;
         let differs = got
             .chunks(bytes)
             .zip(want.chunks(bytes))

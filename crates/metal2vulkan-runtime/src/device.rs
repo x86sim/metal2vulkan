@@ -7,14 +7,15 @@ use crate::cache::{self, Caches};
 use crate::command::DeviceLoss;
 use crate::complete::{self, Done};
 use crate::counters::{Counters, Gauge, Site};
-use crate::error::{Error, Refusal};
+use crate::error::{Error, Refusal, ReplayGap};
 use crate::export::Exports;
 use crate::extension::{self, ConsumerFeature, DeviceExtension};
 use crate::fault::{LossTiming, RecentCommandBuffer};
 use crate::fill::Filler;
-use crate::floor;
+use crate::floor::{self, DriverBug, IndirectCommandForm};
 use crate::hazard::{HeapIds, Ids};
 use crate::import::Imports;
+use crate::indirect::Form;
 use crate::instance::{Instance, PhysicalDevice};
 use crate::kernel_map::KernelMap;
 use crate::memory::{self, BlockId, BlockMappings, Memory, MemoryClass, Pool};
@@ -224,7 +225,6 @@ thread_local! {
     static SERVES: Cell<(usize, Role)> = const { Cell::new((0, Role::None)) };
 }
 
-/// The role of this thread for `core`.
 /// Whether this thread is `core`'s completion thread, which runs its completed handlers and its
 /// listeners.
 pub(crate) fn on_completion_thread(core: &Arc<Core>) -> bool {
@@ -237,6 +237,7 @@ pub(crate) fn on_handler_thread(core: &Arc<Core>) -> bool {
     matches!(role(core), Role::Submit | Role::Complete)
 }
 
+/// The role of this thread for `core`.
 fn role(core: &Arc<Core>) -> Role {
     let (serves, role) = SERVES.get();
     if serves == Arc::as_ptr(core) as usize {
@@ -282,9 +283,6 @@ pub(crate) struct Core {
     /// allocation from one of these, preferring `device_local`.
     pub(crate) lazily_allocated: u32,
     unified_memory: bool,
-    /// Whether the device needs the Adreno FlexRender two-subpass own-inputs workaround: the
-    /// driver-bug row `floor::DriverBug::OwnInputsOneSubpass` applies.
-    pub(crate) adreno_two_subpasses: bool,
     /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
     /// after one of their elements was written (`Arrays::writes`): where the driver-bug row
     /// `floor::DriverBug::UpdateAfterBindReadAtBind` applies (Qualcomm's driver), whose commands read an update-after-bind set as it
@@ -309,10 +307,6 @@ pub(crate) struct Core {
     /// loop's enable, which every render pipeline takes as dynamic state, to the colour aspect
     /// where it reads one through the loop (`crate::render_encoder`).
     pub(crate) feedback_loop: bool,
-    /// `floor::Capabilities::render_pass_inputs()`: renders through core `VkRenderPass` objects
-    /// with own-inputs subpasses (set 3) rather than dynamic rendering, either because the device
-    /// lacks the feedback loop or because it exposes `raster_order` without coherent tile images.
-    pub(crate) render_pass_inputs: bool,
     /// `VK_EXT_attachment_feedback_loop_dynamic_state`'s command, where device creation enabled the
     /// attachment feedback loop ([`feedback_loop`](Self::feedback_loop)): each draw sets the loop's
     /// enable through it where it changes (`crate::command::Building::loop_needed`).
@@ -341,9 +335,22 @@ pub(crate) struct Core {
     /// `core.multi_viewport` enabled on this device: allows up to 16 viewports and scissor
     /// rectangles instead of 1.
     pub(crate) multi_viewport: bool,
+    /// The driver-bug row `floor::DriverBug::InputAttachmentReads` applies. Keep single-sample
+    /// input attachments in use through an empty final subpass.
+    pub(crate) separate_input_stores: bool,
+    /// The driver-bug row `floor::DriverBug::RasterOrderWrites` applies to the device's driver
+    /// (`floor::Capabilities::driver_bugs`): such a read misses what a pipeline without the order's
+    /// flag wrote ([`misses_unflagged`](Self::misses_unflagged)).
+    pub(crate) raster_order_writes: bool,
     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
     /// the render pass objects the device keeps.
     pub(crate) render_passes: crate::render_pass::RenderPasses,
+    /// Device creation enabled `bufferDeviceAddressCaptureReplay`
+    /// (`floor::Capabilities::buffer_device_address_capture_replay`): every allocation of the pool
+    /// and its buffer are made with the capture-replay flags and keep their opaque capture
+    /// addresses, so a block's capture (`Block::capture_info`) can be taken again at its device
+    /// address on a later device (`Device::take_block_replayed`). Else why it did not.
+    pub(crate) capture_replay: Result<(), ReplayGap>,
     /// Device creation enabled graphics pipeline libraries
     /// (`floor::Capabilities::pipeline_libraries`): every render content is made as libraries,
     /// each of its `VkPipeline`s a fast link of them (`crate::render`).
@@ -359,15 +366,19 @@ pub(crate) struct Core {
     /// `DriverBug::DeclaredSharedHeapCoherence` applies to this device's driver: keep full cache
     /// maintenance for runtime-allocated Shared heaps declared via `use_heap`.
     pub(crate) keep_declared_shared_heap_coherence: bool,
+    /// The driver-bug row `floor::DriverBug::MultisampleStencilCopy` applies to the device's driver
+    /// (`floor::Capabilities::driver_bugs`): a multisample stencil's contents are refused
+    /// (`crate::texture::contents`).
+    pub(crate) multisample_stencil_copy: bool,
     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
     pub(crate) fault: Option<ash::ext::device_fault::Device>,
     /// `VK_EXT_mesh_shader`'s draw commands, where device creation enabled it with its stages
     /// (`floor::MESH_EXTENSIONS`): a mesh render pipeline state's draws record them.
     pub(crate) mesh: Option<ash::ext::mesh_shader::Device>,
-    /// `VK_EXT_device_generated_commands`' entry points, limits and the indirect command buffers'
-    /// caches, where device creation enabled it (`floor::Capabilities::indirect_commands`); an
-    /// indirect command buffer is refused without them.
+    /// How the device runs indirect command buffers' commands, with their limits and caches
+    /// (`floor::Capabilities::indirect_commands`); an indirect command buffer is refused without
+    /// one.
     pub(crate) indirect: Option<crate::indirect::Indirect>,
     /// Device creation enabled `linearColorAttachment` (`VK_NV_linear_color_attachment`, where
     /// the device lists it): an opaque handle's surface plane whose format's `LINEAR` tiling
@@ -392,6 +403,10 @@ pub(crate) struct Core {
     /// The device's `bufferImageGranularity`, which a heap texture's size and alignment are
     /// rounded to.
     pub(crate) granularity: u64,
+    /// The device's `nonCoherentAtomSize`, "the size and alignment in bytes that bounds concurrent
+    /// access to host-mapped device memory": the least alignment of a heap texture, so that no
+    /// texture starts in a line of memory another resource of the heap has bytes in.
+    pub(crate) atom: u64,
     /// For the device tests: how many more Private allocations of the Private type fail as out
     /// of device memory, before the driver is called.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -411,6 +426,13 @@ pub(crate) struct Core {
     /// driver is called.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fail_begins: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many more begins of a transient resolve's secondary command
+    /// buffer (`record::next_secondary`) fail out of device memory in place of the driver's calls.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fail_secondary_begins: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many more ends of one (`record::end_secondary`) do.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fail_secondary_ends: std::sync::atomic::AtomicU32,
     /// For the device tests: the segments' command buffers whose commands ended
     /// (`command::Building::close`).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -430,6 +452,11 @@ pub(crate) struct Core {
     /// returned, which loses the device as the driver's failure would.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fail_gpu_waits: std::sync::atomic::AtomicU32,
+    /// For the device tests: every timeline semaphore answers as a lost device's driver may, while
+    /// the device runs: a wait of timeout 0 succeeds, and the counter reads 2^64-1. On a CPU device
+    /// the timestamps of work not yet run read as not available too, as a GPU's do unaided.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) lost_answers: AtomicBool,
     /// For the device tests: how many more of the submit thread's `vkQueueSubmit2` calls fail as
     /// out of device memory, before the driver is called, once [`pass_submits`](Self::pass_submits)
     /// more have gone to the driver.
@@ -439,6 +466,10 @@ pub(crate) struct Core {
     /// driver before [`fail_submits`](Self::fail_submits) takes the next.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) pass_submits: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many milliseconds each of the submit thread's `vkQueueSubmit2`
+    /// calls takes to return once the driver has its work, a driver's slow return.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) late_submits: std::sync::atomic::AtomicU64,
     /// For the device tests: how many more begins of an upload's command buffer
     /// (`submit::Upload::begin`) fail as `vkBeginCommandBuffer` out of device memory, in place of
     /// the driver's calls, the upload's recorder taken and given back.
@@ -449,6 +480,10 @@ pub(crate) struct Core {
     /// driver's call.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fail_record_ends: std::sync::atomic::AtomicU32,
+    /// For the device tests: how many more makes of a render pass object (`crate::render_pass`)
+    /// fail as `vkCreateRenderPass2` out of device memory, before the driver is called.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fail_render_passes: std::sync::atomic::AtomicU32,
     /// For the device tests: how many more imports of a surface's release point into a semaphore
     /// (`crate::release`) fail as `vkImportSemaphoreFdKHR` out of host memory, in place of the
     /// driver's call, the semaphore made and destroyed.
@@ -461,15 +496,28 @@ pub(crate) struct Core {
     /// For the device tests: the linear image query of a texture over a buffer refuses the image
     /// extended for its views' storage (`texture::Plan`'s `extended`), as a device whose linear
     /// tiling or external image query makes the plain image alone does. It exists in device test
-    /// builds alone, and so does its read (`texture::linear_extent`).
+    /// builds alone, and so does its read (`texture::linear_refused`).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) extended_linear_refused: AtomicBool,
+    /// For the device tests: the image format query refuses an `A2R10G10B10_UNORM_PACK32` image of
+    /// extended usage with the storage usage that lists `A2B10G10R10_UNORM_PACK32`, as Intel's
+    /// Windows driver for the UHD Graphics 630 (101.2140) refuses it. It exists in device
+    /// test builds alone, and so does its read ([`Core::image_format_properties`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) extended_storage_refused: AtomicBool,
     /// For the device tests: the image format query refuses an image of extended usage with the
     /// colour attachment usage where its own format's optimal features lack that usage, as a
     /// device may answer for an image only a view of another format it lists renders. It exists
     /// in device test builds alone, and so does its read ([`Core::image_format_properties`]).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) extended_attachment_refused: AtomicBool,
+    /// For the device tests: the image format query refuses an `R8_UNORM` image the attachment
+    /// feedback loop usage, as a device may where it takes the usage for another format: a
+    /// two-plane target's alpha plane is then at home where shaders read it
+    /// (`texture::Plan`'s `plane_loop`). It exists in device test builds alone, and so does its
+    /// read ([`Core::image_format_properties`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) plane_loop_refused: AtomicBool,
     /// For the device tests: the image format queries the device's own kept answers asked of it
     /// ([`image_format_properties`](Self::image_format_properties)).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -477,9 +525,19 @@ pub(crate) struct Core {
     /// For the device tests: the linear image query of a texture over a buffer refuses the input
     /// attachment usage (`texture::Plan`'s `linear_inputs`), as a device whose linear tiling
     /// query makes the image without it does. It exists in device test builds alone, and so does
-    /// its read (`texture::linear_extent`).
+    /// its read (`texture::linear_refused`).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) linear_inputs_refused: AtomicBool,
+    /// For the device tests: the linear image query of a texture over a buffer refuses the sampled
+    /// usage a render target shaders are not made to read takes (`texture::Plan`'s
+    /// `linear_samples`), as a device whose linear tiling query makes the image without it does. It
+    /// exists in device test builds alone, and so does its read (`texture::linear_refused`).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) linear_samples_refused: AtomicBool,
+    /// For the device tests: the linear images `Buffer::texture_copy_cause` and
+    /// `Device::texture_copy_cause` made to read the device's layout (`crate::texture`).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fit_images: std::sync::atomic::AtomicU64,
     /// For the device tests: the linear tiling of `R32_UINT` and `R32_SINT` lacks
     /// `VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT`, as a device's may where its optimal tiling
     /// has it. It exists in device test builds alone, and so does its read
@@ -519,6 +577,16 @@ pub(crate) struct Core {
     /// builds alone, and so does its read (`texture::explicit_image`).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) linear_plane_pitch_row: AtomicBool,
+    /// For the device tests: the driver-bug row `floor::DriverBug::MultisampleStencilCopy` applies,
+    /// as on Intel's driver for Windows, whatever the device's driver (`multisample_stencil_copy`).
+    /// It exists in device test builds alone, and so does its read (`crate::texture::contents`).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) multisample_stencil_copy_row: AtomicBool,
+    /// For the device tests: the driver-bug row `floor::DriverBug::RasterOrderWrites` applies, as on
+    /// Qualcomm's driver, whatever the device's driver (`raster_order_writes`). It exists in device
+    /// test builds alone, and so does its read ([`misses_unflagged`](Self::misses_unflagged)).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) raster_order_writes_row: AtomicBool,
     /// For the device tests: where not 0, the driver lays the plane of each explicit
     /// `DRM_FORMAT_MOD_LINEAR` image of a texture over a dma-buf at this row pitch of its own,
     /// whatever pitch was asked, as AMDVLK 2025.Q2.1 lays a plane whose asked pitch is not its own:
@@ -579,6 +647,8 @@ pub(crate) struct Core {
     pub(crate) submit_calls: Arc<SubmitCalls>,
     /// What the device imports (`Device::import_dma_buf` on Unix, [`Device::import_host_memory`]).
     pub(crate) imports: Imports,
+    /// What the imports of host memory wait for before their pages go back to the consumer.
+    pub(crate) settle: crate::settle::Settle,
     /// What the device exports ([`Device::new_exported_block`]).
     pub(crate) exports: Exports,
     /// The blocks the consumer holds handles of, by number ([`Block`]): each claim goes once its
@@ -645,6 +715,9 @@ pub(crate) struct Core {
     /// (`DeviceProfile::binds_constant_buffers`) and set 1 holds them beside set 0's storage
     /// buffers ([`Capabilities::constant_views`](crate::floor::Capabilities::constant_views)).
     pub(crate) constant_views: bool,
+    /// The alignments and limits of set 0's descriptors and `set_bytes` copies, once for every
+    /// dispatch.
+    pub(crate) bases: crate::encoder::Bases,
     /// The parameter ring.
     pub(crate) ring: Ring,
     /// The device's own ranges a shader reaches by device address, live and lately freed, for a
@@ -669,6 +742,10 @@ pub(crate) struct Core {
     pub(crate) stage_life: u64,
     /// The compiled kernels by content, which every compute pipeline state of a content shares.
     pub(crate) kernels: KernelMap,
+    /// Whether a texture or view was made on the device that a function reads right only under the
+    /// map of extended-range textures (`TextureInner::holds_codes`): set at the making, never
+    /// cleared ([`Core::extended`]).
+    pub(crate) extended_textures: AtomicBool,
     /// The runtime's own kernels made so far (`crate::own`).
     pub(crate) own: crate::own::OwnKernels,
     /// The translator's decodes and specialized entries of the functions the device's pipeline
@@ -805,23 +882,46 @@ pub struct DeviceOptions {
     /// The Vulkan device and every other answer are the same.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) without: &'static [&'static std::ffi::CStr],
+    /// For the device tests: exercise the input attachment reads row from device creation,
+    /// so every pipeline and rendering agrees on the number of subpasses.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) separate_input_stores: bool,
+    /// For the device tests: the view of a device that reports its features otherwise, taking
+    /// some away. The floor's check decides on them as this leaves them (`floor::check_without`),
+    /// so device creation enables none that is taken away, and the translator's description and
+    /// every answer that reads one are that device's: the `VkDevice` itself lacks it. `None`, the
+    /// device's own answers.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) reported: Option<fn(&mut floor::Features)>,
     /// For the device tests: the physical device's queue families as the device's making reads
     /// them, in place of the device's own answers (a family that offers more queues); the floor's
     /// check of the physical device, which chooses the family, reads the device's own. The Vulkan
     /// device is the same.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) queue_families: Option<fn(&mut [vk::QueueFamilyProperties])>,
-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-    pub(crate) no_fetch_elements: bool,
     /// For the device tests: caps set 1's optional fetch tail (e.g. `Some(0)` or `Some(1)`).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fetch_elements_cap: Option<u32>,
+    /// For the device tests: caps the commands of one multi-draw over an indirect command
+    /// buffer's records (`floor::IndirectCommandForm::Draws`), so that an execution takes several.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) record_draws_cap: Option<u32>,
 }
 
 /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
 /// pool's lists, the claims), so the lock is taken whatever that thread left behind.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why a device whose driver has the bugs `bugs` enables no capture and replay
+/// ([`Core::capture_replay`]): its driver-bug row, or, with none, that it does not report the
+/// feature.
+pub(crate) fn replay_gap(bugs: &[DriverBug]) -> ReplayGap {
+    match bugs.contains(&DriverBug::CaptureReplay) {
+        true => ReplayGap::DriverBug,
+        false => ReplayGap::Feature,
+    }
 }
 
 impl Device {
@@ -863,18 +963,12 @@ impl Device {
         let raw = physical.raw();
         #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
         let capabilities = physical.check().map_err(Error::BelowFloor)?;
-        // The view of a device that lists none of `options.without` (`DeviceOptions::without`).
+        // The view of a device that lists none of `options.without` (`DeviceOptions::without`) and
+        // reports its features as `options.reported` leaves them (`DeviceOptions::reported`).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        let mut capabilities =
-            (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        if options.no_fetch_elements {
-            capabilities.fetch_elements = 0;
-        }
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        if let Some(cap) = options.fetch_elements_cap {
-            capabilities.fetch_elements = capabilities.fetch_elements.min(cap);
-        }
+        let capabilities = physical
+            .check_without(options.without, options.reported)
+            .map_err(Error::BelowFloor)?;
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let capabilities = match options.memory {
             Some(view) => {
@@ -948,9 +1042,9 @@ impl Device {
             mut unified_layouts,
             mut graphics_pipeline_library,
         } = enabled_features;
-        // `sparseBinding` for imports over several dma-bufs (`Device::import_dma_bufs`), only where
-        // the device's queries offer that import: it changes no other path, as only that import
-        // makes a sparse buffer.
+        // `sparseBinding` for imports of dma-bufs behind a sparse buffer
+        // (`Device::import_dma_bufs`), only where the device's queries offer that: it changes no
+        // other path, as only such an import makes a sparse buffer.
         // SAFETY: as for the floor check.
         let sparse = unsafe {
             crate::import::binds_dma_bufs(
@@ -958,10 +1052,11 @@ impl Device {
                 raw,
                 &families[family as usize],
                 &capabilities.extensions,
+                capabilities.buffer_device_address_capture_replay,
             )
         };
         let core = vk::PhysicalDeviceFeatures {
-            sparse_binding: core.sparse_binding | vk::Bool32::from(sparse),
+            sparse_binding: core.sparse_binding | vk::Bool32::from(sparse.is_some()),
             ..core
         };
         // A Vulkan 1.2 device takes no `VkPhysicalDeviceVulkan13Features`: its Vulkan 1.3
@@ -1073,7 +1168,7 @@ impl Device {
         if enabled(ash::ext::device_fault::NAME) {
             features = features.push_next(&mut fault);
         }
-        if capabilities.indirect_commands.is_some() {
+        if let Some(IndirectCommandForm::Generated(_)) = capabilities.indirect_commands {
             features = features
                 .push_next(&mut generated_commands)
                 .push_next(&mut maintenance5);
@@ -1138,18 +1233,24 @@ impl Device {
         let mut vulkan11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut vulkan12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut vulkan13 = vk::PhysicalDeviceVulkan13Properties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default()
-            .push_next(&mut vulkan11)
-            .push_next(&mut vulkan12);
-        if !below {
-            properties = properties.push_next(&mut vulkan13);
+        let mut properties = vk::PhysicalDeviceProperties2::default();
+        {
+            let mut queried = vk::PhysicalDeviceProperties2::default()
+                .push_next(&mut vulkan11)
+                .push_next(&mut vulkan12);
+            if !below {
+                queried = queried.push_next(&mut vulkan13);
+            }
+            // SAFETY: as for the floor check; `VkPhysicalDeviceVulkan13Properties` is chained only
+            // on a device of Vulkan 1.3, which defines it, the other two on every device the floor
+            // takes.
+            unsafe { vk_instance.get_physical_device_properties2(raw, &mut queried) };
+            properties.properties = queried.properties;
         }
-        // SAFETY: as for the floor check; `VkPhysicalDeviceVulkan13Properties` is chained only on
-        // a device of Vulkan 1.3, which defines it, the other two on every device the floor takes.
-        unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
         answer(&mut properties.properties.limits);
         let driver_version = properties.properties.driver_version;
         let max_allocations = properties.properties.limits.max_memory_allocation_count;
+        let max_color_attachments = properties.properties.limits.max_color_attachments;
         let granularity = properties.properties.limits.buffer_image_granularity;
         let atom = properties.properties.limits.non_coherent_atom_size;
         let render_passes = crate::render_pass::RenderPasses::new();
@@ -1175,11 +1276,23 @@ impl Device {
             (true, true) => 2 * KERNEL_BUFFER_BINDINGS,
         };
         let planes = profile.second_planes();
-        debug_assert_eq!(planes, capabilities.second_planes);
-        // On devices using render pass input attachments (either without the feedback loop, or
-        // with `raster_order` and no coherent tile images), a fragment reads colour attachments in
-        // place through set 3 (`crate::render_pass`).
-        let inputs = capabilities.render_pass_inputs();
+        // A device without the attachment feedback loop reads a colour attachment at the
+        // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
+        let inputs = !capabilities.feedback_loop;
+        let occupancy = floor::occupancy_descriptors(&capabilities.features);
+        let fetch_elements = floor::fetch_elements(
+            &vulkan12,
+            max_color_attachments,
+            planes,
+            buffers,
+            inputs,
+            occupancy,
+        );
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let fetch_elements = match options.fetch_elements_cap {
+            Some(cap) => fetch_elements.min(cap),
+            None => fetch_elements,
+        };
         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
         // queue's family, its push limit holds the window, and its limits the second-plane array
         // where `planes`.
@@ -1188,7 +1301,7 @@ impl Device {
                 &device,
                 &capabilities,
                 &counters,
-                (window, buffers, planes, inputs),
+                (window, buffers, planes, inputs, fetch_elements),
             )
         };
         let (memory_types, done, arrays, (layout, planes_layout, inputs_layout)) = match made {
@@ -1232,7 +1345,8 @@ impl Device {
         #[cfg(unix)]
         let mut imports = imports.with_sparse(
             &device,
-            sparse.then_some(properties.properties.limits.sparse_address_space_size),
+            properties.properties.limits.sparse_address_space_size,
+            sparse,
         );
         #[cfg(not(unix))]
         let mut imports = imports;
@@ -1270,11 +1384,20 @@ impl Device {
                 })
             })
             .flatten();
-        let indirect = (capabilities.indirect_commands).and_then(|limits| {
-            // SAFETY: the device was made from `vk_instance`, with the extension, as the limits
-            // are there.
-            let entries = unsafe { crate::dgc::Dgc::load(vk_instance, device.handle()) }?;
-            Some(crate::indirect::Indirect::new(entries, limits))
+        let indirect = (capabilities.indirect_commands).and_then(|made| {
+            let form = match made {
+                IndirectCommandForm::Generated(_) => {
+                    // SAFETY: the device was made from `vk_instance`, with the extension, as the
+                    // form says.
+                    Form::Generated(unsafe { crate::dgc::Dgc::load(vk_instance, device.handle()) }?)
+                }
+                IndirectCommandForm::Draws { most, .. } => {
+                    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                    let most = most.min(options.record_draws_cap.unwrap_or(u32::MAX));
+                    Form::Draws { most }
+                }
+            };
+            Some(crate::indirect::Indirect::new(form, made.limits()))
         });
         let limits = &properties.properties.limits;
         // The sampler arrays' two defaults count against the device's samplers too.
@@ -1309,27 +1432,23 @@ impl Device {
             max_group_count: limits.max_compute_work_group_count,
             max_shared_memory: limits.max_compute_shared_memory_size,
             max_viewport: limits.max_viewport_dimensions,
-            viewport_bounds: limits.viewport_bounds_range,
             max_framebuffer_layers: limits.max_framebuffer_layers,
             arena_budget: crate::arena::budget(&capabilities.memory, max_block_len),
             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
             max_vertex_stride: limits.max_vertex_input_binding_stride,
         };
         let bug = |bug| capabilities.driver_bugs.contains(&bug);
-        let adreno_two_subpasses = bug(floor::DriverBug::OwnInputsOneSubpass);
         let rebinds_arrays = bug(floor::DriverBug::UpdateAfterBindReadAtBind);
         let adreno_drain_compute_bda = bug(floor::DriverBug::ComputeAddressWritesUnseen);
         let driver_id = vulkan12.driver_id.as_raw();
         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
             eprintln!(
-                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
+                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={}",
                 driver_id,
                 driver_version,
                 capabilities.feedback_loop,
-                capabilities.render_pass_inputs(),
                 capabilities.tile_image_color_read,
-                capabilities.raster_order,
-                adreno_two_subpasses
+                capabilities.raster_order
             );
         }
         // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
@@ -1375,6 +1494,18 @@ impl Device {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         done.init_sync_wait(vk_instance, raw, &device, &capabilities.extensions);
         let live = instance.teardowns().live();
+        let ring = Ring::new(
+            translator.profile().buffer_base_alignment(),
+            match constant_views {
+                true => metal2vulkan::device::CONSTANT_COPY_ALIGNMENT,
+                false => 0,
+            },
+        );
+        let separate_input_stores = capabilities
+            .driver_bugs
+            .contains(&DriverBug::InputAttachmentReads);
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let separate_input_stores = separate_input_stores || options.separate_input_stores;
         let core = Arc::new(Core {
             instance,
             physical: raw,
@@ -1385,17 +1516,15 @@ impl Device {
             queue,
             memory_types,
             coherence,
+            rebinds_arrays,
+            adreno_drain_compute_bda,
             device_local,
             lazily_allocated,
             unified_memory,
-            adreno_two_subpasses,
-            rebinds_arrays,
-            adreno_drain_compute_bda,
             counters,
             ticks,
             calibrated,
             feedback_loop: capabilities.feedback_loop,
-            render_pass_inputs: capabilities.render_pass_inputs(),
             loop_enable,
             tile_image_color_read: capabilities.tile_image_color_read,
             unified_layouts: capabilities.unified_layouts,
@@ -1405,18 +1534,23 @@ impl Device {
                 .vulkan13
                 .pipeline_creation_cache_control
                 == vk::TRUE,
+            separate_input_stores,
+            raster_order_writes: (capabilities.driver_bugs).contains(&DriverBug::RasterOrderWrites),
             render_passes,
+            capture_replay: match capabilities.buffer_device_address_capture_replay {
+                true => Ok(()),
+                false => Err(replay_gap(&capabilities.driver_bugs)),
+            },
             pipeline_libraries: capabilities.pipeline_libraries,
-            linear_plane_pitch: (capabilities.driver_bugs)
-                .contains(&crate::floor::DriverBug::LinearPlanePitch),
+            linear_plane_pitch: (capabilities.driver_bugs).contains(&DriverBug::LinearPlanePitch),
+            multisample_stencil_copy: (capabilities.driver_bugs)
+                .contains(&DriverBug::MultisampleStencilCopy),
             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
-            avoid_optimal_color_afbc: capabilities
-                .driver_bugs
-                .contains(&floor::DriverBug::OptimalColorAfbc),
-            keep_declared_shared_heap_coherence: capabilities
-                .driver_bugs
-                .contains(&floor::DriverBug::DeclaredSharedHeapCoherence),
+            avoid_optimal_color_afbc: (capabilities.driver_bugs)
+                .contains(&DriverBug::OptimalColorAfbc),
+            keep_declared_shared_heap_coherence: (capabilities.driver_bugs)
+                .contains(&DriverBug::DeclaredSharedHeapCoherence),
             fault,
             mesh,
             indirect,
@@ -1427,6 +1561,7 @@ impl Device {
             max_block_len,
             max_allocations,
             granularity,
+            atom,
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_private: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1435,6 +1570,10 @@ impl Device {
             allocation_cap: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_begins: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fail_secondary_begins: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fail_secondary_ends: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             segment_ends: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1446,11 +1585,17 @@ impl Device {
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_submits: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            lost_answers: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             pass_submits: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            late_submits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_record_begins: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             fail_record_ends: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fail_render_passes: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), target_os = "linux"))]
             fail_sync_file_imports: std::sync::atomic::AtomicU32::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1458,11 +1603,19 @@ impl Device {
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             extended_linear_refused: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            extended_storage_refused: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             extended_attachment_refused: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            plane_loop_refused: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             image_format_asks: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             linear_inputs_refused: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            linear_samples_refused: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fit_images: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             linear_atomics_dropped: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1475,6 +1628,10 @@ impl Device {
             plane_layout_moved: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             linear_plane_pitch_row: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            multisample_stencil_copy_row: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            raster_order_writes_row: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             plane_layout_own_pitch: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), unix))]
@@ -1499,6 +1656,7 @@ impl Device {
             pool,
             submit_calls,
             imports,
+            settle: crate::settle::Settle::default(),
             exports,
             claims: Mutex::new(HashMap::new()),
             places: Places::new(),
@@ -1524,13 +1682,8 @@ impl Device {
             copied_overs: AtomicUsize::new(0),
             limits,
             constant_views,
-            ring: Ring::new(
-                translator.profile().buffer_base_alignment(),
-                match constant_views {
-                    true => metal2vulkan::device::CONSTANT_COPY_ALIGNMENT,
-                    false => 0,
-                },
-            ),
+            bases: crate::encoder::Bases::of(translator.profile(), ring.align()),
+            ring,
             spans: crate::fault::Spans::default(),
             ids: Ids::new(),
             heap_ids: HeapIds::default(),
@@ -1540,6 +1693,7 @@ impl Device {
             host_memory_limit: options.host_memory_limit.unwrap_or(u64::MAX),
             stage_life: crate::stage::life(),
             kernels: KernelMap::new(),
+            extended_textures: AtomicBool::new(false),
             own: crate::own::OwnKernels::default(),
             entries: metal2vulkan::pipeline::StageEntries::new(),
             closed: AtomicBool::new(false),
@@ -1589,9 +1743,15 @@ impl Device {
     /// when the state is made, which needs no Vulkan feature
     /// ([`VisibleFunctionTable`](crate::VisibleFunctionTable)); a call through a function pointer
     /// the translator does not trace to a table entry or a function is its typed refusal
-    /// (`DynamicCall`). The render stages' answer (`supportsFunctionPointersFromRender`) is not
-    /// given: a render pipeline state of a function that reads a table is refused.
+    /// (`DynamicCall`).
     pub fn supports_function_pointers(&self) -> bool {
+        true
+    }
+
+    /// `supportsFunctionPointersFromRender`: true on every device above the floor, a vertex or a
+    /// fragment function's call through a visible-function table being the switch a kernel's is
+    /// ([`supports_function_pointers`](Self::supports_function_pointers)).
+    pub fn supports_function_pointers_from_render(&self) -> bool {
         true
     }
 
@@ -1762,7 +1922,7 @@ impl Device {
     }
 
     /// No Metal counterpart (x86Sim): forgets the compiled contents, compute and render, of the
-    /// device's map of the last 1,024 contents used that nothing else holds (no pipeline state,
+    /// device's map of the last 2,048 contents used that nothing else holds (no pipeline state,
     /// and no command buffer that has not retired) and whose last lookup or keep is at least
     /// `idle` old. Each goes at once, with its `VkPipeline`s and shader modules; a later state of
     /// its content compiles it again, from the cache directory where it holds the lowerings. A
@@ -1890,6 +2050,74 @@ impl Device {
         }
     }
 
+    /// No Metal counterpart: whether device creation enabled Vulkan's
+    /// `bufferDeviceAddressCaptureReplay`, which it does where the device reports it and its driver
+    /// is not one of [`DriverBug::CaptureReplay`]: then every allocation of the pool is made with
+    /// the capture-replay flags, a block of the pool answers [`Block::capture_info`], and
+    /// [`Device::take_block_replayed`] takes one again at its device address. Whether an import's
+    /// is taken again too is `Device::dma_buf_replay_granule`'s answer, on Unix.
+    pub fn buffer_device_address_capture_replay(&self) -> bool {
+        self.shared.core.capture_replay.is_ok()
+    }
+
+    /// No Metal counterpart: the bytes that name what a block's capture ([`Block::capture_info`])
+    /// means something to: the version of what a capture means, this physical device and its
+    /// driver. The consumer keeps them once beside the captures it keeps, and
+    /// [`Device::take_block_replayed`] refuses a capture whose identity is another. Opaque bytes,
+    /// the same in every run on one card and driver version, of every build of the runtime whose
+    /// captures mean the same, so a guest suspended before an update of the runtime resumes after
+    /// it; and a consumer may compare them itself: on a device whose
+    /// [`buffer_device_address_capture_replay`](Self::buffer_device_address_capture_replay) is
+    /// true,
+    /// `take_block_replayed` refuses with [`Refusal::ReplayIdentity`] exactly where they differ
+    /// from the device's own. Equal bytes do not promise that the driver gives every address back:
+    /// a replay may still fail with [`Limit::ReplayAddress`](crate::Limit::ReplayAddress) or the
+    /// device's own refusal ([`Device::take_block_replayed`]).
+    pub fn replay_identity(&self) -> Vec<u8> {
+        crate::replay::identity(&self.shared.core)
+    }
+
+    /// No Metal counterpart: takes a block of the pool at the device address of `capture`, a
+    /// block's [`Block::capture_info`] on an earlier device of the same physical device and driver,
+    /// whose [`Device::replay_identity`] is `identity`, as [`Device::take_block`] takes one. The
+    /// allocation the block is a range of is made again with Vulkan's capture-replay addresses
+    /// (`VkBufferOpaqueCaptureAddressCreateInfo`, `VkMemoryOpaqueCaptureAddressAllocateInfo`) where
+    /// no allocation of this device holds it. The block it answers has the capture's device
+    /// address, or the call fails. Its bytes are undefined, as a taken block's are.
+    ///
+    /// A consumer takes every block it kept again, and every import, before it makes, takes,
+    /// encodes or commits anything else on the device. What the runtime itself made since the
+    /// device's making is given up where it is in a replay's way, and nothing in use is.
+    ///
+    /// Err: [`Limit::NoCaptureReplay`](crate::Limit::NoCaptureReplay) on a device whose
+    /// [`buffer_device_address_capture_replay`](Self::buffer_device_address_capture_replay) is
+    /// false; [`Refusal::ReplayIdentity`] where `identity` is another capture version's, device's
+    /// or driver's, naming which; [`Refusal::Unreplayable`] where the capture holds no opaque
+    /// address of its memory; [`Refusal::ReplayKind`] for an import's capture, which
+    /// `Device::import_dma_bufs_replayed` (on Unix) takes; [`Refusal::ReplayRange`] where the
+    /// capture's block is no block of the pool; [`Error::Vulkan`] with
+    /// `VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS`, or from Mesa's Intel driver
+    /// `VK_ERROR_OUT_OF_DEVICE_MEMORY`, where the device cannot make the allocation at
+    /// the capture's addresses (another allocation of the device holds them), and
+    /// [`Limit::ReplayAddress`](crate::Limit::ReplayAddress) where it made it elsewhere; what
+    /// [`Device::take_block`] returns besides; [`Error::Quiesced`].
+    pub fn take_block_replayed(
+        &self,
+        capture: memory::BlockCaptureInfo,
+        identity: &[u8],
+    ) -> Result<Block, Error> {
+        let core = &self.shared.core;
+        if core.closed() {
+            return Err(Error::Quiesced);
+        }
+        crate::replay::check(core, &capture, false, identity)?;
+        let site = Site::take(capture.class);
+        let memory = (core.pool).take_replayed(core, capture, core.max_block_len, site)?;
+        let info = memory.info();
+        let block = memory::Block::new(memory, Arc::clone(core));
+        Ok(Block::claim(core, info, block))
+    }
+
     /// No Metal counterpart: takes a block of `class` memory of `len` bytes rounded up to 64 KiB
     /// (to the device's `bufferImageGranularity` where that is larger), for the consumer to place
     /// buffers in: a handle ([`Block`]) whose last drop gives it back. A block is a range of one
@@ -1953,7 +2181,9 @@ impl Device {
     /// cache's blob ([`DeviceOptions::pipeline_cache_dir`]) where the cache changed since its last
     /// write, waiting for a pipeline creation still running until the same deadline, and ends; it
     /// begins no write past the deadline, which it skips (`Metrics::pipeline_cache_writes_skipped`)
-    /// whether a creation or the waits before it took the time; then [`BlockMappings::unmap`] runs
+    /// whether a creation or the waits before it took the time; then each imported or exported
+    /// block given back before the call and not yet freed is freed, and an import's `release` runs,
+    /// on this thread; then [`BlockMappings::unmap`] runs
     /// on this thread for every allocation still mapped. A write begun before the deadline runs to
     /// its end, and where it ends past it the call answers false; cut short by the process's end,
     /// it leaves the blob as it was. After it, no runtime thread touches a block,
@@ -1963,10 +2193,13 @@ impl Device {
     /// device's last handle joins it, with no deadline, before it destroys anything the thread can
     /// reach.
     ///
-    /// It frees nothing: every allocation's memory and mapping stays valid until the process ends,
+    /// It frees nothing else: every other allocation's memory and mapping stays valid until the
+    /// process ends,
     /// or until the device's last handle drops, which then frees it without the hook. Later calls
     /// that need a runtime thread return [`Error::Quiesced`]: taking a block, a command buffer,
-    /// an enqueue or commit, a zeroed Private buffer, and a listener.
+    /// an enqueue or commit, a zeroed Private buffer, and a listener. So does a call already
+    /// waiting in [`CommandQueue::command_buffer`](crate::CommandQueue::command_buffer) for a
+    /// place in its queue.
     ///
     /// The consumer then ends the process with `_exit`, whatever it answered: `exit()` with a live
     /// device is supported on no device (a driver's own exit teardown can fault after work ran;
@@ -2036,12 +2269,7 @@ impl Device {
 
     /// A block the consumer holds a handle of. Err: [`Error::NoSuchBlock`].
     pub(crate) fn block(&self, id: BlockId) -> Result<Arc<memory::Block>, Error> {
-        let claim = lock(&self.shared.core.claims)
-            .get(&id)
-            .and_then(Weak::upgrade);
-        claim
-            .and_then(|claim| claim.block())
-            .ok_or(Error::NoSuchBlock(id))
+        self.shared.core.claimed(id)
     }
 }
 
@@ -2167,6 +2395,11 @@ fn halt(
         Err(halt) => return (halt == HALTED_IDLE, threads),
     }
     core.closed.store(true, Ordering::Release);
+    // A thread waiting for a queue's place finds the device closed.
+    let queues: Vec<_> = core.work.lock().queues().collect();
+    for queue in queues {
+        queue.wake_waiters();
+    }
     let Threads {
         blocks,
         submit,
@@ -2197,6 +2430,11 @@ fn halt(
     }
     core.reaper.stop(deadline);
     idle &= finish(reaper, core, deadline, &mut left.reaper);
+    // What the block-maker thread had not freed as it stopped goes here, an import's release with
+    // it: a consumer may wait for its pages while it still holds the device.
+    if quiesce && idle {
+        memory::free_given_back(core, deadline);
+    }
     // The consumer's mappings go here, on the thread that stops the device, whichever thread
     // later drops the core's last reference and frees the memory.
     core.pool.unmap_all();
@@ -2347,7 +2585,7 @@ unsafe fn objects(
     device: &ash::Device,
     capabilities: &floor::Capabilities,
     counters: &Counters,
-    (window, buffers, planes, inputs): (u32, u32, bool, bool),
+    (window, buffers, planes, inputs, fetch_elements): (u32, u32, bool, bool, u32),
 ) -> Result<(floor::MemoryTypes, Done, Arrays, Layouts), Error> {
     // SAFETY: the caller's contract.
     let memory_types =
@@ -2355,9 +2593,9 @@ unsafe fn objects(
     // SAFETY: the device is live.
     let made = unsafe { Done::new(device) }.and_then(|mut done| {
         // SAFETY: the device is live, with the floor's features.
-        let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
+        let null_fallback = (floor::occupancy_descriptors(&capabilities.features) != 0)
             .then_some((&capabilities.memory, capabilities.queue_family));
-        let args = (buffers, planes, inputs, capabilities.fetch_elements);
+        let args = (buffers, planes, inputs, fetch_elements);
         let arrays = match unsafe { Arrays::new(device, counters, args, null_fallback) } {
             Ok(arrays) => arrays,
             Err(error) => {
@@ -2449,8 +2687,6 @@ pub(crate) struct EncoderLimits {
     pub(crate) max_shared_memory: u32,
     /// `maxViewportDimensions`.
     pub(crate) max_viewport: [u32; 2],
-    /// `viewportBoundsRange`.
-    pub(crate) viewport_bounds: [f32; 2],
     /// `maxFramebufferLayers`: the most layers a render pass renders (`renderTargetArrayLength`).
     pub(crate) max_framebuffer_layers: u32,
     /// The most bytes a dispatch's slots of the private arena take (`crate::arena::budget`).
@@ -2463,7 +2699,36 @@ pub(crate) struct EncoderLimits {
     pub(crate) max_vertex_stride: u32,
 }
 
+impl EncoderLimits {
+    /// The widest and the tallest viewport a draw records: Metal's largest 2D texture's side, on
+    /// every device whose `maxViewportDimensions` holds it, so each maps the same viewports
+    /// (`RenderCommandEncoder::set_viewport`). `viewportBoundsRange` reaches twice it on each side
+    /// of the origin, as Vulkan has it reach twice `maxViewportDimensions`.
+    pub(crate) fn viewport_sides(&self) -> [f64; 2] {
+        self.max_viewport.map(|side| f64::from(side.min(16_384)))
+    }
+}
+
 impl Core {
+    /// Whether a read in place that the reading pipeline orders ([`raster_order`](Self::raster_order))
+    /// misses the colour a draw before it wrote through a pipeline without the order's flag, one
+    /// that reads no input attachment: the driver-bug row `floor::DriverBug::RasterOrderWrites`.
+    /// Such a read waits on a by-region barrier (`crate::render_encoder`). Asked as a pass begins.
+    pub(crate) fn misses_unflagged(&self) -> bool {
+        let row = self.raster_order_writes;
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let row = row || self.raster_order_writes_row.load(Ordering::Relaxed);
+        row && self.raster_order
+    }
+
+    /// Whether the content of a state made now holds the map of extended-range textures
+    /// ([`Kinds::maps`](crate::kernel_map::Chroma)): from the device's first texture that needs it
+    /// on, and always where the state cannot be lowered again for a draw or dispatch that may read
+    /// one (not `lowers`).
+    pub(crate) fn extended(&self, lowers: bool) -> bool {
+        !lowers || self.extended_textures.load(Ordering::Relaxed)
+    }
+
     /// The home layout of an image whose use's own layout is `wanted`: the general layout where
     /// device creation enabled unified image layouts ([`unified_layouts`](Self::unified_layouts)),
     /// in which every use of the image is as fast as in its own (Vulkan's `unifiedImageLayouts`);
@@ -2562,6 +2827,26 @@ impl Core {
             && query.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             && !(self.format_features(query.format).1)
                 .contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT)
+        {
+            return None;
+        }
+        // And for one that makes no extended `BGR10A2Unorm` image for its storage alias's views
+        // (`extended_storage_refused`).
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if (self.extended_storage_refused).load(std::sync::atomic::Ordering::Relaxed)
+            && query.flags.contains(vk::ImageCreateFlags::EXTENDED_USAGE)
+            && query.usage.contains(vk::ImageUsageFlags::STORAGE)
+            && query.format == vk::Format::A2R10G10B10_UNORM_PACK32
+            && (query.view_formats).contains(&vk::Format::A2B10G10R10_UNORM_PACK32)
+        {
+            return None;
+        }
+        // And for one that refuses an `R8_UNORM` image the feedback loop usage
+        // (`plane_loop_refused`).
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if (self.plane_loop_refused).load(std::sync::atomic::Ordering::Relaxed)
+            && query.format == vk::Format::R8_UNORM
+            && (query.usage).contains(vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT)
         {
             return None;
         }
@@ -2669,6 +2954,14 @@ impl Core {
         site: Site,
     ) -> Result<Memory, Error> {
         self.pool.take(self, class, len, self.max_block_len, site)
+    }
+
+    /// A block the consumer holds a handle of. Err: [`Error::NoSuchBlock`].
+    pub(crate) fn claimed(&self, id: BlockId) -> Result<Arc<memory::Block>, Error> {
+        let claim = lock(&self.claims).get(&id).and_then(Weak::upgrade);
+        claim
+            .and_then(|claim| claim.block())
+            .ok_or(Error::NoSuchBlock(id))
     }
 
     /// Quiesced or torn down.
@@ -2782,6 +3075,7 @@ impl Drop for Core {
         memory::free_all(self);
         #[cfg(unix)]
         self.imports.destroy(&self.device);
+        self.settle.destroy(&self.device);
         self.stamps.destroy(&self.device, &self.counters);
         self.occlusion.destroy(&self.device, &self.counters);
         self.buffer_sets.destroy(&self.device, &self.counters);

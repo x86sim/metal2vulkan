@@ -7,8 +7,8 @@
 use super::floor::{at_the_floor, table};
 use crate::floor::{
     creation_extensions, decide, enable_set, shader_enables, shader_extension, vulkan_name,
-    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, LEVEL_ELEMENTS, SAMPLER_DESCRIPTORS,
-    TEXTURES,
+    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, INDIRECT_COMMANDS, LEVEL_ELEMENTS,
+    SAMPLER_DESCRIPTORS, TEXTURES,
 };
 use ash::vk;
 use metal2vulkan::device::{
@@ -188,9 +188,10 @@ fn a_portability_device_gives_the_translator_each_portability_feature_it_states(
 
 /// The enable set is the union of what creation states to the translator. A device with
 /// everything takes the feedback loop. The same device without local reads takes the render
-/// pass path, which alone enables rasterization-order colour attachment access. The extensions
-/// Vulkan 1.3 promoted are enabled only on a Vulkan 1.2 device (`floor::PROMOTED`), so the same
-/// device of Vulkan 1.2 takes those: the set is what the three together enable.
+/// pass path, which alone enables rasterization-order colour attachment access. Without generated
+/// commands it runs an indirect command buffer's commands as multi-draws, whose two features it
+/// then enables. The extensions Vulkan 1.3 promoted are enabled only on a Vulkan 1.2 device
+/// (`floor::PROMOTED`), so the same device of Vulkan 1.2 takes those.
 #[test]
 fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() {
     let mut device = at_the_floor();
@@ -235,6 +236,21 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() 
             .collect::<Vec<_>>(),
         [VkExtension::ExtRasterizationOrderAttachmentAccess]
     );
+
+    (device.extensions).retain(|listed| !INDIRECT_COMMANDS.contains(&listed.as_c_str()));
+    let draws = shader_enables(&decide(&device).unwrap_or_else(|below| panic!("{below}")));
+    assert_eq!(
+        draws
+            .features
+            .difference(&ordered.features)
+            .copied()
+            .collect::<Vec<_>>(),
+        // The other, `multiDrawIndirect`, came with the mesh stages.
+        [VkFeature::DrawIndirectCount]
+    );
+    assert!(draws.features.contains(&VkFeature::MultiDrawIndirect));
+    assert!(draws.extensions.is_subset(&ordered.extensions));
+    union.features.extend(draws.features);
     union.features.extend(ordered.features);
     union.extensions.extend(ordered.extensions);
     device.version = vk::make_api_version(0, 1, 2, 0);

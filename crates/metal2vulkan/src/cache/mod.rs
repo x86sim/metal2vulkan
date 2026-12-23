@@ -60,7 +60,7 @@ mod tests;
 /// unchanged version, and its bless records the version. Independent of the crate's version and of
 /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
 /// history.
-pub const SEMANTICS_VERSION: u32 = 2520;
+pub const SEMANTICS_VERSION: u32 = 2521;
 
 /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
 /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2520;
 /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
 /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
 /// bumps it says what changed; this comment keeps no history.
-pub const ARTIFACT_FORMAT_VERSION: u32 = 640;
+pub const ARTIFACT_FORMAT_VERSION: u32 = 645;
 
 /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
 /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 640;
 /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
 /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
 /// keeps no history.
-pub const RUNTIME_VERSION: u32 = 2663;
+pub const RUNTIME_VERSION: u32 = 2690;
 
 /// Writes a digest as lowercase hex.
 pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -148,18 +148,6 @@ pub struct VariantKey {
     /// runs simdgroups on whole subgroups.
     #[cfg_attr(feature = "serde", serde(default))]
     pub emulated_simdgroups: bool,
-    /// The kernel runs its grid flat (`LoweringInputs::flat_grid`): one variant runs every grid
-    /// and threadgroup size of a kernel that does not observe its threadgroup partition
-    /// (`KernelFacts::partition_oblivious`), reading the grid from the region record at its
-    /// `PushField::ReplayRegionAddress`.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub flat_grid: bool,
-    /// With [`flat_grid`](Self::flat_grid), its dispatch's threadgroups are the call's
-    /// (`LoweringInputs::call_threadgroups`): a one-row grid in threadgroups of one row, so a
-    /// kernel that observes its partition through its simdgroups alone
-    /// (`KernelFacts::partition_simdgroups`) runs flat too.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub call_threadgroups: bool,
     /// The render pipeline draws each vertex amplification as a draw of its own
     /// (`LoweringInputs::amplification_draws` for its vertex and fragment functions): the variant a
     /// shape whose amplification Vulkan multiview cannot draw as Metal renders it asks for (a `nil`
@@ -168,13 +156,6 @@ pub struct VariantKey {
     /// `bind::graphics`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub amplification_draws: Option<crate::pipeline::AmplificationDraws>,
-    /// The kernel folds Metal's group counts into one dispatch within the device's limits
-    /// (`LoweringInputs::folded_groups`): the variant a threadgroup dispatch whose group counts
-    /// are GPU data runs on, for a kernel that observes its threadgroup partition, reading its
-    /// group counts and every grid builtin's region from the region record at its
-    /// `PushField::ReplayRegionAddress`.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub folded_groups: bool,
     /// The kernel runs a ragged `dispatchThreads` grid in the threadgroups its threads fill, at the
     /// call's threadgroup size, the last along an axis Metal's partial threadgroup
     /// (`LoweringInputs::partial_threadgroups`): the variant such a dispatch of a kernel that
@@ -228,12 +209,6 @@ pub struct VariantKey {
     /// not draw runs. Its graphics state states it (`GraphicsState::line_band`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub line_band: Option<crate::pipeline::BandPrimitive>,
-    /// Every function that reads visible-function tables by their resource ids reads their
-    /// words through their device addresses (`LoweringInputs::addressed_function_tables`): the
-    /// variant a shape whose listed tables may pass `maxStorageBufferRange` asks for
-    /// (`FunctionTablesShape::bytes_class`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub addressed_function_tables: bool,
     /// The de-indexed form of a pipeline whose vertex function writes the primitive ID's varying
     /// (`LoweringInputs::primitive_id_indices`): the vertex
     /// function of an indexed draw of this index type runs the draw's indices as `index count`
@@ -267,6 +242,24 @@ pub struct VariantKey {
     /// past `[0, 1]` runs.
     #[cfg_attr(feature = "serde", serde(default))]
     pub depth_range_fold: bool,
+    /// The vertex function folds the map of the draw's viewport into its position's x and y
+    /// (`LoweringInputs::viewport_fold`, `RuntimeFact::ViewportFold`): the variant a draw through
+    /// a viewport Vulkan takes no form of runs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub viewport_fold: bool,
+    /// The vertex function fetches every attribute it reads in the shader (`VertexFetch::Pulled`),
+    /// as a state made for indirect command buffers does, with no execution range: the variant a
+    /// draw runs whose bind set a stride Vulkan's vertex input does not fetch at
+    /// (`PushField::VertexBufferStride`). Given lowered to `Device::compile_render_pipeline`, such
+    /// a function links with every attribute pulled.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pulled_attributes: bool,
+    /// The render pipeline runs an indirect command buffer's commands as the draws of a multi-draw
+    /// over their records, and its functions read what a command states there
+    /// (`LoweringInputs::indirect_records`): the form of a state made for indirect command buffers
+    /// on a device a consumer runs no generated commands on.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub indirect_records: bool,
     /// The render pipeline is made against a render pass object whose one subpass takes each
     /// colour attachment below [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS) as the
     /// input attachment of its own index too (`LoweringInputs::input_attachments`): its fragment
@@ -294,10 +287,7 @@ impl VariantKey {
     pub fn is_empty(&self) -> bool {
         self.storage_images.is_empty()
             && !self.emulated_simdgroups
-            && !self.flat_grid
-            && !self.call_threadgroups
             && self.amplification_draws.is_none()
-            && !self.folded_groups
             && !self.partial_threadgroups
             && self.extended_range.is_empty()
             && self.zeroed_colors.is_empty()
@@ -306,26 +296,27 @@ impl VariantKey {
             && !self.depth_clamp_range
             && !self.rotated_weights
             && self.line_band.is_none()
-            && !self.addressed_function_tables
             && self.primitive_id_indices.is_none()
             && !self.quad_primitive_ids
             && !self.private_list
             && !self.region_viewports
             && !self.depth_range_fold
+            && !self.viewport_fold
+            && !self.pulled_attributes
+            && !self.indirect_records
             && !self.input_attachments
             && !self.tile_image_attachments
     }
 
     /// The lowering inputs of the function of `stage` under this key: its storage-image choices,
-    /// device-address slots, kept storage views, raw sRGB slots,
-    /// for the kernel the emulated simdgroups, the flat grid, the folded groups and the partial
-    /// threadgroups, for the vertex and fragment functions the draws of one amplification each, for
-    /// the fragment function the colors it writes zero to and those it drops, its depth's clamp
-    /// range and whether its draws' tests are read-only, for a tile function the imageblock bytes
-    /// its pass keeps, and for the vertex function the
-    /// dropped `Layer` output and the window depth
-    /// (a vertex function's projection is derived from the vertex descriptor when the pipeline
-    /// compiles, `Device::render_variant_key`). A key carries no stage-input descriptor: a kernel of a
+    /// device-address slots, kept storage views, raw sRGB slots, for the kernel the emulated
+    /// simdgroups and the partial threadgroups, for the vertex and fragment functions the draws of
+    /// one amplification each, for the fragment function the colors it writes zero to and those it
+    /// drops, its depth's clamp range and whether its draws' tests are read-only, for a tile
+    /// function the imageblock bytes its pass keeps, and for the vertex function the dropped
+    /// `Layer` output, the window depth and its commands' records (a vertex function's projection
+    /// is derived from the vertex descriptor when the pipeline compiles,
+    /// `Device::render_variant_key`). A key carries no stage-input descriptor: a kernel of a
     /// compute pipeline with one compiles its variant under these inputs with the pipeline's
     /// `stage_input` added (`LoweringInputs::stage_input`).
     pub fn lowering_inputs(
@@ -341,10 +332,6 @@ impl VariantKey {
             .collect();
         out.emulated_simdgroups =
             self.emulated_simdgroups && stage == crate::pipeline::sym::Stage::Kernel;
-        out.flat_grid = self.flat_grid && stage == crate::pipeline::sym::Stage::Kernel;
-        out.call_threadgroups =
-            self.call_threadgroups && stage == crate::pipeline::sym::Stage::Kernel;
-        out.folded_groups = self.folded_groups && stage == crate::pipeline::sym::Stage::Kernel;
         out.partial_threadgroups =
             self.partial_threadgroups && stage == crate::pipeline::sym::Stage::Kernel;
         out.amplification_draws = self
@@ -354,6 +341,9 @@ impl VariantKey {
             self.region_viewports && stage == crate::pipeline::sym::Stage::Vertex;
         out.depth_range_fold =
             self.depth_range_fold && stage == crate::pipeline::sym::Stage::Vertex;
+        out.viewport_fold = self.viewport_fold && stage == crate::pipeline::sym::Stage::Vertex;
+        out.indirect_records =
+            self.indirect_records && stage == crate::pipeline::sym::Stage::Vertex;
         out.extended_range = self
             .extended_range
             .iter()
@@ -375,7 +365,6 @@ impl VariantKey {
         out.kept_imageblock_bytes = self
             .kept_imageblock_bytes
             .filter(|_| stage == crate::pipeline::sym::Stage::Kernel);
-        out.addressed_function_tables = self.addressed_function_tables;
         out
     }
 }

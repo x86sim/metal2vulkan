@@ -1,6 +1,6 @@
 //! The two-plane formats held as their planes (`metal::format::plane_formats`: `YCBCR10_420_2P`,
-//! `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`, `YCBCR8_444_2P`): a function's reads, samples
-//! and gathers of such a texture, its texels read from its two planes as Metal reads them.
+//! `RGB10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`, `YCBCR8_444_2P`): a function's
+//! reads, samples and gathers of the texture read its texels from both planes as Metal does.
 //! And `RGB10A8_2P_XR10`, whose own image is its color plane and whose second plane
 //! (`metal::format::second_plane`, an
 //! `R8Unorm` image read with its byte in every lane) its alpha: at the same sites a texel's alpha
@@ -13,7 +13,7 @@
 //! size, the element of the sampled-image array at its index, and its chroma plane (a Cb and then
 //! a Cr code a texel) at half the size rounded up for a 4:2:0 format and at the texture's size for
 //! a 4:4:4 one, the element of the second-plane array at the same index ([`declare`]): `R16Unorm`
-//! and `RG16Unorm` for `YCBCR10_420_2P`, each code the high 10 bits of its 16-bit word, and
+//! and `RG16Unorm` for the 10-bit formats, each code the high 10 bits of its 16-bit word, and
 //! `R8Unorm` and `RG8Unorm` for the 8-bit formats, a byte a code. The
 //! texture's resource ID's word carries the surface's range and matrix
 //! (`TextureWord::YCBCR_FULL_RANGE`, `TextureWord::YCBCR_MATRIX`), which a converted format reads.
@@ -23,8 +23,8 @@
 //! each clamped to the plane, `C = (S + 8) >> 4` (on an axis the plane does not halve, the texel's
 //! own pair). A `YCBCR*` format then converts in integers by the range and matrix, the codes
 //! counted as 10-bit, each channel `v / 2048`, alpha 1; an `RGB*_2P` format reads the codes
-//! themselves, red `Cr`, green `Y` and blue `Cb`, each `code / 255`, alpha 1, whatever the range
-//! and matrix.
+//! themselves, red `Cr`, green `Y` and blue `Cb`, each `code / 255` or `code / 1023` for 8 or
+//! 10 bits, alpha 1, whatever the range and matrix.
 //!
 //! **A read** ([`read`]) and a pixel fetch compute it exactly: the luma fetch the access makes,
 //! four chroma fetches, the codes of the device's values (a byte's `floor(255 v + 1/2)`, a 16-bit
@@ -142,8 +142,19 @@ pub(crate) const HANDLE_CODES: u32 = 1 << (HANDLE_WORD_SHIFT + 6);
 
 /// The marks of an `RGB10A8_2P_XR10` texture's handle: [`HANDLE_PLANES`] with the extended-range
 /// mark, which `extended_unorm::handle_marks` sets where the function maps extended-range codes;
-/// the handle keeps its word's bits 0-12. Its reader tests these two bits alone.
+/// the handle keeps its word's bits 0-12. Its reader is [`alpha_reader`].
 pub(crate) const ALPHA_MARKS: u32 = HANDLE_PLANES | super::extended_unorm::HANDLE_EXTENDED;
+
+/// The value `(mask, marks)` of an `RGB10A8_2P_XR10` texture's handle: the handle is of it where
+/// `h & mask == marks`. The two marks alone, which no other handle carries together; in a function
+/// lowered under `LoweringInputs::xr_srgb_handles` (`srgb`), where `BGR10_XR_sRGB`'s carries both
+/// (`extended_unorm::HANDLE_SRGB`), with [`HANDLE_PLANES_YCBCR`] clear: the format has alpha.
+pub(crate) const fn alpha_reader(srgb: bool) -> (u32, u32) {
+    match srgb {
+        true => (HANDLE_KIND, ALPHA_MARKS),
+        false => (ALPHA_MARKS, ALPHA_MARKS),
+    }
+}
 
 /// The shape bits, which with [`HANDLE_KIND`] tell the formats held as their planes apart.
 pub(crate) const HANDLE_SHAPE: u32 =
@@ -489,8 +500,10 @@ pub(crate) fn held(
             fb.binary(BinOp::IEqual, format, named)?
         }
         None => {
-            let both = ku(fb, ALPHA_MARKS)?;
-            let marks = fb.binary(BinOp::BitwiseAnd, bits, both)?;
+            let (mask, both) = alpha_reader(cx.plan.families.access.heap_xr_srgb);
+            let mask = ku(fb, mask)?;
+            let marks = fb.binary(BinOp::BitwiseAnd, bits, mask)?;
+            let both = ku(fb, both)?;
             fb.binary(BinOp::IEqual, marks, both)?
         }
     };
@@ -817,7 +830,8 @@ fn codes_texel(
 /// The texel (a `vec4` of `f32`) of a format that reads its codes (`RGB*_2P`), of the sampled
 /// values `y`, `cb` and `cr` (`f32`s, the device's values of the planes' bytes where `eight`,
 /// else of their 16-bit words): red, green and blue the values of `Cr`, `Y` and `Cb` as the
-/// device filtered them, a 16-bit word's `65535 v / 64 / 1023`, alpha 1.
+/// device filtered them, a 16-bit word's `65535 v / 64 / 1023`, at most 1, which a word whose low
+/// six bits are set passes above code 1023, alpha 1.
 fn codes_values(
     fb: &mut FunctionBuilder<'_>,
     eight: Flag,
@@ -839,7 +853,9 @@ fn codes_values(
                 |fb| lanes(fb, f, &[unit; 4]),
                 |fb| lanes(fb, f, &[k, k, k, unit]),
             )?;
-            fb.binary(BinOp::FMul, v, scale)
+            let v = fb.binary(BinOp::FMul, v, scale)?;
+            let top = lanes(fb, f, &[unit; 4])?;
+            fb.glsl(GlslOp::FMin, &[v, top])
         }
     }
 }
@@ -1638,7 +1654,8 @@ pub(crate) fn alpha_branched<'a, 'c>(
 /// A sampled read's texel `native` (the device's fetch, a `vec4` of `f32`, with operands `ops`)
 /// at `at` (a `uvec2`) of image `img`'s texture, bound at `bound`: Metal's texel where the
 /// function converts there ([`held`]), computed in a branch taken only where the texture is held
-/// as its planes ([`branched`]), else `native`; an `RGB10A8_2P_XR10` texel's alpha its second
+/// as its planes ([`branched`]) and its zero texel outside (`super::chroma::inside`), else
+/// `native`; an `RGB10A8_2P_XR10` texel's alpha its second
 /// plane's fetch with the same operands, in a branch taken only for that format
 /// ([`alpha_branched`]).
 pub(crate) fn read(
@@ -1647,6 +1664,7 @@ pub(crate) fn read(
     bound: Bound,
     (at, ops): (SValue, &ImageOperands),
     native: SValue,
+    in_range: Option<impl FnOnce(&mut FunctionBuilder<'_>) -> BResult<SValue>>,
 ) -> BResult<SValue> {
     let Some(held) = held(cx, fb, bound)? else {
         return Ok(native);
@@ -1654,7 +1672,8 @@ pub(crate) fn read(
     let alpha = held.clone();
     let v = branched(cx, fb, held, native, move |cx, fb, held| {
         let chroma = chroma_image(cx, fb, bound)?;
-        texel(fb, held, (native, chroma), at)
+        let v = texel(fb, held, (native, chroma), at)?;
+        super::chroma::inside(fb, in_range, v)
     })?;
     let ops = *ops;
     let plane = move |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| {
@@ -1667,11 +1686,11 @@ pub(crate) fn read(
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_kind, shape_bits, ALPHA_MARKS, HANDLE_FULL_RANGE, HANDLE_KIND, HANDLE_MATRIX_SHIFT,
+        alpha_reader, handle_kind, shape_bits, HANDLE_FULL_RANGE, HANDLE_KIND, HANDLE_MATRIX_SHIFT,
         HANDLE_PLANES, HANDLE_PLANES_YCBCR,
     };
-    use crate::lower::texture::chroma::{HANDLE_CHROMA, HANDLE_CHROMA_BGRG};
-    use crate::lower::texture::extended_unorm::HANDLE_EXTENDED;
+    use crate::lower::texture::chroma::{self, HANDLE_CHROMA, HANDLE_CHROMA_BGRG};
+    use crate::lower::texture::extended_unorm::{HANDLE_EXTENDED, HANDLE_SRGB};
     use crate::lower::texture::HANDLE_WORD_SHIFT;
     use crate::metal::format::ycbcr_format;
     use crate::metal::PixelFormat;
@@ -1700,8 +1719,9 @@ mod tests {
 
     /// The two-plane formats whose handles carry shape bits: those held as their planes and those
     /// the next to be held, by raw value.
-    const SHAPED: [(PixelFormat, u32); 5] = [
+    const SHAPED: [(PixelFormat, u32); 6] = [
         (PixelFormat::YCBCR104202P, 0),
+        (PixelFormat::RGB104202P, 1 << 22),
         (PixelFormat::YCBCR84202P, 1 << 19),
         (PixelFormat::RGB84202P, 1 << 19 | 1 << 22),
         (
@@ -1726,14 +1746,26 @@ mod tests {
             handle_kind(&f).1 | HANDLE_FULL_RANGE | 5
         };
         assert_eq!(vector(PixelFormat::YCBCR104202P), 0x3001_0005);
+        assert_eq!(vector(PixelFormat::RGB104202P), 0x3041_0005);
         assert_eq!(vector(PixelFormat::YCBCR84202P), 0x3009_0005);
         assert_eq!(vector(PixelFormat::RGB84202P), 0x3049_0005);
         assert_eq!(vector(PixelFormat::RGB84442P), 0x3079_0005);
         assert_eq!(vector(PixelFormat::YCBCR84442P), 0x3039_0005);
     }
 
-    /// One kind of texture handle a function lowered under both `LoweringInputs::chroma_handles`
-    /// and `LoweringInputs::two_plane_handles` may load, and the test its reader makes.
+    /// What a function is lowered under of the inputs that name the textures it reaches through
+    /// handles.
+    #[derive(Clone, Copy, Debug)]
+    struct Under {
+        /// `LoweringInputs::chroma_handles`.
+        chroma: bool,
+        /// `LoweringInputs::two_plane_handles`.
+        planes: bool,
+        /// `LoweringInputs::xr_srgb_handles`.
+        srgb: bool,
+    }
+
+    /// One kind of texture handle a function may load, and the test its reader makes.
     struct Kind {
         what: String,
         /// Every handle of the kind the test tries.
@@ -1742,9 +1774,10 @@ mod tests {
         reader: (u32, u32),
     }
 
-    /// Each kind of handle a heap texture may carry: its element index in bits 0-15, with and
-    /// without bit 31 (the flagged lookup's alpha-one), and its marks.
-    fn kinds() -> Vec<Kind> {
+    /// Each kind of handle a heap texture may carry in a function lowered under `under`: its element
+    /// index in bits 0-15, with and without bit 31 (the flagged lookup's alpha-one), and its marks.
+    /// `RGB10A8_2P_XR10`'s every function that maps extended-range codes marks.
+    fn kinds(under: Under) -> Vec<Kind> {
         let around = |marks: u32| -> Vec<u32> {
             [0u32, 1, 0xffff]
                 .into_iter()
@@ -1752,26 +1785,38 @@ mod tests {
                 .map(|e| e | marks)
                 .collect()
         };
-        let mut kinds = vec![
-            Kind {
+        let mut kinds = Vec::new();
+        if under.chroma {
+            kinds.push(Kind {
                 what: "4:2:2".into(),
                 handles: [HANDLE_CHROMA, HANDLE_CHROMA | HANDLE_CHROMA_BGRG]
                     .into_iter()
                     .flat_map(around)
                     .collect(),
-                reader: (HANDLE_KIND, HANDLE_CHROMA),
-            },
-            // `RGB10A8_2P_XR10`: both marks, the word's bits 0-12 in bits 16-28, any of them.
-            Kind {
-                what: "550".into(),
-                handles: (0..1u32 << 13)
-                    .map(|w| HANDLE_EXTENDED | HANDLE_PLANES | w << HANDLE_WORD_SHIFT)
-                    .flat_map(around)
-                    .collect(),
-                reader: (ALPHA_MARKS, ALPHA_MARKS),
-            },
-        ];
-        for (pf, _) in SHAPED {
+                reader: chroma::reader(under.planes, under.srgb),
+            });
+        }
+        // Both extended formats carry any of the word's border bits, 0-11, in bits 16-27, and its bit
+        // 12 in bit 28: `RGB10A8_2P_XR10`, which has alpha, clear, `BGR10_XR_sRGB` set.
+        let bordered = |marks: u32| -> Vec<u32> {
+            (0..1u32 << 12)
+                .map(|w| marks | w << HANDLE_WORD_SHIFT)
+                .flat_map(around)
+                .collect()
+        };
+        kinds.push(Kind {
+            what: "550".into(),
+            handles: bordered(HANDLE_EXTENDED | HANDLE_PLANES),
+            reader: alpha_reader(under.srgb),
+        });
+        if under.srgb {
+            kinds.push(Kind {
+                what: "555".into(),
+                handles: bordered(HANDLE_SRGB),
+                reader: (HANDLE_KIND, HANDLE_SRGB),
+            });
+        }
+        for (pf, _) in SHAPED.into_iter().filter(|_| under.planes) {
             let f = ycbcr_format(pf).expect("a two-plane format");
             let (mask, marks) = handle_kind(&f);
             let conversions = (0..2u32).flat_map(|r| {
@@ -1786,31 +1831,64 @@ mod tests {
         kinds
     }
 
-    /// Each kind's reader takes every handle of its own kind and none of any other: the 4:2:2,
-    /// `RGB10A8_2P_XR10` and every two-plane format's handles, each read by every other reader,
-    /// fall through. A two-plane reader tests the planes marks with the extended-range mark, never
-    /// bit 28 alone, which a `RGB10A8_2P_XR10` handle may carry.
+    /// Each kind's reader takes every handle of its own kind and none of any other, in a function
+    /// lowered under every combination of the inputs that name textures reached through handles
+    /// ([`Under`]) but one: the 4:2:2, `RGB10A8_2P_XR10`, `BGR10_XR_sRGB` and every two-plane format's
+    /// handles, each read by every other reader, fall through. The one is
+    /// `LoweringInputs::chroma_handles` alone, whose 4:2:2 reader tests its one mark:
+    /// `RGB10A8_2P_XR10`'s handle carries that too, and a texture of it brings
+    /// `LoweringInputs::two_plane_handles`. A two-plane reader tests the planes marks with the
+    /// extended-range mark, never bit 28 alone, which a handle of a format without alpha carries.
     #[test]
     fn every_handle_kind_falls_through_every_other_reader() {
-        let kinds = kinds();
-        for reader in &kinds {
-            let (mask, marks) = reader.reader;
-            if reader.what != "4:2:2" && reader.what != "550" {
-                assert_eq!(mask & HANDLE_KIND, HANDLE_KIND, "{}", reader.what);
-                assert_eq!(marks & HANDLE_KIND, HANDLE_PLANES | HANDLE_PLANES_YCBCR);
+        let mut read_with_555 = 0;
+        for bits in 0..8u32 {
+            let under = Under {
+                chroma: bits & 1 != 0,
+                planes: bits & 2 != 0,
+                srgb: bits & 4 != 0,
+            };
+            let mut kinds = kinds(under);
+            if under.chroma && !under.planes && !under.srgb {
+                assert_eq!(chroma::reader(false, false), (HANDLE_CHROMA, HANDLE_CHROMA));
+                kinds.retain(|k| k.what != "550");
             }
-            for kind in &kinds {
-                for &h in &kind.handles {
-                    let read = h & mask == marks;
-                    assert_eq!(
-                        read,
-                        std::ptr::eq(reader, kind),
-                        "{} read by {}'s reader: {h:#010x}",
-                        kind.what,
-                        reader.what
-                    );
+            for reader in &kinds {
+                let (mask, marks) = reader.reader;
+                if !matches!(reader.what.as_str(), "4:2:2" | "550" | "555") {
+                    assert_eq!(mask & HANDLE_KIND, HANDLE_KIND, "{}", reader.what);
+                    assert_eq!(marks & HANDLE_KIND, HANDLE_PLANES | HANDLE_PLANES_YCBCR);
+                }
+                for kind in &kinds {
+                    read_with_555 += usize::from(kind.what == "555" && reader.what != "555");
+                    for &h in &kind.handles {
+                        assert_eq!(
+                            h & mask == marks,
+                            std::ptr::eq(reader, kind),
+                            "{under:?}: {} read by {}'s reader: {h:#010x}",
+                            kind.what,
+                            reader.what
+                        );
+                    }
                 }
             }
+        }
+        // 555's handles met the 550 reader under each of the four combinations with it, the 4:2:2
+        // one under two and each two-plane reader under two.
+        assert_eq!(read_with_555, 4 + 2 + 2 * SHAPED.len());
+    }
+
+    /// The narrower readers of a function lowered without `LoweringInputs::xr_srgb_handles` would
+    /// take a `BGR10_XR_sRGB` texture's handle for their own, so the function that may load one tests
+    /// all of [`HANDLE_KIND`].
+    #[test]
+    fn the_readers_without_the_srgb_format_would_take_its_handle() {
+        for (mask, marks) in [alpha_reader(false), chroma::reader(false, false)] {
+            assert_eq!(HANDLE_SRGB & mask, marks);
+        }
+        for (mask, marks) in [alpha_reader(true), chroma::reader(false, true)] {
+            assert_eq!(mask, HANDLE_KIND);
+            assert_ne!(HANDLE_SRGB & mask, marks);
         }
     }
 
@@ -1842,8 +1920,9 @@ mod tests {
             M::Repeat,
             M::MirrorRepeat,
         ];
-        let rows: [(PixelFormat, &[M], &[M]); 5] = [
+        let rows: [(PixelFormat, &[M], &[M]); 6] = [
             (PixelFormat::RGB84202P, &MODES, &[]),
+            (PixelFormat::RGB104202P, &MODES, &[]),
             (PixelFormat::RGB84442P, &BORDER, &[]),
             (PixelFormat::YCBCR84442P, &[], &BORDER),
             (PixelFormat::YCBCR84202P, non_border, &BORDER),

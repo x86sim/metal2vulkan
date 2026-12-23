@@ -268,7 +268,7 @@ mod on_device {
         let file = File::from(memfd);
         file.write_all_at(bytes, 0).expect("the CPU's bytes");
         let (release, released) = releasing();
-        match device.import_dma_buf(fd, len, release) {
+        match device.import_dma_buf((fd, len), len, release) {
             Ok((block, _)) => Some((block, file, released)),
             Err(Error::Limit(Limit::ImportType { .. } | Limit::ImportCoherence { .. })) => {
                 println!("{test}: {name}: no type taken for the dma-buf; not run");
@@ -1435,8 +1435,12 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: a Private texture: {error}"));
                 index += 1;
                 read(name, &device, &queue, &warm, shape);
-                let before = counters.gauges();
                 let core = std::sync::Arc::clone(device.core());
+                // The block-maker thread's internals made and its makes ahead of need held: the
+                // allocations counted below are the textures' alone.
+                core.pool.await_internals();
+                let _ahead = core.pool.hold_ahead();
+                let before = counters.gauges();
                 let cap = u32::try_from(2 * (before.blocks + 2)).expect("a cap");
                 let bound = u64::from(cap / 2);
                 core.allocation_cap.store(cap, Ordering::Relaxed);
@@ -1585,7 +1589,7 @@ mod on_device {
         (file.write_all_at(&round_bytes(len, 0), 0)).expect("the CPU's bytes");
         let (release, released) = releasing();
         let (_, before) = open_fds(of);
-        match device.import_dma_buf(fd, len, release) {
+        match device.import_dma_buf((fd, len), len, release) {
             Ok((block, _)) => Some(Counted {
                 block,
                 file,
@@ -1651,6 +1655,10 @@ mod on_device {
                 };
                 let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
                 let core = device.core();
+                // The block-maker thread's internals made and its makes ahead of need held: the
+                // allocations counted below are the textures' alone.
+                core.pool.await_internals();
+                let _ahead = core.pool.hold_ahead();
                 for reused in [false, true] {
                     let stand_in = match reused {
                         false => &core.over_import_refused,
@@ -1722,7 +1730,11 @@ mod on_device {
                 println!("{test}: {name}: {arm}: route {routed:?}, with neither stand-in: {taken}");
                 refusing(&device, false);
                 drop((texture, buffer, block));
-                wait_until(&device, "the release", || released.load(Ordering::SeqCst));
+                // The texture's own import too, which the block-maker thread frees apart from the
+                // block's: the next arm counts no fall of it.
+                wait_until(&device, "the releases", || {
+                    released.load(Ordering::SeqCst) && counters.gauges().over_imports == 0
+                });
                 drop(file);
             }
         });

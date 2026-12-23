@@ -236,6 +236,10 @@ pub fn function_key(
         h.bytes(b"alpha-in-red-colors")
             .bytes(format!("{:?}", inputs.alpha_in_red_colors).as_bytes());
     }
+    // Appended only when set.
+    if inputs.opaque_color {
+        h.bytes(b"opaque-color");
+    }
     // Appended only when set, as `signed_color_attachments`.
     if !inputs.rotated_factors.is_empty() {
         h.bytes(b"rotated-factors")
@@ -257,14 +261,6 @@ pub fn function_key(
     // Appended only when set.
     if inputs.open_cl_mode {
         h.bytes(b"open-cl-mode");
-    }
-    // Appended only when set.
-    if inputs.flat_grid {
-        h.bytes(b"flat-grid");
-    }
-    // Appended only when set.
-    if inputs.call_threadgroups {
-        h.bytes(b"call-threadgroups");
     }
     // Appended only when set.
     if inputs.render_target_array_index_varying {
@@ -314,10 +310,6 @@ pub fn function_key(
             .bytes(format!("{:?}", inputs.absent_varyings).as_bytes());
     }
     // Appended only when set.
-    if inputs.folded_groups {
-        h.bytes(b"folded-groups");
-    }
-    // Appended only when set.
     if inputs.partial_threadgroups {
         h.bytes(b"partial-threadgroups");
     }
@@ -343,10 +335,6 @@ pub fn function_key(
     // Appended only when set.
     if inputs.rotated_weights {
         h.bytes(b"rotated-weights");
-    }
-    // Appended only when set.
-    if inputs.addressed_function_tables {
-        h.bytes(b"addressed-function-tables");
     }
     // Appended only when set, in its derived `Debug` form, as `dropped_colors` is.
     if !inputs.unattached_colors.is_empty() {
@@ -417,6 +405,14 @@ pub fn function_key(
         h.bytes(b"depth-range-fold");
     }
     // Appended only when set.
+    if inputs.indirect_records {
+        h.bytes(b"indirect-records");
+    }
+    // Appended only when set.
+    if inputs.viewport_fold {
+        h.bytes(b"viewport-fold");
+    }
+    // Appended only when set.
     if inputs.push_base != 0 {
         h.bytes(b"push-base").u64(u64::from(inputs.push_base));
     }
@@ -468,8 +464,28 @@ pub fn function_key(
     if inputs.two_plane_handles {
         h.bytes(b"two-plane-handles");
     }
+    // Appended only when set: a function bound to no `BGR10_XR_sRGB` texture keeps its key.
+    if !inputs.xr_srgb_slots.is_empty() {
+        h.bytes(b"xr-srgb-slots")
+            .bytes(format!("{:?}", inputs.xr_srgb_slots).as_bytes());
+        if inputs.xr_srgb_state != Default::default() {
+            h.bytes(b"xr-srgb-state")
+                .bytes(format!("{:?}", inputs.xr_srgb_state).as_bytes());
+        }
+    }
+    // Appended only when set.
+    if inputs.xr_srgb_handles {
+        h.bytes(b"xr-srgb-handles");
+    }
     if inputs.padded_handles {
         h.bytes(b"padded-handles");
+    }
+    // Appended only when set: a function lowered for any texture keeps its key.
+    if inputs.no_extended_slots {
+        h.bytes(b"no-extended-slots");
+    }
+    if inputs.no_extended_handles {
+        h.bytes(b"no-extended-handles");
     }
     // Appended only when set, as `signed_color_attachments`: a fragment function whose render pass
     // takes no input attachment keeps its key.

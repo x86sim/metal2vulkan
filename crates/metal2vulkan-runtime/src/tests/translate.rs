@@ -51,7 +51,7 @@ mod on_device {
     use metal2vulkan::Budget;
     use metal2vulkan_devtools::{engine_dir, llvm_assemble, llvm_assemble_text, AssembleError};
     use std::path::{Path, PathBuf};
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     /// `float` patterns none of which is a NaN or a denormal (the fixture compiles with fast math).
     const FLOATS: [f32; 6] = [0.0, -0.0, 0.5, 2.0, 1.0, -3.0];
@@ -1232,9 +1232,8 @@ mod on_device {
     /// kernel with a threadgroup memory argument, two keys are equal exactly when the entries run
     /// one module at one size and threadgroup memory length. Grids that differ only in their
     /// extent or their call, and an indirect dispatch, share a key on the plain module, the ragged
-    /// ones on the partial-threadgroups variant another, and a different threadgroup size or
-    /// length gives another. `prepare_dispatch` on
-    /// each entry in turn makes one pipeline for each key not met before and none for one met. A
+    /// ones on the partial-threadgroups variant another, and a different threadgroup size or a
+    /// length of another step of 512 bytes gives another. `prepare_dispatch` on each entry in turn makes one pipeline for each key not met before and none for one met. A
     /// second state of the same content answers the same keys and finds their pipelines made; a
     /// state of another content (the same function with a required threadgroup size) answers
     /// another key and makes its own pipeline. What the dispatch refuses or records nothing for
@@ -1281,7 +1280,7 @@ mod on_device {
                 (
                     Dispatch::Threads([8, 4, 1]),
                     size,
-                    2 * length(size),
+                    length(size) + 512,
                     "whole, longer",
                 ),
             ];
@@ -2767,6 +2766,108 @@ attributes #1 = { convergent nounwind willreturn }
         }
     }
 
+    /// A state's creation asks the disk for no lowering that is not there: on a new cache directory
+    /// it opens no file under a generation, and on one a device before it filled, once the reaper
+    /// has read the names, none but the lowerings it finds.
+    #[test]
+    fn every_device_makes_a_new_state_without_asking_the_disk_for_its_lowering() {
+        let (Some(tiled), Some(observing)) = (
+            descriptor("a1_bool_from_float"),
+            descriptor("icb_replay_grid_template"),
+        ) else {
+            return;
+        };
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let dir = std::env::temp_dir().join(format!("m2v-rt-names-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for (round, new) in [&tiled, &observing].into_iter().enumerate() {
+                let device = on_directory(name, physical, &dir);
+                let store = device.core().caches.store_for_test().expect("a store");
+                within("the names", || store.is_listed());
+                let opens = || store.file_opens.load(std::sync::atomic::Ordering::Relaxed);
+                let counters = device.counters();
+                let made = state(name, &device, new);
+                assert!(counters.metrics().translations > 0, "{name}: lowered");
+                assert_eq!(opens(), 0, "{name}: round {round}: a miss asked the disk");
+                if round == 1 {
+                    drop(state(name, &device, &tiled));
+                    assert!(counters.metrics().translations_loaded > 0, "{name}: read");
+                    assert!(opens() > 0, "{name}: a hit reads its file");
+                }
+                drop(made);
+                drop(device);
+                within("the teardown", || counters.gauges() == Gauges::default());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A state's creation waits for no writer of the cache directory: while another holds the lock
+    /// its writers take, a state whose lowering is in the old generation is made from it, and the
+    /// file moves into the young one once the lock is let go.
+    #[test]
+    fn every_device_makes_a_state_while_another_writes_the_cache_directory() {
+        use crate::cache::{Store, Versions};
+        /// Far past what the creation takes where it waits for nothing.
+        const PATIENCE: Duration = Duration::from_secs(20);
+        let Some(tiled) = descriptor("a1_bool_from_float") else {
+            return;
+        };
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let dir = std::env::temp_dir().join(format!("m2v-rt-writer-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let first = on_directory(name, physical, &dir);
+            drop(state(name, &first, &tiled));
+            let counters = first.counters();
+            drop(first);
+            within("the teardown", || counters.gauges() == Gauges::default());
+            // A write under a small cap makes the lowerings' generation the old one.
+            let store = Store::open(dir.clone(), 2000, counters.clone(), Versions::BUILT);
+            assert!(store.put(&format!("translations/{:064x}", 1), &[1; 1000]));
+            store.settle();
+            drop(store);
+            let files = |generation: &str| {
+                let listed = std::fs::read_dir(dir.join(generation).join("translations"));
+                listed.map_or(0, |listed| listed.flatten().count())
+            };
+            let (old, young) = (files("g1"), files("g2"));
+            assert!(
+                old > 0 && young == 1,
+                "{name}: {old} in old, {young} in young"
+            );
+
+            let device = on_directory(name, physical, &dir);
+            let counters = device.counters();
+            let names = device.core().caches.store_for_test().expect("a store");
+            within("the names", || names.is_listed());
+            let writer = std::fs::File::open(dir.join("state")).expect("the state file");
+            writer.lock().expect("the writers' lock");
+            let (made, unlocked) = std::thread::scope(|scope| {
+                let (done, waiting) = std::sync::mpsc::channel();
+                let (device, tiled) = (&device, &tiled);
+                scope.spawn(move || done.send(state(name, device, tiled)).expect("the test"));
+                let made = waiting.recv_timeout(PATIENCE);
+                writer.unlock().expect("unlocked");
+                (made.is_ok(), made.or_else(|_| waiting.recv()))
+            });
+            assert!(made, "{name}: the creation waited for the writer");
+            let metrics = counters.metrics();
+            assert_eq!(metrics.translations, 0, "{name}: lowered again");
+            assert!(metrics.translations_loaded > 0, "{name}: read from old");
+            within("the move into young", || files("g2") > 1);
+            drop(unlocked);
+            drop(device);
+            within("the teardown", || counters.gauges() == Gauges::default());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// `scan_static` ([`scan_kernel`]) over declared threadgroup memory of the device's
     /// `maxComputeSharedMemorySize`, whose partial-threadgroups variant the translator refuses for
     /// its vote word: a device on a cache directory keeps the refusal with its reason (the
@@ -3164,6 +3265,8 @@ attributes #1 = { convergent nounwind willreturn }
                 // device binds them so (`Core::constant_views`), as the state sets them.
                 let mut inputs = descriptor.lowering_inputs();
                 inputs.uniform_constant_buffers = second.core().constant_views;
+                // No texture whose codes need the map has been made on the device.
+                (inputs.no_extended_slots, inputs.no_extended_handles) = (true, true);
                 let plain = translator
                     .kernel_inputs_read(function, &inputs, &budget, &entries)
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -4135,6 +4238,79 @@ attributes #1 = { convergent nounwind willreturn }
         }
     }
 
+    /// The process's first pipeline creation runs alone, whichever device it is on: a creation begun
+    /// on another thread while it runs, on its device or on another, waits until it has ended, that
+    /// wait counted. After it, creations run at once: a creation held open does not keep another
+    /// from its end.
+    #[test]
+    fn the_first_pipeline_of_the_process_is_made_alone_and_later_ones_at_once() {
+        /// How long the first creation runs while the second waits.
+        const HELD: std::time::Duration = std::time::Duration::from_millis(100);
+        let (Some(on_the_same), Some(on_another), Some(later)) = (
+            descriptor("a1_bool_from_float"),
+            descriptor("a1_sign_and_division"),
+            descriptor("a1_sign_and_division_precise"),
+        ) else {
+            return;
+        };
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let made = || {
+                Device::new(physical, DeviceOptions::default())
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+            };
+            let (device, other) = (made(), made());
+            let counters = device.counters();
+            let caches = &device.core().caches;
+            let cases = [
+                ("its device", &device, &on_the_same),
+                ("another device", &other, &on_another),
+            ];
+            for (at, first_on, kernel) in cases {
+                let before = counters.metrics();
+                crate::cache::forget_the_first_creation();
+                let creating_before = caches.creating();
+                let first = crate::cache::creation(first_on.core());
+                let begun = caches.creating() + 1;
+                let (second, during) = std::thread::scope(|scope| {
+                    let creating = scope.spawn(|| state(name, &device, kernel));
+                    within("the second creation's start", || {
+                        caches.creating() == begun || creating.is_finished()
+                    });
+                    std::thread::sleep(HELD);
+                    let during = counters.metrics().pipelines_created;
+                    drop(first);
+                    (creating.join().expect("the second creation"), during)
+                });
+                assert_eq!(
+                    during, before.pipelines_created,
+                    "{name}: a creation ran beside the process's first, on {at}"
+                );
+                assert_eq!(caches.creating(), creating_before, "{name}: {at}");
+                let waited = counters.metrics().pipeline_cache_lock_wait_nanos
+                    - before.pipeline_cache_lock_wait_nanos;
+                assert!(
+                    waited >= HELD.as_nanos() as u64 / 2,
+                    "{name}: a creation waited {waited} ns for the process's first, on {at}"
+                );
+                println!("{name}: a creation waited {waited} ns for the first, on {at}");
+                drop(second);
+            }
+            let before = counters.metrics().pipelines_created;
+            let open = crate::cache::creation(device.core());
+            let beside = state(name, &device, &later);
+            assert!(
+                counters.metrics().pipelines_created > before,
+                "{name}: a later creation ran beside another"
+            );
+            drop(open);
+            drop((beside, device, other));
+            within("the teardown", || counters.gauges() == Gauges::default());
+        }
+    }
+
     /// `vector_word_phases`'s kernels (`metal2vulkan_devtools::vector_word_phases`): with
     /// `vwp_words`'s two `uint` buffers bound at each word phase, 0, 4, 8 and 12, so its `uint4`
     /// and `float4` accesses through cast pointers land that far past a multiple of 16 whatever
@@ -4698,6 +4874,73 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
                 );
                 println!("{label}: each thread fetched the element its step names");
             }
+        });
+    }
+
+    /// `engine/kernel_stage_in`'s `stage_in_fetch` with its `float4` a `UInt1010102Normalized`
+    /// attribute the module fetches itself: thread `c` of 1,024 reads code `c` in red, `1023 - c`
+    /// in green, `c + 341` in blue and `c`'s low two bits in alpha, each as Metal's value, the code
+    /// over its field's largest, correctly rounded, bit for bit.
+    #[test]
+    fn every_device_fetches_every_ten_bit_code_as_its_rounded_quotient() {
+        let Some(plain) = descriptor_of("kernel_stage_in", "stage_in_fetch") else {
+            return;
+        };
+        const CODES: u32 = 1024;
+        let step = StepFunction::ThreadPositionInGridX;
+        let mut descriptor = stage_in_fetch(&plain, Some(40), step, 1);
+        let input = descriptor.stage_input.as_mut().expect("a stage input");
+        let packed =
+            StageInputAttributeDescriptor::new(AttributeFormat::UInt1010102Normalized, 0, 1);
+        input.attributes.insert(0, packed);
+        let codes = |c: u32| [c, 1023 - c, (c + 341) % CODES, c % 4];
+        // A double quotient rounded to `f32`: no code's lies within `2^-35` of a midpoint.
+        let value = |c: u32, most: u32| ((f64::from(c) / f64::from(most)) as f32).to_bits();
+        // The product by the `f32` nearest `1 / 1023` is not that value at 24 codes.
+        let low =
+            (0..CODES).filter(|&c| (c as f32 * (1.0 / 1023.0f32)).to_bits() != value(c, 1023));
+        assert_eq!(low.count(), 24);
+        each_device(Label::ComputeStageInTenBitCodes, |name, _, device| {
+            let mut buffers = Buffers::new(&device, 1 << 17);
+            let source = buffers.buffer(40 * u64::from(CODES));
+            let bytes: Vec<u8> = (0..CODES)
+                .flat_map(|c| {
+                    let [r, g, b, a] = codes(c);
+                    let mut element = stage_in_element(c);
+                    element[0] = r | g << 10 | b << 20 | a << 30;
+                    element
+                })
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            write(&source, 0, &bytes);
+            let state = state(name, &device, &descriptor);
+            let out = buffers.buffer(48 * u64::from(CODES));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .compute_command_encoder(DispatchType::Serial)
+                .expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            encoder.set_buffer(Some(&out), 0, 0).expect("a buffer");
+            encoder.set_buffer(Some(&source), 0, 1).expect("a buffer");
+            encoder.set_stage_in_region(Region {
+                origin: [0; 3],
+                size: [CODES, 1, 1],
+            });
+            encoder
+                .dispatch_threads([CODES, 1, 1], [64, 1, 1])
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.end_encoding();
+            command_buffer.commit().expect("a commit");
+            finished(name, &command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+            let got = words(&out, 0, 12 * CODES as usize);
+            for (c, got) in (0..CODES).zip(got.chunks(12)) {
+                let [r, g, b, a] = codes(c);
+                let want = [value(r, 1023), value(g, 1023), value(b, 1023), value(a, 3)];
+                assert_eq!(got[..4], want, "{name}: thread {c}'s fields");
+            }
+            println!("{name}: each thread fetched its codes' rounded quotients");
         });
     }
 

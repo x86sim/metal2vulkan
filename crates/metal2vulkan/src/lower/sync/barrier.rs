@@ -9,8 +9,8 @@
 //!   whose memory scope reaches past the simdgroup (the threadgroup's, which MSL before 3.2 gives
 //!   every `simdgroup_barrier`, or the device's) is a threadgroup barrier in every respect here.
 //!   Metal's `mem_flags` order the named memories among the threads of the barrier's memory scope,
-//!   its scope operand in both forms (`Subgroup`, `Workgroup`, compute only, or `Device`, reported
-//!   to the memory-model family as a fence's is; `thread_scope_thread` orders nothing another
+//!   its scope operand in both forms (`Subgroup`, `Workgroup`, a render stage's `Subgroup` too, or
+//!   `Device`, reported to the memory-model family as a fence's is; `thread_scope_thread` orders nothing another
 //!   thread observes, a pure execution barrier). The semantics are the barrier's order with
 //!   `UniformMemory` (`mem_device`), `WorkgroupMemory` (`mem_threadgroup`, and
 //!   `mem_threadgroup_imageblock`: a kernel's explicit imageblock is staged in the threadgroup
@@ -22,9 +22,10 @@
 //!   `acq_rel`, `Acquire` or `Release` for MSL 4.1's `acquire` and `release`, and none for
 //!   `relaxed`, a pure execution barrier. A barrier that orders no memory takes its execution scope
 //!   as its memory scope. Barriers are tangled.
-//! - **Simdgroup scope in a kernel** ([`simdgroup_scope`]). A kernel's simdgroup is the subgroup,
-//!   or a 32-lane cluster of it, only in the `Direct` and `Cluster32` tiers. In the other tiers
-//!   (`Emulated`, and `NoSubgroup`/`Linear`, which pin no subgroup layout) its 32 linear threads
+//! - **Simdgroup scope in a kernel, object or mesh function** ([`simdgroup_scope`]). Its simdgroup
+//!   is the subgroup, or a 32-lane cluster of it, only in the `Direct` and `Cluster32` tiers, and in
+//!   `Direct` only where the size is pinned (not under `SimdPlan::quad_free`). Elsewhere (that form,
+//!   `Emulated`, and `NoSubgroup`/`Linear`, which pin no subgroup layout) its 32 linear threads
 //!   may span subgroups, so a simdgroup barrier or fence is emitted at `Workgroup` scope, which
 //!   orders a superset of the simdgroup's threads. In the `Emulated` tier every simdgroup barrier
 //!   is in workgroup-uniform control flow (`simd::workgroup`).
@@ -365,7 +366,9 @@ fn select_barrier(
             ThreadScope::Thread => scope,
             ThreadScope::Simdgroup => Scope::Subgroup,
             ThreadScope::Threadgroup if cx.stage.has_workgroup() => Scope::Workgroup,
-            ThreadScope::Threadgroup => return Err(tile_shading()),
+            // A render stage's simdgroup barrier, whose memory scope MSL before 3.2 writes so: the
+            // threads it covers there are its simdgroup's.
+            ThreadScope::Threadgroup => Scope::Subgroup,
             ThreadScope::Device | ThreadScope::AllDevices => {
                 // Under the Vulkan memory model it needs `vulkanMemoryModelDeviceScope`.
                 crate::lower::sync::memory_model::note_device_scope(cx);
@@ -457,6 +460,7 @@ pub fn add_to_fence_word(
     let address = fb.binary(BinOp::IAdd, zero, offset)?;
     let u32_ = fb.uint_ty(32)?;
     let word = fb.device_place(address, u32_)?;
+    cx.fence_words.push(word);
     let one = fb.u32_const(1)?;
     let one = fb.module().const_value(one)?;
     fb.atomic(AtomicOp::IAdd, word, Scope::Device, sem, one)?;
@@ -518,15 +522,21 @@ fn select_derivative(
 }
 
 /// The scope a barrier or fence of Metal scope `scope` is emitted at: a simdgroup scope is
-/// `Workgroup` in a kernel whose simdgroups may span subgroups (every tier but `Direct` and
-/// `Cluster32`), and the scope itself otherwise.
+/// `Workgroup` in a kernel, object or mesh function whose simdgroups may span subgroups (every tier
+/// but `Direct` at a pinned size and `Cluster32`), and the scope itself otherwise.
 pub fn simdgroup_scope(plan: &Plan, scope: Scope) -> Scope {
-    scope_on(plan.stage, plan.simd.1, scope)
+    match scope {
+        // A quad-only function executes no barrier or fence at the simdgroup's scope
+        // (`simd::quad_only`), but a barrier of its threadgroup may order the simdgroup's memory.
+        Scope::Subgroup if plan.families.simd.quad_free => Scope::Workgroup,
+        scope => scope_on(plan.stage, plan.simd.1, scope),
+    }
 }
 
-/// [`simdgroup_scope`] for a function of `stage` in simd tier `tier`, before its plan exists.
+/// [`simdgroup_scope`] for a function of `stage` in simd tier `tier`, before its plan exists: the
+/// execution scope of its barriers, which a quad-only function has none of at the simdgroup's.
 pub fn scope_on(stage: Stage, tier: Tier, scope: Scope) -> Scope {
-    let spans = stage == Stage::Kernel && !matches!(tier, Tier::Direct | Tier::Cluster32);
+    let spans = stage.has_workgroup() && !matches!(tier, Tier::Direct | Tier::Cluster32);
     if scope == Scope::Subgroup && spans {
         Scope::Workgroup
     } else {
