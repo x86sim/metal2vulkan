@@ -326,9 +326,9 @@ mod on_device {
             );
             // A draw that writes the other colour alone pays nothing for it. This one fetches the
             // colour itself, after an earlier draw, and records the barrier that read owes, where
-            // its pipeline does not order the read after that draw.
-            let ordered = !device.core().feedback_loop && device.core().raster_order;
-            let fetched = u64::from(!tiled && !ordered);
+            // its pipeline does not order the read after that draw. In place without that order
+            // the rendering ends and begins again before it instead (`order_fetch_split`).
+            let fetched = u64::from(!tiled && !keeps(&device, &colors[0]));
             assert_eq!(
                 inside(&[Some(&stored), Some(&beside)]),
                 fetched,
