@@ -2664,15 +2664,15 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   answers differ by device, so the consumer places by this device's, and are the same for every
   storage mode. An image the device requires an allocation of its own for, or whose memory types
   leave out the heap's (`VkMemoryRequirements::memoryTypeBits`), is `Gap::HeapTexture`: at the
-  size query, the Private type; at the placement, the block's class's type (a Shared heap's on a
-  device without unified memory, below: the size query's answer).
+  size query, the Private type; at placement in a pooled Shared heap whose type is excluded,
+  the Private type as well, using the separate image below.
   `Device::new_heap_texture(descriptor, index, heap, offset)` binds the texture's image at that
   offset in the heap, where the consumer's own placement put it: no allocation and no texture
   block, the bytes those the memory holds, as Metal does not zero heap textures. In a Shared
   block on a device with unified memory (`Device::has_unified_memory`, Vulkan's device type
   integrated or CPU) the image is the device's optimal image, bound in the Shared type's memory
-  as one in a Private block is in the Private type's. On a device without it, whose Shared memory
-  is system memory it reaches across its link, a Shared heap's texture is an optimal image of
+  when the image accepts that type. Where the optimal image excludes the pooled Shared type,
+  or on a device without unified memory, a Shared heap's texture is an optimal image of
   its own in device memory, made as `Device::new_texture` makes one but not zeroed, and its range
   in the heap is left unused: it takes a place in a texture block or an allocation of its own,
   which spills as a texture's does, it aliases no other resource of the heap, and no write of
@@ -3626,14 +3626,10 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   27.3 (the known gaps of the macOS release), which describes none of the values from 630 to 645
   (`BGRA10Unorm`, its packed, sRGB, PQ and HLG forms, `R10UintX6`, `RG10UintX12` and the rest); an
   Apple M4 under 27.0.1 describes them.
-- On a device with unified memory, a texture in a Shared heap is placed only where the device's
-  optimal image of it takes the Shared memory type with no allocation of its own; elsewhere its
-  placement is `Gap::HeapTexture`, which the consumer counts. lavapipe, the Radeon 780M and the
-  Iris Xe (Mesa 26.2.6) take it. A device without unified memory makes it as an image of its own
-  (below), whether or not its images take the Shared type.
 - ASTC textures on a device without their format, the costs and what is not built: ASTC textures,
   below. An ETC2, EAC or PVRTC texture there is `Gap::TextureFormat`.
-- On a device without unified memory, a Shared heap's texture is an image of its own in device
+- Without unified memory, or when the optimal image excludes the pooled Shared memory
+  type, a Shared heap's texture is an image of its own in device
   memory, and its range in the heap is left unused, where a Mac whose Metal makes Shared heap
   textures has unified memory and the heap's memory is the textures'. So the device memory a
   program's Shared heaps' textures take is the sum of their images' sizes, on top of the heaps'

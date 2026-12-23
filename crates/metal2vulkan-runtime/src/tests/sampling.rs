@@ -15,8 +15,8 @@
 //! samples and writes it through views at their own indices, twins and a view of a view among
 //! them, while a texture shaders reach made without an index is still refused. Textures placed in
 //! a heap of a Shared block are written, read back and sampled: on a device with unified memory
-//! in the heap's memory where the device's image takes the Shared memory type, and
-//! `Gap::HeapTexture` where it does not; on a device without it, and through the two-copy view,
+//! in the heap's memory where the device's image takes the Shared memory type, otherwise, as on a
+//! device without unified memory and through the two-copy view,
 //! as images of their own, which the host's bytes over their range leave as they were.
 //!
 //! `llvm-as` assembles the kernels; without it the test skips visibly.
@@ -31,7 +31,7 @@ mod on_device {
     use crate::texture::TextureObject;
     use crate::{
         CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineDescriptor,
-        ComputePipelineState, Device, DispatchType, Error, FunctionDescriptor, Gap, HeapRange,
+        ComputePipelineState, Device, DispatchType, Error, FunctionDescriptor, HeapRange,
         IndexClass, Library, Limit, MemoryClass, NumberedSampler, PixelFormat, Refusal, Region,
         SamplerDescriptor, SamplerMinMagFilter, SamplerState, StageSource, StorageMode, Texture,
         TextureDescriptor, TextureType, TextureUsage,
@@ -577,7 +577,7 @@ mod on_device {
     /// descriptor on every device, alike in both forms. With unified memory, where the device's image of it takes the
     /// Shared memory type with no allocation of its own (the Vulkan query,
     /// `Device::heap_image_fits`), a source and a target placed first-fit by its answers allocate
-    /// nothing; where the query excludes the type, the placement is `Gap::HeapTexture`. Without
+    /// nothing. An image that excludes the type gets its own storage. Without
     /// unified memory each is an image of its own whatever the query answers, in no heap's
     /// memory and in the heap's use (`use_heap` covers it); a placement past the heap's end or
     /// off the answer's alignment is `Refusal::HeapTexturePlace`, as in the heap's memory; and
@@ -647,31 +647,6 @@ mod on_device {
                 }
             }
             let fits = descriptors.map(|d| device.heap_image_fits(&d, MemoryClass::Shared));
-            if unified && fits != [true, true] {
-                for (d, fits) in descriptors.iter().zip(fits) {
-                    if fits {
-                        continue;
-                    }
-                    let placed = device.new_heap_texture(d, Some(1), heap, 0).map(drop);
-                    assert!(
-                        matches!(
-                            placed,
-                            Err(Error::Unsupported(Gap::HeapTexture {
-                                pixel_format: PixelFormat::RGBA16Float
-                            }))
-                        ),
-                        "{name}: {d:?}: the placement"
-                    );
-                }
-                println!(
-                    "shared heap: {name}: the image does not take the Shared type ({fits:?}): \
-                     sized, and the placement is Gap::HeapTexture"
-                );
-                device
-                    .release_block(block)
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                return;
-            }
             let target_at = source_fit.size.next_multiple_of(target_fit.align);
             let allocated = || {
                 let metrics = counters.metrics();
@@ -687,47 +662,40 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: the source: {error}"));
             let target = (device.new_heap_texture(&target_d, Some(2), heap, target_at))
                 .unwrap_or_else(|error| panic!("{name}: the target: {error}"));
-            let form = match unified {
-                true => {
-                    assert_eq!(
-                        allocated(),
-                        before,
-                        "{name}: heap textures allocate nothing"
-                    );
-                    "in the heap"
-                }
-                false => {
-                    for texture in [&source, &target] {
-                        let object = TextureObject::object(texture);
-                        assert!(
-                            object.placement().is_none() && object.heap_block() == Some(block.id),
-                            "{name}: an image of its own, in the heap's use"
-                        );
-                    }
-                    let refused = |offset: u64, what: &str| match device
-                        .new_heap_texture(&source_d, None, heap, offset)
-                    {
-                        Err(Error::Refused(Refusal::HeapTexturePlace {
-                            offset: at,
-                            size,
-                            align,
-                            heap_len,
-                        })) => assert_eq!(
-                            (at, size, align, heap_len),
-                            (offset, source_fit.size, source_fit.align, heap.len),
-                            "{name}: {what}"
-                        ),
-                        Err(error) => panic!("{name}: {what}: {error}"),
-                        Ok(_) => panic!("{name}: {what}: made"),
-                    };
-                    let past = (heap.len - source_fit.size + 1).next_multiple_of(source_fit.align);
-                    refused(past, "past the heap's end");
-                    if source_fit.align > 1 {
-                        refused(source_fit.align / 2, "off the alignment");
-                    }
-                    "images of their own"
-                }
+            let in_heap = fits.map(|fits| unified && fits);
+            for (texture, placed) in [&source, &target].into_iter().zip(in_heap) {
+                let object = TextureObject::object(texture);
+                assert_eq!(object.placement().is_some(), placed, "{name}: placement");
+                assert_eq!(object.heap_block(), Some(block.id), "{name}: heap lifetime");
+            }
+            if in_heap == [true, true] {
+                assert_eq!(
+                    allocated(),
+                    before,
+                    "{name}: heap textures allocate nothing"
+                );
+            }
+            let refused = |offset: u64, what: &str| match device
+                .new_heap_texture_for_views(&source_d, heap, offset)
+            {
+                Err(Error::Refused(Refusal::HeapTexturePlace {
+                    offset: at,
+                    size,
+                    align,
+                    heap_len,
+                })) => assert_eq!(
+                    (at, size, align, heap_len),
+                    (offset, source_fit.size, source_fit.align, heap.len),
+                    "{name}: {what}"
+                ),
+                Err(error) => panic!("{name}: {what}: {error}"),
+                Ok(_) => panic!("{name}: {what}: made"),
             };
+            let past = (heap.len - source_fit.size + 1).next_multiple_of(source_fit.align);
+            refused(past, "past the heap's end");
+            if source_fit.align > 1 {
+                refused(source_fit.align / 2, "off the alignment");
+            }
             fill(name, &source);
             let written: Vec<f32> = (0..SIDE)
                 .flat_map(|y| (0..SIDE).flat_map(move |x| texel(x, y)))
@@ -741,7 +709,7 @@ mod on_device {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.as_ptr(), bytes.len())
                 };
             };
-            if !unified {
+            if !in_heap[0] {
                 let over = (device.new_heap_buffer(heap, 0, source_fit.size))
                     .unwrap_or_else(|error| panic!("{name}: a buffer over the source: {error}"));
                 host_write(&over, &vec![0xff; source_fit.size as usize]);
@@ -780,7 +748,7 @@ mod on_device {
             });
             assert_eq!(texels(&over, SIDE), written, "{name}: over the heap buffer");
             println!(
-                "shared heap: {name}: {form}: a source of {source_fit:?} at 0 and a target of \
+                "shared heap: {name}: in heap {in_heap:?}: a source of {source_fit:?} at 0 and a target of \
                  {target_fit:?} at {target_at} in a Shared heap: written, read back and sampled; \
                  a texture over a buffer at {over_at} reads its bytes"
             );

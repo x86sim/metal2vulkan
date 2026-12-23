@@ -2060,8 +2060,8 @@ impl Device {
     ///
     /// The answer is the same for every storage mode. On a device with unified memory
     /// ([`Device::has_unified_memory`]), a texture whose image does not take the Shared memory type
-    /// is sized here and refused where it is placed in a Shared heap; elsewhere a Shared heap's
-    /// texture is an image of its own, placed in the heap by these answers
+    /// is sized here and placed as an image of its own in a pooled Shared heap. Such an
+    /// image still takes its place in the heap by these answers
     /// ([`Device::new_heap_texture`]).
     ///
     /// A texture buffer ([`TextureType::TextureBuffer`]) has no image: its answer is its texels'
@@ -2349,9 +2349,9 @@ impl Device {
     ///
     /// The heap's block is Private or Shared, as Metal's heap is: in either, the image is the
     /// device's optimal one. In a Private heap, and in a Shared heap on a device with unified
-    /// memory ([`Device::has_unified_memory`]: an integrated GPU or a CPU device), it is bound in
-    /// the block's memory. On a device without it, whose Shared memory is system memory the
-    /// device reaches across its bus, a Shared heap's texture is an image of its own in device
+    /// memory whose image accepts the Shared type, it is bound in the block's memory.
+    /// Without unified memory, or where the image excludes the pooled Shared type,
+    /// a Shared heap's texture is an image of its own in device
     /// memory, as [`Device::new_texture`] makes one, and its range in the heap is left unused:
     /// it allocates, it aliases nothing in the heap, and its bytes are its own, not zeroed, as
     /// Metal's heap textures are not; its place in the heap is checked as one in the heap's
@@ -2408,7 +2408,7 @@ impl Device {
     /// alone: a texture as [`Device::new_texture_for_views`] makes it, its image bound at
     /// `offset` in `heap` as [`Device::new_heap_texture`] binds one, by the same rule. Nothing is
     /// allocated, and the bytes are those the heap's memory holds there, but for a Shared heap's
-    /// texture on a device without unified memory, an image of its own as
+    /// texture that needs an image of its own as
     /// [`Device::new_heap_texture`] makes one there; its uses, and its
     /// views', take the heap's id in the compute encoders' hazard sets, and the texture holds the
     /// block. Where Metal's heap texture has a `gpuResourceID` of its own, this one has none, as
@@ -2432,8 +2432,8 @@ impl Device {
     }
 
     /// The source of a texture placed at `offset` in `heap`: the heap's block, which the consumer
-    /// holds and which is a Private or Shared block of the pool's memory. On a device without
-    /// unified memory (rule 2's unified-memory query, [`Device::has_unified_memory`]), a Shared
+    /// holds and which is a Private or Shared block of the pool's memory. Without unified memory
+    /// or when the optimal image cannot use the pooled Shared type, a Shared
     /// heap's texture is an image of its own, its place in the heap checked against the size
     /// query's answers ([`Device::heap_texture_size_and_align`]) as an image in the heap's memory
     /// is against its own. A `Memoryless` descriptor's is an image of its own in any heap, at any
@@ -2460,11 +2460,28 @@ impl Device {
         // so it reads nothing another resource of the heap wrote (the README's known gaps).
         let decoded = metal2vulkan::bind::AstcDecode::of(descriptor.pixel_format).is_some()
             && self.prepare(descriptor)?.1.emulation == FormatEmulation::Decoded;
-        if decoded || block.memory.class == MemoryClass::Shared && !self.core().unified_memory() {
+        if decoded {
             let fit = self.heap_texture_size_and_align(descriptor)?;
             let (base, block_len) = (block.memory.base(), block.memory.len);
             heap_place(heap, offset, fit, base, block_len)?;
             return Ok(Source::HeapOwn(block, heap));
+        }
+        let core = self.core();
+        let shared = core.memory_type(MemoryClass::Shared);
+        let private = MemoryClass::Private;
+        // Unified memory need not mean a common memory type. Only query again
+        // where the size query's Private type differs from the pooled Shared
+        // block's. An imported allocation keeps its own binding rules below.
+        if block.memory.class == MemoryClass::Shared
+            && (!core.unified_memory()
+                || (block.memory.own.is_none() && shared != core.memory_type(private)))
+        {
+            let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
+            if !core.unified_memory() || requirements.memory_type_bits & (1 << shared) == 0 {
+                let fit = heap_fit(core, descriptor, private, &requirements, dedicated)?;
+                heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
+                return Ok(Source::HeapOwn(block, heap));
+            }
         }
         if block.memory.own.is_some() {
             return Err(Error::Unsupported(Gap::HeapTexture {
@@ -2920,8 +2937,8 @@ impl Device {
                     }),
                 )
             }
-            // An image of its own in device memory (`heap_source`): a Shared heap's on a device
-            // without unified memory, a memoryless one's in any heap; the texture holds the heap's
+            // An image of its own in device memory (`heap_source`): a Shared heap's where the
+            // image cannot share it, a memoryless one's in any heap; the texture holds the heap's
             // block, as one in it does.
             Source::HeapOwn(block, _) => (Bind::Pooled, Some(Under::Heap { block, at: None })),
             Source::Over(..)
@@ -6752,8 +6769,8 @@ enum Source<'a> {
     Plain,
     /// A block, a heap's range of it, and the texture's offset in the heap.
     Heap(Arc<Block>, HeapRange, u64),
-    /// A heap's block and range, for an image of its own in device memory: a Shared heap's on a
-    /// device without unified memory, and a `Memoryless` descriptor's in any heap
+    /// A heap's block and range, for an image of its own in device memory: a Shared heap's where
+    /// the image cannot share it, and a `Memoryless` descriptor's in any heap
     /// ([`Device::new_heap_texture`]).
     HeapOwn(Arc<Block>, HeapRange),
     /// A buffer, the texture's offset in it, its rows' pitch, and what the making does where the
