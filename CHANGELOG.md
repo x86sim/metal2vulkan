@@ -27,7 +27,8 @@ A full rewrite: nothing of 0.1.0's API or command line remains.
   queue after the last segment of a writer reaches Vulkan.
   Direct texture slots support single-level 2D `R10Unorm_X6` and `RG10Unorm_X12` planes
   with the default swizzle.
-  A 1D texture view can select any one slice of a 1D array.
+  A 1D texture view can select any one slice of a 1D array, and a 1D texture can be viewed as
+  a 1D array of one slice.
   `BGR10_XR_sRGB` textures support sampling, storage access, clears and render stores with
   signed sRGB conversion. The shader blends in linear light, decoding the destination when
   needed.

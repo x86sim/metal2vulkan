@@ -301,6 +301,51 @@ mod on_device {
         });
     }
 
+    /// Metal's cast the other way: a 1D texture as a 1D array of one layer, which reads the
+    /// texture's bytes; two layers of it are out of range.
+    #[test]
+    fn every_device_views_a_line_as_a_1d_array_of_one_layer() {
+        each_device(Label::TextureViewsOfLinesAsArrays, |name, _, device| {
+            device
+                .grant_indices(IndexClass::Texture, 4096, 4)
+                .expect("a grant");
+            let format = PixelFormat::RGBA16Float;
+            let mut d = TextureDescriptor::new(TextureType::Type1D, format, 256, 1);
+            d.usage = TextureUsage::SHADER_READ;
+            d.storage_mode = StorageMode::Shared;
+            let line = device.new_texture(&d, Some(4096)).expect("a line");
+            let data: Vec<u8> = (0..2048u32).map(|i| (31 * i + 7) as u8).collect();
+            let whole = Region {
+                origin: [0; 3],
+                size: [256, 1, 1],
+            };
+            line.replace_region(whole, 0, 0, crate::HostBytes::from(&data[..]), 0, 0)
+                .expect("the bytes");
+            let view = |slices| {
+                line.new_texture_view(format, TextureType::Type1DArray, 0..1, slices, Some(4097))
+            };
+            assert!(
+                matches!(
+                    view(0..2),
+                    Err(Error::Refused(Refusal::TextureViewRange { .. }))
+                ),
+                "{name}: two layers"
+            );
+            let array = view(0..1).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let made = array.descriptor();
+            assert_eq!(made.texture_type, TextureType::Type1DArray, "{name}");
+            assert_eq!(
+                (made.width, made.height, made.array_length),
+                (256, 1, 1),
+                "{name}"
+            );
+            let block = (device.take_block(MemoryClass::Shared, 2048)).expect("a block");
+            let out = (device.new_buffer(block.id, 0, 2048, Some(0))).expect("a buffer");
+            let queue = device.new_command_queue(1).expect("a queue");
+            assert_eq!(bytes(&queue, &array, &out, 8), data, "{name}: the bytes");
+        });
+    }
+
     #[test]
     fn every_device_views_levels_and_slices_of_a_texture() {
         each_device(Label::TextureViews, |name, _, device| {
