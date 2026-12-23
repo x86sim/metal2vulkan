@@ -428,6 +428,28 @@ pub(crate) mod on_device {
         (device.new_texture_for_views(&d)).unwrap_or_else(|error| panic!("{format:?}: {error}"))
     }
 
+    /// A two-layer colour target and a shader-readable 2D view of each slice.
+    pub(crate) fn two_slices(device: &Device) -> (Texture, [Texture; 2]) {
+        let format = PixelFormat::RGBA8Unorm;
+        device.grant_indices(IndexClass::Texture, 4096, 2).unwrap();
+        let mut desc = TextureDescriptor::new(TextureType::Type2DArray, format, SIDE, SIDE);
+        desc.array_length = 2;
+        desc.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        desc.storage_mode = StorageMode::Shared;
+        let root = device.new_texture_for_views(&desc).unwrap();
+        let views = [0u32, 1].map(|layer| {
+            root.new_texture_view(
+                format,
+                TextureType::Type2D,
+                0..1,
+                layer..layer + 1,
+                Some(4096 + layer),
+            )
+            .unwrap()
+        });
+        (root, views)
+    }
+
     /// The texels of `texture`, `unit` bytes each.
     pub(crate) fn read(texture: &Texture, unit: usize) -> Vec<u8> {
         let row = SIDE as usize * unit;
@@ -5086,9 +5108,9 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
 "#;
 
     /// A draw that writes the depth it samples, on each device without its feedback loop: it reads
-    /// a snapshot taken before it, which the depth and stencil views share. Check the snapshot's
-    /// byte count and each pixel after clearing, loading what the last draw wrote (0) and clearing
-    /// again to catch stale values.
+    /// a snapshot taken before it, which the depth and stencil views share, and which holds the one
+    /// slice read where the pass renders two. Check the snapshot's byte count and each pixel after
+    /// clearing, loading what the last draw wrote (0) and clearing again to catch stale values.
     #[test]
     fn a_draw_that_writes_the_depth_it_samples_reads_it_as_before_the_draw() {
         let Some(library) = examples() else {
@@ -5105,7 +5127,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
             options,
             |name, _, device| {
                 assert!(!device.core().feedback_loop);
-                device.grant_indices(IndexClass::Texture, 4096, 4).unwrap();
+                device.grant_indices(IndexClass::Texture, 4096, 5).unwrap();
                 let mut buffers = Buffers::new(&device);
                 let vertices = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
                 let colors = buffers.of(&device, &floats(&[0.0; 12]));
@@ -5115,18 +5137,37 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
                 let queue = device.new_command_queue(4).unwrap();
                 let counters = device.counters();
                 let rgba = PixelFormat::RGBA8Unorm;
-                let color = target(&device, rgba, TextureUsage::RENDER_TARGET);
-                for (i, format) in [PixelFormat::Depth32Float, PixelFormat::Depth32FloatStencil8]
-                    .into_iter()
-                    .enumerate()
+                for (i, (format, layers)) in [
+                    (PixelFormat::Depth32Float, 1),
+                    (PixelFormat::Depth32FloatStencil8, 1),
+                    (PixelFormat::Depth32Float, 2),
+                ]
+                .into_iter()
+                .enumerate()
                 {
-                    let mut desc = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
+                    let texture_type = match layers {
+                        1 => TextureType::Type2D,
+                        _ => TextureType::Type2DArray,
+                    };
+                    let mut desc = TextureDescriptor::new(texture_type, rgba, SIDE, SIDE);
+                    desc.array_length = layers;
                     desc.storage_mode = StorageMode::Shared;
+                    desc.usage = TextureUsage::RENDER_TARGET;
+                    let color = device.new_texture_for_views(&desc).unwrap();
+                    desc.pixel_format = format;
                     desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
                     if format == PixelFormat::Depth32FloatStencil8 {
                         desc.usage |= TextureUsage::PIXEL_FORMAT_VIEW;
                     }
                     let depth = device.new_texture(&desc, Some(4096 + i as u32)).unwrap();
+                    let slice = (depth.new_texture_view(
+                        format,
+                        TextureType::Type2D,
+                        0..1,
+                        0..1,
+                        Some(4100),
+                    ))
+                    .unwrap();
                     let stencil = (format == PixelFormat::Depth32FloatStencil8).then_some(&depth);
                     let mut pipeline = descriptor(&library, "own_pixel_fragment", rgba);
                     pipeline.depth_format = Some(format);
@@ -5154,6 +5195,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
                         (Clear, 0.75, 191, 0xa5),
                     ] {
                         let mut d = pass(&color, stencil);
+                        d.render_target_array_length = layers;
                         d.depth_attachment.texture = Some(depth.clone());
                         d.depth_attachment.load_action = load;
                         d.depth_attachment.store_action = crate::StoreAction::Store;
@@ -5169,7 +5211,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
                         let mut encoder = cb.render_command_encoder(&d).unwrap();
                         encoder.set_vertex_buffer(Some(&vertices), 0, 0).unwrap();
                         encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
-                        encoder.set_fragment_texture(Some(&depth), 0).unwrap();
+                        encoder.set_fragment_texture(Some(&slice), 0).unwrap();
                         if let Some(view) = &view {
                             encoder.set_fragment_texture(Some(view), 1).unwrap();
                         }

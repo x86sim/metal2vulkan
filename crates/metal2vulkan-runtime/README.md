@@ -3524,8 +3524,9 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   `replace_region` and `get_bytes` through it reach the parent's levels and slices under it, and a
   view of a texture over a buffer names the parent's bytes in it; its hazards are its parent's. Built:
   the parent's own pixel format, over every slice in the parent's type, a slice subrange of a 1D
-  or 2D array or of a cube array's cubes, one slice of a 1D or 2D array as a 1D or 2D texture
-  respectively, a 2D texture as a 2D array of its one slice, a cube's or a cube array's faces as
+  or 2D array or of a cube array's cubes, one slice of a 1D, 2D or 2D multisample array as a 1D,
+  2D or 2D multisample texture respectively, a 2D texture as a 2D array of its one slice, a cube's
+  or a cube array's faces as
   a 2D texture (one face) or a 2D array (any faces), six of a cube array's faces as a cube, and a
   cube as a cube array of one cube, each over any level subrange. A view of a view is a view of
   the first parent. Metal's validation stops an empty range of levels or slices or one past the
@@ -4520,7 +4521,8 @@ same colour with the larger mantissas.
   buffer is scheduled.
 - Texture views that change what the replay streams' views keep are not built
   (`Gap::TextureView`, naming the kind): another pixel format the texture's image does not list,
-  another texture type than the casts built above, some of a 2D multisample array's slices, and a
+  another texture type than the casts built above, some of a 2D multisample array's slices as a
+  multisample array, and a
   cube view of a 2D array whose image is not cube-compatible (`TextureViewKind::CubeOfArray`): a
   square 2D array of six slices or more is made cube-compatible where the device's image format
   query takes the flag for its format and usage, and its cube views of six slices and cube array
@@ -8006,7 +8008,8 @@ cache is answered compile-required on both.
   into a shadow or of a texture over a buffer) goes ahead of it, but where it reads or writes an
   image the pass's load clears or resolves into, for which the rendering begins first. An encoder
   that draws nothing, clears nothing, resolves nothing and holds no query records no rendering,
-  its loads and stores changing nothing (`Metrics::renderings_not_begun`).
+  its loads and stores changing nothing (`Metrics::renderings_not_begun`). The same counter
+  includes a pass that resolves directly on a driver that drops a drawless resolve (below).
 - `RenderCommandEncoder::continue_in(&next)` has no Metal counterpart: it cuts the open pass in two
   between two command buffers of one queue, so the GPU can start on the first piece while the
   second is encoded. The pass so far ends in the encoder's command buffer, every attachment
@@ -8078,11 +8081,12 @@ cache is answered compile-required on both.
   0, as Metal's. A rotated format's clear color, and `A8Unorm`'s held in `R8_UNORM`, go through
   the format's rotation. A clear stencil keeps its low 8 bits.
 - A store action that resolves (`MultisampleResolve`, `StoreAndMultisampleResolve`, and `Unknown`
-  where the attachment names a resolve texture) resolves by Vulkan's own resolve, in the same
-  rendering: the attachment's `VkRenderingAttachmentInfo` names a view of the resolve texture's
-  `resolve_level` and `resolve_slice` and a resolve mode, so no pass, copy or barrier of its own
-  is added; a resolve texture whose home is shader-read-only moves to the attachment layout and
-  back with the pass, as an attachment does (on a device with unified image layouts its home is
+  where the attachment names a resolve texture) uses Vulkan's own resolve. Except for the
+  drawless colour resolve below, the attachment's `VkRenderingAttachmentInfo` names a view
+  of the resolve texture's `resolve_level` and `resolve_slice` and a resolve mode. This adds
+  no extra pass, copy or barrier. A resolve texture whose home is shader-read-only moves to
+  the attachment layout and back with the pass, as an attachment does (on a device with
+  unified image layouts its home is
   general, which the pass resolves into). A rendering the encoder ends early stores all samples
   for the next rendering to load. Each rendering resolves as it ends, so the last resolve holds
   the whole pass. `Metrics::resolves` counts each resolve the GPU runs:
@@ -8184,8 +8188,8 @@ cache is answered compile-required on both.
   recorded as the pass's rendering begins. Where the first draw reads an attachment the pass loads,
   the move to the feedback layout or the copy into the shadow goes ahead of the rendering, and its
   own barrier orders every earlier command and takes the attachment from home: with no other
-  attachment to move, the pass records no first barrier. Nor does a pass that begins no rendering
-  (`Metrics::renderings_not_begun`). A pass that
+  attachment to move, the pass records no first barrier. A pass that begins no rendering
+  needs no first barrier unless it resolves an image directly. A pass that
   opens its command buffer (its command buffer's first command, or the first after an event's
   signal or wait) and moves no attachment records no first barrier: every command before it is
   in a command buffer that ended with a barrier ordering it before every later command on the
@@ -8368,9 +8372,14 @@ cache is answered compile-required on both.
   target (Floor, Attachment reads): through the attachment feedback loop where the device has it,
   else through a copy. The texture reaches the
   attachment's level and layer, the vertex function or the fragment function reads it and nothing
-  writes it, and its image is a colour render target, which one attachment of the pass renders. A
-  slot a function of any stage only queries (its width, height, depth, array length, level count
-  or sample count, which the translator lists with no access) reads no texel and is no such read:
+  writes it, and its image is a colour render target. Other attachments of the pass may render
+  the same image at other levels or layers. Through the feedback loop, which moves the whole image
+  and with it each attachment that renders it, a draw reads any of them; without the loop, only
+  through a view of one level and one slice that is no cube and no 3D texture (a 2D texture, a 2D
+  array of one slice, or a 2D multisample texture). Such a view reads its own slice, whichever
+  layer the fragment writes. A slot a function of any stage only queries (its width,
+  height, depth, array length, level count or sample count, which the translator lists with no
+  access) reads no texel and is no such read:
   it moves nothing, copies nothing and is refused nothing, and its element names the texture's
   home, or the feedback layout once the pass moved the image. A
   texture in place over a buffer is read through the loop where its linear image took the
@@ -8413,7 +8422,9 @@ cache is answered compile-required on both.
   (Exported surfaces; Memory blocks and buffers), the draw reads the image's shadow: an image of the same
   format, extent, levels and layers, made at the first draw that reads the image and freed with it
   (`Gauges::shadows` and `shadow_bytes`). A texture that reaches the attachment's level and layer
-  reads the shadow through its second element; one that reaches neither reads the image at home.
+  reads the shadow through its second element. One that reaches neither reads the image at home.
+  Fixed slices of a layered attachment and disjoint slices attached separately share the shadow
+  image. Each rendered slice read this way has its own clear value and set of up-to-date areas.
   When consecutive render encoders in one command buffer segment read a mip chain on their
   first draw through a single shadow slot, they keep whole levels the shadow holds up to date.
   A view can start at any level and cover part of the chain. The next read refreshes the
@@ -8429,16 +8440,17 @@ cache is answered compile-required on both.
   moves it all back, and the rendering begins again. A memory barrier after draws, or a draw
   that fetches a colour attachment after draws, leaves what the shadow holds out of date only
   where those draws rendered since the last such barrier: the bounds of the scissors each draw
-  records, on the attachment's level and layer, at most eight areas a shadow, past them the one
+  records, on the attachment's level and layer, at most eight areas per rendered slice, then one
   area bounding them. The next draw that reads the image copies what it reads of those areas,
   beside what it reads past what the shadow holds. Until the next such barrier, a draw that
   reads inside what a copy since it brought up to date copies nothing of those areas there again
-  (at most eight such areas a shadow, past them the oldest forgotten). Where a draw since the barrier may have
-  written the image other than as its attachment (it writes memory, or executes an indirect
-  command buffer), or the pass copied into memory outside its draws or resolves into the image,
+  (at most eight such areas per rendered slice, then the oldest is forgotten). Where a draw
+  since the barrier may have written the image other than as its attachment (it writes memory,
+  or executes an indirect command buffer), or the pass copied into memory outside its draws or
+  resolves into the image,
   the barrier leaves the shadow holding nothing, and the next draw that reads the image copies
-  all it reads again. The bookkeeping is a rectangle a draw for each shadow of its pass, in a
-  pass whose draws read an attachment through a shadow alone. A draw's copies into one shadow
+  all it reads again. Each draw records one rectangle for each rendered slice tracked in a
+  shadow. A draw's copies into one shadow
   share no texel: where two would, the area bounding both is copied once. Their bytes are parted
   by read, at the fragment's own pixel or of all a texture reaches
   (`attachment_read_copy_bytes_own_pixel` and `attachment_read_copy_bytes_whole_texture`), and by
@@ -8562,7 +8574,9 @@ cache is answered compile-required on both.
   whose red and blue the shader exchanges, or a texture slot the fragment function reads only at its
   own pixel, does not write, and binds a texture whose image, first
   level and layer, format held as itself, identity components, 2D type and single sample are the
-  attachment's, which the pass renders as no other attachment. Such a pipeline's fragment
+  attachment's, and only that attachment renders the selected subresource. An input attachment
+  follows the fragment's layer. A view of one slice in a layered pass therefore reads through the
+  shadow. Such a pipeline's fragment
   function reads set 3, the input attachments, through the device's layout of them, the
   translator's in-place variant (`VariantKey::input_attachments`, which the runtime asks for every
   render content's own inputs form on such a device), and each read tests the word the draw
@@ -8898,12 +8912,15 @@ cache is answered compile-required on both.
   a written one, one of the depth or the stencil of the pass's attachment by a draw whose own depth
   and stencil state writes it (`DepthStencil`; a draw that does not write it reads it, Render
   encoders),
-  one of an image two attachments of the pass render, one of a surface plane the pass renders in
+  one of a texture that shares its storage with another attachment (`SharedImage`): two planes of
+  one surface, two textures over one buffer or heap range, two depth planes of a 3D texture, two
+  attachments of one image that overlap, and, without the feedback loop, two attachments of one
+  image at different levels or layers read through a view of more than one level or slice; one of a surface plane the pass renders in
   its stand-in (below) and one of a two-plane texture's plane the pass stores as it ends; on a
   device whose format query takes neither the feedback usage nor a shadow for the image (its
   format's image, or in place over a buffer its linear image), and for a drawable's texture, any
-  read; on a device without the attachment feedback loop, a read through a shadow, which holds one
-  layer, of an attachment of a layered pass or a 3D texture's depth plane; and, on a device that
+  read. A shadow read of a layered attachment requires a view of one level and one slice that is
+  no cube, and no shadow holds a 3D texture's depth plane. On a device that
   does not report `supportsNonZeroFirstInstance` (lavapipe and the UHD 630 among the lab's), a
   draw at a base instance other than 0 through a state that steps a layout per instance at a rate
   above 1 (`DividedBaseInstance`: Vulkan's divisor takes `firstInstance` 0 alone there,
@@ -8975,8 +8992,10 @@ cache is answered compile-required on both.
   neither a 2D nor a 2D array texture at its first level and slice (a cube, a 3D texture, a view
   whose first slice is not the one the pass renders, a slice past an array's first), a 2D array
   texture of a pass that renders more than one layer (the fragment's own layer would be read), a
-  texture of an image another attachment of the pass shares (two planes of one surface; an
-  `RGB10A8_2P_XR10` attachment's own alpha plane is not one), an `RGB10A8_2P_XR10` attachment
+  texture whose storage another attachment of the pass shares (two planes of one surface; an
+  `RGB10A8_2P_XR10` attachment's own alpha plane is not one, nor is an attachment of another level
+  or layer of the same image, without the feedback loop where the texture is of one level and
+  slice), an `RGB10A8_2P_XR10` attachment
   whose alpha the function needs where neither the feedback layout nor both inputs are
   available, a swizzled attachment whose feedback-loop or shadow fetch needs an unswizzled tail
   slot that the device does not hold or has exhausted, a surface plane the pass renders in its
@@ -9222,10 +9241,10 @@ cache is answered compile-required on both.
   texture's colour attachment with fewer planes from its own `depthPlane`
   (`Refusal::AttachmentPlace`, naming the last slice or plane the pass would render; Metal's
   validation layer stops the second, and plain Metal renders the planes in range and drops the
-  layers past the depth), and a draw that reads one of its pass's attachments through a texture
-  on a device without the attachment feedback loop (`Gap::Draw`, `AttachmentRead` of
-  `LayeredShadow`: an attachment's shadow holds one layer, and no 3D texture's depth plane, which a
-  pass of one layer refuses the same way, `DepthPlaneShadow`). A vertex function's
+  layers past the depth), and a draw that needs a shadow read of a layered colour attachment
+  through a cube or a view of more than one level or slice (`Gap::Draw`,
+  `AttachmentRead` of `LayeredShadow`). A shadow cannot copy a 3D texture's depth plane even
+  in a pass of one layer (`DepthPlaneShadow`). A vertex function's
   `[[render_target_array_index]]` and `[[viewport_array_index]]` are stored as the function writes
   them. Metal requires the same value at every vertex of a primitive; where a program breaks that,
   the layer or viewport is the device's choice. An index the function declares and never writes,
@@ -9278,14 +9297,19 @@ cache is answered compile-required on both.
   ran so on lavapipe, the RX 550, the RX 7900 XTX, the Iris Xe and the RTX 2080, and through a
   plane's stand-in, which only NVIDIA's driver makes a pass take, on the RTX 2080. A late change of
   whether to resolve still gets `RenderPassKind::LateStore`.
-- On an Adreno 840 a pass whose every load is `Load`, that draws nothing and that resolves its
-  4-sample colour leaves the resolve texture as it was, by a contributor's report (driver version
-  not given): the tests
-  `every_device_resolves_a_loaded_pass_beside_depth_and_stencil_into_a_shader_read_texture` and
-  `every_device_resolves_a_loaded_pass_into_a_shader_read_texture_over_a_buffer` fail there. We have
-  no such device and have not repeated it. The runtime begins that pass and ends it, and in Vulkan
-  "ending a render pass instance performs any multisample resolve operations on the final subpass",
-  with or without a draw, so by reading the driver drops them.
+- On Qualcomm's proprietary driver from `0x8034a003`
+  (`floor::DriverBug::DrawlessResolve`), a pass that loads every attachment, draws nothing
+  and resolves its colour can leave the resolve texture unchanged. On an Adreno 840 at that
+  version both dynamic rendering and a render pass object dropped the resolve. Earlier
+  versions are unmeasured. The encoder uses `vkCmdResolveImage` over the pass's Vulkan render
+  area, levels and layers when the rendering has yet to begin and only colour resolves are
+  owed. Its usual barriers take the images to transfer layouts and back, keeping the general
+  layout where it is already in use. A resolve image's copy into the buffer follows as usual.
+  An open visibility query, stand-in, second plane or converted attachment keeps the resolve
+  in the rendering. So does a linked heap placement, an earlier move to a different rendering
+  layout or a missing transfer usage. An image resolve uses the underlying format, so both
+  images must have the format of their views. Outside these conditions the driver can still
+  drop the resolve.
 - On a device without unified image layouts (`unifiedImageLayouts`, `VK_KHR_unified_image_layouts`;
   Floor: Image layouts), an attachment whose home layout is read-only (a texture of
   shader-read and render-target usage) is moved to the attachment layout and back by every pass that

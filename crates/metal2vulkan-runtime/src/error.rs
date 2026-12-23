@@ -1039,7 +1039,7 @@ pub enum Refusal {
         slice_count: u32,
     },
     /// [`Texture::new_texture_view`](crate::Texture::new_texture_view) of a slice count the view's
-    /// type does not take: other than one for a 1D or 2D view, other than six for a cube, or not a
+    /// type does not take: other than one for a 1D, 2D or 2D multisample view, other than six for a cube, or not a
     /// multiple of six for a cube array.
     ///
     /// Basis: metal-documented (Apple's `makeTextureView(pixelFormat:textureType:levels:slices:)`
@@ -2640,7 +2640,7 @@ pub enum DrawKind {
     /// feedback loop nor a copy into the image's shadow reads it, `cause` naming why: from a mesh
     /// draw's object or mesh function at the rendered level and layer, written, of a depth or
     /// stencil the draw itself writes, of an image the device takes neither the feedback usage nor
-    /// a shadow for, of an image two attachments of the pass render, through a shadow that cannot
+    /// a shadow for, of storage another attachment renders too, through a shadow that cannot
     /// hold what it reads, and of a plane the pass renders in its stand-in or stores as it ends,
     /// among the rest [`AttachmentReadCause`] lists. A slot a function only queries (its width,
     /// height, depth, array length, level count or sample count) reads no texel and is never
@@ -2772,14 +2772,16 @@ pub enum AttachmentReadCause {
     /// [`ObjectRead`](Self::ObjectRead) is. Metal's counterpart is `setMeshTexture:atIndex:` of a
     /// texture the pass renders.
     MeshRead,
-    /// Two attachments of the pass that share the texture's hazards: its image at two attachments
-    /// (two levels or slices of it among them), two planes of one surface, or two textures in
-    /// place over one buffer. Metal's counterpart is a texture bound beside two render targets
-    /// that share its storage.
+    /// Two attachments of the pass that share the texture's hazards: two planes of one surface,
+    /// two textures in place over one buffer or heap range, two depth planes of a 3D texture, or
+    /// two attachments of one image that overlap. Two attachments at different levels or layers of
+    /// one image are read through the feedback loop by any view, and without it by a view of one
+    /// level and one slice that is no cube; another view is refused so there. Metal's counterpart is
+    /// a texture bound beside two render targets that share its storage.
     SharedImage,
-    /// Through a shadow, an attachment of a layered pass (`renderTargetArrayLength` above 1): a
-    /// shadow holds what one layer of its attachment rendered. Metal's counterpart is a render
-    /// target of a layered pass bound as a texture.
+    /// Through a shadow, a layered attachment read by a cube or by a view of more than one level or
+    /// slice: a shadow's copy is of one layer. Metal's counterpart is a render target of a layered
+    /// pass (`renderTargetArrayLength` above 1) bound as a texture.
     LayeredShadow,
     /// Through a shadow, a 3D texture whose depth plane the pass renders: a shadow's copies are of
     /// layers. Metal's counterpart is a 3D render target (`depthPlane`) bound as a texture.
@@ -2931,7 +2933,8 @@ pub enum TextureViewKind {
     /// its format and usage. A non-square array's image is not
     /// (`VUID-VkImageCreateInfo-flags-08865`).
     CubeOfArray,
-    /// Some of the slices of a texture that is not a 1D or 2D array: a 2D multisample array's.
+    /// Some of the slices of a texture that is not a 1D or 2D array: a 2D multisample array's, as
+    /// a multisample array. One of them as a 2D multisample texture is built.
     Slices,
     /// A view of a texture buffer in another pixel format or texture type: its texels are its
     /// buffer's bytes, read through a buffer view of its own format. A view of its own format as

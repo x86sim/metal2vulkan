@@ -2488,7 +2488,7 @@ impl Device {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn linear_memory_alignment(&self, d: &TextureDescriptor) -> Option<u64> {
         let (shape, plan, _) = self.prepare(d).ok()?;
-        linear_layout(self.core(), d, &shape, &plan).map(|(_, align)| align)
+        linear_layout(self.core(), d, &shape, &plan).map(|(_, needs)| needs.alignment)
     }
 
     /// For the device tests: the bytes from its first texel that the device's linear image of `d`
@@ -2509,6 +2509,21 @@ impl Device {
     ) -> Option<(vk::SubresourceLayout, u64)> {
         let (shape, plan, _) = self.prepare(d).ok()?;
         linear_layout(self.core(), d, &shape, &plan)
+            .map(|(layout, needs)| (layout, needs.alignment))
+    }
+
+    /// For the device tests: does the linear image take the memory type of
+    /// the buffer's GPU bytes? A Managed buffer can have a separate copy.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn linear_takes_buffer_memory(
+        &self,
+        buffer: &Buffer,
+        d: &TextureDescriptor,
+    ) -> Option<bool> {
+        let d = buffer.over_descriptor(d);
+        let (shape, plan, _) = self.prepare(&d).ok()?;
+        let (_, needs) = linear_layout(self.core(), &d, &shape, &plan)?;
+        Some(needs.memory_type_bits & Ground::of(self.core(), buffer).memory_types != 0)
     }
 
     /// For the device tests: the device's image format query of the optimal image of a texture of
@@ -4910,7 +4925,7 @@ pub(crate) fn in_reach(layout: &vk::SubresourceLayout, required: u64, reach: Opt
     reach.is_none_or(|reach| layout.size.max(backing) <= reach)
 }
 
-/// The subresource layout (its offset, size and row pitch among them) and the memory alignment
+/// The subresource layout (its offset, size and row pitch among them) and memory requirements
 /// of a linear image of `d`, `shape` and `plan`, where the device makes one: the image is made,
 /// read and destroyed, never bound.
 fn linear_layout(
@@ -4918,7 +4933,7 @@ fn linear_layout(
     d: &TextureDescriptor,
     shape: &Shape,
     plan: &Plan,
-) -> Option<(vk::SubresourceLayout, u64)> {
+) -> Option<(vk::SubresourceLayout, vk::MemoryRequirements)> {
     let max = linear_extent(core, shape, plan, None)?;
     if d.width > max.width || d.height > max.height {
         return None;
@@ -4944,7 +4959,7 @@ fn linear_layout(
         device.destroy_image(image, None);
         (layout, requirements)
     };
-    Some((layout, requirements.alignment))
+    Some((layout, requirements))
 }
 
 /// The checks a texture's descriptor and a view's both take, with the shape and the usage taken:
@@ -8515,25 +8530,38 @@ impl TextureInner {
         self.imaged().storage.is_some()
     }
 
-    /// Its image's usage, or empty if the texture has no Vulkan image.
-    pub(crate) fn image_usage(&self) -> vk::ImageUsageFlags {
-        self.image_of()
-            .map_or(vk::ImageUsageFlags::empty(), |image| image.usage)
+    /// `vkCmdResolveImage` works on the images, without the attachment
+    /// views. Check the format and usage of the image it will actually reach,
+    /// including the optimal resolve image of a linear texture (`copy`).
+    pub(crate) fn can_transfer_resolve(
+        &self,
+        a: &Attachment,
+        usage: vk::ImageUsageFlags,
+        copy: bool,
+    ) -> bool {
+        if a.word.is_some()
+            || a.volume
+            || a.aspects != vk::ImageAspectFlags::COLOR
+            || self.placement().is_some_and(|p| p.linked())
+        {
+            return false;
+        }
+        let image = self.imaged();
+        if copy {
+            let Some(resolving) = &image.resolving else {
+                return false;
+            };
+            let plan = &resolving.made.2;
+            plan.image_format() == a.format && plan.image_usage().contains(usage)
+        } else {
+            image.image == a.image && image.format == a.format && image.usage.contains(usage)
+        }
     }
 
-    /// The backing Vulkan image format used for an explicit `vkCmdResolveImage`:
-    /// the intermediate optimal resolve image's format when `copy_out` is true,
-    /// otherwise the texture's own backing image format.
-    pub(crate) fn resolve_backing_format(&self, copy_out: bool) -> Option<vk::Format> {
-        let image = self.image_of()?;
-        if copy_out {
-            image
-                .resolving
-                .as_deref()
-                .map(|resolving| resolving.made.2.image_format())
-        } else {
-            Some(image.format)
-        }
+    /// For the device tests: its image's usage.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn image_usage(&self) -> vk::ImageUsageFlags {
+        self.imaged().usage
     }
 
     /// For the device tests: the formats its image lists for views of another format, empty where
@@ -8692,8 +8720,8 @@ impl Texture {
     ///
     /// Built: the texture's own pixel format or another its image lists, over every slice in the
     /// texture's own type, a slice subrange of a 1D or 2D array or of a cube array's cubes,
-    /// one slice of a 1D or 2D array as a 1D or 2D texture respectively, a 2D texture as a 2D
-    /// array of its one slice, a cube's or a cube array's faces as a 2D texture (one face) or a
+    /// one slice of a 1D, 2D or 2D multisample array as a 1D, 2D or 2D multisample texture
+    /// respectively, a 2D texture as a 2D array of its one slice, a cube's or a cube array's faces as a 2D texture (one face) or a
     /// 2D array (any faces), six of a cube array's faces as a cube, a cube as a cube array of
     /// one cube, and six slices of a square 2D array as a cube, or a multiple of six as a cube
     /// array, its image made cube-compatible where the device's format query takes the flag, each
@@ -8968,7 +8996,7 @@ impl Texture {
             !flagged && !formats::views_without_usage(p.pixel_format, pixel_format);
         let every_slice = slice_count == self::slices(p);
         let fits = match texture_type {
-            T::Type1D | T::Type2D => slice_count == 1,
+            T::Type1D | T::Type2D | T::Type2DMultisample => slice_count == 1,
             T::Cube => slice_count == 6,
             T::CubeArray => slice_count.is_multiple_of(6),
             _ => true,
@@ -8979,8 +9007,8 @@ impl Texture {
                 slice_count,
             }));
         }
-        // A 1D or 2D view of one array slice keeps the image dimension and selects the
-        // layer in the subresource range.
+        // A 1D, 2D or 2D multisample view of one array slice keeps the image dimension and selects
+        // the layer in the subresource range.
         // Vulkan views a cube's or a cube array's image, which is cube-compatible, as a
         // 2D texture, a 2D array of its layers, a cube of six of them or a cube array of a multiple
         // of six (`imageCubeArray`, in the floor), and any 1D or 2D image as an array of one layer,
@@ -8994,6 +9022,7 @@ impl Texture {
             }
             (T::Type1DArray, T::Type1D) | (T::Type2DArray, T::Type2D) => {}
             (T::Type1D, T::Type1DArray) | (T::Type2D, T::Type2DArray) => {}
+            (T::Type2DMultisampleArray, T::Type2DMultisample) => {}
             (T::Cube | T::CubeArray, T::Type2D | T::Type2DArray | T::Cube | T::CubeArray) => {}
             (T::Type2DArray, T::Cube | T::CubeArray) if inner.imaged().cube => {}
             (T::Type2DArray, T::Cube | T::CubeArray) => return gap(TextureViewKind::CubeOfArray),

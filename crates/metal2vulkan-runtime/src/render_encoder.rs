@@ -9,6 +9,8 @@
 //! rendering's load clears or its end resolves into, for which the rendering begins first. An
 //! encoder that owes none and draws nothing records no rendering: its loads keep the texels and
 //! its stores store them, which no rendering changes (`Metrics::renderings_not_begun`).
+//! Where the driver drops a drawless colour resolve, a pass that only loads and resolves
+//! can resolve its images directly (`RenderCommandEncoder::resolve_loaded`).
 //!
 //! The pass orders itself as a blit's copy does. Its first barrier runs it after every earlier
 //! command, makes their writes visible to it, and moves each attachment whose home is
@@ -426,15 +428,6 @@ struct Moved {
     home: vk::ImageLayout,
 }
 
-/// An image a draw moves to the feedback layout: its attachment's level and layers from the layout
-/// the pass renders it in, the rest of it from home.
-struct Move {
-    moved: Moved,
-    /// The attachment's level and layers.
-    rendered: vk::ImageSubresourceRange,
-    from: vk::ImageLayout,
-}
-
 /// An image the pass's draws read as an attachment through its shadow, on a device without the
 /// feedback loop (`crate::shadow`), and what the shadow holds of it.
 struct Shadowed {
@@ -443,7 +436,7 @@ struct Shadowed {
     image: vk::Image,
     shadow: vk::Image,
     aspects: vk::ImageAspectFlags,
-    /// The level and layer its attachment renders, in `layout`; the rest of it is at `home`.
+    /// The level and layer this entry tracks. Other slices can share the shadow image.
     rendered: (u32, u32),
     layout: vk::ImageLayout,
     home: vk::ImageLayout,
@@ -452,6 +445,8 @@ struct Shadowed {
     /// Level 0 `[width, height]` of the root image backing `shadow`.
     base_extent: [u32; 2],
     held: Held,
+    /// The pass clears this subresource, even if its shadow needs a copy of the clear.
+    load_clears: bool,
     /// The colour the pass cleared the rendered level and layer to, where clearing the shadow with
     /// it writes the exact texels the pass's clear wrote (`crate::shadow`, same format or an
     /// equivalent 8-bit sRGB/UNORM twin endpoint clear); `None` elsewhere.
@@ -683,7 +678,7 @@ struct AttachmentReads {
     /// a rendering that attaches them read-only (`crate::pass::Pass::set_still`).
     still: vk::ImageAspectFlags,
     /// The images the draw moves to the feedback layout first.
-    moves: Vec<Move>,
+    moves: Vec<Moved>,
     /// Without the feedback loop: each texture that reads a shadow, and what the draw reads
     /// through it.
     shadow_reads: Vec<ShadowRead>,
@@ -744,6 +739,8 @@ impl InPlace {
 /// what it reads (`crate::shadow`).
 struct ShadowRead {
     texture: Arc<TextureInner>,
+    /// The rendered subresource this read reaches.
+    rendered: (u32, u32),
     areas: Vec<Area>,
     /// The read is at the fragment's own pixel: through a slot the fragment function reads only
     /// there, or a colour attachment it fetches; else of every level and layer the texture
@@ -752,6 +749,22 @@ struct ShadowRead {
 }
 
 impl ShadowRead {
+    fn new(texture: &Arc<TextureInner>, target: &Target, own: Option<[[u32; 2]; 2]>) -> Self {
+        let a = &target.attachment;
+        // A layered attachment admits only a 2D view fixed to one of its layers.
+        let layer = if a.layers == 1 {
+            a.layer
+        } else {
+            texture.base()[1]
+        };
+        Self {
+            texture: texture.clone(),
+            rendered: (a.level, layer),
+            areas: texture.read_areas(own),
+            own_pixel: own.is_some(),
+        }
+    }
+
     /// A read of whole levels of a single-layer image, with no other way to write
     /// its texels through a buffer or surface. Heap-placed textures stay eligible
     /// because `Building::aliases` invalidates `shadow_levels` whenever another
@@ -4377,41 +4390,48 @@ impl RenderCommandEncoder {
     /// begins again with their attachments in that layout. Before the rendering began, the moves
     /// go before it, but where the pass's load clears a moved image: the rendering begins first,
     /// in the layouts the pass named, so the barrier orders the clear before the reads.
-    fn feedback_moves(&mut self, moves: Vec<Move>) -> Result<(), Error> {
+    fn feedback_moves(&mut self, moves: Vec<Moved>) -> Result<(), Error> {
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         // Before its attachments' layouts change below, which the next begin names.
-        if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
+        if (moves.iter()).any(|m| self.pass.clears(m.image)) {
             self.rendering();
         }
         let mut images = Vec::new();
         for m in &moves {
-            let Moved {
-                image, whole, home, ..
-            } = m.moved;
             // By image: an attachment's own alpha plane shares its hazard id and stays where it is.
-            let from = match self.pass.leave_home(image) {
-                true => home,
-                false => m.from,
-            };
-            images.push(layout_barrier(image, m.rendered, from, looped));
-            for range in around(whole, m.rendered) {
-                images.push(layout_barrier(image, range, home, looped));
+            // Each attachment of the image leaves the layout the pass renders it in, or home
+            // where the pass's first barrier is still to come, and the rest of the image home.
+            let mut rest = vec![m.whole];
+            for t in (self.pass.each_target_mut()).filter(|t| t.attachment.image == m.image) {
+                let from = match t.at_home {
+                    true => m.home,
+                    false => t.layout,
+                };
+                t.at_home = false;
+                let range = t.range();
+                images.push(layout_barrier(m.image, range, from, looped));
+                rest = (rest.into_iter())
+                    .flat_map(|rest| around(rest, range))
+                    .collect();
+            }
+            for range in rest {
+                images.push(layout_barrier(m.image, range, m.home, looped));
             }
         }
         for t in self.pass.colors.iter_mut().flatten() {
-            if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
+            if (moves.iter()).any(|m| m.hazard == t.texture.hazard_id()) {
                 t.layout = looped;
             }
         }
         for t in &mut self.pass.planes {
-            if (moves.iter()).any(|m| m.moved.image == t.attachment.image) {
+            if (moves.iter()).any(|m| m.image == t.attachment.image) {
                 t.layout = looped;
             }
         }
         // A read declaration that covers an attachment now held out of its home layout.
         let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
         self.declared.held |= held;
-        self.moved.extend(moves.into_iter().map(|m| m.moved));
+        self.moved.extend(moves);
         self.push_filled = false;
         (self.drew, self.owed, self.pixel_owed) = (false, false, false);
         (self.read_alone, self.sampled_alone) = (0, 0);
@@ -4551,36 +4571,30 @@ impl RenderCommandEncoder {
     /// ([`AttachmentReadCause::NoShadowView`]); [`Error::Vulkan`] where a shadow or a view cannot
     /// be made or the command buffer cannot record; [`Error::Quiesced`].
     fn shadow_copies(&mut self, reads: &[ShadowRead]) -> Result<(), Error> {
-        // The kept levels are those of the one level the pass renders (`Shadowed::rendered`): a read
-        // of a texture the pass renders through two attachments was refused
-        // (`AttachmentReadCause::SharedImage`).
+        // A pyramid spans several levels, so the pass can render only one of them
+        // (`AttachmentReadCause::SharedImage`). Fixed slices keep no levels across passes.
         let pyramid = !self.pass_drew
             && self.shadowed.is_empty()
             && !self.pass.resolving
             && matches!(reads, [read] if read.pyramid());
         // Every shadow first: a failure leaves what each holds as it was.
         let mut places = Vec::with_capacity(reads.len());
-        for ShadowRead { texture, .. } in reads {
+        for read in reads {
+            let texture = &read.texture;
+            let rendered = read.rendered;
             let Some(shadow) = texture.shadow()? else {
                 return Err(attachment_read(AttachmentReadCause::NoShadowView));
             };
             let hazard = texture.hazard_id();
-            // Slices share the image but have independent clears and dirty regions.
-            let known = (self.shadowed.iter())
-                .position(|s| s.hazard == hazard && texture.reaches(s.rendered.0, s.rendered.1, 1));
+            let known =
+                (self.shadowed.iter()).position(|s| s.hazard == hazard && s.rendered == rendered);
             let place = match known {
                 Some(place) => place,
                 None => {
                     let target = (self.pass.targets())
-                        .find(|t| {
-                            t.texture.hazard_id() == hazard && !Self::separate_slice(texture, t)
-                        })
+                        .find(|t| t.texture.hazard_id() == hazard && t.renders(rendered))
                         .expect("an attachment a draw reads is one of its pass's");
                     let a = &target.attachment;
-                    let layer = match a.layers {
-                        1 => a.layer,
-                        _ => texture.base()[1],
-                    };
                     let cleared = target.clear_color().filter(|color| {
                         texture.shadow_format().is_some_and(|shadow_format| {
                             shadow_clear_equivalent(shadow_format, a.format, color)
@@ -4593,7 +4607,7 @@ impl RenderCommandEncoder {
                         image: a.image,
                         shadow,
                         aspects: a.aspects,
-                        rendered: (a.level, layer),
+                        rendered,
                         layout: target.layout,
                         home: a.home,
                         // Combined formats have no single buffer copy unit. Count
@@ -4606,6 +4620,12 @@ impl RenderCommandEncoder {
                         },
                         base_extent: target.texture.shadow_base_extent(),
                         held: Held::default(),
+                        // A combined image's depth or its stencil.
+                        load_clears: (self.pass.each_target()).any(|t| {
+                            t.load == vk::AttachmentLoadOp::CLEAR
+                                && t.attachment.image == a.image
+                                && t.renders(rendered)
+                        }),
                         cleared,
                         resolved,
                         placement: TextureObject::object(&target.texture)
@@ -4675,7 +4695,7 @@ impl RenderCommandEncoder {
         // A copy of a level and layer the pass's load clears, before the rendering began, takes
         // the clear: the rendering begins first.
         let mut loaded = false;
-        // The barriers of `away` that move a rendered level and layer, each with its image and home.
+        // Both barriers for each rendered subresource copied before the first draw.
         let mut leaving = Vec::new();
         for (s, plan) in self.shadowed.iter().zip(&planned) {
             if plan.is_empty() {
@@ -4703,8 +4723,10 @@ impl RenderCommandEncoder {
             let sources = shadow::ranges(&copied);
             let (rendered, rest) = shadow::parted(&sources, s.rendered);
             if rendered {
-                loaded |= !self.begun && self.pass.clears(s.image);
-                leaving.push((away.len(), s.image, s.home));
+                if !self.begun {
+                    loaded |= s.load_clears;
+                    leaving.push((away.len(), back.len(), s));
+                }
                 let at = range((level, [layer, layer + 1]));
                 away.push(layout_barrier(s.image, at, s.layout, source));
                 back.push(layout_barrier(s.image, at, source, s.layout));
@@ -4761,11 +4783,21 @@ impl RenderCommandEncoder {
             }
             copies.push((s.image, s.shadow, regions));
         }
-        // Before the rendering, one the pass's first barrier has not moved yet leaves home here.
+        // Leave home only for the slice being copied. A layered target has one
+        // pending move for all its layers. Put the copied slice back at home so
+        // the pass's first barrier can still move the whole range together.
         if !loaded {
-            for (at, image, home) in leaving {
-                if self.pass.leave_home(image) {
-                    away[at].old_layout = home;
+            for (out, back_at, s) in leaving {
+                // A combined image's depth and stencil attachments both.
+                for t in (self.pass.each_target_mut())
+                    .filter(|t| t.at_home && t.attachment.image == s.image && t.renders(s.rendered))
+                {
+                    away[out].old_layout = s.home;
+                    if t.attachment.layers == 1 {
+                        t.at_home = false;
+                    } else {
+                        back[back_at].new_layout = s.home;
+                    }
                 }
             }
         }
@@ -7174,28 +7206,49 @@ impl RenderCommandEncoder {
         })
     }
 
-    // Only the input and shadow paths can isolate one subresource. A feedback move
-    // transitions the entire image and still needs a unique attachment.
+    /// Whether every read through `texture`, of the image `target` renders, is of one level and
+    /// slice, which an input attachment or a shadow's copy isolates from the rest of the image: a
+    /// view of one level and slice of any type that is no cube and no volume, on a device without
+    /// the feedback loop.
     fn fixed_slice(texture: &Arc<TextureInner>, target: &Target) -> bool {
+        use crate::TextureType::{Cube, CubeArray, Type3D};
         let d = texture.descriptor();
-        d.texture_type == crate::TextureType::Type2D
+        !matches!(d.texture_type, Cube | CubeArray | Type3D)
+            && d.array_length == 1
             && d.mipmap_level_count == 1
             && !texture.looped()
             && !texture.texels()
             && texture.image() == target.attachment.image
+            && !target.attachment.volume
+            && texture.read_elsewhere().is_none()
     }
 
-    fn separate_slice(texture: &Arc<TextureInner>, target: &Target) -> bool {
-        let a = &target.attachment;
-        !texture.reaches(a.level, a.layer, a.layers) && Self::fixed_slice(texture, target)
+    /// Whether the pass's attachments of the textures of hazard id `hazard` all render one image,
+    /// no two of them a level and layer in common: the feedback layout, which the whole image moves
+    /// to, then holds each of them beside a read of any part of it.
+    fn rendered_apart(&self, hazard: u32) -> bool {
+        let rendered = || (self.pass.targets()).filter(move |t| t.texture.hazard_id() == hazard);
+        rendered().enumerate().all(|(at, t)| {
+            let a = &t.attachment;
+            rendered().skip(at + 1).all(|other| {
+                let b = &other.attachment;
+                a.image == b.image
+                    && !a.volume
+                    && (a.level != b.level
+                        || a.layer + a.layers <= b.layer
+                        || b.layer + b.layers <= a.layer)
+            })
+        })
     }
 
     /// What a draw of `draws` reads of its pass's attachments through textures. A texture of the
     /// pass's depth or stencil attachment reads it in a rendering that attaches the aspect
     /// read-only ([`render_still`](Self::render_still)). Of a colour one, a texture whose image the
     /// pass renders and that reaches the level and layer of one of the image's attachments reads
-    /// the attachment: from the vertex or the fragment function, never written, of an image a draw
-    /// may read so that one attachment of the pass renders. Through the feedback loop, one that
+    /// the attachment from the vertex or fragment function, never writing it. Other attachments may
+    /// render the image at other levels and layers, each apart from the others: any of them through
+    /// the feedback loop, and without it only beside a view of one level and slice
+    /// ([`fixed_slice`](Self::fixed_slice)). Through the feedback loop, one that
     /// reaches none reads its image at home, or, once the pass moved the image, in the feedback
     /// layout, never written, and the pass's first draw that reads an attachment moves its image.
     /// Without the loop, one that reaches the attachment reads the image's shadow, into which the
@@ -7259,11 +7312,7 @@ impl RenderCommandEncoder {
             if shared().any(stored) {
                 return Err(attachment_read(AttachmentReadCause::StoredPlane));
             }
-            let rendered = || {
-                shared().filter(|t| {
-                    t.stand_in.is_none() && t.ycbcr.is_none() && !Self::separate_slice(texture, t)
-                })
-            };
+            let rendered = || shared().filter(|t| t.stand_in.is_none() && t.ycbcr.is_none());
             let Some(first) = rendered().next() else {
                 continue;
             };
@@ -7278,7 +7327,7 @@ impl RenderCommandEncoder {
             let target = reached.unwrap_or(first);
             let a = &target.attachment;
             let moved = (self.moved.iter()).any(|m| m.hazard == hazard)
-                || (found.moves.iter()).any(|m| m.moved.hazard == hazard);
+                || (found.moves.iter()).any(|m| m.hazard == hazard);
             // One whose element names another layout than the image's home, in which the pass
             // renders it, is read through the loop whatever it reaches (`crate::away`).
             if !reaches && !moved && texture.read_elsewhere().is_none() {
@@ -7296,14 +7345,28 @@ impl RenderCommandEncoder {
                     return Err(attachment_read(AttachmentReadCause::DepthStencil));
                 }
             }
-            if let Some(color) = self.in_place_color(draws, (table, slot, access), texture) {
+            // Without the loop, only an attachment of the same image, disjoint from this fixed
+            // view, can be ignored. Other images may alias the same storage.
+            let conflicts = |other: &Target| {
+                let b = &other.attachment;
+                !std::ptr::eq(other, target)
+                    && (b.image != a.image
+                        || texture.reaches(b.level, b.layer, b.layers)
+                        || !Self::fixed_slice(texture, target))
+            };
+            let shares = || match texture.looped() {
+                true => rendered().nth(1).is_some() && !self.rendered_apart(hazard),
+                false => rendered().any(conflicts),
+            };
+            if let Some(color) = self
+                .in_place_color(draws, (table, slot, access), texture, target)
+                .filter(|_| !shared().any(conflicts))
+            {
                 found.in_place.slots.push((slot, color));
                 found.sampled |= 1 << color;
                 continue;
             }
-            // Read from the vertex or the fragment function, never written, of an image a draw may
-            // read so that one attachment of the pass renders; the first cause that holds is
-            // named, an object or mesh function's read by its stage.
+            // Name the first refusal, an object or mesh function's read by its stage.
             let stage_read = match table {
                 OBJECT => Some(AttachmentReadCause::ObjectRead),
                 MESH => Some(AttachmentReadCause::MeshRead),
@@ -7312,15 +7375,13 @@ impl RenderCommandEncoder {
             let cause = (texture.attachment_read_cause())
                 .or_else(|| access.writes().then_some(AttachmentReadCause::Written))
                 .or_else(|| stage_read.filter(|_| reaches))
-                .or_else(|| {
-                    (rendered().nth(1).is_some()).then_some(AttachmentReadCause::SharedImage)
-                });
+                .or_else(|| shares().then_some(AttachmentReadCause::SharedImage));
             if let Some(cause) = cause {
                 return Err(attachment_read(cause));
             }
             if !texture.looped() {
-                // A shadow holds what one layer of its attachment rendered, and no depth plane of
-                // a 3D texture's: its copies are of layers at the plane 0 (`region`).
+                // Track one rendered layer per read. Copies of a 3D image would
+                // always address plane 0 (`region`).
                 if a.layers > 1 && !Self::fixed_slice(texture, target) {
                     return Err(attachment_read(AttachmentReadCause::LayeredShadow));
                 }
@@ -7330,11 +7391,9 @@ impl RenderCommandEncoder {
                 // What the slot reads: at the fragment's own pixel, or all its texture reaches.
                 let own = (table == FRAGMENT && draws.own_pixel.binary_search(&slot).is_ok())
                     .then_some(drawn);
-                found.shadow_reads.push(ShadowRead {
-                    texture: texture.clone(),
-                    areas: texture.read_areas(own),
-                    own_pixel: own.is_some(),
-                });
+                found
+                    .shadow_reads
+                    .push(ShadowRead::new(texture, target, own));
                 found.shadow_slots.push((table, slot));
                 continue;
             }
@@ -7348,20 +7407,20 @@ impl RenderCommandEncoder {
             let own_pixel = table == FRAGMENT && draws.own_pixel.binary_search(&slot).is_ok();
             found.beyond |= reaches && !(regions && own_pixel);
             if reaches && own_pixel {
-                let color = (self.pass.colors.iter())
-                    .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)));
-                found.sampled |= color.map_or(0, |color| 1 << color);
+                for (color, t) in self.pass.colors.iter().enumerate() {
+                    let read = t.as_ref().is_some_and(|t| {
+                        let b = &t.attachment;
+                        b.image == a.image && texture.reaches(b.level, b.layer, b.layers)
+                    });
+                    found.sampled |= u8::from(read) << color;
+                }
             }
             if !moved {
-                found.moves.push(Move {
-                    moved: Moved {
-                        hazard,
-                        image: a.image,
-                        whole: texture.whole(),
-                        home: a.home,
-                    },
-                    rendered: target.range(),
-                    from: target.layout,
+                found.moves.push(Moved {
+                    hazard,
+                    image: a.image,
+                    whole: texture.whole(),
+                    home: a.home,
                 });
             }
         }
@@ -7371,7 +7430,8 @@ impl RenderCommandEncoder {
         // fetches at layer 0 (`Draws::arrays`) where the pass renders one layer, whose first level
         // and layer the pass renders, which a shader reaches and the device reads attachments
         // through, and whose image no other attachment of the pass shares (a surface's planes
-        // share one hazard id). An `RGB10A8_2P_XR10` attachment's own alpha plane
+        // share one hazard id) but at another level or layer, and without the loop only for a
+        // texture of one level and slice. An `RGB10A8_2P_XR10` attachment's own alpha plane
         // (`Pass::planes`) shares its texture's hazard id and not the image the read reaches, its
         // colour plane's.
         for &color in &draws.fetched {
@@ -7442,10 +7502,13 @@ impl RenderCommandEncoder {
                 && texture.attachment_reads()
                 && texture.base() == [a.level, a.layer]
                 && texture.second_resource_id().index != 0
-                && (self.pass.targets())
+                && ((self.pass.targets())
                     .filter(|t| t.texture.hazard_id() == hazard)
                     .count()
-                    == 1 + planes;
+                    == 1 + planes
+                    || self.rendered_apart(hazard)
+                        && (texture.looped()
+                            || Self::fixed_slice(TextureObject::object(texture), target)));
             if !readable {
                 return fetched();
             }
@@ -7475,15 +7538,11 @@ impl RenderCommandEncoder {
                         let (Some(p), Some(_)) = (plane, element) else {
                             return fetched();
                         };
-                        plane_move = (p.layout != looped).then(|| Move {
-                            moved: Moved {
-                                hazard: p.texture.hazard_id(),
-                                image,
-                                whole: alpha.whole(),
-                                home: p.attachment.home,
-                            },
-                            rendered: p.range(),
-                            from: p.layout,
+                        plane_move = (p.layout != looped).then(|| Moved {
+                            hazard: p.texture.hazard_id(),
+                            image,
+                            whole: alpha.whole(),
+                            home: p.attachment.home,
                         });
                     }
                 }
@@ -7492,11 +7551,11 @@ impl RenderCommandEncoder {
                 return fetched();
             }
             if !texture.looped() {
-                found.shadow_reads.push(ShadowRead {
-                    texture: TextureObject::object(texture).clone(),
-                    areas: texture.read_areas(Some(drawn)),
-                    own_pixel: true,
-                });
+                found.shadow_reads.push(ShadowRead::new(
+                    TextureObject::object(texture),
+                    target,
+                    Some(drawn),
+                ));
                 continue;
             }
             found.reads = true;
@@ -7504,17 +7563,13 @@ impl RenderCommandEncoder {
             found.fetched |= 1 << color;
             found.beyond |= !regions;
             let moved = (self.moved.iter()).any(|m| m.hazard == hazard)
-                || (found.moves.iter()).any(|m| m.moved.hazard == hazard);
+                || (found.moves.iter()).any(|m| m.hazard == hazard);
             if !moved {
-                found.moves.push(Move {
-                    moved: Moved {
-                        hazard,
-                        image: a.image,
-                        whole: texture.whole(),
-                        home: a.home,
-                    },
-                    rendered: target.range(),
-                    from: target.layout,
+                found.moves.push(Moved {
+                    hazard,
+                    image: a.image,
+                    whole: texture.whole(),
+                    home: a.home,
                 });
             }
             // After its colour plane's, whose hazard id it shares over one buffer.
@@ -7559,7 +7614,8 @@ impl RenderCommandEncoder {
     /// components are an attachment view's), identity components, 2D type and single sample are
     /// those of a
     /// colour below `IN_PLACE_COLORS` that the pass renders as its own input attachment
-    /// (`crate::render_pass::own_input`), and as no other attachment. Such a slot's every texel
+    /// (`crate::render_pass::own_input`). The caller checks the other attachments for conflicts.
+    /// Such a slot's every texel
     /// read is a fetch at level 0 of its fragment's own pixel, which is that attachment's texel at
     /// the pixel (`docs/RESOURCE-ID.md`). `None` for any other.
     fn in_place_color(
@@ -7567,6 +7623,7 @@ impl RenderCommandEncoder {
         draws: &Draws,
         (table, slot, access): (usize, u32, Access),
         texture: &Arc<TextureInner>,
+        target: &Target,
     ) -> Option<u32> {
         if table != FRAGMENT
             || access.writes()
@@ -7574,19 +7631,11 @@ impl RenderCommandEncoder {
         {
             return None;
         }
-        let hazard = texture.hazard_id();
-        let mut shared = (self.pass.targets())
-            .filter(|t| t.texture.hazard_id() == hazard && !Self::separate_slice(texture, t));
-        let target = shared.next()?;
-        if shared.next().is_some() {
-            return None;
-        }
         let color = (self.pass.colors.iter().take(IN_PLACE_COLORS as usize))
             .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)))?;
         let a = &target.attachment;
         let d = texture.descriptor();
-        // An input attachment follows the fragment's layer. A 2D view always
-        // reads its own slice, even when the fragment renders another one.
+        // An input follows the fragment's layer. A 2D view always reads its own slice.
         let same = self.own_inputs()
             && crate::render_pass::own_input(target)
             && a.layers == 1
@@ -8288,145 +8337,99 @@ impl RenderCommandEncoder {
         )
     }
 
-    /// `endEncoding`: ends the pass, one `vkCmdEndRendering`, the writes of its visibility
-    /// results, and the pass's second barrier, owed where no attachment moves home. A pass that
-    /// drew nothing begins its rendering here where its load clears an attachment, it resolves, or
-    /// a visibility result mode's query is open, and else records none
-    /// (`Metrics::renderings_not_begun`): loads and stores alone change nothing Metal defines.
+    /// `endEncoding`: ends the pass, writes its visibility results and records the
+    /// second barrier, owed where no attachment moves home. A pass that drew
+    /// nothing begins a rendering here for clears, resolves or an open visibility
+    /// query. On drivers that drop a drawless resolve, a pass that only loads and
+    /// resolves colour can resolve its images directly instead. Loads and stores
+    /// alone need no rendering (`Metrics::renderings_not_begun`).
     pub fn end_encoding(mut self) {
         self.end();
     }
 
-    /// Resolves a drawless pass whose only work is resolving existing MSAA colour attachments
-    /// (`Load` + `MultisampleResolve`) using `vkCmdResolveImage` instead of an empty render pass.
-    ///
-    /// Qualcomm Adreno's tile driver can skip a drawless `LOAD_OP_LOAD` render pass entirely and
-    /// drop its hardware MSAA resolve, leaving the resolve target untouched (for example,
-    /// VectorKit's final resolve pass in Apple Maps and Weather when no overlay draws in it).
-    fn resolve_drawless_images(&mut self) -> bool {
-        if self.begun || !self.pass.resolving || self.pass.clears_any() || self.results.open() {
-            return false;
-        }
-        if self
-            .pass
-            .depth
-            .as_ref()
-            .is_some_and(|d| d.resolve.is_some())
+    /// A driver can drop the resolve when nothing draws. For a pass that only
+    /// loads and resolves colours, use an image resolve there. Check the whole
+    /// pass before changing any layout. The normal begin and end still own the
+    /// textures, any copies back and the barriers around the work.
+    fn resolve_loaded(&mut self) -> bool {
+        if !self.pass.resolving
+            || !self.core.drawless_resolve
+            || self.results.open()
+            || self.pass.loads_write()
+            || self.pass.stands_in
+            || !self.pass.planes.is_empty()
             || self
                 .pass
-                .stencil
-                .as_ref()
-                .is_some_and(|s| s.resolve.is_some())
+                .depth
+                .iter()
+                .chain(&self.pass.stencil)
+                .any(|t| t.resolve.is_some())
         {
             return false;
         }
-        let mut any = false;
         for t in self.pass.colors.iter().flatten() {
-            let Some(r) = t.resolve.as_deref() else {
-                continue;
-            };
-            any = true;
-            let src_ok = t.load == vk::AttachmentLoadOp::LOAD
-                && t.stand_in.is_none()
-                && t.ycbcr.is_none()
-                && t.attachment.word.is_none()
-                && !t.attachment.volume
-                && t.attachment.aspects == vk::ImageAspectFlags::COLOR
-                && TextureObject::object(&t.texture)
-                    .image_usage()
-                    .contains(vk::ImageUsageFlags::TRANSFER_SRC);
-            let dst_ok = r.stand_in.is_none()
-                && r.attachment.word.is_none()
-                && !r.attachment.volume
-                && r.attachment.aspects == vk::ImageAspectFlags::COLOR
-                && (r.copy.is_some()
-                    || TextureObject::object(&r.texture)
-                        .image_usage()
-                        .contains(vk::ImageUsageFlags::TRANSFER_DST));
-            let src_fmt = TextureObject::object(&t.texture).resolve_backing_format(false);
-            let dst_fmt =
-                TextureObject::object(&r.texture).resolve_backing_format(r.copy.is_some());
-            if !src_ok
-                || !dst_ok
-                || src_fmt != Some(t.attachment.format)
-                || dst_fmt != Some(r.attachment.format)
-                || t.attachment.format != r.attachment.format
-                || t.attachment.image == r.attachment.image
+            if t.ycbcr.is_some() {
+                return false;
+            }
+            let Some(r) = &t.resolve else { continue };
+            // A move already recorded for a rendering must stay paired with
+            // that rendering. A move still owed can take the transfer layout.
+            if (t.moves() && !t.at_home)
+                || (r.moves() && !r.at_home)
+                || !TextureObject::object(&t.texture).can_transfer_resolve(
+                    &t.attachment,
+                    vk::ImageUsageFlags::TRANSFER_SRC,
+                    false,
+                )
+                || !TextureObject::object(&r.texture).can_transfer_resolve(
+                    &r.attachment,
+                    vk::ImageUsageFlags::TRANSFER_DST,
+                    r.copy.is_some(),
+                )
             {
                 return false;
             }
         }
-        if !any {
-            return false;
-        }
-        self.flush_away();
-        let mut to_transfer = InlineBarriers::new();
+
+        // Keep GENERAL, in particular on a linear image that aliases its buffer.
+        // Use the pass's first and last barriers for the other layouts, including
+        // a resolve image's move from UNDEFINED and back for the copy out.
         for t in self.pass.colors.iter_mut().flatten() {
-            if t.resolve.is_none() {
-                continue;
+            let Some(r) = &mut t.resolve else { continue };
+            if t.layout != vk::ImageLayout::GENERAL {
+                t.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
             }
-            let src_layout = if t.layout == vk::ImageLayout::GENERAL {
-                vk::ImageLayout::GENERAL
-            } else {
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-            };
-            if t.layout != src_layout {
-                to_transfer.push(t.barrier(t.layout, src_layout));
-                t.layout = src_layout;
+            if r.layout != vk::ImageLayout::GENERAL {
+                r.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
             }
-            let r = t.resolve.as_deref_mut().expect("checked above");
-            let dst_layout = if r.layout == vk::ImageLayout::GENERAL {
-                vk::ImageLayout::GENERAL
-            } else {
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL
-            };
-            if r.layout != dst_layout {
-                to_transfer.push(r.barrier(r.layout, dst_layout));
-                r.layout = dst_layout;
-            }
+            r.at_home = r.moves();
+            t.at_home = t.moves();
         }
-        let device = &self.core.device;
-        let pre = [memory_barrier(Reach::Commands)];
-        // SAFETY: the command buffer records outside any rendering and keeps every attachment
-        // and resolve image alive until retirement.
-        unsafe {
-            device.cmd_pipeline_barrier2(
-                self.command,
-                &vk::DependencyInfo::default()
-                    .memory_barriers(&pre)
-                    .image_memory_barriers(to_transfer.as_slice()),
-            );
-        }
+        self.away_deferred = true;
+        self.flush_away();
         let [width, height] = self.pass.reach;
+        let layers = |a: &crate::texture::Attachment| vk::ImageSubresourceLayers {
+            aspect_mask: a.aspects,
+            mip_level: a.level,
+            base_array_layer: a.layer,
+            layer_count: a.layers,
+        };
         for t in self.pass.colors.iter().flatten() {
-            let Some(r) = t.resolve.as_deref() else {
-                continue;
-            };
-            let region = vk::ImageResolve {
-                src_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: t.attachment.level,
-                    base_array_layer: t.attachment.layer,
-                    layer_count: t.attachment.layers,
-                },
-                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                dst_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: r.attachment.level,
-                    base_array_layer: r.attachment.layer,
-                    layer_count: r.attachment.layers,
-                },
-                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                extent: vk::Extent3D {
+            let Some(r) = &t.resolve else { continue };
+            let region = vk::ImageResolve::default()
+                .src_subresource(layers(&t.attachment))
+                .dst_subresource(layers(&r.attachment))
+                .extent(vk::Extent3D {
                     width,
                     height,
                     depth: 1,
-                },
-            };
-            // SAFETY: both images are in transfer-compatible layouts with matching formats and
-            // `reach` fits within both subresources' extents.
+                });
+            // SAFETY: pass::resolve checked sample counts, equal formats and
+            // extents, and the same layer count. Both images take the transfer
+            // usage in the checked format. The pass holds them in these layouts
+            // and its reach fits both. No rendering has begun.
             unsafe {
-                device.cmd_resolve_image(
+                self.core.device.cmd_resolve_image(
                     self.command,
                     t.attachment.image,
                     t.layout,
@@ -8444,10 +8447,10 @@ impl RenderCommandEncoder {
             return;
         }
         let owes = self.pass.clears_any() || self.pass.resolving || self.results.open();
-        if !self.begun && owes && !self.resolve_drawless_images() {
+        if !self.begun && owes && !self.resolve_loaded() {
             self.rendering();
         }
-        // The rendering's end resolves into the resolve textures.
+        // Ending the rendering or resolving the images writes the resolve textures.
         if self.pass.resolving {
             self.written_again();
         }
@@ -8523,7 +8526,7 @@ impl RenderCommandEncoder {
             building.owe_pass();
         } else {
             // SAFETY: the command buffer records outside any rendering; each attachment the
-            // barrier moves is in the layout the pass rendered it in.
+            // barrier moves is in the layout the pass used it in.
             unsafe {
                 device.cmd_pipeline_barrier2(
                     self.command,
@@ -9339,12 +9342,19 @@ fn region(area: &Area, aspects: vk::ImageAspectFlags) -> vk::ImageCopy {
     }
 }
 
-/// `whole` but `rendered`, one level and its layers: at most four ranges.
+/// `whole` but `rendered`, one level and its layers: at most four ranges, and `whole` where
+/// `rendered` lies outside it.
 fn around(
     whole: vk::ImageSubresourceRange,
     rendered: vk::ImageSubresourceRange,
 ) -> Vec<vk::ImageSubresourceRange> {
     let (level, layer) = (rendered.base_mip_level, rendered.base_array_layer);
+    let inside = (whole.base_mip_level..whole.base_mip_level + whole.level_count).contains(&level)
+        && layer < whole.base_array_layer + whole.layer_count
+        && whole.base_array_layer < layer + rendered.layer_count;
+    if !inside {
+        return vec![whole];
+    }
     let levels = |first: u32, end: u32| {
         (first < end).then_some(vk::ImageSubresourceRange {
             base_mip_level: first,
