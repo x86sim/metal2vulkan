@@ -79,7 +79,11 @@ mod linked;
 pub(crate) use linked::dropped_fragment_inputs;
 pub use linked::{DirectArgumentUse, LinkedUseAnswers, LinkedUseGap, UnwrittenFragmentInputs};
 mod live;
+mod opaque;
+#[cfg(test)]
+mod opaque_tests;
 mod types;
+pub use opaque::OpaqueShape;
 mod writes;
 pub(crate) use writes::entry_slot_writes;
 pub use writes::{SlotWritability, SlotWrite, SlotWriteGap, SlotWrites};
