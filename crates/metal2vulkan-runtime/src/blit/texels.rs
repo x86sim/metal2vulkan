@@ -1,8 +1,8 @@
 //! A copy of a texture's texels into a buffer by the runtime's own kernel
 //! ([`BlitCommandEncoder::copy_texels_to_buffer`]), for a consumer that knows its driver's
-//! `vkCmdCopyImageToBuffer` to be slow. Intel's Direct3D 12 driver under Dozen takes 4.0 ms of GPU
+//! `vkCmdCopyImageToBuffer` to be slow. Intel's Direct3D 12 driver under Dozen takes 1.8 ms of GPU
 //! time to copy a 1206 x 2622 `BGRA8Unorm` target into a buffer of any kind of memory, and this
-//! kernel's form 0.45 ms (a Core Ultra 7 155U).
+//! kernel 0.4 ms (a Core Ultra 7 155U, both in one run).
 
 use super::{buffer_copy, BlitCommandEncoder, BufferLayout, Lies, Side, TexturePlace};
 use crate::buffer::{Buffer, BufferObject};
