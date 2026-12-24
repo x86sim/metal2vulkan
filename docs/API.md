@@ -581,6 +581,11 @@ for info in sampling.functions() {
   measured, and why uncertainty stays on the slot it belongs to instead of refusing the state:
   a caller asking whether a read-only buffer may sit at a slot gets an answer per slot, and an
   undetermined slot reads as neither writable nor read-only.
+- A render pipeline descriptor's `opaque_shape(&budget)` answers whether its draws only paint opaque
+  triangles, and where their corners come from (`reflection::OpaqueShape`): the vertex buffer and
+  the `constant` matrix whose product is the clip position. It is told from the functions' code
+  alone, for a consumer that leaves out draws an opaque one hides, as Apple's GPUs shade no hidden
+  opaque fragment; `None` is always a safe answer.
 - `function.argument_buffer_layout(index, &constants, &budget)` gives the layout of the argument
   buffer the function takes at a buffer index, as `newArgumentEncoderWithBufferIndex:` encodes it:
   its length, alignment, and each argument's offset and type by `[[id(n)]]`.

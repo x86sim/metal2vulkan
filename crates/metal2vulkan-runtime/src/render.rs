@@ -4749,6 +4749,12 @@ impl RenderPipelineState {
         (masks[VERTEX], masks[FRAGMENT])
     }
 
+    /// No Metal counterpart: whether a draw with this pipeline may write memory, a buffer's or a
+    /// texture's, beside its attachments.
+    pub fn writes_memory(&self) -> bool {
+        self.inner.compiled.draws.writes_memory
+    }
+
     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
     /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
     /// an unbound address (`writes_unbound`).

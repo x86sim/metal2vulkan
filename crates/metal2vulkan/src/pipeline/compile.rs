@@ -844,6 +844,32 @@ pub(crate) fn stage_slot_writes(
     })
 }
 
+/// `ask` of the entry of stage `fd` as decoded, before any specialization.
+pub(crate) fn of_decoded_entry<T>(
+    fd: &FunctionDescriptor,
+    m: &mut Meter,
+    ask: impl FnOnce(
+        &air::ir::module::ModuleParts,
+        &air::abi::EntryPoint,
+        &mut Meter,
+    ) -> Result<T, Error>,
+) -> Result<T, Error> {
+    guarded(|| {
+        with_request(
+            &fd.function,
+            &fd.constants,
+            (&fd.linked, &fd.libraries),
+            InputsFrom::Given(&LowerInputs::new()),
+            |r| {
+                let decoded = air::decode(r.bitcode, m)?;
+                let req = spec_request(&decoded, r.entry, r.consts)?;
+                let ep = air::canon::select(&decoded.module, &decoded.abi, &req.entry)?;
+                ask(decoded.module.parts(), ep, m)
+            },
+        )
+    })
+}
+
 /// Whether stage `fd`, its calls nesting `depth` deep through visible functions, uses a direct
 /// texture or sampler argument (`[[texture(n)]]`, `[[sampler(n)]]`, a texture array among them)
 /// that a pipeline's reflection lists as used: of the entry [`stage_reflection`] reads, its

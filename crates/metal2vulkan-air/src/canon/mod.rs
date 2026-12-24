@@ -146,6 +146,7 @@ pub mod opencl;
 mod opencl_1d;
 mod out;
 mod pieces;
+pub mod plain;
 mod prune;
 mod rate_map;
 pub mod rate_map_data;
