@@ -278,6 +278,7 @@ mod surface_release;
 mod suspend;
 mod swizzle;
 mod take_split;
+mod texel_copies;
 mod texture;
 mod texture_accesses;
 mod texture_buffer_views;

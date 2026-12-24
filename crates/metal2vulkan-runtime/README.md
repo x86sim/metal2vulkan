@@ -294,8 +294,9 @@ for the bound ones and those that kept the set written last (`buffer_sets_writte
 `buffer_sets_held`, Bound kernel buffers below); the blit copies between a buffer and a
 multisample texture's samples, each the runtime's own draw or dispatch, and the pieces of a
 multisample texture's contents saved or restored (`sample_copies`, Blit encoders and A texture's
-contents, saved and restored below); the decodes of ASTC blocks a write of a texture held as their
-decode is followed by (`astc_decodes`, ASTC textures below); the render pipeline states made whose fragment module interpolates an input at
+contents, saved and restored below); the copies out of a texture a consumer asked of the runtime's
+own kernel (`texel_copies`, Blit encoders below); the decodes of ASTC blocks a write of a texture
+held as their decode is followed by (`astc_decodes`, ASTC textures below); the render pipeline states made whose fragment module interpolates an input at
 a sample (`sample_interpolating_states`), counted where a state's compiled content is made, once
 a content, from the translator's pipeline; the render contents' `VkPipeline`s linked from graphics
 pipeline libraries and the libraries made (`pipelines_linked`, `libraries_made`, with the live
@@ -5940,6 +5941,12 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   conformance crate). A whole level into a whole level between two heap textures is
   `Gap::OverlappingCopy` (below). Two slices or levels of one heap texture are one image's, and copy
   as any texture's.
+- `copy_texels_to_buffer` has no Metal counterpart: the bytes `copy_from_texture_to_buffer` copies,
+  and no other, by one dispatch of the runtime's own kernel, which reads the first level of a 2D
+  `RGBA8Unorm` or `BGRA8Unorm` texture through its element of set 1's sampled-image array. A
+  consumer calls it where it measured its driver's `vkCmdCopyImageToBuffer` to be slower; the
+  runtime picks it on no device. Any other copy goes by the command. Those the kernel makes count
+  in `Metrics::texel_copies`.
 - `copy_from_buffer` is `copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:`
   `sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:` and
   `copy_from_texture_to_buffer` is `copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:`

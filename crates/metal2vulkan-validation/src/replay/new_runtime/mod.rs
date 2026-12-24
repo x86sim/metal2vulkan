@@ -3541,6 +3541,7 @@ impl Backend for NewRuntime {
             ("home_moves", metrics.home_moves),
             ("stencil_bit_draws", metrics.stencil_bit_draws),
             ("sample_copies", metrics.sample_copies),
+            ("texel_copies", metrics.texel_copies),
             ("astc_decodes", metrics.astc_decodes),
             (
                 "sample_interpolating_states",

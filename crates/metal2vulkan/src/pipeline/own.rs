@@ -4,7 +4,8 @@
 //! field at offset 0, the device address (`u64`) of its parameter block in memory the consumer
 //! writes for the dispatch or draw ([`PushField::ArgumentTableAddress`]). A kernel is a compute
 //! stage, entry point `main`, dispatched with the workgroups the kernel names; one names no
-//! descriptor but [`OwnKernel::SamplesToBytes`], which reads set 1's sampled-image array, and
+//! descriptor but [`OwnKernel::SamplesToBytes`] and [`OwnKernel::TexelsToBytes`], which read set
+//! 1's sampled-image array, and
 //! [`OwnKernel::YCbCrStore`], which reads it and writes set 1's storage-image array.
 
 mod converted;
@@ -14,7 +15,7 @@ mod visibility;
 pub use converted::{ConvertedLayout, ConvertedPlanes, YCbCrStoreBlock};
 pub use samples::{
     own_draw, own_ycbcr_draw, OwnDrawModules, SampleAspect, SampleBytes, SampleWrite, TexelBytes,
-    YCbCrDraw,
+    TexelOrder, YCbCrDraw,
 };
 pub use visibility::VisibilityResults;
 
@@ -57,6 +58,13 @@ pub enum OwnKernel {
         /// reads at [`SampleBytes::LAYER_AT`]'s slice.
         arrayed: bool,
     },
+    /// A region of a single-sample 2D texture's first level of four 8-bit unsigned normalized
+    /// channels, read through its element of set 1's sampled-image array (binding 0) and stored
+    /// into memory at a device address: the bytes `vkCmdCopyImageToBuffer` writes, for a driver
+    /// whose copy command is slow. Its parameter block is [`SampleBytes`]'s (one sample, no
+    /// slice); it is dispatched with `ceil(width / 32) x ceil(height / 8)` workgroups, an
+    /// invocation four texels of a row. No Metal counterpart: Metal's blit copies them.
+    TexelsToBytes(TexelOrder),
     /// Visibility results written as a sum of occlusion query counts (Metal's
     /// `setVisibilityResultMode:offset:` of a pass whose rendering ended while a count ran, or
     /// whose `visibilityResultType` is `Accumulate`): workgroup `r` adds the counts record `r`
@@ -129,6 +137,7 @@ pub fn own_kernel(kernel: OwnKernel, profile: &DeviceProfile) -> Result<Vec<u32>
         OwnKernel::SamplesToBytes { aspect, arrayed } => {
             samples::samples_to_bytes(aspect, arrayed)?
         }
+        OwnKernel::TexelsToBytes(order) => samples::texels_to_bytes(order)?,
         OwnKernel::VisibilityResults => visibility::visibility_results()?,
         OwnKernel::YCbCrStore(planes) => converted::ycbcr_store(planes)?,
         OwnKernel::AstcDecode(decode) => crate::bind::astc_decode::kernel::astc_decode(decode)?,
@@ -244,7 +253,7 @@ fn execution_counts() -> BResult<TypedModule> {
 mod tests {
     use super::{
         execution_counts, own_kernel, own_ycbcr_draw, samples, ExecutionCounts, OwnKernel,
-        YCbCrDraw,
+        TexelOrder, YCbCrDraw,
     };
     use crate::spirv::interp::{run as interpret, Buffer, Config, Resources};
 
@@ -362,6 +371,18 @@ mod tests {
             }
         }
         assert!(!profiles.is_empty(), "no committed profile");
+    }
+
+    /// The kernel that stores a texture's texels verifies on every committed profile.
+    #[test]
+    fn the_texel_copy_is_valid_on_every_committed_profile() {
+        for (stem, profile) in &crate::spirv::testing::committed_profiles().expect("the profiles") {
+            for order in [TexelOrder::Rgba, TexelOrder::Bgra] {
+                if let Err(e) = own_kernel(OwnKernel::TexelsToBytes(order), profile) {
+                    panic!("{stem}: {e}");
+                }
+            }
+        }
     }
 
     /// Every helper draw for `RGB8_444_2P` and `RGB8_420_2P` passes `spirv-val` on every
