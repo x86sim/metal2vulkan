@@ -69,6 +69,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod samples;
+mod texels;
 
 /// No Metal counterpart as a type: the slice, mipmap level and origin a blit names in one
 /// texture, which Metal's calls take as three arguments (`sourceSlice:sourceLevel:sourceOrigin:`).

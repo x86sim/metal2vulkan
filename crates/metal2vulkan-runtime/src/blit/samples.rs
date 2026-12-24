@@ -38,7 +38,7 @@ use crate::over::Reached;
 use crate::own::{sample_write, DrawKey, SampleRun};
 use crate::pipeline::PUSH_STAGES;
 use crate::record::{memory_barrier, Reach};
-use crate::texture::{place, Attachment, Placed, Region, Texture, TextureObject};
+use crate::texture::{place, Placed, Region, Texture, TextureObject};
 use ash::vk;
 use metal2vulkan::metal::format as formats;
 use metal2vulkan::metal::TextureType;
@@ -75,14 +75,6 @@ impl Samples {
         }
         .block()
     }
-}
-
-/// The runtime's own work a copy records, its pipeline made.
-enum Work {
-    /// The kernel into the buffer, and the texture's element it reads.
-    Dispatch(vk::Pipeline, u32),
-    /// The draw into the texture, what it is made for and the attachment it renders.
-    Draw(vk::Pipeline, DrawKey, Attachment),
 }
 
 /// The aspect a copy of `option` moves of a multisample texture of `side`, and the unit it moves
@@ -263,26 +255,33 @@ impl BlitCommandEncoder {
         };
         // The pipeline first: a refusal records nothing.
         let core = Arc::clone(self.parts().0);
-        let work = match element {
-            Some(element) => {
-                let texture_type = texture.descriptor().texture_type;
-                let kernel = OwnKernel::SamplesToBytes {
-                    aspect: samples.aspect,
-                    arrayed: texture_type == TextureType::Type2DMultisampleArray,
-                };
-                Work::Dispatch(core.own.pipeline(&core, kernel)?, element)
-            }
-            None => {
-                let [level, layer] = [samples.placed.level, samples.placed.layer];
-                let attachment = texture.attachment_view(level, layer, None, 1)?;
-                let key = DrawKey {
-                    write: sample_write(&core, samples.aspect),
-                    format: attachment.format,
-                    samples: attachment.samples,
-                };
-                Work::Draw(core.own.draw(&core, key)?, key, attachment)
-            }
+        if let Some(element) = element {
+            let kernel = OwnKernel::SamplesToBytes {
+                aspect: samples.aspect,
+                arrayed: texture.descriptor().texture_type == TextureType::Type2DMultisampleArray,
+            };
+            let pipeline = core.own.pipeline(&core, kernel)?;
+            let units = samples.placed.size[0] * samples.samples;
+            let groups = [
+                units.div_ceil(SampleBytes::WORKGROUP),
+                samples.placed.size[1],
+            ];
+            let block = samples.block(element, 0);
+            // SAFETY: the texture's element is its own, its image at home, the layout the element
+            // names; the region lies in the texture and its units in the buffer's device range
+            // (`check`).
+            unsafe { self.kernel_into_buffer(texture, buffer, pipeline, &block, groups)? };
+            self.building().count(Metric::SampleCopies);
+            return Ok(());
+        }
+        let [level, layer] = [samples.placed.level, samples.placed.layer];
+        let attachment = texture.attachment_view(level, layer, None, 1)?;
+        let key = DrawKey {
+            write: sample_write(&core, samples.aspect),
+            format: attachment.format,
+            samples: attachment.samples,
         };
+        let pipeline = core.own.draw(&core, key)?;
         let building = self.building();
         // The copy's segment marks what it does and takes the copies back owed to it, as a copy
         // command's does (`record_buffer_copies`).
@@ -292,184 +291,204 @@ impl BlitCommandEncoder {
         let mut backs = Vec::new();
         building.managed_reach(buffer, &mut backs);
         building.managed_backs(backs)?;
-        match into_image {
-            true => building.wrote_texture_managed(texture),
-            false => building.wrote_managed(buffer),
-        }
-        let (into, out) = match into_image {
-            true => (Access::Write, Access::Read),
-            false => (Access::Read, Access::Write),
-        };
+        building.wrote_texture_managed(texture);
         if building.aliased() {
             building.places(|| {
                 [
-                    (texture.object().placement(), into),
-                    (buffer.object().placement(), out),
+                    (texture.object().placement(), Access::Write),
+                    (buffer.object().placement(), Access::Read),
                 ]
                 .into_iter()
             })?;
         }
-        let overs = match into_image {
-            true => [
-                (Reached::Texture(texture.object()), Access::ReadWrite),
-                (Reached::Buffer(buffer.span()), Access::Read),
-            ],
-            false => [
-                (Reached::Texture(texture.object()), Access::Read),
-                (Reached::Buffer(buffer.span()), Access::ReadWrite),
-            ],
-        };
+        let overs = [
+            (Reached::Texture(texture.object()), Access::ReadWrite),
+            (Reached::Buffer(buffer.span()), Access::Read),
+        ];
         building.overs_before(overs, false)?;
         let command = building.ordered_command()?;
         building.overs_after(overs, false);
-        let host = match into_image {
-            true => texture.host_reads(),
-            false => buffer.is_shared(),
-        };
-        if host {
+        if texture.host_reads() {
             building.wrote_host();
         }
-        match into_image {
-            true => building.wrote_texture(texture),
-            false => building.wrote_buffer(buffer),
-        }
+        building.wrote_texture(texture);
         let earlier = [memory_barrier(Reach::Commands)];
         let device = &core.device;
-        match work {
-            Work::Dispatch(pipeline, element) => {
-                let placed = building.write_ring_placed(&samples.block(element, 0))?;
-                let push = placed.address.to_le_bytes();
-                let units = samples.placed.size[0] * samples.samples;
-                // SAFETY: the command buffer records outside any rendering and keeps the texture
-                // and the buffer until it retires; the pipeline is the device's own kernel, of
-                // its layout, its one push field in the layout's push range; its block lies in
-                // the ring, which the command buffer keeps; the texture's element is its own,
-                // its image at home, the layout the element names; the region lies in the
-                // texture and its units in the buffer's device range (`check`).
-                unsafe {
-                    device.cmd_pipeline_barrier2(
-                        command,
-                        &vk::DependencyInfo::default().memory_barriers(&earlier),
-                    );
-                    building.bind_compute(&core, command, pipeline);
-                    if building.push_needed(&push) {
-                        device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &push);
-                    }
-                    device.cmd_dispatch(
-                        command,
-                        units.div_ceil(SampleBytes::WORKGROUP),
-                        samples.placed.size[1],
-                        1,
-                    );
-                }
-                building.count(Metric::BlitBarriers);
-                building.barrier(command, Reach::Commands, Metric::BlitBarriers);
-            }
-            Work::Draw(pipeline, key, attachment) => {
-                let depth = key.write == SampleWrite::Depth16;
-                building.hold_attachment_view(&attachment);
-                let stage = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
-                let access = vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
-                // The attachment layout, or the general one, home, under unified image layouts.
-                let layout = core.home(vk::ImageLayout::ATTACHMENT_OPTIMAL);
-                let [away, back] = texture.moved(&samples.placed, layout, (stage, access));
-                let (away, back) = ([away], [back]);
-                // The draw's writes visible to every later command through any resource that
-                // shares the texture's memory too, as a copy's are (`close`).
-                let written = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(stage)
-                    .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .dst_access_mask(
-                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                    )];
-                let draws = key.draws();
-                let mut blocks = Vec::with_capacity(draws.len());
-                for &(bit, ..) in &draws {
-                    blocks.push(building.write_ring_placed(&samples.block(0, bit))?.address);
-                }
-                let [x, y, _] = samples.placed.origin;
-                let [width, height, _] = samples.placed.size;
-                // Inside a level, whose extent the image format query bounds far below 2^31.
-                let area = vk::Rect2D {
-                    offset: vk::Offset2D {
-                        x: x as i32,
-                        y: y as i32,
-                    },
-                    extent: vk::Extent2D { width, height },
-                };
-                let target = vk::RenderingAttachmentInfo::default()
-                    .image_view(attachment.view)
-                    .image_layout(layout)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
-                    .store_op(vk::AttachmentStoreOp::STORE);
-                let info = vk::RenderingInfo::default()
-                    .render_area(area)
-                    .layer_count(1);
-                let info = match depth {
-                    true => info.depth_attachment(&target),
-                    false => info.stencil_attachment(&target),
-                };
-                let [level_width, level_height] = attachment.extent;
-                let viewport = vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: level_width as f32,
-                    height: level_height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                };
-                let faces = vk::StencilFaceFlags::FRONT_AND_BACK;
-                // SAFETY: the command buffer records outside any rendering and keeps the texture,
-                // its attachment view and the buffer until it retires; the view is of the placed
-                // level and layer, every aspect, in `layout` between the barriers, and the render
-                // area lies in it; the pipeline is the device's own draw, made for the view's
-                // format and samples and the one attachment the rendering sets, of the device's
-                // layout, its one push field in the layout's push range; each block lies in the
-                // ring, which the command buffer keeps.
-                unsafe {
-                    device.cmd_pipeline_barrier2(
-                        command,
-                        &vk::DependencyInfo::default()
-                            .memory_barriers(&earlier)
-                            .image_memory_barriers(&away),
-                    );
-                    device.cmd_begin_rendering(command, &info);
-                    device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                    // A program's later draw binds its own pipeline again.
-                    building.own_graphics_bound(pipeline);
-                    device.cmd_set_viewport(command, 0, &[viewport]);
-                    device.cmd_set_scissor(command, 0, &[area]);
-                    for (&(_, reference, mask), &block) in draws.iter().zip(&blocks) {
-                        if !depth {
-                            device.cmd_set_stencil_reference(command, faces, reference);
-                            device.cmd_set_stencil_write_mask(command, faces, mask);
-                        }
-                        let push = block.to_le_bytes();
-                        if building.push_needed(&push) {
-                            device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &push);
-                        }
-                        device.cmd_draw(command, 3, 1, 0, 0);
-                    }
-                    device.cmd_end_rendering(command);
-                    device.cmd_pipeline_barrier2(
-                        command,
-                        &vk::DependencyInfo::default()
-                            .memory_barriers(&written)
-                            .image_memory_barriers(&back),
-                    );
-                }
-                for _ in 1..draws.len() {
-                    building.count(Metric::StencilBitDraws);
-                }
-                building.count(Metric::BlitBarriers);
-                building.count(Metric::BlitBarriers);
-                building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
-            }
+        let depth = key.write == SampleWrite::Depth16;
+        building.hold_attachment_view(&attachment);
+        let stage = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+        let access = vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        // The attachment layout, or the general one, home, under unified image layouts.
+        let layout = core.home(vk::ImageLayout::ATTACHMENT_OPTIMAL);
+        let [away, back] = texture.moved(&samples.placed, layout, (stage, access));
+        let (away, back) = ([away], [back]);
+        // The draw's writes visible to every later command through any resource that
+        // shares the texture's memory too, as a copy's are (`close`).
+        let written = [vk::MemoryBarrier2::default()
+            .src_stage_mask(stage)
+            .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        let draws = key.draws();
+        let mut blocks = Vec::with_capacity(draws.len());
+        for &(bit, ..) in &draws {
+            blocks.push(building.write_ring_placed(&samples.block(0, bit))?.address);
         }
+        let [x, y, _] = samples.placed.origin;
+        let [width, height, _] = samples.placed.size;
+        // Inside a level, whose extent the image format query bounds far below 2^31.
+        let area = vk::Rect2D {
+            offset: vk::Offset2D {
+                x: x as i32,
+                y: y as i32,
+            },
+            extent: vk::Extent2D { width, height },
+        };
+        let target = vk::RenderingAttachmentInfo::default()
+            .image_view(attachment.view)
+            .image_layout(layout)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let info = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1);
+        let info = match depth {
+            true => info.depth_attachment(&target),
+            false => info.stencil_attachment(&target),
+        };
+        let [level_width, level_height] = attachment.extent;
+        let viewport = vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: level_width as f32,
+            height: level_height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let faces = vk::StencilFaceFlags::FRONT_AND_BACK;
+        // SAFETY: the command buffer records outside any rendering and keeps the texture,
+        // its attachment view and the buffer until it retires; the view is of the placed
+        // level and layer, every aspect, in `layout` between the barriers, and the render
+        // area lies in it; the pipeline is the device's own draw, made for the view's
+        // format and samples and the one attachment the rendering sets, of the device's
+        // layout, its one push field in the layout's push range; each block lies in the
+        // ring, which the command buffer keeps.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default()
+                    .memory_barriers(&earlier)
+                    .image_memory_barriers(&away),
+            );
+            device.cmd_begin_rendering(command, &info);
+            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            // A program's later draw binds its own pipeline again.
+            building.own_graphics_bound(pipeline);
+            device.cmd_set_viewport(command, 0, &[viewport]);
+            device.cmd_set_scissor(command, 0, &[area]);
+            for (&(_, reference, mask), &block) in draws.iter().zip(&blocks) {
+                if !depth {
+                    device.cmd_set_stencil_reference(command, faces, reference);
+                    device.cmd_set_stencil_write_mask(command, faces, mask);
+                }
+                let push = block.to_le_bytes();
+                if building.push_needed(&push) {
+                    device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &push);
+                }
+                device.cmd_draw(command, 3, 1, 0, 0);
+            }
+            device.cmd_end_rendering(command);
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default()
+                    .memory_barriers(&written)
+                    .image_memory_barriers(&back),
+            );
+        }
+        for _ in 1..draws.len() {
+            building.count(Metric::StencilBitDraws);
+        }
+        building.count(Metric::BlitBarriers);
+        building.count(Metric::BlitBarriers);
+        building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
         building.count(Metric::SampleCopies);
+        Ok(())
+    }
+
+    /// Records a dispatch of `groups` workgroups of `pipeline`, a kernel of the runtime's own that
+    /// reads `texture` through its element of set 1's sampled-image array and stores into `buffer`
+    /// at its device address, as `block`, its parameter block, says; between the two barriers of a
+    /// copy command.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    ///
+    /// # Safety
+    ///
+    /// `pipeline` is the device's own kernel, of its layout. The element `block` names is
+    /// `texture`'s, which names the image's home layout. What the kernel reads lies in the
+    /// texture, and what it stores in the buffer's device range.
+    pub(super) unsafe fn kernel_into_buffer(
+        &mut self,
+        texture: &Texture,
+        buffer: &Buffer,
+        pipeline: vk::Pipeline,
+        block: &[u8],
+        groups: [u32; 2],
+    ) -> Result<(), Error> {
+        let core = Arc::clone(self.parts().0);
+        let building = self.building();
+        // The copy's segment marks what it does and takes the copies back owed to it, as a copy
+        // command's does (`record_buffer_copies`).
+        building.open_segment()?;
+        building.keep_texture(texture);
+        building.keep(buffer);
+        let mut backs = Vec::new();
+        building.managed_reach(buffer, &mut backs);
+        building.managed_backs(backs)?;
+        building.wrote_managed(buffer);
+        if building.aliased() {
+            building.places(|| {
+                [
+                    (texture.object().placement(), Access::Read),
+                    (buffer.object().placement(), Access::Write),
+                ]
+                .into_iter()
+            })?;
+        }
+        let overs = [
+            (Reached::Texture(texture.object()), Access::Read),
+            (Reached::Buffer(buffer.span()), Access::ReadWrite),
+        ];
+        building.overs_before(overs, false)?;
+        let command = building.ordered_command()?;
+        building.overs_after(overs, false);
+        if buffer.is_shared() {
+            building.wrote_host();
+        }
+        building.wrote_buffer(buffer);
+        let earlier = [memory_barrier(Reach::Commands)];
+        let placed = building.write_ring_placed(block)?;
+        let push = placed.address.to_le_bytes();
+        let device = &core.device;
+        // SAFETY: the command buffer records outside any rendering and keeps the texture and the
+        // buffer until it retires; the pipeline's one push field lies in the layout's push range;
+        // its block lies in the ring, which the command buffer keeps; the rest is the caller's
+        // contract.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().memory_barriers(&earlier),
+            );
+            building.bind_compute(&core, command, pipeline);
+            if building.push_needed(&push) {
+                device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &push);
+            }
+            device.cmd_dispatch(command, groups[0], groups[1], 1);
+        }
+        building.count(Metric::BlitBarriers);
+        building.barrier(command, Reach::Commands, Metric::BlitBarriers);
         Ok(())
     }
 }

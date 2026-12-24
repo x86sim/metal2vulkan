@@ -1321,6 +1321,7 @@ labels! {
     SwizzledRenderTargetShadowNoFetchSlots = "swizzled_render_target_shadow_no_fetch_slots",
     SynchronizeOverManaged = "synchronize_over_managed",
     TakeSplit = "take_split",
+    TexelCopies = "texel_copies",
     TextureAccesses = "texture_accesses",
     TextureAtomics = "texture_atomics",
     TextureAtomicsWithoutFormatlessReads = "texture_atomics_without_formatless_reads",

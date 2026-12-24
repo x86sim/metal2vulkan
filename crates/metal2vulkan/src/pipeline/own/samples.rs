@@ -106,6 +106,17 @@ impl TexelBytes {
     }
 }
 
+/// The order of a texel's four 8-bit channels in memory ([`OwnKernel::TexelsToBytes`]).
+///
+/// [`OwnKernel::TexelsToBytes`]: super::OwnKernel::TexelsToBytes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TexelOrder {
+    /// Red first, `R8G8B8A8_UNORM`.
+    Rgba,
+    /// Blue first, `B8G8R8A8_UNORM`.
+    Bgra,
+}
+
 impl SampleAspect {
     /// The bytes of one sample's unit.
     pub fn unit(self) -> u32 {
@@ -196,6 +207,9 @@ impl SampleBytes {
     pub const BYTES: u32 = 48;
     /// The invocations of one of the kernel's workgroups, along x.
     pub const WORKGROUP: u32 = 64;
+    /// The texels one workgroup of [`OwnKernel::TexelsToBytes`](super::OwnKernel::TexelsToBytes)
+    /// stores, along x and along y.
+    pub const TEXELS: [u32; 2] = [32, 8];
 }
 
 /// The SPIR-V of a copy in's draw for a device of `profile`, each entry point `main`, verified as
@@ -729,6 +743,7 @@ pub(super) fn f32_value(fb: &mut FunctionBuilder<'_>, f32_: TypeId, v: f32) -> B
 }
 
 /// The common types.
+#[derive(Clone, Copy)]
 pub(super) struct Types {
     pub(super) u8_: TypeId,
     pub(super) u16_: TypeId,
@@ -827,11 +842,11 @@ fn load_low(fb: &mut FunctionBuilder<'_>, t: &Types, from: Value, bytes: u32) ->
     }
 }
 
-/// The code of an unsigned normalized depth of `steps` steps nearest `depth`, as a `u32`: exact
+/// The code of an unsigned normalized value of `steps` steps nearest `value`, as a `u32`: exact
 /// from any fetch within half a code of `c / steps`.
-fn depth_code(fb: &mut FunctionBuilder<'_>, t: &Types, depth: Value, steps: f32) -> BResult<Value> {
+fn unorm_code(fb: &mut FunctionBuilder<'_>, t: &Types, value: Value, steps: f32) -> BResult<Value> {
     let scale = f32_value(fb, t.f32_, steps)?;
-    let scaled = fb.binary(BinOp::FMul, depth, scale)?;
+    let scaled = fb.binary(BinOp::FMul, value, scale)?;
     let code = fb.glsl(GlslOp::RoundEven, &[scaled])?;
     fb.convert(ConvOp::ConvertFToU, code, t.u32_)
 }
@@ -954,11 +969,11 @@ pub(super) fn samples_to_bytes(aspect: SampleAspect, arrayed: bool) -> BResult<T
         match aspect {
             SampleAspect::Stencil => store_low(fb, &t, to, first, 1)?,
             SampleAspect::Depth16 => {
-                let code = depth_code(fb, &t, first, 65535.0)?;
+                let code = unorm_code(fb, &t, first, 65535.0)?;
                 store_low(fb, &t, to, code, 2)?;
             }
             SampleAspect::Depth24 => {
-                let code = depth_code(fb, &t, first, 16777215.0)?;
+                let code = unorm_code(fb, &t, first, 16777215.0)?;
                 store_low(fb, &t, to, code, 4)?;
             }
             SampleAspect::Depth32 => {
@@ -988,6 +1003,153 @@ pub(super) fn samples_to_bytes(aspect: SampleAspect, arrayed: bool) -> BResult<T
             y: 1,
             z: 1,
         }],
+    )?;
+    mb.finalize()
+}
+
+/// [`OwnKernel::TexelsToBytes`](super::OwnKernel::TexelsToBytes) of `order`: invocation `(i, y)`
+/// stores texels `4 i` to `4 i + 3` of the region's row `y`, as one vector where all four lie in
+/// it, so it writes no byte past the region's.
+pub(super) fn texels_to_bytes(order: TexelOrder) -> BResult<TypedModule> {
+    let mut mb = ModuleBuilder::new();
+    let t = types(&mut mb)?;
+    let vector = |elem, len| Type::Vector { elem, len };
+    let uvec3 = mb.ty(vector(t.u32_, 3))?;
+    let uvec4 = mb.ty(vector(t.u32_, 4))?;
+    let ivec2 = mb.ty(vector(t.i32_, 2))?;
+    let void = mb.ty(Type::Void)?;
+    let image = mb.ty(Type::Image(ImageType {
+        sampled_type: t.f32_,
+        dim: Dim::D2,
+        depth: false,
+        arrayed: false,
+        multisampled: false,
+        usage: ImageUsage::Sampled,
+        format: crate::spv::ImageFormat::Unknown,
+    }))?;
+    let images = mb.ty(Type::RuntimeArray {
+        elem: image,
+        stride: None,
+    })?;
+    let heap = mb.resource(
+        ResourceSlot {
+            stage: Stage::Kernel,
+            kind: ResourceKind::Heap(HandleClass::Image(ImageHandleClass {
+                dim: ImageDim::D2,
+                arrayed: false,
+                multisampled: false,
+                sampled_type: SampledType::Float,
+                depth_compare: false,
+                access: ImageAccess::Sampled,
+                format: StorageFormatClass::NotStorage,
+            })),
+            index: 0,
+        },
+        StorageClass::UniformConstant,
+        images,
+    )?;
+    let field = mb.push_member(PushField::ArgumentTableAddress, t.u64_, 0)?;
+    let push = mb.push_global()?;
+    let invocation = mb.builtin(crate::spv::BuiltIn::GlobalInvocationId, IoDir::Input, uvec3)?;
+    let mut fb = mb.function(void)?;
+    let push = fb.module().global_value(push)?;
+    let block = block_address(&mut fb, push, field.index)?;
+    let address_at = fb.device_place_read_only(block, t.u64_)?;
+    let address = fb.load(address_at, aligned(8))?;
+    let row = word(&mut fb, &t, block, SampleBytes::ROW_AT)?;
+    let x0 = word(&mut fb, &t, block, SampleBytes::ORIGIN_AT)?;
+    let y0 = word(&mut fb, &t, block, SampleBytes::ORIGIN_AT + 4)?;
+    let width = word(&mut fb, &t, block, SampleBytes::WIDTH_AT)?;
+    let height = word(&mut fb, &t, block, SampleBytes::HEIGHT_AT)?;
+    let index = word(&mut fb, &t, block, SampleBytes::TEXTURE_AT)?;
+    let invocation = fb.module().global_value(invocation)?;
+    let invocation = fb.load(invocation, MemAccess::default())?;
+    let i = fb.composite_extract(invocation, &[0])?;
+    let y = fb.composite_extract(invocation, &[1])?;
+    let four = k32(&mut fb, 4)?;
+    let first = fb.binary(BinOp::IMul, i, four)?;
+    let across = fb.binary(BinOp::ULessThan, first, width)?;
+    let down = fb.binary(BinOp::ULessThan, y, height)?;
+    let inside = fb.binary(BinOp::LogicalAnd, across, down)?;
+    let heap = fb.module().global_value(heap)?;
+    let arm = Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+        let element = fb.access_chain(heap, &[index])?;
+        let image = fb.load(element, MemAccess::default())?;
+        let zero = k32(fb, 0)?;
+        let zero = fb.convert(ConvOp::Bitcast, zero, t.i32_)?;
+        let ty = fb.binary(BinOp::IAdd, y0, y)?;
+        let ty = fb.convert(ConvOp::Bitcast, ty, t.i32_)?;
+        let line = fb.binary(BinOp::IMul, y, row)?;
+        let along = fb.binary(BinOp::IMul, first, four)?;
+        let offset = fb.binary(BinOp::IAdd, line, along)?;
+        let to = advance(fb, &t, address, offset)?;
+        // Texel `first + n` as its word.
+        let texel = move |fb: &mut FunctionBuilder<'_>, n: u32| -> BResult<Value> {
+            let n = k32(fb, n)?;
+            let x = fb.binary(BinOp::IAdd, first, n)?;
+            let x = fb.binary(BinOp::IAdd, x0, x)?;
+            let x = fb.convert(ConvOp::Bitcast, x, t.i32_)?;
+            let at = fb.composite_construct(ivec2, &[x, ty])?;
+            let ops = ImageOperands {
+                lod: Some(zero),
+                ..ImageOperands::default()
+            };
+            let texel = fb.fetch(image, at, &ops)?;
+            let channels = match order {
+                TexelOrder::Rgba => [0, 1, 2, 3],
+                TexelOrder::Bgra => [2, 1, 0, 3],
+            };
+            let mut word = None;
+            for (byte, channel) in (0u32..).zip(channels) {
+                let value = fb.composite_extract(texel, &[channel])?;
+                let code = unorm_code(fb, &t, value, 255.0)?;
+                let shift = k32(fb, 8 * byte)?;
+                let code = fb.binary(BinOp::ShiftLeftLogical, code, shift)?;
+                word = Some(match word {
+                    None => code,
+                    Some(low) => fb.binary(BinOp::BitwiseOr, low, code)?,
+                });
+            }
+            Ok(word.expect("four channels"))
+        };
+        let left = fb.binary(BinOp::ISub, width, first)?;
+        let three = k32(fb, 3)?;
+        let whole = fb.binary(BinOp::ULessThan, three, left)?;
+        let all = Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+            let mut words = Vec::with_capacity(4);
+            for n in 0..4 {
+                words.push(texel(fb, n)?);
+            }
+            let words = fb.composite_construct(uvec4, &words)?;
+            let to = fb.device_place(to, uvec4)?;
+            fb.store(to, words, aligned(4))?;
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        });
+        let some = Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+            for n in 0..3 {
+                let at = k32(fb, n)?;
+                let held = fb.binary(BinOp::ULessThan, at, left)?;
+                let one = Box::new(move |fb: &mut FunctionBuilder<'_>, _: &mut ()| {
+                    let word = texel(fb, n)?;
+                    let to = lane_address(fb, &t, to, n)?;
+                    store_low(fb, &t, to, word, 4)?;
+                    Ok(ArmEnd::FallThrough(Vec::new()))
+                });
+                fb.if_(&mut (), held, one, None)?;
+            }
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        });
+        fb.if_(&mut (), whole, all, Some(some))?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    fb.if_(&mut (), inside, arm, None)?;
+    fb.ret(None)?;
+    let f = fb.finish()?;
+    let [x, y] = SampleBytes::TEXELS;
+    mb.entry(
+        ExecModel::GLCompute,
+        f,
+        vec![ExecMode::LocalSize { x: x / 4, y, z: 1 }],
     )?;
     mb.finalize()
 }

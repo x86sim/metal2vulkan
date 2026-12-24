@@ -460,6 +460,8 @@ pub(crate) enum Metric {
     StencilBitDraws,
     /// [`Metrics::sample_copies`].
     SampleCopies,
+    /// [`Metrics::texel_copies`].
+    TexelCopies,
     /// [`Metrics::astc_decodes`].
     AstcDecodes,
     /// [`Metrics::sample_interpolating_states`].
@@ -638,6 +640,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::HeapMoves,
     Metric::StencilBitDraws,
     Metric::SampleCopies,
+    Metric::TexelCopies,
     Metric::AstcDecodes,
     Metric::SampleInterpolatingStates,
     Metric::RenderingInterrupts,
@@ -1412,6 +1415,7 @@ struct Atomics {
     heap_moves: AtomicU64,
     stencil_bit_draws: AtomicU64,
     sample_copies: AtomicU64,
+    texel_copies: AtomicU64,
     astc_decodes: AtomicU64,
     sample_interpolating_states: AtomicU64,
     rendering_interrupts: AtomicU64,
@@ -1739,6 +1743,7 @@ impl Counters {
             Metric::HeapMoves => &a.heap_moves,
             Metric::StencilBitDraws => &a.stencil_bit_draws,
             Metric::SampleCopies => &a.sample_copies,
+            Metric::TexelCopies => &a.texel_copies,
             Metric::AstcDecodes => &a.astc_decodes,
             Metric::SampleInterpolatingStates => &a.sample_interpolating_states,
             Metric::RenderingInterrupts => &a.rendering_interrupts,
@@ -3359,6 +3364,7 @@ impl Counters {
             heap_moves: a.heap_moves.load(Relaxed),
             stencil_bit_draws: a.stencil_bit_draws.load(Relaxed),
             sample_copies: a.sample_copies.load(Relaxed),
+            texel_copies: a.texel_copies.load(Relaxed),
             astc_decodes: a.astc_decodes.load(Relaxed),
             sample_interpolating_states: a.sample_interpolating_states.load(Relaxed),
             rendering_interrupts: a.rendering_interrupts.load(Relaxed),
@@ -5389,6 +5395,11 @@ pub struct Metrics {
     /// the runtime's own draw into the texture, or one dispatch of its own kernel into the buffer.
     /// No Metal counterpart: Metal's blit copies them.
     pub sample_copies: u64,
+    /// Copies of a texture's texels into a buffer that one dispatch of the runtime's own kernel
+    /// made in place of `vkCmdCopyImageToBuffer`, for a consumer that asked for it
+    /// ([`BlitCommandEncoder::copy_texels_to_buffer`](crate::BlitCommandEncoder::copy_texels_to_buffer)).
+    /// No Metal counterpart.
+    pub texel_copies: u64,
     /// Decodes of an ASTC texture's blocks into its image, one for each region a copy or
     /// [`Texture::replace_region`](crate::Texture::replace_region) wrote, on a device without the
     /// texture's format: each a dispatch of the runtime's own kernel between a copy of the blocks
