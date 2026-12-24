@@ -2339,11 +2339,15 @@ impl Caches {
 
     /// Called under the exclusive creations guard on the reaper thread.
     fn should_write(&self, size: u64, written: u64, idle: bool, now: u64) -> bool {
-        if size <= written {
+        let delta = size.saturating_sub(written);
+        let mut pipelines = lock(&self.pipelines);
+        // A driver may go on adding code to its cache after the creations.
+        if !idle && !pipelines.idle_used {
+            self.idle_pending.store(true, Relaxed);
+        }
+        if delta == 0 {
             return false;
         }
-        let delta = size - written;
-        let mut pipelines = lock(&self.pipelines);
         let ordinary = match pipelines.persistence {
             Persistence::Unpersisted => true,
             Persistence::Cold => {
@@ -2366,11 +2370,7 @@ impl Caches {
             }
             return true;
         }
-        if pipelines.idle_used || delta < written / 8 {
-            return false;
-        }
-        if !idle {
-            self.idle_pending.store(true, Relaxed);
+        if !idle || pipelines.idle_used || delta < MIN_WRITE_DELTA.min(written / 8) {
             return false;
         }
         pipelines.idle_used = true;
@@ -2533,10 +2533,12 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
 fn one_idle_checkpoint_keeps_subthreshold_growth() {
     let c = Caches::new(None, 1000, &Counters::new());
     lock(&c.pipelines).install_seeded(vk::PipelineCache::null(), 800);
+    // Any look arms the 10 s idle checkpoint: the driver may add code after the last creation.
     assert!(!c.should_write(800, 800, false, 0));
-    assert!(!c.should_write(899, 800, false, 0));
-    assert_eq!(c.look_in(0), None);
-    // Warm growth between 1/8 and 1/4 arms the 10 s idle checkpoint.
+    assert_eq!(c.look_in(0), Some(Duration::from_nanos(IDLE_NANOS)));
+    assert!(!c.should_write(800, 800, true, 0));
+    assert!(!c.should_write(899, 800, true, 0));
+    // Warm growth between 1/8 and 1/4 waits for it.
     assert!(!c.should_write(900, 800, false, 0));
     assert_eq!(c.look_in(0), Some(Duration::from_nanos(IDLE_NANOS)));
     c.created.store(IDLE_NANOS, Relaxed);
@@ -2553,6 +2555,15 @@ fn one_idle_checkpoint_keeps_subthreshold_growth() {
     assert!(!c.should_write(1150, 999, false, IDLE_NANOS * 2));
     assert_eq!(c.look_in(IDLE_NANOS * 2), None);
     assert!(c.should_write(1250, 1000, false, IDLE_NANOS * 2));
+}
+
+#[test]
+fn idle_checkpoint_keeps_little_growth_of_a_large_cache() {
+    let c = Caches::new(None, 1000, &Counters::new());
+    let seed = 64 * 1024 * 1024;
+    lock(&c.pipelines).install_seeded(vk::PipelineCache::null(), seed);
+    assert!(!c.should_write(seed + MIN_WRITE_DELTA - 1, seed, true, 0));
+    assert!(c.should_write(seed + MIN_WRITE_DELTA, seed, true, 0));
 }
 
 #[test]
@@ -2638,12 +2649,15 @@ fn cold_boot_initial_write_throttling_and_replacement_reset() {
     assert!(!c.should_write(header_len, header_len, false, 1_000_000_000));
 
     // The first quiet look after an unpersisted cache grows writes immediately, even below
-    // MIN_WRITE_DELTA, without arming or consuming the one-shot idle checkpoint.
+    // MIN_WRITE_DELTA, without consuming the one-shot idle checkpoint, which it arms.
     let first_size = 4 * 1024;
     let first_write_at = 1_000_000_000;
     assert!(c.should_write(first_size, header_len, false, first_write_at));
     assert!(!lock(&c.pipelines).idle_used);
-    assert_eq!(c.look_in(first_write_at), None);
+    assert_eq!(
+        c.look_in(first_write_at),
+        Some(Duration::from_nanos(IDLE_NANOS - first_write_at))
+    );
     lock(&c.pipelines).record_write(first_size, first_write_at);
     assert_eq!(lock(&c.pipelines).persistence, Persistence::Cold);
 
