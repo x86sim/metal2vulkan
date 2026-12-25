@@ -2433,8 +2433,19 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(capabilities.queue_family)
             .queue_priorities(&priorities)];
+        // SAFETY: the caller's contract.
+        let version = unsafe { instance.get_physical_device_properties(physical) }.api_version;
+        let below = version < crate::floor::VERSION;
         let mut features = capabilities.features;
-        let mut features = features.chain(|name| capabilities.extensions.contains(&name));
+        // x86Sim: a Vulkan 1.2 device takes its 1.3 features through the promoted extensions'
+        // structures, as device creation gives them (`Device::new`).
+        if below {
+            features.promoted = crate::floor::Promoted::of(&features.vulkan13);
+        }
+        let mut features = features.chain(|name| match name == crate::floor::VULKAN_1_3 {
+            true => !below,
+            false => capabilities.extensions.contains(&name),
+        });
         let extensions: Vec<*const c_char> = capabilities
             .extensions
             .iter()
@@ -2447,6 +2458,12 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         // SAFETY: the caller's contract; `info` and what it points to live through the call.
         let device = unsafe { instance.create_device(physical, &info, None) }
             .map_err(|error| format!("creating the device with the floor's features: {error}"))?;
+        // Its Vulkan 1.3 commands by their promoted extensions' names (`crate::vk12`).
+        let device = match below {
+            // SAFETY: the device was made from `instance` just now, of Vulkan 1.2.
+            true => unsafe { crate::vk12::reload(instance, &device) },
+            false => device,
+        };
         // SAFETY: `device` was created from `physical` with `capabilities.features`.
         let memory = unsafe { memory_types(&device, capabilities) };
         // SAFETY: nothing made from `device` is alive.
