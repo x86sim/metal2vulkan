@@ -739,10 +739,12 @@ mod on_device {
             match reads {
                 Reads::Objects => {
                     assert!(in_order, "{name}: every sample {want:#x}: {words:x?}");
+                    // A multisampled draw is split one draw a primitive (`FetchOrder::Split`), its
+                    // first read ordered after the clear by a barrier in place.
                     let want = Counted {
                         split: primitives,
                         unordered: 0,
-                        in_pass_barriers: reads.barriers(primitives),
+                        in_pass_barriers: reads.barriers(primitives) + 1,
                         loop_reads: 0,
                     };
                     assert_eq!(counted, want, "{name}: render pass objects");

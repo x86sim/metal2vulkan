@@ -945,14 +945,15 @@ fn each_low_limit_is_named() {
             4000,
         ),
         (
-            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 6 * 65_536 + 7,
+            // x86Sim: one more for the occupancy words, the floor's device having no null descriptors.
+            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 6 * 65_536 + 8,
             "maxPerStageUpdateAfterBindResources",
-            6 * 65_536 + 8,
+            6 * 65_536 + 9,
         ),
         (
-            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 23_999,
+            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 24_000,
             "maxUpdateAfterBindDescriptorsInAllPools",
-            6 * 65_536 + 24_000,
+            6 * 65_536 + 24_001,
         ),
         (
             |d| d.properties.limits.max_compute_work_group_invocations = 1023,

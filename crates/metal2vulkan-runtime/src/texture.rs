@@ -5751,9 +5751,10 @@ fn form(
     } else if !viewed(pf, mapping.emulation) {
         return Err(gap(TextureFormatCause::Conversion));
     }
-    // The blocks are kept by array layer, which a 3D texture's slices are not.
+    // The blocks are kept by array layer, which a 3D texture's slices are not, and a block is no
+    // sample: a multisampled texture of the format is refused, as on a device without its decode.
     let decoded = astc::decoded(pf, mapping.emulation).is_some();
-    if decoded && d.texture_type == TextureType::Type3D {
+    if decoded && (d.texture_type == TextureType::Type3D || d.sample_count > 1) {
         return Err(gap(TextureFormatCause::Conversion));
     }
     let direct = mapping.emulation == FormatEmulation::Direct
