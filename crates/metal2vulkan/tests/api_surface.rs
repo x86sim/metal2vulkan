@@ -286,6 +286,7 @@ surface! {
         struct FunctionProperties N;
         struct FunctionReflection N;
         struct ObjectPayloadBinding N;
+        struct OpaqueShape E;
         struct PointerType N;
         struct RenderPipelineReflection N;
         struct StructMember N;
@@ -333,6 +334,7 @@ surface! {
         struct SampleBytes E;
         enum SampleWrite E;
         enum TexelBytes E;
+        enum TexelOrder E;
         struct VisibilityResults E;
         enum YCbCrDraw E;
         enum ConvertedLayout N;
