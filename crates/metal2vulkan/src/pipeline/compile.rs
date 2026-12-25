@@ -2746,7 +2746,7 @@ fn lower_inputs_with(
                 .filter(signed)
                 .collect();
             // The colors written that the pipeline stores nothing of (`color_writes::stored_nowhere`):
-            // no attachment, or an empty write mask beside a blended second output; but color 0
+            // no attachment, or an empty write mask beside a second output; but color 0
             // under alpha to coverage, whose alpha Metal's coverage reads with or without the
             // attachment.
             out.unattached_colors = colors_written(spec)
@@ -2755,6 +2755,7 @@ fn lower_inputs_with(
                         d.color_attachments,
                         d.alpha_to_coverage,
                         a,
+                        p,
                     )
                 })
                 .collect();

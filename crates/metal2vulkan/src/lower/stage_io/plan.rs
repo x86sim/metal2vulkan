@@ -1884,8 +1884,10 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 };
             }
             if float && index == 0 {
-                // A second output the rotation or the codes need stands beside the first.
-                if let Some(lanes) = held.factors {
+                // A second output the rotation or the codes need stands beside the first, but
+                // where the function blends the codes itself (`extended_unorm_color`).
+                let blends = &cx.families.stage_io.shader_blends;
+                if let Some(lanes) = held.factors.filter(|_| !blends.contains_key(&attachment)) {
                     seconds.push((attachment, o.field, link.form, lanes));
                 }
                 if let Some(e) = held.unorm().filter(|e| e.plane.is_some()) {

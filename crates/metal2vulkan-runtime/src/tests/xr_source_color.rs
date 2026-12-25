@@ -35,6 +35,11 @@
 //! forms of attachment read, including a device where neither is available. Test
 //! equations that need the decoded destination even on devices with dual-source blending. At
 //! four samples the function reads and blends each sample of its own (`bgra_samples`).
+//!
+//! Premultiplied alpha into `BGRA10_XR` beside another color the function writes, as QuartzCore's
+//! `path_blit_frag_lph` blends in WebKit's GPU process, is the function's blend on every device:
+//! Vulkan takes no second output beside a second color on a device whose
+//! `maxFragmentDualSrcAttachments` is 1, nor beside four on any (`bgra10_xr_over_beside_other_colors`).
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
@@ -730,6 +735,221 @@ mod on_device {
         let library = fills();
         each_device(|name, _, device| {
             bgra_blends(name, &device, &library, DESTINATION);
+        });
+    }
+
+    /// `color_groups`' `cg_five` writes its tint at color 0, a `BGRA10_XR` target of random 16-bit
+    /// fields under premultiplied alpha (`One`, `OneMinusSourceAlpha`, added, in color and alpha),
+    /// and four swizzles of it at colors 1 to 4, `RGBA32Float` targets (color 1 the tint's `yzwx`).
+    /// A second output for the destination's factor would lie beside four colors, past every
+    /// device's `maxFragmentDualSrcAttachments` (lavapipe's 2, Dozen's 1), so the state is the
+    /// function's blend over one read of the destination on every device
+    /// (`pipeline::extended_blend::no_second_output`), where the translator refused it before. Each
+    /// code lies within one of Metal's blend of the tint read back from color 1 (`bgra_code`), its
+    /// padding zeros.
+    #[test]
+    fn bgra10_xr_over_beside_other_colors() {
+        over_beside_other_colors(crate::DeviceOptions::default);
+    }
+
+    /// The same on each device opened without the attachment-read extensions, as Dozen is: the
+    /// destination is read in place through the colour's input attachment.
+    #[test]
+    fn bgra10_xr_over_beside_other_colors_without_the_feedback_loop() {
+        over_beside_other_colors(|| crate::DeviceOptions {
+            without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
+            ..Default::default()
+        });
+    }
+
+    /// [`bgra10_xr_over_beside_other_colors`] on each device opened with `options`.
+    fn over_beside_other_colors(options: impl Fn() -> crate::DeviceOptions) {
+        let groups = library(&engine_dir().join("color_groups.ll"));
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                groups.function(name).expect("the function"),
+            ))
+        };
+        let over: Equation = (F::One, F::OneMinusSourceAlpha, O::Add);
+        let mut c = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+        c.blending_enabled = true;
+        (
+            c.source_rgb_blend_factor,
+            c.destination_rgb_blend_factor,
+            c.rgb_blend_operation,
+        ) = over;
+        (
+            c.source_alpha_blend_factor,
+            c.destination_alpha_blend_factor,
+            c.alpha_blend_operation,
+        ) = over;
+        let mut d = RenderPipelineDescriptor::new(function("cg_cover"));
+        d.fragment = Some(function("cg_five"));
+        d.color_attachments[0] = Some(c);
+        for at in 1..5 {
+            d.color_attachments[at] =
+                Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+        }
+        each_device_with(options, |name, _, device| {
+            let state = device
+                .new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers)
+                .and_then(|state| state.finish_pipeline().map(|()| state))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let _grant = device
+                .grant_indices(IndexClass::Texture, 1, 5)
+                .expect("texture grant");
+            let target = target(name, &device, PixelFormat::BGRA10XR, (W, H));
+            let mut t = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA32Float, W, H);
+            t.storage_mode = StorageMode::Shared;
+            t.usage = TextureUsage::RENDER_TARGET;
+            let floats: Vec<Texture> = (2..6)
+                .map(|index| {
+                    (device.new_texture(&t, Some(index)))
+                        .unwrap_or_else(|e| panic!("{name}: color {}: {e}", index - 1))
+                })
+                .collect();
+            let bytes = initial_fields(M::ALL);
+            put(&target, 0, 0, &bytes);
+            let mut pass = RenderPassDescriptor::default();
+            pass.color_attachments[0].texture = Some(target.clone());
+            pass.color_attachments[0].load_action = LoadAction::Load;
+            for (at, texture) in (1..).zip(&floats) {
+                pass.color_attachments[at].texture = Some(texture.clone());
+                pass.color_attachments[at].load_action = LoadAction::Clear;
+            }
+            let queue = device.new_command_queue(1).expect("queue");
+            let before = device.counters().metrics();
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut e = cb.render_command_encoder(&pass).expect("a pass");
+            e.set_render_pipeline_state(&state).expect("pipeline");
+            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("a draw");
+            e.end_encoding();
+            ran(name, &cb);
+            let after = device.counters().metrics();
+            let reads = (
+                after.attachment_loop_reads - before.attachment_loop_reads,
+                after.attachment_in_place_reads - before.attachment_in_place_reads,
+                after.attachment_read_copies - before.attachment_read_copies,
+            );
+            assert_eq!(reads.0 + reads.1, 1, "{name}: one read: {reads:?}");
+            assert_eq!(reads.2, 0, "{name}: no copy: {reads:?}");
+            let got = texels_of(&target, 0, 0, bytes.len());
+            let tints = texels_of(&floats[0], 0, 0, (W * H * 16) as usize);
+            let mut largest = 0;
+            for (i, ((&pixel, &old), tint)) in (got.as_chunks::<8>().0.iter())
+                .zip(bytes.as_chunks::<8>().0)
+                .zip(tints.as_chunks::<16>().0)
+                .enumerate()
+            {
+                let lane =
+                    |k: usize| f32::from_le_bytes(tint[4 * k..4 * k + 4].try_into().unwrap());
+                // Color 1 holds the tint's `yzwx`.
+                let output = [lane(3), lane(0), lane(1), lane(2)].map(half_bits);
+                let field = |v: [u8; 8], k: usize| u16::from_le_bytes([v[2 * k], v[2 * k + 1]]);
+                for k in 0..4 {
+                    let actual = field(pixel, k);
+                    let j = [2, 1, 0, 3][k];
+                    let want = bgra_code(j, output, field(old, k), field(old, 3), over);
+                    assert_eq!(actual & 63, 0, "{name}: padding at {i}");
+                    largest = largest.max((actual >> 6).abs_diff(want));
+                }
+            }
+            println!(
+                "{name}: BGRA10_XR over beside four colors: reads {reads:?}, largest difference \
+                 {largest} codes"
+            );
+            assert!(largest <= 1, "{name}: {largest} codes");
+        });
+    }
+
+    /// QuartzCore's shape (`path_blit_frag_lph` in WebKit's GPU process): premultiplied alpha into
+    /// `BGRA10_XR` at color 0 beside colors the function writes under empty write masks, here
+    /// `cg_five`'s colors 1 to 4. Metal stores none of them, so they keep no output
+    /// (`color_writes::stored_nowhere`) and the second output fits: a device with `dualSrcBlend`
+    /// blends the codes in Vulkan and reads no destination, one without reads it once. The masked
+    /// targets keep Metal's clear, (0, 0, 0, 1).
+    #[test]
+    fn bgra10_xr_over_beside_masked_colors_keeps_its_second_output() {
+        let groups = library(&engine_dir().join("color_groups.ll"));
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                groups.function(name).expect("the function"),
+            ))
+        };
+        let mut c = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+        c.blending_enabled = true;
+        (c.source_rgb_blend_factor, c.destination_rgb_blend_factor) =
+            (F::One, F::OneMinusSourceAlpha);
+        (
+            c.source_alpha_blend_factor,
+            c.destination_alpha_blend_factor,
+        ) = (F::One, F::OneMinusSourceAlpha);
+        let mut d = RenderPipelineDescriptor::new(function("cg_cover"));
+        d.fragment = Some(function("cg_five"));
+        d.color_attachments[0] = Some(c);
+        for at in 1..5 {
+            let mut masked = ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float);
+            masked.write_mask = M::NONE;
+            d.color_attachments[at] = Some(masked);
+        }
+        each_device(|name, _, device| {
+            let state = device
+                .new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers)
+                .and_then(|state| state.finish_pipeline().map(|()| state))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let _grant = device
+                .grant_indices(IndexClass::Texture, 1, 5)
+                .expect("texture grant");
+            let target = target(name, &device, PixelFormat::BGRA10XR, (W, H));
+            let mut t = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA32Float, W, H);
+            t.storage_mode = StorageMode::Shared;
+            t.usage = TextureUsage::RENDER_TARGET;
+            let floats: Vec<Texture> = (2..6)
+                .map(|index| {
+                    (device.new_texture(&t, Some(index)))
+                        .unwrap_or_else(|e| panic!("{name}: color {}: {e}", index - 1))
+                })
+                .collect();
+            put(&target, 0, 0, &initial_fields(M::ALL));
+            let mut pass = RenderPassDescriptor::default();
+            pass.color_attachments[0].texture = Some(target.clone());
+            pass.color_attachments[0].load_action = LoadAction::Load;
+            for (at, texture) in (1..).zip(&floats) {
+                pass.color_attachments[at].texture = Some(texture.clone());
+                pass.color_attachments[at].load_action = LoadAction::Clear;
+            }
+            let queue = device.new_command_queue(1).expect("queue");
+            let before = device.counters().metrics();
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut e = cb.render_command_encoder(&pass).expect("a pass");
+            e.set_render_pipeline_state(&state).expect("pipeline");
+            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("a draw");
+            e.end_encoding();
+            ran(name, &cb);
+            let after = device.counters().metrics();
+            let reads = after.attachment_loop_reads - before.attachment_loop_reads
+                + after.attachment_in_place_reads
+                - before.attachment_in_place_reads;
+            let want = u64::from(!dual_source(&device));
+            assert_eq!(reads, want, "{name}: destination reads");
+            for (at, texture) in (1..).zip(&floats) {
+                let texels = texels_of(texture, 0, 0, (W * H * 16) as usize);
+                let clear: Vec<u8> = [0f32, 0.0, 0.0, 1.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                assert!(
+                    texels
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .all(|t| t[..] == clear[..]),
+                    "{name}: masked color {at} written"
+                );
+            }
+            println!("{name}: BGRA10_XR over beside four masked colors: {reads} destination reads");
         });
     }
 

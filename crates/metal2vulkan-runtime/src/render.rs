@@ -2955,8 +2955,9 @@ fn requires_ordered_input(pipeline: &RenderPipeline) -> bool {
         .contains(&metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess)
 }
 
-/// Whether the no inputs form was refused for a blend the fragment function can make through an
-/// input attachment alone ([`RuntimeInput::OrderedColorInput`]).
+/// Whether the no inputs form was refused, by its fragment function's lowering or by link, for a
+/// blend the fragment function can make through an input attachment alone
+/// ([`RuntimeInput::OrderedColorInput`]).
 ///
 /// [`RuntimeInput::OrderedColorInput`]: metal2vulkan::error::RuntimeInput::OrderedColorInput
 fn blends_through_inputs_alone(error: &metal2vulkan::error::Error) -> bool {
@@ -3000,16 +3001,21 @@ impl RenderCompiled {
                     })
                 });
         let bare = match inputs && !plane_input && !requires_ordered_input(&pipeline) {
-            true => {
-                let bare = bare()?;
-                let compiled = translating(core, of, |budget| {
-                    translator.compile_render_pipeline(&bare, budget)
-                });
-                match compiled {
-                    Err(error) if blends_through_inputs_alone(&error) => None,
-                    compiled => Some(compiled.map_err(Error::translation)?),
+            true => match bare() {
+                Err(Error::Translation { error, .. }) if blends_through_inputs_alone(&error) => {
+                    None
                 }
-            }
+                bare => {
+                    let bare = bare?;
+                    let compiled = translating(core, of, |budget| {
+                        translator.compile_render_pipeline(&bare, budget)
+                    });
+                    match compiled {
+                        Err(error) if blends_through_inputs_alone(&error) => None,
+                        compiled => Some(compiled.map_err(Error::translation)?),
+                    }
+                }
+            },
             false => None,
         };
         let inputs_alone = inputs && bare.is_none();
