@@ -18,6 +18,11 @@ autoexamples = false
 name = "metal2vulkan_runtime"
 path = "src/lib.rs"
 
+[features]
+# x86Sim: traces nothing since the merge of 2026-12-25 (upstream reworked coherence.rs); the name stays
+# because iDroid's reims-vgpu forwards it (reims-vgpu-vulkan's coherence-trace).
+coherence-trace = []
+
 [dependencies]
 # The Vulkan API. Nothing is linked at build time: the instance opens the loader with `dlopen`.
 ash = { workspace = true, features = ["std", "loaded"] }
