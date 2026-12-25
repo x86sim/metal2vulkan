@@ -401,7 +401,7 @@ An implemented container no case's Metal leg touches. These are the families of 
 | cases whose Metal answer is `never_returned` | 4 |
 | modules that loosen a measured value | 28 |
 | tolerances in all | 33 |
-| modules declaring a notice (loosening no value) | 84 |
+| modules declaring a notice (loosening no value) | 85 |
 | loosenings used | `Unchecked`, `AnyOf`, `Nonzero`, `Absolute`, `Ulps` |
 | justifications named | `AcceptedDifference`, `Degradation`, `WithoutCompression`, `metal_validation` |
 | modules forbidding a re-record | 10 |
