@@ -111,10 +111,8 @@ mod on_device {
             let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             if !PITCH.is_multiple_of(align) {
-                println!(
-                    "announced_overs: {name}: a pitch of {PITCH} is off the alignment {align}"
-                );
-                return;
+                let why = format!("a pitch of {PITCH} is off the alignment {align}");
+                return crate::tests::skips::skipped(name, why);
             }
             let first = IndexClass::Texture.range().start;
             let _grant = (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
@@ -129,8 +127,10 @@ mod on_device {
             write(&plain, 0x5a);
             let unannounced = reads(name, at, (&plain_texture, &out), 4, 0x5a);
             if unannounced == 0 {
-                println!("announced_overs: {name}: the texture is in place, nothing to copy");
-                return;
+                return crate::tests::skips::skipped(
+                    name,
+                    "the texture is in place, nothing to copy",
+                );
             }
             assert_eq!(unannounced, 4, "{name}: four reads, writes not announced");
 

@@ -2305,7 +2305,8 @@ pub(crate) mod on_device {
                 .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR target: {e}"));
 
             if !core.capabilities.feedback_loop && !msaa.takes_input() {
-                return;
+                let why = "no feedback loop, and the target takes no input attachment";
+                return crate::tests::skips::skipped(name, why);
             }
 
             let state = (device

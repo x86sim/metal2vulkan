@@ -250,7 +250,17 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() 
     union.features.extend(draws.features);
     union.features.extend(ordered.features);
     union.extensions.extend(ordered.extensions);
+    // x86Sim: a Vulkan 1.2 device reports the 1.3 dynamic states through their extension.
     device.properties.api_version = vk::make_api_version(0, 1, 2, 0);
+    let state2 = ash::ext::extended_dynamic_state2::NAME;
+    if !device
+        .extensions
+        .iter()
+        .any(|listed| listed.as_c_str() == state2)
+    {
+        device.extensions.push(state2.to_owned());
+    }
+    (device.features.extended_dynamic_state2).extended_dynamic_state2 = vk::TRUE;
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     let promoted = shader_enables(&capabilities);
     union.features.extend(promoted.features);

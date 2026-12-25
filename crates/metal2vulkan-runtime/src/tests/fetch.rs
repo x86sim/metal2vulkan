@@ -376,13 +376,15 @@ pub(crate) mod on_device {
             fetching("mli_memoryless_step", "mli_count_seed", format),
         );
         each_device(|name, _, device| {
-            if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
-                return;
+            let caps = &device.core().capabilities;
+            if caps.feedback_loop || caps.raster_order {
+                let why = "reads in place ordered by the feedback loop or rasterization order";
+                return crate::tests::skips::skipped(name, why);
             }
             device.grant_indices(IndexClass::Texture, 4096, 1).unwrap();
             let color = readable(&device, format, 1, 4096);
             if !color.takes_input() {
-                return;
+                return crate::tests::skips::skipped(name, "the colour takes no input attachment");
             }
             let fetch = state(name, &device, &fetch);
             let seed = state(name, &device, &seed);
@@ -473,14 +475,15 @@ pub(crate) mod on_device {
         );
         each_device(|name, _, device| {
             if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
-                return;
+                let why = "reads in place ordered by the feedback loop or rasterization order";
+                return crate::tests::skips::skipped(name, why);
             }
             device
                 .grant_indices(IndexClass::Texture, 4096, 1)
                 .expect("a texture index");
             let color = readable(&device, PixelFormat::RGBA32Uint, 1, 4096);
             if !color.takes_input() {
-                return;
+                return crate::tests::skips::skipped(name, "the colour takes no input attachment");
             }
             let state = state(name, &device, &d);
             let queue = device.new_command_queue(4).expect("a queue");
@@ -587,14 +590,15 @@ pub(crate) mod on_device {
         );
         each_device(|name, _, device| {
             if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
-                return;
+                let why = "reads in place ordered by the feedback loop or rasterization order";
+                return crate::tests::skips::skipped(name, why);
             }
             device
                 .grant_indices(IndexClass::Texture, 4096, 1)
                 .expect("a texture index");
             let color = readable(&device, PixelFormat::RGBA32Uint, 1, 4096);
             if !color.takes_input() {
-                return;
+                return crate::tests::skips::skipped(name, "the colour takes no input attachment");
             }
             let state = state(name, &device, &d);
             let queue = device.new_command_queue(4).expect("a queue");
@@ -726,14 +730,15 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
         desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
         each_device(|name, _, device| {
             if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
-                return;
+                let why = "reads in place ordered by the feedback loop or rasterization order";
+                return crate::tests::skips::skipped(name, why);
             }
             device
                 .grant_indices(IndexClass::Texture, 4096, 1)
                 .expect("a texture index");
             let color = readable(&device, format, 1, 4096);
             if !color.takes_input() {
-                return;
+                return crate::tests::skips::skipped(name, "the colour takes no input attachment");
             }
             let state = state(name, &device, &desc);
             let mut buffers = Buffers::new(&device);
@@ -835,14 +840,15 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
         });
         each_device(|name, _, device| {
             if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
-                return;
+                let why = "reads in place ordered by the feedback loop or rasterization order";
+                return crate::tests::skips::skipped(name, why);
             }
             device
                 .grant_indices(IndexClass::Texture, 4096, 1)
                 .expect("a texture index");
             let color = readable(&device, format, 1, 4096);
             if !color.takes_input() {
-                return;
+                return crate::tests::skips::skipped(name, "the colour takes no input attachment");
             }
             let [plain, fetch] = [&plain, &fetch].map(|desc| state(name, &device, desc));
             let queue = device.new_command_queue(4).expect("a queue");
@@ -976,7 +982,8 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
         ];
         each_device(|name, _, device| {
             if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
-                return;
+                let why = "reads in place ordered by the feedback loop or rasterization order";
+                return crate::tests::skips::skipped(name, why);
             }
             device
                 .grant_indices(IndexClass::Texture, 4096, 2)
@@ -1107,14 +1114,15 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
         desc.color_attachments[4] = Some(ColorAttachmentDescriptor::new(format));
         each_device(|name, _, device| {
             if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
-                return;
+                let why = "reads in place ordered by the feedback loop or rasterization order";
+                return crate::tests::skips::skipped(name, why);
             }
             device
                 .grant_indices(IndexClass::Texture, 4096, 2)
                 .expect("attachment indices");
             let targets = [4096, 4097].map(|slot| readable(&device, format, 1, slot));
             if !targets[0].takes_input() {
-                return;
+                return crate::tests::skips::skipped(name, "the colour takes no input attachment");
             }
             let state = state(name, &device, &desc);
             let mut buffers = Buffers::new(&device);

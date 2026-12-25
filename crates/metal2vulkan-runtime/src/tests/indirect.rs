@@ -4163,7 +4163,7 @@ pub(crate) mod on_device {
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
             d.rasterization_enabled = false;
             let Some(producer) = storing_state(name, &device, &d) else {
-                return;
+                return crate::tests::skips::skipped(name, "no vertexPipelineStoresAndAtomics");
             };
             let unseen = target(
                 &device,
@@ -4263,7 +4263,7 @@ pub(crate) mod on_device {
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
             d.rasterization_enabled = false;
             let Some(producer) = storing_state(name, &device, &d) else {
-                return;
+                return crate::tests::skips::skipped(name, "no vertexPipelineStoresAndAtomics");
             };
             let unseen = target(
                 &device,

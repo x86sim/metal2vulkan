@@ -1637,7 +1637,7 @@ mod on_device {
         use crate::error::{Error, Refusal};
         each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                return;
+                return crate::tests::skips::skipped(name, "no second-plane array");
             }
             let _grant = device
                 .grant_indices(IndexClass::Texture, 4096, 4)

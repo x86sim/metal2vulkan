@@ -234,6 +234,14 @@ const WRITES: &[(&str, &str, Ordered)] = &[
     // A synchronize's copy, between two barriers of the caller's (`crate::agreed`).
     ("buffer.rs", "copy_back", Ordered::Caller),
     ("samples.rs", "record_samples", Ordered::Taken),
+    // x86Sim: the texel copy's kernel (`BlitCommandEncoder::copy_texels_to_buffer`).
+    ("texels.rs", "kernel_into_buffer", Ordered::Marked),
+    // x86Sim: an ASTC texture's decode, in blit.rs's `decode`, whose command is `ordered_command`'s.
+    ("astc.rs", "record", Ordered::Caller),
+    // x86Sim: the occupancy words of a device without null descriptors, at its creation and in a
+    // submission's upload, ahead of the upload's barrier.
+    ("arrays.rs", "init", Ordered::Caller),
+    ("submit.rs", "submit", Ordered::Caller),
     // A run of fills: the blit encoder notes it as it opens and closes it with its barrier.
     ("fill.rs", "record", Ordered::Caller),
     ("encoder.rs", "record_dispatch", Ordered::Taken),

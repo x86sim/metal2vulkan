@@ -30,6 +30,9 @@ fn every_submission_goes_through_one_place() {
     assert_eq!(
         places,
         [
+            // x86Sim: the null stand-ins and occupancy words of a device without null descriptors,
+            // cleared once at its creation, before the submit thread runs (`Arrays::init`).
+            ("arrays.rs".to_owned(), ".queue_submit("),
             ("import.rs".to_owned(), ".queue_bind_sparse("),
             ("submit.rs".to_owned(), ".queue_submit2("),
         ]

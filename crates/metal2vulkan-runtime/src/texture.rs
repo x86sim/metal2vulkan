@@ -11391,7 +11391,7 @@ pub(crate) trait TextureObject {
             shared: named.buffer.is_shared(),
             class: device_copy.is_none().then_some(block.memory.class),
             imported: device_copy.is_none() && block.memory.imported(),
-            on_events: device_copy.is_none() && block.memory.host_unwritten(),
+            on_events: device_copy.is_none() && block.copies_on_events(),
             kind: OverCopyKind {
                 cause,
                 pixel_format: d.pixel_format,

@@ -8,15 +8,15 @@ use crate::floor::{
     choose, creation_extensions, decide, flag_names, limits, vulkan_name, BelowFloor, DriverBug,
     Features, Group, IndirectCommandForm, IndirectCommandLimits, MemoryTypes, Missing, Queried,
     ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS,
-    BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS,
-    GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS, INSTANCE_EXTENSIONS, LIST_RESTART,
-    LIST_RESTART_EXTENSIONS, MEMORY_FLAG_NAMES, MESH_EXTENSIONS, MESH_STAGES, OPTIONAL,
-    OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_LIBRARIES,
+    BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES, CALIBRATED_TIMESTAMP_EXTENSIONS,
+    DEVICE_EXTENSIONS, GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS, INSTANCE_EXTENSIONS,
+    LINE_EXTENSIONS, LIST_RESTART, LIST_RESTART_EXTENSIONS, MEMORY_FLAG_NAMES, MESH_EXTENSIONS,
+    MESH_STAGES, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_LIBRARIES,
     PIPELINE_LIBRARY_EXTENSIONS, PIPELINE_ROBUSTNESS, PORTABILITY, PORTABILITY_STATED,
-    PRIVATE_MEMORY, PROVOKING_VERTEX, PROVOKING_VERTEX_EXTENSIONS, RASTER_ORDER,
-    RASTER_ORDER_EXTENSIONS, REPORTED, REQUIRED, RESTART_INDEX, RESTART_INDEX_EXTENSIONS,
-    RING_MEMORY, SHARED_MEMORY, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS,
-    UNIFIED_LAYOUTS, UNIFIED_LAYOUT_EXTENSIONS, VERSION,
+    PRIVATE_MEMORY, PROMOTED, PROMOTED_DYNAMIC_STATES, PROVOKING_VERTEX,
+    PROVOKING_VERTEX_EXTENSIONS, RASTER_ORDER, RASTER_ORDER_EXTENSIONS, REPORTED, REQUIRED,
+    RESTART_INDEX, RESTART_INDEX_EXTENSIONS, RING_MEMORY, SHARED_MEMORY, TILE_IMAGE_EXTENSIONS,
+    TIMESTAMP_BITS, TIME_DOMAINS, UNIFIED_LAYOUTS, UNIFIED_LAYOUT_EXTENSIONS, VERSION,
 };
 use ash::vk;
 use std::collections::BTreeSet;
@@ -87,22 +87,14 @@ pub(super) fn at_the_floor() -> Queried {
     features.core.shader_storage_image_extended_formats = vk::TRUE;
     features.vulkan12.sampler_mirror_clamp_to_edge = vk::TRUE;
     features.core.shader_image_gather_extended = vk::TRUE;
-    features.core.logic_op = vk::TRUE;
     features.core.full_draw_index_uint32 = vk::TRUE;
     features.core.image_cube_array = vk::TRUE;
     features.core.depth_bias_clamp = vk::TRUE;
     features.core.draw_indirect_first_instance = vk::TRUE;
     features.core.depth_clamp = vk::TRUE;
-    features.core.shader_clip_distance = vk::TRUE;
-    features.core.shader_tessellation_and_geometry_point_size = vk::TRUE;
-    features.core.large_points = vk::TRUE;
-    features.vulkan12.shader_output_layer = vk::TRUE;
-    features.core.multi_viewport = vk::TRUE;
-    features.vulkan12.shader_output_viewport_index = vk::TRUE;
     features.core.shader_int16 = vk::TRUE;
     features.vulkan12.shader_int8 = vk::TRUE;
     features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
-    features.vulkan12.storage_buffer8_bit_access = vk::TRUE;
     features.vulkan12.scalar_block_layout = vk::TRUE;
     features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
     features.vulkan12.vulkan_memory_model = vk::TRUE;
@@ -110,12 +102,9 @@ pub(super) fn at_the_floor() -> Queried {
     features.vulkan13.subgroup_size_control = vk::TRUE;
     features.vulkan13.compute_full_subgroups = vk::TRUE;
     features.vulkan13.robust_image_access = vk::TRUE;
-    features.robustness2.robust_image_access2 = vk::TRUE;
     features.core.independent_blend = vk::TRUE;
     features.core.fragment_stores_and_atomics = vk::TRUE;
-    features.core.tessellation_shader = vk::TRUE;
     features.core.sample_rate_shading = vk::TRUE;
-    features.core.vertex_pipeline_stores_and_atomics = vk::TRUE;
     features.core.occlusion_query_precise = vk::TRUE;
     features.vulkan11.multiview = vk::TRUE;
     features.vulkan11.shader_draw_parameters = vk::TRUE;
@@ -127,10 +116,6 @@ pub(super) fn at_the_floor() -> Queried {
     features.vulkan12.host_query_reset = vk::TRUE;
     features.vulkan13.synchronization2 = vk::TRUE;
     features.vulkan13.dynamic_rendering = vk::TRUE;
-    features.vulkan13.pipeline_creation_cache_control = vk::TRUE;
-    features.vulkan13.maintenance4 = vk::TRUE;
-    features.robustness2.null_descriptor = vk::TRUE;
-    features.line_rasterization.bresenham_lines = vk::TRUE;
 
     Queried {
         properties: vk::PhysicalDeviceProperties::default()
@@ -155,8 +140,10 @@ pub(super) fn at_the_floor() -> Queried {
             .max_descriptor_set_update_after_bind_storage_images(3 * 65_536)
             .max_per_stage_descriptor_update_after_bind_samplers(3 * 8000)
             .max_descriptor_set_update_after_bind_samplers(3 * 8000)
-            .max_per_stage_update_after_bind_resources(6 * 65_536 + 8)
-            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000),
+            // x86Sim: one more of each for the occupancy words, the floor's device having no
+            // null descriptors.
+            .max_per_stage_update_after_bind_resources(6 * 65_536 + 9)
+            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000 + 1),
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
@@ -332,6 +319,33 @@ fn indirect_commands_run_as_multi_draws_without_the_extension() {
     }
 }
 
+/// x86Sim: the floor's device that also lists `VK_EXT_robustness2` and
+/// `VK_EXT_line_rasterization` and reports every feature our floor takes where reported
+/// (`REPORTED`, `OPTIONAL`'s robustness, null descriptors and 8-bit storage, Bresenham lines):
+/// upstream's floor device.
+fn reporting_all() -> Queried {
+    let mut device = at_the_floor();
+    for extension in [
+        ash::ext::robustness2::NAME,
+        ash::ext::line_rasterization::NAME,
+    ] {
+        device.extensions.push(extension.to_owned());
+    }
+    let floor_of_upstream = [
+        "robust_image_access2",
+        "null_descriptor",
+        "storage_buffer8_bit_access",
+    ];
+    let taken = (OPTIONAL.iter())
+        .filter(|feature| floor_of_upstream.contains(&feature.member))
+        .chain(REPORTED)
+        .chain(BRESENHAM_LINES);
+    for feature in taken {
+        *(feature.field)(&mut device.features) = vk::TRUE;
+    }
+    device
+}
+
 /// The one item `decide` names for `device`.
 fn only_missing(device: &Queried) -> Missing {
     match decide(device) {
@@ -442,7 +456,7 @@ fn a_consumer_s_loader_is_its_path_alone() {
 fn the_translator_sees_only_what_device_creation_enables() {
     use crate::floor::shader_enables;
     use metal2vulkan::device::{VkExtension, VkFeature};
-    let mut device = at_the_floor();
+    let mut device = reporting_all();
     device.features.core.geometry_shader = vk::TRUE;
     device.features.vulkan13.robust_image_access = vk::TRUE;
     device.features.robustness2.robust_buffer_access2 = vk::TRUE;
@@ -534,13 +548,13 @@ fn a_device_at_the_floor_is_above_it() {
     }
     assert_eq!(enabled.core.geometry_shader, vk::FALSE);
     assert_eq!(enabled.vulkan11.storage_input_output16, vk::FALSE);
-    assert_eq!(enabled.vulkan12.shader_output_viewport_index, vk::TRUE);
-    assert_eq!(enabled.vulkan12.shader_output_layer, vk::TRUE);
+    assert_eq!(enabled.vulkan12.shader_output_viewport_index, vk::FALSE);
+    assert_eq!(enabled.vulkan12.shader_output_layer, vk::FALSE);
     assert_eq!(enabled.vulkan13.robust_image_access, vk::TRUE);
     assert_eq!(enabled.core.independent_blend, vk::TRUE);
     assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
-    assert_eq!(enabled.core.tessellation_shader, vk::TRUE);
-    assert_eq!(enabled.core.vertex_pipeline_stores_and_atomics, vk::TRUE);
+    assert_eq!(enabled.core.tessellation_shader, vk::FALSE);
+    assert_eq!(enabled.core.vertex_pipeline_stores_and_atomics, vk::FALSE);
     assert_eq!(enabled.core.occlusion_query_precise, vk::TRUE);
     assert_eq!(enabled.vulkan11.multiview, vk::TRUE);
     assert_eq!(enabled.vulkan11.shader_draw_parameters, vk::TRUE);
@@ -854,6 +868,16 @@ fn each_missing_feature_is_named() {
             ),
         ),
     ];
+    // x86Sim: what our floor takes where reported has a case here and no item to name.
+    let required = |missing: &Missing| {
+        REQUIRED.iter().any(|feature| {
+            matches!(missing, Missing::Feature { structure, member }
+                if *structure == feature.structure && *member == vulkan_name(feature.member))
+        })
+    };
+    let cases: Vec<(Clear, Missing)> = (cases.into_iter())
+        .filter(|(_, missing)| required(missing))
+        .collect();
     assert_eq!(
         cases.len(),
         REQUIRED.len(),
@@ -1358,16 +1382,17 @@ fn memory_flags_are_named_as_vulkan_names_them() {
 }
 
 #[test]
-fn a_device_below_vulkan_1_3_is_named_by_its_version() {
+fn a_device_below_vulkan_1_2_is_named_by_its_version() {
+    // x86Sim: a Vulkan 1.2 device meets the floor through its promoted extensions (Dozen).
     let mut device = at_the_floor();
-    device.properties.api_version = vk::make_api_version(0, 1, 2, 198);
+    device.properties.api_version = vk::make_api_version(0, 1, 1, 130);
     device.features = Features::default();
     let missing = only_missing(&device);
     assert_eq!(
         missing,
-        Missing::Version(vk::make_api_version(0, 1, 2, 198))
+        Missing::Version(vk::make_api_version(0, 1, 1, 130))
     );
-    assert_eq!(missing.to_string(), "Vulkan 1.2.198, below 1.3");
+    assert_eq!(missing.to_string(), "Vulkan 1.1.130, below 1.2");
 }
 
 #[test]
@@ -1385,9 +1410,6 @@ fn every_missing_item_is_named_at_once() {
     assert_eq!(
         below.missing,
         [
-            Missing::Extension(ash::khr::swapchain::NAME),
-            Missing::Extension(ash::ext::robustness2::NAME),
-            Missing::Extension(ash::ext::line_rasterization::NAME),
             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
             Missing::Limit {
@@ -1408,8 +1430,8 @@ fn every_missing_item_is_named_at_once() {
     );
     assert_eq!(
         below.to_string(),
-        "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
-         VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+        "the device is below the runtime's floor: it lacks \
+         VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
@@ -1963,7 +1985,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
 #[test]
 fn the_optional_features_decide_the_capabilities() {
     type Set = fn(&mut Features);
-    let cases: [(Set, &str); 10] = [
+    let cases: [(Set, &str); 13] = [
         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
         (
             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
@@ -1993,6 +2015,15 @@ fn the_optional_features_decide_the_capabilities() {
             |f| f.maintenance8.maintenance8 = vk::TRUE,
             "texel_offset_operand",
         ),
+        (
+            |f| f.robustness2.robust_image_access2 = vk::TRUE,
+            "robust_image_access2",
+        ),
+        (|f| f.robustness2.null_descriptor = vk::TRUE, "(none)"),
+        (
+            |f| f.vulkan12.storage_buffer8_bit_access = vk::TRUE,
+            "(none)",
+        ),
         (|f| f.core.dual_src_blend = vk::TRUE, "dual_source_blend"),
         (|f| f.core.wide_lines = vk::TRUE, "wide_lines"),
     ];
@@ -2020,6 +2051,7 @@ fn the_optional_features_decide_the_capabilities() {
                 capabilities.subgroup_uniform_control_flow,
             ),
             ("texel_offset_operand", capabilities.texel_offset_operand),
+            ("robust_image_access2", capabilities.robust_image_access2),
             ("dual_source_blend", capabilities.dual_source_blend),
             ("wide_lines", capabilities.wide_lines),
         ];
@@ -2098,6 +2130,21 @@ fn the_readme_states_the_floor() {
                 .map(|name| (name, "instance, where offered")),
         )
         .chain(DEVICE_EXTENSIONS.iter().map(|name| (name, "device")))
+        .chain(
+            PROMOTED
+                .iter()
+                .map(|name| (name, "device, on a Vulkan 1.2 device, where listed")),
+        )
+        .chain(
+            PROMOTED_DYNAMIC_STATES[1..]
+                .iter()
+                .map(|name| (name, "device, on a Vulkan 1.2 device")),
+        )
+        .chain(
+            LINE_EXTENSIONS
+                .iter()
+                .map(|name| (name, "device, where reported with Bresenham lines")),
+        )
         .chain(CALIBRATED_TIMESTAMP_EXTENSIONS.iter().map(|name| {
             (
                 name,
@@ -2200,8 +2247,10 @@ fn the_readme_states_the_floor() {
         "Fault-report feature",
         "Extended-dynamic-state feature",
         "Maintenance feature",
+        "Reported feature",
     ];
-    let tables: [(&[&str], &[crate::floor::Feature]); 17] = [
+    let tables: [(&[&str], &[crate::floor::Feature]); 18] = [
+        (&["Bresenham-line feature"], BRESENHAM_LINES),
         (&["Feature"], REQUIRED),
         (&["Optional feature"], OPTIONAL),
         (&["Portability feature"], PORTABILITY),

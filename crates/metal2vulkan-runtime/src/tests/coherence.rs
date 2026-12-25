@@ -1989,8 +1989,7 @@ mod on_device {
         let library = swizzled();
         each_device_under_the_view(|name, _, device, _| {
             if !device.core().translator.profile().second_planes() {
-                println!("coherence_two_plane: {name}: no second-plane array; skipped");
-                return;
+                return crate::tests::skips::skipped(name, "no second-plane array");
             }
             let atom = atom(name, &device);
             let counters = Seen {

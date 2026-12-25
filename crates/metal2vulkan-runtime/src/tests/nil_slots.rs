@@ -216,7 +216,7 @@ mod on_device {
                 TextureUsage::RENDER_TARGET,
             );
             let Some(plain_state) = storing_state(name, &device, &plain) else {
-                return;
+                return crate::tests::skips::skipped(name, "no vertexPipelineStoresAndAtomics");
             };
             let patch_state = state(name, &device, &patch);
             // A draw reads the gone texture while it lives, then it goes and its index is free.

@@ -141,10 +141,11 @@ mod on_device {
         }
 
         /// The barriers inside the rendering a split draw of `primitives`, its pass's first,
-        /// records: one between each two, and, in place, the one that orders the pass's clear
-        /// before its first read, which the move to the feedback layout orders through the loop.
+        /// records: one between each two. The pass's clear is ordered before its first read by
+        /// the rendering's restart in place (`RenderCommandEncoder::order_fetch_split`), and by
+        /// the move to the feedback layout through the loop.
         fn barriers(self, primitives: u64) -> u64 {
-            primitives - 1 + u64::from(self == Reads::Objects)
+            primitives - 1
         }
 
         /// The loop reads ([`Metrics::attachment_loop_reads`]) one fetching draw counts.
@@ -500,10 +501,14 @@ mod on_device {
                     "{name} {case}: {READS} reads where covered: {texels:x?}"
                 );
                 if reads.splits() {
+                    // A line list is split one draw a primitive (`FetchOrder::Split`), its first
+                    // read ordered after the clear by a barrier in place; points restart the
+                    // rendering before their pieces (`order_fetch_split`).
+                    let first = u64::from(reads == Reads::Objects && case == "lines");
                     let want = Counted {
                         split: u64::from(READS),
                         unordered: 0,
-                        in_pass_barriers: reads.barriers(u64::from(READS)),
+                        in_pass_barriers: reads.barriers(u64::from(READS)) + first,
                         loop_reads: reads.loop_reads(),
                     };
                     assert_eq!(counted, want, "{name} {case}: {reads:?}");
@@ -554,8 +559,7 @@ mod on_device {
         each_device(|name, _, device| {
             let reads = Reads::of(&device);
             if !reads.splits() {
-                println!("{name}: {reads:?}: no draw is split");
-                return;
+                return crate::tests::skips::skipped(name, format!("{reads:?}: no draw is split"));
             }
             let queue = device.new_command_queue(4).expect("a queue");
             (device.grant_indices(IndexClass::Texture, 4096, 8))
@@ -626,8 +630,8 @@ mod on_device {
                     stepped
                 }
                 Err(Error::Translation { .. }) => {
-                    println!("{name}: no step rates; the stepped draw not made");
-                    return;
+                    let why = "no step rates; the stepped draw not made";
+                    return crate::tests::skips::skipped(name, why);
                 }
                 Err(other) => panic!("{name}: {other}"),
             };

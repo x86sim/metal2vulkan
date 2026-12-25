@@ -11,7 +11,6 @@ use crate::error::{Error, Refusal};
 use crate::over::Reached;
 use crate::own::SampleRun;
 use crate::pipeline::PUSH_STAGES;
-use crate::record::Reach;
 use crate::texture::{Texture, TextureObject};
 use ash::vk;
 use metal2vulkan::metal::{PixelFormat, TextureType};
@@ -103,8 +102,7 @@ impl BlitCommandEncoder {
     /// Records a dispatch of `groups` workgroups of `pipeline`, a kernel of the runtime's own that
     /// reads `texture` through its element of set 1's sampled-image array and stores into `buffer`
     /// at its device address, as `block`, its parameter block, says: after a barrier that orders
-    /// every earlier command, and before one that makes its writes visible to every later one, as
-    /// a copy command is recorded.
+    /// every earlier command, its write noted for the next barrier (`Building::wrote_memory`).
     ///
     /// Err: [`Error::Vulkan`] where the command buffer cannot record.
     ///
@@ -140,7 +138,7 @@ impl BlitCommandEncoder {
             }
             device.cmd_dispatch(command, groups[0], groups[1], 1);
         }
-        building.barrier(command, Reach::Commands, Metric::BlitBarriers);
+        building.wrote_memory();
         Ok(())
     }
 }
