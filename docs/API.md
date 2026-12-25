@@ -2508,6 +2508,13 @@ category, and says what makes an operation carry the note and what may differ. E
   destination always reads in order. Exact for a draw
   whose primitives do not overlap at a pixel. A raster order group on the color input, or on a
   color output of an attachment the function reads, takes the same form.
+- `metal2vulkan-degrade-unordered-raster-order-group` (precision).
+  `PrecisionNote::UnorderedRasterOrderGroup`: A fragment function in a raster order group on
+  memory it reads and writes runs without the fragment interlock, on a device without
+  `fragmentShaderPixelInterlock` whose consumer takes the groups unordered
+  (`DeviceDescription::unordered_raster_order_groups`). Overlapping fragments of one draw may
+  interleave the group's accesses, where Metal runs them in primitive order; a draw whose
+  primitives do not overlap is exact.
 - `metal2vulkan-degrade-undefined-fetch-in-helpers` (precision).
   `PrecisionNote::UndefinedFetchInHelpers`: A fragment function's color input reads a colour
   attachment in place through its tile image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`, on

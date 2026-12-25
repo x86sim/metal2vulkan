@@ -134,6 +134,7 @@ canon discard_sink mod
 canon function_table mod
 canon imports_dynamically use(link::imports_dynamically)
 canon opencl mod
+canon plain mod
 canon rate_map_data mod
 canon select fn
 canon specialize fn
@@ -149,6 +150,9 @@ canon::function_table FIRST_FUNCTION_WORD const
 canon::function_table PRESENT_WORD const
 canon::function_table SIZE_WORD const
 canon::opencl entry fn
+canon::plain PlacedVertices struct(E)
+canon::plain placed_vertices fn
+canon::plain returns_color fn
 canon::rate_map_data BOUNDARY_MASK const
 canon::rate_map_data BYTES const
 canon::rate_map_data ENTRIES const

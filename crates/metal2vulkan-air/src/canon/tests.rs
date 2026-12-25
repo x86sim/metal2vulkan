@@ -4704,7 +4704,8 @@ fn a_declaration_is_looked_at_once_for_every_family() {
         meter.work()
     };
     let each = (work(40) - work(8)) / 32;
-    assert_eq!(each, 2, "6 where each family's pass looks for itself");
+    // Upstream's two, and the opaque-shape analysis' own (`canon::plain`).
+    assert_eq!(each, 3, "6 where each family's pass looks for itself");
 }
 
 /// A site of the `matmul2d` lowering calls a `matmul2d` ABI declaration or a tensor intrinsic, so
