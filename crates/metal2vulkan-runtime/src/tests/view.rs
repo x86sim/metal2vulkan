@@ -297,7 +297,7 @@ mod on_device {
     /// texture's bytes; two layers of it are out of range.
     #[test]
     fn every_device_views_a_line_as_a_1d_array_of_one_layer() {
-        each_device(Label::TextureViewsOfLinesAsArrays, |name, _, device| {
+        each_device(|name, _, device| {
             device
                 .grant_indices(IndexClass::Texture, 4096, 4)
                 .expect("a grant");

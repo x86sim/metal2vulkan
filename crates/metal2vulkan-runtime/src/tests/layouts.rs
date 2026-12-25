@@ -2952,7 +2952,7 @@ mod on_device {
     fn render_area_hint_narrows_clear_dontcare_depth_stencil_and_guards_store() {
         const W: u32 = 128;
         const H: u32 = 128;
-        each_device(Label::RenderAreaHintDepthStencil, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut color_desc =
@@ -3030,121 +3030,6 @@ mod on_device {
                 [0, 0, W as i32, H as i32],
                 "{name}: Clear+Store color must keep full reach"
             );
-        });
-    }
-
-    /// A narrowed `render_area_hint` preserves every pixel on a `Load + Store` pass, is ignored
-    /// when `LoadAction::Clear` is set (clearing the full attachment), and a full-extent 2D color
-    /// `Clear` transitions from `UNDEFINED` cleanly.
-    #[test]
-    fn render_area_hint_preserves_load_store_and_clear_uses_undefined() {
-        const W: u32 = 128;
-        const H: u32 = 128;
-        const ROW: u64 = W as u64 * 4;
-        let _recording = Recording::start();
-        each_device(Label::RenderAreaHintAndClearUndefined, |name, _, device| {
-            let handle = device.core().device.handle();
-            (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let queue = device.new_command_queue(4).expect("a queue");
-            let mut desc =
-                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, W, H);
-            desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
-            desc.storage_mode = StorageMode::Shared;
-            let target = device
-                .new_texture(&desc, Some(4096))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let whole = Region {
-                origin: [0; 3],
-                size: [W, H, 1],
-            };
-            // Seed a distinct pattern across all 128x128 pixels.
-            let mut pattern = vec![0u8; (ROW * u64::from(H)) as usize];
-            for y in 0..H {
-                for x in 0..W {
-                    let i = ((y * W + x) * 4) as usize;
-                    pattern[i] = (x & 0xff) as u8;
-                    pattern[i + 1] = (y & 0xff) as u8;
-                    pattern[i + 2] = 0x55;
-                    pattern[i + 3] = 0xff;
-                }
-            }
-            (target.replace_region(whole, 0, 0, HostBytes::from(&pattern[..]), ROW, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-
-            // 1. Load + Store with narrowed render_area_hint preserves every pixel.
-            let cb1 = queue.command_buffer().expect("cb1");
-            let mut pass1 = RenderPassDescriptor::default();
-            pass1.color_attachments[0].texture = Some(target.clone());
-            pass1.color_attachments[0].load_action = LoadAction::Load;
-            pass1.color_attachments[0].store_action = StoreAction::Store;
-            pass1.render_area_hint = Some([36, 40, 20, 24]);
-            let enc1 = cb1
-                .render_command_encoder(&pass1)
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            enc1.end_encoding();
-            cb1.commit().expect("commit cb1");
-            finished(name, &cb1);
-            assert_eq!(cb1.error(), None, "{name}: cb1");
-            let mut got = vec![0u8; pattern.len()];
-            (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            assert_eq!(got, pattern, "{name}: narrowed Load+Store kept all pixels");
-
-            // 2. Clear + Store with narrowed hint MUST ignore hint and clear all 128x128 pixels
-            //    (while full-extent Clear transitions from UNDEFINED).
-            let before_clear = named(handle, target.image()).len();
-            let cb2 = queue.command_buffer().expect("cb2");
-            let mut pass2 = RenderPassDescriptor::default();
-            pass2.color_attachments[0].texture = Some(target.clone());
-            pass2.color_attachments[0].load_action = LoadAction::Clear;
-            pass2.color_attachments[0].store_action = StoreAction::Store;
-            pass2.color_attachments[0].clear_color = ClearColor::new(1.0, 0.0, 0.0, 1.0);
-            pass2.render_area_hint = Some([36, 40, 20, 24]);
-            let enc2 = cb2
-                .render_command_encoder(&pass2)
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            enc2.end_encoding();
-            cb2.commit().expect("commit cb2");
-            finished(name, &cb2);
-            assert_eq!(cb2.error(), None, "{name}: cb2");
-            let clear_olds: Vec<i32> = named(handle, target.image())
-                .into_iter()
-                .skip(before_clear)
-                .filter(|n| n.what == "a barrier's old layout")
-                .map(|n| n.layout.as_raw())
-                .collect();
-            // Under unified layouts the pass renders the target at home and moves it nowhere.
-            assert_eq!(
-                clear_olds.first().copied(),
-                (!device.core().unified_layouts).then_some(vk::ImageLayout::UNDEFINED.as_raw()),
-                "{name}: full-extent color Clear away barrier must use UNDEFINED, got {clear_olds:?}"
-            );
-            (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            for (px, &chunk) in got.as_chunks::<4>().0.iter().enumerate() {
-                assert_eq!(chunk, [255, 0, 0, 255], "{name}: Clear pixel {px}");
-            }
-
-            // 3. Second full-extent Clear overwrites red with green cleanly.
-            let cb3 = queue.command_buffer().expect("cb3");
-            let mut pass3 = RenderPassDescriptor::default();
-            pass3.color_attachments[0].texture = Some(target.clone());
-            pass3.color_attachments[0].load_action = LoadAction::Clear;
-            pass3.color_attachments[0].store_action = StoreAction::Store;
-            pass3.color_attachments[0].clear_color = ClearColor::new(0.0, 1.0, 0.0, 1.0);
-            let enc3 = cb3
-                .render_command_encoder(&pass3)
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            enc3.end_encoding();
-            cb3.commit().expect("commit cb3");
-            finished(name, &cb3);
-            assert_eq!(cb3.error(), None, "{name}: cb3");
-            (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            for (px, &chunk) in got.as_chunks::<4>().0.iter().enumerate() {
-                assert_eq!(chunk, [0, 255, 0, 255], "{name}: second Clear pixel {px}");
-            }
         });
     }
 

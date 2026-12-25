@@ -44,7 +44,6 @@ mod on_device {
         descriptor, examples, floats, library, pass, put, read, texels_of, without_dual_source,
         Buffers, SIDE,
     };
-    use crate::tests::skips::skipped;
     use crate::{
         ClearColor, ColorAttachmentDescriptor, Device, FunctionDescriptor, IndexClass, Library,
         LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor,
@@ -315,9 +314,6 @@ mod on_device {
         p.color_attachments[0].load_action = LoadAction::Load;
         let mut failures = Vec::new();
         for ((blend, src, dst, op), form) in blends {
-            let ordered = form != Form::Function
-                || core.capabilities.feedback_loop
-                || core.capabilities.raster_order;
             let what = format!("{name}: {blend}");
             let mut a = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
             a.blending_enabled = true;

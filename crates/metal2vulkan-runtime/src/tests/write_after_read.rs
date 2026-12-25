@@ -111,7 +111,7 @@ mod on_device {
     /// place through an input attachment.
     fn keeps(device: &Device, color: &Texture) -> bool {
         use crate::texture::TextureObject as _;
-        !device.core().feedback_loop && color.takes_input()
+        !device.core().capabilities.feedback_loop && color.takes_input()
     }
 
     /// The colour pass `at`'s solid draw writes, its two low bytes `at`'s, so no two passes in a

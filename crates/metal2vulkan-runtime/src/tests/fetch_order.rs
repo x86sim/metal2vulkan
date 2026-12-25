@@ -87,11 +87,10 @@ mod on_device {
     use crate::floor::{ATTACHMENT_READ_EXTENSIONS, RASTER_ORDER_EXTENSIONS};
     use crate::render_encoder::SPLIT_MOST;
     use crate::tests::blit::on_device::settled;
-    use crate::tests::command::on_device::{each_device, each_device_with};
+    use crate::tests::command::on_device::{each_device, each_device_with, ran};
     use crate::tests::draw::on_device::{
-        examples, floats, library, marked, read, readable, run, state, Buffers, SIDE,
+        examples, floats, library, marked, read, readable, state, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{
         ClearColor, ColorAttachmentDescriptor, CommandQueue, Device, DeviceOptions, Error,
         FunctionDescriptor, IndexBuffer, IndexClass, IndexType, Library, LoadAction, Metrics,
@@ -124,9 +123,9 @@ mod on_device {
         fn of(device: &Device) -> Reads {
             let core = device.core();
             match (
-                core.tile_image_color_read,
-                core.feedback_loop,
-                core.raster_order,
+                core.capabilities.tile_image_color_read,
+                core.capabilities.feedback_loop,
+                core.capabilities.raster_order,
             ) {
                 (true, _, _) => Reads::TileImage,
                 (_, true, _) => Reads::Loop,
@@ -170,8 +169,8 @@ mod on_device {
     /// objects, split), then through the view of a device without the loop under `labels[2]`
     /// (render pass objects, in rasterization order where the device offers it), each with the
     /// form it reads in.
-    fn in_each_form(labels: [Label; 3], mut body: impl FnMut(&str, Reads, Device)) {
-        each_device(labels[0], |name, _, device| {
+    fn in_each_form(mut body: impl FnMut(&str, Reads, Device)) {
+        each_device(|name, _, device| {
             let reads = Reads::of(&device);
             body(name, reads, device)
         });
@@ -179,7 +178,7 @@ mod on_device {
             without: &WITHOUT_ORDER,
             ..DeviceOptions::default()
         };
-        each_device_with(labels[1], without_order, |name, _, device| {
+        each_device_with(without_order, |name, _, device| {
             let reads = Reads::of(&device);
             assert_eq!(reads, Reads::Objects, "{name}: the view without the loop");
             body(
@@ -192,20 +191,20 @@ mod on_device {
             without: WITHOUT_LOOP,
             ..DeviceOptions::default()
         };
-        each_device_with(labels[2], without_loop, |name, _, device| {
+        each_device_with(without_loop, |name, _, device| {
             let reads = Reads::of(&device);
             body(&format!("{name}, without the loop"), reads, device)
         });
     }
 
     /// `vertex` of `vertex_library` with `fragment` of the owned fixture `engine/<fixture>.ll`,
-    /// into one colour attachment of `format`; `None` where `llvm-as` is missing.
+    /// into one colour attachment of `format`.
     fn pipeline(
         (vertex_library, vertex): (&Library, &str),
         (fixture, fragment): (&str, &str),
         format: PixelFormat,
-    ) -> Option<RenderPipelineDescriptor> {
-        let engine = library(&engine_dir().join(format!("{fixture}.ll")))?;
+    ) -> RenderPipelineDescriptor {
+        let engine = library(&engine_dir().join(format!("{fixture}.ll")));
         let function = |library: &Library, name: &str| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -214,7 +213,7 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function(vertex_library, vertex));
         d.fragment = Some(function(&engine, fragment));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
-        Some(d)
+        d
     }
 
     /// What one pass counted of the split.
@@ -249,7 +248,7 @@ mod on_device {
     ) -> Counted {
         let upload = queue.command_buffer().expect("a command buffer");
         (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
-        run(name, &upload);
+        ran(name, &upload);
         let counters = device.counters();
         settled(device);
         let before = counters.metrics();
@@ -275,7 +274,7 @@ mod on_device {
         set(encoder.set_render_pipeline_state(state));
         set(draw(&mut encoder));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         Counted::between(&before, &counters.metrics())
     }
 
@@ -317,22 +316,13 @@ mod on_device {
     /// whether its pixels came out in order.
     #[test]
     fn every_device_orders_the_overlapping_triangles_of_one_fetching_draw() {
-        let Some(order) = library(&engine_dir().join("ipo_primitive_order.ll")) else {
-            return;
-        };
-        let Some(d) = pipeline(
+        let order = library(&engine_dir().join("ipo_primitive_order.ll"));
+        let d = pipeline(
             (&order, "ipo_fan"),
             ("ipo_primitive_order", "ipo_mix"),
             PixelFormat::R32Uint,
-        ) else {
-            return;
-        };
-        let labels = [
-            Label::FetchSplit,
-            Label::FetchSplitObjects,
-            Label::FetchSplitRasterOrder,
-        ];
-        in_each_form(labels, |name, reads, device| {
+        );
+        in_each_form(|name, reads, device| {
             let state = state(name, &device, &d);
             let queue = device.new_command_queue(4).expect("a queue");
             (device.grant_indices(IndexClass::Texture, 4096, 5))
@@ -451,25 +441,16 @@ mod on_device {
     #[test]
     fn every_device_orders_the_overlapping_points_and_lines_of_one_fetching_draw() {
         const READS: u32 = 5;
-        let Some(examples) = examples() else {
-            return;
-        };
-        let Some(lines) = pipeline(
+        let examples = examples();
+        let lines = pipeline(
             (&examples, "colored_vertex"),
             ("exf_fetch_count", "exf_fetch_count"),
             PixelFormat::RGBA32Uint,
-        ) else {
-            return;
-        };
+        );
         // A point of 1 pixel where the descriptor names the point class.
         let mut points = lines.clone();
         points.input_primitive_topology = PrimitiveTopologyClass::Point;
-        let labels = [
-            Label::FetchSplitLists,
-            Label::FetchSplitListsObjects,
-            Label::FetchSplitListsRasterOrder,
-        ];
-        in_each_form(labels, |name, reads, device| {
+        in_each_form(|name, reads, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             (device.grant_indices(IndexClass::Texture, 4096, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -550,35 +531,27 @@ mod on_device {
     /// instance each, through `colored_vertex` and `exf_fetch_count`.
     #[test]
     fn every_device_draws_whole_what_the_split_cannot_order() {
-        let (Some(order), Some(examples), Some(merged)) = (
+        let (order, examples, merged) = (
             library(&engine_dir().join("ipo_primitive_order.ll")),
             examples(),
             library(&engine_dir().join("icb_merged_attributes.ll")),
-        ) else {
-            return;
-        };
-        let Some(fan) = pipeline(
+        );
+        let fan = pipeline(
             (&order, "ipo_fan"),
             ("ipo_primitive_order", "ipo_mix"),
             PixelFormat::R32Uint,
-        ) else {
-            return;
-        };
-        let Some(counting) = pipeline(
+        );
+        let counting = pipeline(
             (&examples, "colored_vertex"),
             ("exf_fetch_count", "exf_fetch_count"),
             PixelFormat::RGBA32Uint,
-        ) else {
-            return;
-        };
-        let Some(engine) = library(&engine_dir().join("exf_fetch_count.ll")) else {
-            return;
-        };
+        );
+        let engine = library(&engine_dir().join("exf_fetch_count.ll"));
         let mut stepped = marked(&merged, VertexStepFunction::PerInstance, 2);
         stepped.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             engine.function("exf_fetch_count").expect("the function"),
         )));
-        each_device(Label::FetchSplitWhole, |name, _, device| {
+        each_device(|name, _, device| {
             let reads = Reads::of(&device);
             if !reads.splits() {
                 println!("{name}: {reads:?}: no draw is split");
@@ -690,26 +663,17 @@ mod on_device {
     /// whole, every sample exact. A device that renders no 4-sample `R32Uint` target skips.
     #[test]
     fn every_device_splits_a_multisampled_fetching_draw_only_through_render_pass_objects() {
-        let (Some(order), Some(samples_out)) = (
+        let (order, samples_out) = (
             library(&engine_dir().join("ipo_primitive_order.ll")),
             library(&engine_dir().join("ido_draw_order.ll")),
-        ) else {
-            return;
-        };
-        let Some(mut d) = pipeline(
+        );
+        let mut d = pipeline(
             (&order, "ipo_fan"),
             ("ipo_primitive_order", "ipo_mix"),
             PixelFormat::R32Uint,
-        ) else {
-            return;
-        };
+        );
         d.raster_sample_count = 4;
-        let labels = [
-            Label::FetchSplitMultisampled,
-            Label::FetchSplitMultisampledObjects,
-            Label::FetchSplitMultisampledRasterOrder,
-        ];
-        in_each_form(labels, |name, reads, device| {
+        in_each_form(|name, reads, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut td = TextureDescriptor::new(
@@ -755,7 +719,7 @@ mod on_device {
             (compute.dispatch_threadgroups([1, 1, 1], [SIDE, SIDE, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             compute.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the buffer holds four words for each of the `SIDE` square's pixels, which
             // the finished dispatch wrote and whose writes reach the host.

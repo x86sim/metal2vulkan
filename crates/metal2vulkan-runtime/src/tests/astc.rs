@@ -16,7 +16,6 @@
 mod on_device {
     use crate::tests::command::on_device::{each_device, finished};
     use crate::tests::draw::on_device::Buffers;
-    use crate::tests::labels::Label;
     use crate::{
         BlitCommandEncoder, BufferLayout, CommandQueue, ComputePipelineDescriptor,
         ComputePipelineState, Device, DispatchType, FunctionDescriptor, HeapRange, HostBytes,
@@ -25,7 +24,7 @@ mod on_device {
     };
     use ash::vk;
     use metal2vulkan::bind::AstcDecode;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
     use std::cell::Cell;
 
     /// Thread `i` reads the 2D array at the `i`th 16 bytes of `at` (`x`, `y`, slice, level) and
@@ -334,14 +333,10 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
 
     /// Runs `body` on each device with the kernel made and texture indices granted, and holds the
     /// device to its form: it decodes where it has no ASTC format, and there alone.
-    fn each_run(label: Label, body: impl Fn(&Run<'_>)) {
-        let bitcode = match llvm_assemble_text(KERNEL) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => return eprintln!("SKIPPED: astc: {why}"),
-            Err(error) => panic!("astc: {error:?}"),
-        };
+    fn each_run(body: impl Fn(&Run<'_>)) {
+        let bitcode = llvm_assemble_text(KERNEL);
         let library = Library::from_air(&bitcode).expect("the library");
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let function = library.function("astc_read").expect("the kernel");
             let source = StageSource::Function(FunctionDescriptor::new(function));
             let state = (device
@@ -382,7 +377,7 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
     /// texel, in each profile.
     #[test]
     fn every_device_reads_an_astc_texture_as_its_blocks_decode() {
-        each_run(Label::AstcWrites, |run| {
+        each_run(|run| {
             let device = run.device;
             for (n, format) in [
                 PixelFormat::ASTC4x4LDR,
@@ -466,7 +461,7 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
     /// a view of its other colour space, and one placed in a heap.
     #[test]
     fn every_device_reads_an_astc_texture_through_its_views_and_from_a_heap() {
-        each_run(Label::AstcViews, |run| {
+        each_run(|run| {
             let (device, name) = (run.device, run.name);
             let format = PixelFormat::ASTC6x6LDR;
             let fill = |texture: &Texture, model: &mut Model, seed: u64| {

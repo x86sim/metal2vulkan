@@ -3099,7 +3099,11 @@ pub(crate) mod on_device {
                     records,
                     "{name}: {ranges:?}: fill records"
                 );
-                assert_eq!(read(&buffer), want, "{name}: {ranges:?}");
+                assert_eq!(
+                    crate::tests::draw::on_device::bytes_of(&buffer),
+                    want,
+                    "{name}: {ranges:?}"
+                );
             }
             // Refusing an invalid fill preserves the preceding write and lets the encoder
             // continue with the next adjacent fill.
@@ -3125,7 +3129,11 @@ pub(crate) mod on_device {
                 assert_eq!(cb.error(), None, "{name}: {start}..{end}");
                 assert_eq!(counters.metrics().blit_barriers - before, 2, "{name}");
                 want[4..20].fill(0x19);
-                assert_eq!(read(&buffer), want, "{name}: {start}..{end}");
+                assert_eq!(
+                    crate::tests::draw::on_device::bytes_of(&buffer),
+                    want,
+                    "{name}: {start}..{end}"
+                );
             }
             // A fence and a switch of buffer each close a run. The copy must see both
             // writes to its source, even when the encoder ends by being dropped.
@@ -3155,8 +3163,16 @@ pub(crate) mod on_device {
             want[..4].fill(0x11);
             want[4..12].fill(0x22);
             want[12..20].fill(0x33);
-            assert_eq!(read(&other), want, "{name}");
-            assert_eq!(read(&buffer)[4..], [0x55; 60], "{name}");
+            assert_eq!(
+                crate::tests::draw::on_device::bytes_of(&other),
+                want,
+                "{name}"
+            );
+            assert_eq!(
+                crate::tests::draw::on_device::bytes_of(&buffer)[4..],
+                [0x55; 60],
+                "{name}"
+            );
         });
     }
 

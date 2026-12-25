@@ -33,7 +33,7 @@ pub(crate) mod on_device {
         VisibilityResultMode,
     };
     use metal2vulkan::metal::{BlendFactor, ColorWriteMask};
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text};
 
     /// The draw counts of the passes, each over a target of its own.
     const DRAWS: [u32; 2] = [1, 4];
@@ -371,14 +371,12 @@ pub(crate) mod on_device {
     fn split_fetch_checks_all_intervening_scissors() {
         use crate::ScissorRect;
         let format = PixelFormat::RGBA32Uint;
-        let (Some(fetch), Some(seed)) = (
+        let (fetch, seed) = (
             fetching("exf_fetch_count", "exf_fetch_count", format),
             fetching("mli_memoryless_step", "mli_count_seed", format),
-        ) else {
-            return;
-        };
-        each_device(Label::FetchScissors, |name, _, device| {
-            if device.core().feedback_loop || device.core().raster_order {
+        );
+        each_device(|name, _, device| {
+            if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
                 return;
             }
             device.grant_indices(IndexClass::Texture, 4096, 1).unwrap();
@@ -444,7 +442,7 @@ pub(crate) mod on_device {
                     }
                 }
                 encoder.end_encoding();
-                run(name, &command);
+                crate::tests::command::on_device::ran(name, &command);
                 let after = counters.metrics();
                 assert_eq!(
                     after.fetch_restarts_skipped - before.fetch_restarts_skipped,
@@ -468,15 +466,13 @@ pub(crate) mod on_device {
 
     #[test]
     fn overlapping_fetches_in_one_draw_see_both_writes_in_place() {
-        let Some(d) = fetching(
+        let d = fetching(
             "exf_fetch_count",
             "exf_fetch_count",
             PixelFormat::RGBA32Uint,
-        ) else {
-            return;
-        };
-        each_device(Label::FetchOverlapping, |name, _, device| {
-            if device.core().feedback_loop || device.core().raster_order {
+        );
+        each_device(|name, _, device| {
+            if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
                 return;
             }
             device
@@ -584,15 +580,13 @@ pub(crate) mod on_device {
     /// (`Metrics::fetch_restarts_skipped`).
     #[test]
     fn overlapping_instances_of_one_fetch_draw_see_both_writes_in_place() {
-        let Some(d) = fetching(
+        let d = fetching(
             "exf_fetch_count",
             "exf_fetch_count",
             PixelFormat::RGBA32Uint,
-        ) else {
-            return;
-        };
-        each_device(Label::FetchOverlappingInstances, |name, _, device| {
-            if device.core().feedback_loop || device.core().raster_order {
+        );
+        each_device(|name, _, device| {
+            if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
                 return;
             }
             device
@@ -637,7 +631,7 @@ pub(crate) mod on_device {
     /// `[[instance_id]]`: `strip_fragment` adds it to three times the attachment it fetches,
     /// `strip_plain` writes it alone. `None` where nothing here assembles it.
     fn strips() -> Option<Library> {
-        let bitcode = match llvm_assemble_text(
+        let bitcode = llvm_assemble_text(
             r#"target datalayout = "e-p:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v128:128:128"
 target triple = "air64_v28-apple-macosx26.0.0"
 
@@ -709,14 +703,7 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
 !23 = !{ptr @add_both, !8, !24}
 !24 = !{!10, !25}
 !25 = !{i32 1, !"air.render_target", i32 1, !"air.arg_type_name", !"uint4", !"air.arg_name", !"saved"}"#,
-        ) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return None;
-            }
-            Err(error) => panic!("the strip's functions: {error:?}"),
-        };
+        );
         Some(Library::from_air(&bitcode).expect("the strip's library"))
     }
 
@@ -737,8 +724,8 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
         let mut desc = RenderPipelineDescriptor::new(function("strip_vertex"));
         desc.fragment = Some(function("strip_fragment"));
         desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
-        each_device(Label::FetchInstancedStrip, |name, _, device| {
-            if device.core().feedback_loop || device.core().raster_order {
+        each_device(|name, _, device| {
+            if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
                 return;
             }
             device
@@ -782,7 +769,7 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
                 .draw_indexed_primitives(PrimitiveType::TriangleStrip, 4, indices, 3, 0, 5)
                 .expect("instances 5 to 7");
             encoder.end_encoding();
-            run(name, &command);
+            crate::tests::command::on_device::ran(name, &command);
             let after = device.counters().metrics();
             assert_eq!(
                 after.attachment_in_place_reads - before.attachment_in_place_reads,
@@ -846,8 +833,8 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
             desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
             desc
         });
-        each_device(Label::FetchWholeStrip, |name, _, device| {
-            if device.core().feedback_loop || device.core().raster_order {
+        each_device(|name, _, device| {
+            if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
                 return;
             }
             device
@@ -919,7 +906,7 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
                         .unwrap_or_else(|error| panic!("{what}: instance {base}: {error}"));
                 }
                 encoder.end_encoding();
-                run(name, &command);
+                crate::tests::command::on_device::ran(name, &command);
                 let after = device.counters().metrics();
                 let drawn = || draws.iter().filter(|(_, counts, _)| !counts.contains(&0));
                 assert_eq!(
@@ -987,8 +974,8 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
             pipeline("add_both", 0),
             pipeline("strip_plain", 0),
         ];
-        each_device(Label::FetchOtherColor, |name, _, device| {
-            if device.core().feedback_loop || device.core().raster_order {
+        each_device(|name, _, device| {
+            if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
                 return;
             }
             device
@@ -1053,7 +1040,7 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
                 }
                 draw(&triple, left, side - left);
                 encoder.end_encoding();
-                run(name, &command);
+                crate::tests::command::on_device::ran(name, &command);
                 let after = device.counters().metrics();
                 let texel: Vec<_> = [1u32, 2, 3, 4]
                     .into_iter()
@@ -1081,8 +1068,8 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
     /// shadow, then writes over the same pixels before the split draw restarts the render pass.
     #[test]
     fn splitting_a_fetch_draw_keeps_earlier_writes_visible_to_its_shadow() {
-        let Some(vertex) = examples() else { return };
-        let bitcode = match llvm_assemble_text(
+        let vertex = examples();
+        let bitcode = llvm_assemble_text(
             r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
 target triple = "air64_v28-apple-macosx26.0.0"
 
@@ -1108,14 +1095,7 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
 !7 = !{i32 2, i32 8, i32 0}
 !8 = !{!"Metal", i32 4, i32 0, i32 0}
 !9 = !{!"air.compile.framebuffer_fetch_enable"}"#,
-        ) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("mixed fetch shader: {error:?}"),
-        };
+        );
         let fragment = Library::from_air(&bitcode).expect("the mixed fetch library");
         let format = PixelFormat::RGBA32Uint;
         let mut desc = descriptor(&vertex, "colored_fragment", format);
@@ -1125,8 +1105,8 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
                 .expect("the mixed fetch function"),
         )));
         desc.color_attachments[4] = Some(ColorAttachmentDescriptor::new(format));
-        each_device(Label::FetchMixed, |name, _, device| {
-            if device.core().feedback_loop || device.core().raster_order {
+        each_device(|name, _, device| {
+            if device.core().capabilities.feedback_loop || device.core().capabilities.raster_order {
                 return;
             }
             device
@@ -1174,7 +1154,7 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
                 .draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
                 .expect("split the fetch");
             encoder.end_encoding();
-            run(name, &command);
+            crate::tests::command::on_device::ran(name, &command);
             let pixel: Vec<_> = [3u32, 3, 3, 4]
                 .into_iter()
                 .flat_map(u32::to_le_bytes)
@@ -1197,8 +1177,8 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
     #[test]
     fn a_draw_that_saves_the_color_below_it_reads_the_draws_before_it() {
         const WIDE: u32 = 512;
-        let Some(vertex) = examples() else { return };
-        let bitcode = match llvm_assemble_text(
+        let vertex = examples();
+        let bitcode = llvm_assemble_text(
             r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
 target triple = "air64_v28-apple-macosx26.0.0"
 
@@ -1251,14 +1231,7 @@ done:
 !10 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
 !11 = !{!12}
 !12 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}"#,
-        ) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("the saving shader: {error:?}"),
-        };
+        );
         let saving = Library::from_air(&bitcode).expect("the saving library");
         let format = PixelFormat::BGRA8Unorm;
         let function = |name| {
@@ -1277,7 +1250,7 @@ done:
         save.fragment = Some(function("save"));
         save.color_attachments[0] = Some(unwritten);
         save.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
-        each_device(Label::FetchSavedColor, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 2)).expect("attachment indices");
             let targets = [4096, 4097].map(|index| {
                 let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDE, WIDE);
@@ -1333,7 +1306,7 @@ done:
                         .unwrap_or_else(|e| panic!("{name}: {e}"));
                 }
                 encoder.end_encoding();
-                run(name, &command);
+                crate::tests::command::on_device::ran(name, &command);
                 let texels = |texture: &Texture| {
                     let row = WIDE as usize * 4;
                     let mut bytes = vec![0; row * WIDE as usize];

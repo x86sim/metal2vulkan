@@ -3198,7 +3198,7 @@ pub(crate) mod on_device {
             };
             // Hold execution on the GPU. A Metal event wait holds the submission on the host.
             let core = device.core();
-            let gate = crate::event::timeline(&core.device).expect("a timeline semaphore");
+            let gate = crate::complete::timeline(&core.device).expect("a timeline semaphore");
             core.work.hold_next(gate, 1);
             let first = submit(&source, &color).expect("the first draw was submitted");
             // Submit the changed occupancy word while the draw reading slot 4096 is pending.
@@ -3217,8 +3217,8 @@ pub(crate) mod on_device {
             // SAFETY: only this test signals the timeline, from zero to one.
             unsafe { core.device.signal_semaphore(&signal) }.expect("release the draw");
             let (_neighbor, second) = second.expect("the adjacent view was submitted");
-            finished(name, &first);
-            finished(name, &second);
+            crate::tests::command::on_device::finished(name, &first);
+            crate::tests::command::on_device::finished(name, &second);
             // SAFETY: the submission that waited on the semaphore has finished.
             unsafe { core.device.destroy_semaphore(gate, None) };
             assert_eq!(first.error(), None, "{name}");
@@ -3269,17 +3269,8 @@ declare float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1), ptr addr
 
     #[test]
     fn mixed_heap_lod_preserves_live_derivatives() {
-        let Some(examples) = examples() else {
-            return;
-        };
-        let bitcode = match llvm_assemble_text(MIXED_LOD) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("the fragment: {error:?}"),
-        };
+        let examples = examples();
+        let bitcode = llvm_assemble_text(MIXED_LOD);
         let library = Library::from_air(&bitcode).expect("the library");
         let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
             examples.function("colored_vertex").expect("the vertex"),
@@ -3288,7 +3279,7 @@ declare float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1), ptr addr
             library.function("mixed_lod").expect("the fragment"),
         )));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
-        each_device(Label::MixedLod, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             device
                 .grant_indices(IndexClass::Texture, 1, 2)
@@ -3331,7 +3322,7 @@ declare float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1), ptr addr
             ok(e.set_fragment_sampler_state(Some(&sampler), 0));
             ok(e.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
             e.end_encoding();
-            run(name, &cb);
+            crate::tests::command::on_device::ran(name, &cb);
             let native = device
                 .core()
                 .translator
@@ -4950,138 +4941,126 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
     /// clearing, loading what the last draw wrote (0) and clearing again to catch stale values.
     #[test]
     fn a_draw_that_writes_the_depth_it_samples_reads_it_as_before_the_draw() {
-        let Some(library) = examples() else {
-            return;
-        };
-        let bitcode = llvm_assemble_text(DEPTH_STENCIL_READ).expect("depth/stencil fragment");
+        let library = examples();
+        let bitcode = llvm_assemble_text(DEPTH_STENCIL_READ);
         let both = Library::from_air(&bitcode).unwrap();
         let options = || DeviceOptions {
             without: &[ash::ext::attachment_feedback_loop_layout::NAME],
             ..DeviceOptions::default()
         };
-        crate::tests::command::on_device::each_device_with(
-            Label::AttachmentDepth,
-            options,
-            |name, _, device| {
-                assert!(!device.core().feedback_loop);
-                device.grant_indices(IndexClass::Texture, 4096, 5).unwrap();
-                let mut buffers = Buffers::new(&device);
-                let vertices = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
-                let colors = buffers.of(&device, &floats(&[0.0; 12]));
-                let mut writes = DepthStencilDescriptor::default();
-                writes.depth_write_enabled = true;
-                let writing = device.new_depth_stencil_state(&writes);
-                let queue = device.new_command_queue(4).unwrap();
-                let counters = device.counters();
-                let rgba = PixelFormat::RGBA8Unorm;
-                for (i, (format, layers)) in [
-                    (PixelFormat::Depth32Float, 1),
-                    (PixelFormat::Depth32FloatStencil8, 1),
-                    (PixelFormat::Depth32Float, 2),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let texture_type = match layers {
-                        1 => TextureType::Type2D,
-                        _ => TextureType::Type2DArray,
-                    };
-                    let mut desc = TextureDescriptor::new(texture_type, rgba, SIDE, SIDE);
-                    desc.array_length = layers;
-                    desc.storage_mode = StorageMode::Shared;
-                    desc.usage = TextureUsage::RENDER_TARGET;
-                    let color = device.new_texture_for_views(&desc).unwrap();
-                    desc.pixel_format = format;
-                    desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
-                    if format == PixelFormat::Depth32FloatStencil8 {
-                        desc.usage |= TextureUsage::PIXEL_FORMAT_VIEW;
-                    }
-                    let depth = device.new_texture(&desc, Some(4096 + i as u32)).unwrap();
-                    let slice = (depth.new_texture_view(
-                        format,
+        crate::tests::command::on_device::each_device_with(options, |name, _, device| {
+            assert!(!device.core().capabilities.feedback_loop);
+            device.grant_indices(IndexClass::Texture, 4096, 5).unwrap();
+            let mut buffers = Buffers::new(&device);
+            let vertices = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
+            let colors = buffers.of(&device, &floats(&[0.0; 12]));
+            let mut writes = DepthStencilDescriptor::default();
+            writes.depth_write_enabled = true;
+            let writing = device.new_depth_stencil_state(&writes);
+            let queue = device.new_command_queue(4).unwrap();
+            let counters = device.counters();
+            let rgba = PixelFormat::RGBA8Unorm;
+            for (i, (format, layers)) in [
+                (PixelFormat::Depth32Float, 1),
+                (PixelFormat::Depth32FloatStencil8, 1),
+                (PixelFormat::Depth32Float, 2),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let texture_type = match layers {
+                    1 => TextureType::Type2D,
+                    _ => TextureType::Type2DArray,
+                };
+                let mut desc = TextureDescriptor::new(texture_type, rgba, SIDE, SIDE);
+                desc.array_length = layers;
+                desc.storage_mode = StorageMode::Shared;
+                desc.usage = TextureUsage::RENDER_TARGET;
+                let color = device.new_texture_for_views(&desc).unwrap();
+                desc.pixel_format = format;
+                desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+                if format == PixelFormat::Depth32FloatStencil8 {
+                    desc.usage |= TextureUsage::PIXEL_FORMAT_VIEW;
+                }
+                let depth = device.new_texture(&desc, Some(4096 + i as u32)).unwrap();
+                let slice =
+                    (depth.new_texture_view(format, TextureType::Type2D, 0..1, 0..1, Some(4100)))
+                        .unwrap();
+                let stencil = (format == PixelFormat::Depth32FloatStencil8).then_some(&depth);
+                let mut pipeline = descriptor(&library, "own_pixel_fragment", rgba);
+                pipeline.depth_format = Some(format);
+                pipeline.stencil_format = stencil.map(|_| format);
+                if stencil.is_some() {
+                    pipeline.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+                        both.function("read_both").unwrap(),
+                    )));
+                }
+                let view = stencil.map(|t| {
+                    t.new_texture_view(
+                        PixelFormat::X32Stencil8,
                         TextureType::Type2D,
                         0..1,
                         0..1,
-                        Some(4100),
-                    ))
-                    .unwrap();
-                    let stencil = (format == PixelFormat::Depth32FloatStencil8).then_some(&depth);
-                    let mut pipeline = descriptor(&library, "own_pixel_fragment", rgba);
-                    pipeline.depth_format = Some(format);
-                    pipeline.stencil_format = stencil.map(|_| format);
+                        Some(4098),
+                    )
+                    .unwrap()
+                });
+                let reading = state(name, &device, &pipeline);
+                use crate::LoadAction::{Clear, Load};
+                for (load, clear, red, green) in [
+                    (Clear, 0.25, 64, 0x5a),
+                    (Load, 0.0, 0, 0x5a),
+                    (Clear, 0.75, 191, 0xa5),
+                ] {
+                    let mut d = pass(&color, stencil);
+                    d.render_target_array_length = layers;
+                    d.depth_attachment.texture = Some(depth.clone());
+                    d.depth_attachment.load_action = load;
+                    d.depth_attachment.store_action = crate::StoreAction::Store;
+                    d.depth_attachment.clear_depth = clear;
                     if stencil.is_some() {
-                        pipeline.fragment = Some(StageSource::Function(FunctionDescriptor::new(
-                            both.function("read_both").unwrap(),
-                        )));
+                        d.stencil_attachment.load_action = load;
+                        d.stencil_attachment.store_action = crate::StoreAction::Store;
+                        d.stencil_attachment.clear_stencil =
+                            if load == Clear { u32::from(green) } else { 0 };
                     }
-                    let view = stencil.map(|t| {
-                        t.new_texture_view(
-                            PixelFormat::X32Stencil8,
-                            TextureType::Type2D,
-                            0..1,
-                            0..1,
-                            Some(4098),
-                        )
-                        .unwrap()
-                    });
-                    let reading = state(name, &device, &pipeline);
-                    use crate::LoadAction::{Clear, Load};
-                    for (load, clear, red, green) in [
-                        (Clear, 0.25, 64, 0x5a),
-                        (Load, 0.0, 0, 0x5a),
-                        (Clear, 0.75, 191, 0xa5),
-                    ] {
-                        let mut d = pass(&color, stencil);
-                        d.render_target_array_length = layers;
-                        d.depth_attachment.texture = Some(depth.clone());
-                        d.depth_attachment.load_action = load;
-                        d.depth_attachment.store_action = crate::StoreAction::Store;
-                        d.depth_attachment.clear_depth = clear;
+                    let before = counters.metrics();
+                    let cb = queue.command_buffer().unwrap();
+                    let mut encoder = cb.render_command_encoder(&d).unwrap();
+                    encoder.set_vertex_buffer(Some(&vertices), 0, 0).unwrap();
+                    encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                    encoder.set_fragment_texture(Some(&slice), 0).unwrap();
+                    if let Some(view) = &view {
+                        encoder.set_fragment_texture(Some(view), 1).unwrap();
+                    }
+                    encoder.set_render_pipeline_state(&reading).unwrap();
+                    encoder.set_depth_stencil_state(Some(&writing)).unwrap();
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                        .unwrap();
+                    encoder.end_encoding();
+                    crate::tests::command::on_device::ran(name, &cb);
+                    let after = counters.metrics();
+                    let bytes = u64::from(SIDE * SIDE) * if stencil.is_some() { 5 } else { 4 };
+                    assert_eq!(
+                        (
+                            after.attachment_read_copies - before.attachment_read_copies,
+                            after.attachment_read_copy_bytes - before.attachment_read_copy_bytes,
+                            after.bytes_copied - before.bytes_copied,
+                        ),
+                        (1, bytes, bytes),
+                        "{name}: {format:?}, {load:?} {clear}: snapshot copies and bytes"
+                    );
+                    for pixel in read(&color, 4).as_chunks::<4>().0 {
                         if stencil.is_some() {
-                            d.stencil_attachment.load_action = load;
-                            d.stencil_attachment.store_action = crate::StoreAction::Store;
-                            d.stencil_attachment.clear_stencil =
-                                if load == Clear { u32::from(green) } else { 0 };
+                            assert_eq!(pixel[1], green, "{name}: stencil {load:?}");
                         }
-                        let before = counters.metrics();
-                        let cb = queue.command_buffer().unwrap();
-                        let mut encoder = cb.render_command_encoder(&d).unwrap();
-                        encoder.set_vertex_buffer(Some(&vertices), 0, 0).unwrap();
-                        encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
-                        encoder.set_fragment_texture(Some(&slice), 0).unwrap();
-                        if let Some(view) = &view {
-                            encoder.set_fragment_texture(Some(view), 1).unwrap();
-                        }
-                        encoder.set_render_pipeline_state(&reading).unwrap();
-                        encoder.set_depth_stencil_state(Some(&writing)).unwrap();
-                        encoder
-                            .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
-                            .unwrap();
-                        encoder.end_encoding();
-                        run(name, &cb);
-                        let after = counters.metrics();
-                        let bytes = u64::from(SIDE * SIDE) * if stencil.is_some() { 5 } else { 4 };
-                        assert_eq!(
-                            (
-                                after.attachment_read_copies - before.attachment_read_copies,
-                                after.attachment_read_copy_bytes
-                                    - before.attachment_read_copy_bytes,
-                                after.bytes_copied - before.bytes_copied,
-                            ),
-                            (1, bytes, bytes),
-                            "{name}: {format:?}, {load:?} {clear}: snapshot copies and bytes"
-                        );
-                        for pixel in read(&color, 4).as_chunks::<4>().0 {
-                            if stencil.is_some() {
-                                assert_eq!(pixel[1], green, "{name}: stencil {load:?}");
-                            }
-                            assert_eq!(pixel[0], red, "{name}: {format:?}, {load:?} {clear}");
-                        }
-                        println!("{name}: {format:?}, {load:?} {clear}, red {red}, {bytes} bytes");
+                        assert_eq!(pixel[0], red, "{name}: {format:?}, {load:?} {clear}");
                     }
+                    println!("{name}: {format:?}, {load:?} {clear}, red {red}, {bytes} bytes");
                 }
-            },
-        );
+            }
+        });
     }
 
     /// The pass's first draw reads the attachment its pass cleared or loaded, at its own pixel, in

@@ -241,7 +241,7 @@ fn every_device_reads_the_depth_its_pass_attaches() {
         let refused =
             matches!(&drawn, Err(Error::Unsupported(Gap::Draw { kind: k })) if *k == kind);
         assert!(
-            refused || drawn.is_ok() && !device.core().feedback_loop,
+            refused || drawn.is_ok() && !device.core().capabilities.feedback_loop,
             "{name}: a draw that reads the depth it writes: {drawn:?}"
         );
         ok(encoder.set_depth_stencil_state(Some(&still)));

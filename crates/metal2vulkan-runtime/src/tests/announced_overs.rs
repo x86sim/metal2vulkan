@@ -14,7 +14,6 @@
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
     use crate::{
         Block, Buffer, BufferLayout, CommandQueue, Device, Error, IndexClass, MemoryClass,
         PixelFormat, Refusal, StorageMode, Texture, TextureDescriptor, TexturePlace, TextureType,
@@ -108,7 +107,7 @@ mod on_device {
 
     #[test]
     fn an_announced_blocks_texture_is_copied_in_once_a_write() {
-        each_device(Label::AnnouncedOvers, |name, _, device| {
+        each_device(|name, _, device| {
             let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             if !PITCH.is_multiple_of(align) {

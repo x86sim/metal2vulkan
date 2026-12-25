@@ -1635,7 +1635,7 @@ mod on_device {
     #[test]
     fn every_device_renders_into_rgb8_420_2p_and_stores_both_planes() {
         use crate::error::{Error, Refusal};
-        each_device(Label::YcbcrPlanesRender420, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
                 return;
             }
@@ -1739,7 +1739,7 @@ mod on_device {
                         .unwrap_or_else(|e| panic!("{name}: {w}x{h} pass: {e}"));
                     enc.end_encoding();
                     cb.commit().expect("commit");
-                    finished(name, &cb);
+                    crate::tests::command::on_device::finished(name, &cb);
                     assert_eq!(cb.error(), None, "{name}: {w}x{h} pass error");
                 };
                 // Each luma byte and chroma pair against `luma(x, y)` and `(cb, cr)`, within one

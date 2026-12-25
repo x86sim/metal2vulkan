@@ -2253,16 +2253,15 @@ pub(crate) mod on_device {
     /// form.
     #[test]
     fn every_device_blends_4x_bgra10_xr_through_input_attachment_views() {
-        use crate::tests::draw::on_device::{run, Buffers};
+        use crate::tests::command::on_device::ran;
+        use crate::tests::draw::on_device::Buffers;
         use crate::texture::TextureObject;
         use crate::{
             ClearColor, ColorAttachmentDescriptor, LoadAction, PrimitiveType, RenderPassDescriptor,
             RenderPipelineDescriptor, StoreAction,
         };
         use metal2vulkan::metal::{BlendFactor, BlendOperation};
-        let Some(library) = library_at(&engine_dir().join("rt6_samples.ll")) else {
-            return;
-        };
+        let library = library_at(&engine_dir().join("rt6_samples.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -2289,7 +2288,7 @@ pub(crate) mod on_device {
         att_desc.alpha_blend_operation = BlendOperation::Add;
         pd.color_attachments[0] = Some(att_desc);
 
-        each_device(Label::ExtendedRangeShaderBlendMsaa, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let mut msaa_desc = TextureDescriptor::new(
                 TextureType::Type2DMultisample,
@@ -2305,7 +2304,7 @@ pub(crate) mod on_device {
             let msaa = (device.new_texture(&msaa_desc, Some(1)))
                 .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR target: {e}"));
 
-            if !core.feedback_loop && !msaa.takes_input() {
+            if !core.capabilities.feedback_loop && !msaa.takes_input() {
                 return;
             }
 
@@ -2359,12 +2358,12 @@ pub(crate) mod on_device {
                 .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
                 .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR shader blend draw: {e}"));
             encoder.end_encoding();
-            run(name, &cb);
+            ran(name, &cb);
 
             let row = (SIDE as usize) * 8;
             let image = (row * (SIDE as usize)) as u64;
             let mut bytes = vec![0u8; row * (SIDE as usize)];
-            let region = Region {
+            let region = crate::texture::Region {
                 origin: [0; 3],
                 size: [SIDE, SIDE, 1],
             };
@@ -2387,7 +2386,7 @@ pub(crate) mod on_device {
             println!(
                 "extended_range_shader_blend_msaa: {name}: feedback_loop={} \
                  4x BGRA10_XR blend exact",
-                core.feedback_loop
+                core.capabilities.feedback_loop
             );
             drop((cb, queue, state, resolved, msaa, buffers));
         });

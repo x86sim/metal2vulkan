@@ -261,10 +261,8 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
     /// threads, Metal's most and past what a Mali takes (384), writes its grid on every device.
     #[test]
     fn every_device_runs_a_kernel_blind_to_its_threadgroups_at_metals_largest() {
-        let Some(library) = library(LEVEL_WRITE) else {
-            return;
-        };
-        each_device(Label::StorageLevelsLargeGroups, |name, _, device| {
+        let library = library(LEVEL_WRITE);
+        each_device(|name, _, device| {
             let state = state(name, &device, &library);
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -282,7 +280,7 @@ declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1))
             call(encoder.dispatch_threads([side(1), side(1), 1], [32, 32, 1]));
             encoder.end_encoding();
             command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
+            crate::tests::command::on_device::finished(name, &command_buffer);
             assert_eq!(command_buffer.error(), None, "{name}");
             holds(name, &texture, |level, x, y| match level {
                 1 => [x as f32, y as f32, 1.0, 1.0],

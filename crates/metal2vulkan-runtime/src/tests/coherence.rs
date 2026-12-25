@@ -810,7 +810,7 @@ mod on_device {
     fn every_device_opened_under_the_view_leaves_a_declared_heap_no_command_reaches_by_address() {
         let _recording = Recording::start();
         const LEN: u64 = 1000;
-        each_device_under_the_view(Label::CoherenceIdleHeap, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -832,7 +832,7 @@ mod on_device {
                     .expect("an encoder");
                 (declare.use_heap(heap.id)).unwrap_or_else(|error| panic!("{name}: {error}"));
                 declare.end_encoding();
-                run(name, &command_buffer);
+                crate::tests::command::on_device::ran(name, &command_buffer);
                 let made = calls(&before, &counters.metrics());
                 assert_eq!(
                     bytes_of(target),
@@ -867,15 +867,9 @@ mod on_device {
     fn every_device_opened_under_the_view_settles_a_heap_a_kernel_writes_through_an_address() {
         let _recording = Recording::start();
         let text = crate::tests::exported_overs::on_device::STORE_THROUGH;
-        let library = match metal2vulkan_devtools::llvm_assemble_text(text) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("store_through: {error:?}"),
-        };
-        each_device_under_the_view(Label::CoherenceHeapWritten, |name, _, device, _| {
+        let library = Library::from_air(&metal2vulkan_devtools::llvm_assemble_text(text))
+            .expect("the library");
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -906,7 +900,7 @@ mod on_device {
                 (encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1]))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                crate::tests::command::on_device::ran(name, &command_buffer);
                 calls(&before, &counters.metrics())
             };
             // The first dispatch takes the first uses; the second is counted.
@@ -1979,15 +1973,21 @@ mod on_device {
     fn every_device_opened_under_the_view_flushes_both_planes_of_a_two_plane_texture_over_a_shared_buffer(
     ) {
         use crate::tests::chroma_pairs::on_device::{
-            library as swizzled, point, run as sample_run, state,
+            library as swizzled, point, run as sample_run,
+        };
+        let state = |device: &Device, library: &Library, name: &str| {
+            let function = library.function(name).expect("the kernel");
+            let descriptor = crate::ComputePipelineDescriptor::new(crate::StageSource::Function(
+                crate::FunctionDescriptor::new(function),
+            ));
+            (device.new_compute_pipeline_state(&descriptor, |samplers| Ok(vec![0; samplers.len()])))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
         };
         use crate::SamplerDescriptor;
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
         let _recording = Recording::start();
-        let Some(library) = swizzled() else {
-            return;
-        };
-        each_device_under_the_view(Label::CoherenceTwoPlane, |name, _, device, _| {
+        let library = swizzled();
+        each_device_under_the_view(|name, _, device, _| {
             if !device.core().translator.profile().second_planes() {
                 println!("coherence_two_plane: {name}: no second-plane array; skipped");
                 return;

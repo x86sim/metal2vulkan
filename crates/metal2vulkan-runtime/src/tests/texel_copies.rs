@@ -4,8 +4,6 @@
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::run;
-    use crate::tests::labels::Label;
     use crate::{
         BufferLayout, Error, IndexClass, MemoryClass, PixelFormat, StorageMode, TextureDescriptor,
         TexturePlace, TextureType, TextureUsage,
@@ -26,7 +24,7 @@ mod on_device {
     /// with bytes between. A format the kernel does not take goes by the command, uncounted.
     #[test]
     fn every_device_copies_the_command_s_bytes_by_the_kernel() {
-        each_device(Label::TexelCopies, |name, _, device| {
+        each_device(|name, _, device| {
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let [width, height] = SIZE;
             let len = u64::from(width + 9) * 4 * u64::from(height + 1);
@@ -90,7 +88,7 @@ mod on_device {
                 let whole = [width, height, 1];
                 ok(blit.copy_from_buffer(&from, layout, whole, &texture, TexturePlace::default()));
                 blit.end_encoding();
-                run(name, &command_buffer);
+                crate::tests::command::on_device::ran(name, &command_buffer);
                 let kernels = match format {
                     PixelFormat::R32Float => 0,
                     _ => 1,
@@ -122,7 +120,7 @@ mod on_device {
                     ));
                     ok(blit.copy_texels_to_buffer(&texture, place, size, &by_kernel, layout));
                     blit.end_encoding();
-                    run(name, &command_buffer);
+                    crate::tests::command::on_device::ran(name, &command_buffer);
                     let made = device.counters().metrics().texel_copies - before;
                     let (want, got) = (bytes(&by_command), bytes(&by_kernel));
                     let at = (got.iter().zip(want.iter())).position(|(got, want)| got != want);
