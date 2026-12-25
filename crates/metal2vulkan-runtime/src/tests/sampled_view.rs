@@ -25,7 +25,7 @@
 use super::listed_tests::profile;
 use super::{
     checked, fit_linear, form, own_checks, same_components, sampled_view_usage, texel_shape, Bind,
-    Explicit, Unmade,
+    Unmade,
 };
 use crate::counters::OverCause;
 use crate::{
@@ -141,8 +141,7 @@ fn a_linear_render_target_stays_in_place_without_the_sampled_usage_where_it_woul
         at: 0,
         bytes_per_row: 256,
         reach: None,
-        restore_limit: None,
-        explicit: Explicit::None,
+        dma_buf: None,
     };
     for (looped, inputs) in [(false, false), (true, false), (false, true)] {
         for fits in [true, false] {
@@ -280,26 +279,31 @@ fn render_target_only_linear_plan_and_swizzled_natural_components() {
     let sh = U::SAMPLED | U::TRANSFER_DST | U::STORAGE;
     assert!(!lin.read && lin.sampled.is_some() && !lin.swizzled_sampled());
     assert!(!lm.contains(U::SAMPLED) && lm.contains(U::COLOR_ATTACHMENT));
-    assert!(sampled_view_usage(lm, None, lin.sampled.unwrap().0).is_none());
-    assert!(sampled_view_usage(sh, None, lin.natural).is_none());
+    assert!(sampled_view_usage(lm, None, lin.sampled.unwrap().0.into()).is_none());
+    assert!(sampled_view_usage(sh, None, lin.natural.into()).is_none());
     for sw in [def, swz([R, G, B, A])] {
         for pf in [RGBA, R8, A8] {
             let p = mk(pf, rw, sw);
-            assert!(!p.swizzled_sampled() && same_components(p.sampled.unwrap().0, p.natural));
+            let sampled = p.sampled.unwrap().0.into();
+            assert!(!p.swizzled_sampled() && same_components(sampled, p.natural.into()));
         }
     }
     let r8 = mk(R8, rw, swz([R, Z, Z, One]));
-    let rs = r8.sampled.unwrap().0;
+    let rs = ash::vk::ComponentMapping::from(r8.sampled.unwrap().0);
     assert!(!r8.swizzled_sampled() && !mk(R8, rw, swz([R, G, B, One])).swizzled_sampled());
-    assert!(same_components(r8.natural, Default::default()));
-    assert!([rs.r, rs.g, rs.b, rs.a] == [C::R, C::ZERO, C::ZERO, C::ONE]);
+    assert!(same_components(r8.natural.into(), Default::default()));
+    assert!([rs.r, rs.g, rs.b, rs.a] == [C::IDENTITY, C::ZERO, C::ZERO, C::ONE]);
     assert!(mk(R8, rw, swz([R, R, R, One])).swizzled_sampled());
     assert!(mk(RGBA, rw, swz([R, Z, Z, One])).swizzled_sampled());
     let a8 = mk(A8, rw, swz([A, A, A, One]));
     assert!(a8.swizzled_sampled());
     let sfb = U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT;
-    if !same_components(a8.natural, Default::default()) {
-        let got = sampled_view_usage(sfb | U::COLOR_ATTACHMENT | U::STORAGE, None, a8.natural);
+    if !same_components(a8.natural.into(), Default::default()) {
+        let got = sampled_view_usage(
+            sfb | U::COLOR_ATTACHMENT | U::STORAGE,
+            None,
+            a8.natural.into(),
+        );
         assert_eq!(got.map(U::as_raw), Some(sfb.as_raw()));
     }
 }
@@ -308,23 +312,25 @@ fn render_target_only_linear_plan_and_swizzled_natural_components() {
 mod on_device {
     use super::swz;
     use crate::floor::{ATTACHMENT_READ_EXTENSIONS, FETCH_ELEMENTS, TILE_IMAGE_EXTENSIONS};
-    use crate::tests::command::on_device::{each_device, each_device_with, within};
+    use crate::tests::command::on_device::{each_device, each_device_with, ran, within};
     use crate::tests::draw::on_device::*;
-    use crate::tests::labels::Label;
+    use crate::tests::skips::skipped;
+    use crate::tests::surface::on_device::linear_answer;
     use crate::texture::TextureObject;
+    use crate::OverCause;
+    use crate::TextureSwizzle::{Alpha as A, Blue as B, Green as G, One, Red as R, Zero as Z};
     use crate::{
         BlitOption, Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue as Q,
         Device, DeviceOptions, DrawKind, Error, FunctionDescriptor, Gap, IndexClass, Library,
         LoadAction, MemoryClass, PixelFormat as Pf, PrimitiveType, Refusal,
         RenderCommandEncoder as Enc, RenderPassDescriptor as Rp, RenderPipelineDescriptor,
         RenderPipelineState as Pipe, ScissorRect, StageSource, StorageMode, Texture,
-        TextureBytesCause, TextureDescriptor, TexturePlace, TextureSwizzle,
-        TextureSwizzleChannels as Swz, TextureType, TextureUsage as Usg,
+        TextureBytesCause, TextureDescriptor, TexturePlace, TextureSwizzleChannels as Swz,
+        TextureType, TextureUsage as Usg,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
     use std::cell::Cell;
     use Pf::{R8Unorm as R8, RGBA8Unorm as RGBA, RGBA8UnormSRGB as SRGB};
-    use TextureSwizzle::{Alpha as A, Blue as B, Green as G, One, Red as R, Zero as Z};
 
     const DEF: Swz = Swz::DEFAULT;
     type Vb = (Buffer, Buffer);
@@ -386,7 +392,7 @@ mod on_device {
             (self.ok(self.device.new_buffer(blk.id, at, len, None)), p)
         }
         fn no_input(&self) -> Option<(Buffer, u64, Texture)> {
-            let flag = &self.device.core().linear_inputs_refused;
+            let flag = &self.device.core().stands.linear_inputs_refused;
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
             let (buf, p) = self.lin_buf();
             let mut d = TextureDescriptor::new(TextureType::Type2D, RGBA, SIDE, SIDE);
@@ -411,7 +417,7 @@ mod on_device {
             }
             f(&mut e);
             e.end_encoding();
-            run(self.name, &cb);
+            ran(self.name, &cb);
         }
         fn sample(&self, src: &Texture) -> Vec<u8> {
             let out = target(self.device, RGBA, Usg::RENDER_TARGET);
@@ -444,8 +450,8 @@ mod on_device {
         }
     }
 
-    fn fetch_libs() -> Option<(Library, Library)> {
-        let v = examples()?;
+    fn fetch_libs() -> (Library, Library) {
+        let v = examples();
         let air = concat!(
             "target datalayout = \"e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128\"\n",
             "target triple = \"air64_v28-apple-macosx26.0.0\"\ndefine <4 x float> @fetch_add(<4 x float> %c) memory(none) {\n",
@@ -455,11 +461,10 @@ mod on_device {
             "!4 = !{i32 0, !\"air.render_target\", i32 4, !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"c\"}\n",
             "!5 = !{i32 2, i32 8, i32 0}\n!6 = !{!\"Metal\", i32 4, i32 0, i32 0}\n!7 = !{!\"air.compile.framebuffer_fetch_enable\"}",
         );
-        match llvm_assemble_text(air) {
-            Ok(bc) => Some((v, Library::from_air(&bc).expect("fetch_add"))),
-            Err(AssembleError::Missing(w)) => (eprintln!("SKIPPED: {w}"), None).1,
-            Err(e) => panic!("fetch_add: {e:?}"),
-        }
+        (
+            v,
+            Library::from_air(&llvm_assemble_text(air)).expect("fetch_add"),
+        )
     }
 
     fn fdesc(v: &Library, f: &Library, pf: Pf) -> RenderPipelineDescriptor {
@@ -478,9 +483,9 @@ mod on_device {
 
     #[test]
     fn every_device_renders_into_and_samples_a_swizzled_render_target() {
-        let Some(lib) = examples() else { return };
+        let lib = examples();
         let r8_d = descriptor(&lib, "colored_fragment", R8);
-        each_device(Label::SwizzledRenderTarget, |name, _, dev| {
+        each_device(|name, _, dev| {
             let e = Env::new(name, &dev, &lib);
             let (bc, rw) = (swz([R, R, R, One]), Usg::SHADER_READ | Usg::RENDER_TARGET);
             let srt = e.tex(R8, rw, bc, None);
@@ -600,20 +605,18 @@ mod on_device {
         }
     }
 
-    fn run_fetch(
-        lbl: Label,
-        without: &'static [&'static std::ffi::CStr],
-        lp: bool,
-        cap: Option<u32>,
-    ) {
-        let Some((v, f)) = fetch_libs() else { return };
+    fn run_fetch(without: &'static [&'static std::ffi::CStr], lp: bool, cap: Option<u32>) {
+        let (v, f) = fetch_libs();
         let opts = || DeviceOptions {
             without,
             fetch_elements_cap: cap,
             ..Default::default()
         };
-        each_device_with(lbl, opts, |n, _, d| {
-            assert!(!(lp && d.core().tile_image_color_read) && (lp || !d.core().feedback_loop));
+        each_device_with(opts, |n, _, d| {
+            assert!(
+                !(lp && d.core().capabilities.tile_image_color_read)
+                    && (lp || !d.core().capabilities.feedback_loop)
+            );
             match cap {
                 Some(0) => assert_eq!(d.core().arrays.fetch_elements, 0),
                 None if cfg!(m2v_cpu_icd) => {
@@ -621,117 +624,113 @@ mod on_device {
                 }
                 _ => {}
             }
-            check_swizzled_color_fetch(&v, &f, n, &d, lp && d.core().feedback_loop);
+            check_swizzled_color_fetch(&v, &f, n, &d, lp && d.core().capabilities.feedback_loop);
         });
     }
 
     #[test]
     fn swizzled_render_target_and_view_fetch_unswizzled_attachment() {
-        let lbl = Label::SwizzledRenderTargetFetch;
-        run_fetch(lbl, TILE_IMAGE_EXTENSIONS, true, None);
+        run_fetch(TILE_IMAGE_EXTENSIONS, true, None);
     }
 
     #[test]
     fn swizzled_and_linear_render_targets_and_views_fetch_through_shadow() {
-        let lbl = Label::SwizzledRenderTargetShadowFetch;
-        run_fetch(lbl, ATTACHMENT_READ_EXTENSIONS, false, None);
+        run_fetch(ATTACHMENT_READ_EXTENSIONS, false, None);
     }
 
     #[test]
     fn swizzled_render_target_without_fetch_slots_preserves_equivalent_fetch() {
-        let lbl = Label::SwizzledRenderTargetNoFetchSlots;
-        run_fetch(lbl, TILE_IMAGE_EXTENSIONS, true, Some(0));
+        run_fetch(TILE_IMAGE_EXTENSIONS, true, Some(0));
     }
 
     #[test]
     fn swizzled_render_target_without_fetch_slots_preserves_equivalent_shadow_fetch() {
-        let lbl = Label::SwizzledRenderTargetShadowNoFetchSlots;
-        run_fetch(lbl, ATTACHMENT_READ_EXTENSIONS, false, Some(0));
+        run_fetch(ATTACHMENT_READ_EXTENSIONS, false, Some(0));
     }
 
     #[test]
     fn swizzled_render_target_fetch_exhaustion_while_held_refuses_then_recovers() {
-        let Some((v, f)) = fetch_libs() else { return };
+        let (v, f) = fetch_libs();
         let opts = || DeviceOptions {
             without: TILE_IMAGE_EXTENSIONS,
             fetch_elements_cap: Some(1),
             ..Default::default()
         };
-        each_device_with(
-            Label::SwizzledRenderTargetFetchExhausted,
-            opts,
-            |n, _, d| {
-                if cfg!(m2v_cpu_icd) {
-                    assert_eq!(d.core().arrays.fetch_elements, 1);
-                }
-                if d.core().arrays.fetch_elements == 0 {
-                    return;
-                }
+        each_device_with(opts, |n, _, d| {
+            if cfg!(m2v_cpu_icd) {
                 assert_eq!(d.core().arrays.fetch_elements, 1);
-                let e = Env::new(n, &d, &v);
-                let rf = state(n, &d, &fdesc(&v, &f, RGBA));
-                let rw = Usg::SHADER_READ | Usg::RENDER_TARGET;
-                let lp = d.core().feedback_loop;
-                let fetches = || d.core().arrays.free_fetches();
-                let a = e.tex(RGBA, rw, swz([B, G, R, One]), None);
-                let b = e.tex(RGBA, rw, swz([G, B, R, One]), None);
-                e.draw(&rf, 4, &a, None, lp);
-                assert_eq!(fetches(), 0);
-                let slot_a = a.fetched_element();
-                assert_ne!(slot_a, 0);
+            }
+            if d.core().arrays.fetch_elements == 0 {
+                skipped(n, "no unswizzled fetch tail");
+                return;
+            }
+            assert_eq!(d.core().arrays.fetch_elements, 1);
+            let e = Env::new(n, &d, &v);
+            let rf = state(n, &d, &fdesc(&v, &f, RGBA));
+            let rw = Usg::SHADER_READ | Usg::RENDER_TARGET;
+            let lp = d.core().capabilities.feedback_loop;
+            let fetches = || d.core().arrays.free_fetches();
+            let a = e.tex(RGBA, rw, swz([B, G, R, One]), None);
+            let b = e.tex(RGBA, rw, swz([G, B, R, One]), None);
+            e.draw(&rf, 4, &a, None, lp);
+            assert_eq!(fetches(), 0);
+            let slot_a = a.fetched_element();
+            assert_ne!(slot_a, 0);
 
-                // While `a` retains the sole tail slot, `b`'s fetch refuses cleanly with `FetchedAttachment`.
-                let (mut rp, mut res) = (Rp::default(), Ok(()));
-                rp.color_attachments[4] = pass(&b, None).color_attachments[0].clone();
-                e.encode(&rp, Some((&rf, &e.full)), |enc| {
-                    res = enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
-                });
-                drop(rp);
-                assert!(
-                    matches!(
-                        res,
-                        Err(Error::Unsupported(Gap::Draw {
-                            kind: DrawKind::FetchedAttachment
-                        }))
-                    ),
-                    "expected FetchedAttachment, got {res:?}"
-                );
-                assert_eq!(b.fetched_element(), 0);
+            // While `a` retains the sole tail slot, `b`'s fetch refuses cleanly with `FetchedAttachment`.
+            let (mut rp, mut res) = (Rp::default(), Ok(()));
+            rp.color_attachments[4] = pass(&b, None).color_attachments[0].clone();
+            e.encode(&rp, Some((&rf, &e.full)), |enc| {
+                res = enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
+            });
+            drop(rp);
+            assert!(
+                matches!(
+                    res,
+                    Err(Error::Unsupported(Gap::Draw {
+                        kind: DrawKind::FetchedAttachment
+                    }))
+                ),
+                "expected FetchedAttachment, got {res:?}"
+            );
+            assert_eq!(b.fetched_element(), 0);
 
-                // Dropping `a` retires and frees the slot so `b` can fetch on the reclaimed slot.
-                drop(a);
-                within("sole fetch-tail slot reclaimed", || fetches() == 1);
-                e.draw(&rf, 4, &b, None, lp);
-                assert_eq!(b.fetched_element(), slot_a);
-                assert_eq!(fetches(), 0);
-                drop(b);
-                within("reclaimed slot freed after second texture", || {
-                    fetches() == 1
-                });
-            },
-        );
+            // Dropping `a` retires and frees the slot so `b` can fetch on the reclaimed slot.
+            drop(a);
+            within("sole fetch-tail slot reclaimed", || fetches() == 1);
+            e.draw(&rf, 4, &b, None, lp);
+            assert_eq!(b.fetched_element(), slot_a);
+            assert_eq!(fetches(), 0);
+            drop(b);
+            within("reclaimed slot freed after second texture", || {
+                fetches() == 1
+            });
+        });
     }
 
     /// Each render target alone over a buffer in place, made as the device's query answers and
     /// again as a query that refuses the sampled usage has it made: both lie in place or neither
-    /// does, for one cause, and their images' memory requirements and layouts are equal.
+    /// does, for one cause, and their images' memory requirements and layouts are equal. A device
+    /// whose linear tiling renders `R8G8B8A8_UNORM` has one in place, but where the driver asks more
+    /// memory for each image than the texture's rows, by its own answer for a linear image that is a
+    /// colour attachment and nothing else (`OverCause::RenderReach`).
     fn check_linear_samples(name: &str, device: &Device) {
         use ash::vk;
         use std::sync::atomic::Ordering::Relaxed;
         let core = device.core();
         let block = device.take_block(MemoryClass::Shared, 1 << 20).expect(name);
         let under = device.new_buffer(block.id, 0, 1 << 20, None).expect(name);
-        let (mut placed, mut taken) = (0, 0);
-        for (format, texel) in [
-            (R8, 1u32),
-            (Pf::RG8Unorm, 2),
-            (RGBA, 4),
-            (SRGB, 4),
-            (Pf::BGRA8Unorm, 4),
-            (Pf::RGB10A2Unorm, 4),
-            (Pf::R32Float, 4),
-            (Pf::RGBA16Float, 8),
-            (Pf::RGBA32Float, 16),
+        let (mut placed, mut taken, mut past, mut asked) = (0, 0, 0, 0);
+        for (format, texel, of) in [
+            (R8, 1u32, vk::Format::R8_UNORM),
+            (Pf::RG8Unorm, 2, vk::Format::R8G8_UNORM),
+            (RGBA, 4, vk::Format::R8G8B8A8_UNORM),
+            (SRGB, 4, vk::Format::R8G8B8A8_SRGB),
+            (Pf::BGRA8Unorm, 4, vk::Format::B8G8R8A8_UNORM),
+            (Pf::RGB10A2Unorm, 4, vk::Format::A2B10G10R10_UNORM_PACK32),
+            (Pf::R32Float, 4, vk::Format::R32_SFLOAT),
+            (Pf::RGBA16Float, 8, vk::Format::R16G16B16A16_SFLOAT),
+            (Pf::RGBA32Float, 16, vk::Format::R32G32B32A32_SFLOAT),
         ] {
             for [width, height] in [[8, 8], [333, 57]] {
                 let align = (device.minimum_linear_texture_alignment(format)).expect(name);
@@ -739,10 +738,11 @@ mod on_device {
                 let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, height);
                 (d.usage, d.storage_mode) = (Usg::RENDER_TARGET, StorageMode::Shared);
                 let what = format!("{name}: {format:?}, {width} by {height}");
+                asked += 1;
                 let [with, without] = [false, true].map(|refused| {
-                    core.linear_samples_refused.store(refused, Relaxed);
+                    core.stands.linear_samples_refused.store(refused, Relaxed);
                     let made = under.new_texture_in_place(&d, None, 0, row);
-                    core.linear_samples_refused.store(false, Relaxed);
+                    core.stands.linear_samples_refused.store(false, Relaxed);
                     made
                 });
                 let (with, without) = match (with, without) {
@@ -753,6 +753,22 @@ mod on_device {
                     ) => {
                         assert_eq!(with, without, "{what}");
                         println!("linear samples: {what}: not in place: {with:?}");
+                        if with == OverCause::RenderReach {
+                            let attachment = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+                            let (laid, needs) =
+                                linear_answer(device, (of, attachment), [width, height], None);
+                            let (rows, bytes) = (u64::from(height) * row, needs.size);
+                            println!(
+                                "linear samples: {what}: its rows are {rows} bytes, the driver lays \
+                                 {} and asks {bytes}",
+                                laid.size
+                            );
+                            assert!(
+                                laid.size.max(bytes) > rows,
+                                "{what}: past its reach, though the driver's image is within its rows"
+                            );
+                            past += 1;
+                        }
                         continue;
                     }
                     (with, without) => panic!(
@@ -809,15 +825,26 @@ mod on_device {
             "linear samples: {name}: {taken} images of {placed} in place sampled without the \
              loop's usage"
         );
-        if cfg!(m2v_cpu_icd) && !core.feedback_loop {
-            assert!(placed > 0, "{name}: none in place");
+        let (linear, _) = core.format_features(vk::Format::R8G8B8A8_UNORM);
+        if linear.contains(vk::FormatFeatureFlags2::COLOR_ATTACHMENT) {
+            assert!(placed > 0 || past == asked, "{name}: none in place");
+            if placed == 0 {
+                skipped(
+                    name,
+                    "a linear image takes more memory than its rows, so none lies in place",
+                );
+            }
+        } else if placed == 0 {
+            skipped(name, "renders no linear image, so none lies in place");
+        }
+        if cfg!(m2v_cpu_icd) && !core.capabilities.feedback_loop {
             assert_eq!(taken, placed, "{name}: every one in place");
         }
     }
 
     #[test]
     fn a_linear_render_target_lies_the_same_with_the_sampled_usage() {
-        each_device(Label::LinearSamplesLooped, |name, _, device| {
+        each_device(|name, _, device| {
             check_linear_samples(name, &device);
         });
     }
@@ -828,23 +855,26 @@ mod on_device {
             without: ATTACHMENT_READ_EXTENSIONS,
             ..Default::default()
         };
-        each_device_with(Label::LinearSamples, without, |name, _, device| {
+        each_device_with(without, |name, _, device| {
             check_linear_samples(name, &device);
         });
     }
 
     #[test]
     fn swizzled_multisample_depth_target_copies_unswizzled_samples() {
-        let check = |lbl: Label, cap: Option<u32>| {
+        let check = |cap: Option<u32>| {
             let opts = || DeviceOptions {
                 fetch_elements_cap: cap,
                 ..Default::default()
             };
-            each_device_with(lbl, opts, |name, _, dev| {
+            each_device_with(opts, |name, _, dev| {
                 let samples = [4u32, 2]
                     .into_iter()
                     .find(|&s| dev.supports_texture_sample_count(s));
-                let Some(samples) = samples else { return };
+                let Some(samples) = samples else {
+                    skipped(name, "makes no multisampled texture");
+                    return;
+                };
                 dev.grant_indices(IndexClass::Texture, 4096, 2).unwrap();
                 let side = 4u32;
                 let mut td = TextureDescriptor::new(
@@ -958,7 +988,7 @@ mod on_device {
                     )
                     .expect("keep-r copy out");
                     b2.end_encoding();
-                    run(name, &cb2);
+                    ran(name, &cb2);
                     let got = unsafe {
                         std::slice::from_raw_parts(
                             dst.contents().expect("Shared").as_ptr(),
@@ -970,7 +1000,7 @@ mod on_device {
                 }
                 out_res.expect("copy out");
                 assert_eq!(dev.core().arrays.free_fetches(), initial_free - 1);
-                run(name, &cb);
+                ran(name, &cb);
                 let got = unsafe {
                     std::slice::from_raw_parts(
                         dst.contents().expect("Shared").as_ptr(),
@@ -984,8 +1014,8 @@ mod on_device {
                 });
             });
         };
-        check(Label::SwizzledMultisampleDepthCopy, None);
-        check(Label::SwizzledMultisampleDepthCopyNoFetchSlots, Some(0));
+        check(None);
+        check(Some(0));
     }
 }
 

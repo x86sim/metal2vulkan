@@ -3,16 +3,16 @@
 use crate::lower::emit::EmitCx;
 use crate::lower::texture::{
     heap_element_index, held_texel, identity_id, occupancy_live, sampled_heap_element, with_word,
-    zero_of_demote,
+    zero_of_demote, HeapElement,
 };
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
 use crate::spirv::builder::ops::image::ArmedOffset;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, OperandRule};
-use crate::spirv::ids::{GlobalId, TypeId, Value as SValue};
+use crate::spirv::ids::{GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, Contraction, ConvOp, DerivOp, GlslOp, ImageOperands, ImageQuery,
-    MemAccess, QuadDirection, Type as SType, UnOp,
+    BinOp, Constant, Contraction, ConvOp, DerivOp, GlslOp, ImageOperands, ImageQuery, MemAccess,
+    QuadDirection, Type as SType, UnOp,
 };
 
 use crate::air::ir::ValueId;
@@ -34,19 +34,6 @@ const BIAS_EXPONENT_MIN: f32 = -150.0;
 /// in `[2^125, 2^126)`, finite, a level of at least 125, past any texture's top level.
 const BIAS_EXPONENT_MAX: f32 = 126.0;
 
-fn f32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(SType::Float { width: 32 })
-}
-
-/// A vector of `n` elements of `elem`, or `elem` itself for `n = 1`.
-fn vec(fb: &mut FunctionBuilder<'_>, elem: TypeId, n: u8) -> BResult<TypeId> {
-    if n == 1 {
-        Ok(elem)
-    } else {
-        fb.module().ty(SType::Vector { elem, len: n })
-    }
-}
-
 /// The signed 32-bit constant offset `k` (a scalar or vector).
 pub(super) fn const_offset(fb: &mut FunctionBuilder<'_>, k: &[i32]) -> BResult<SValue> {
     let i32_ = fb.module().ty(SType::Int {
@@ -55,16 +42,13 @@ pub(super) fn const_offset(fb: &mut FunctionBuilder<'_>, k: &[i32]) -> BResult<S
     })?;
     let mut parts = Vec::with_capacity(k.len());
     for x in k {
-        parts.push(fb.module().constant(Constant::Scalar {
-            ty: i32_,
-            bits: ConstBits(u64::from(*x as u32)),
-        })?);
+        parts.push(fb.module().scalar_const(i32_, u64::from(*x as u32))?);
     }
     let c = match parts.as_slice() {
         [one] => *one,
         _ => {
             let n = u8::try_from(parts.len()).unwrap_or(u8::MAX);
-            let ty = vec(fb, i32_, n)?;
+            let ty = fb.vec_of(i32_, n)?;
             fb.module().constant(Constant::Composite {
                 ty,
                 parts: parts.into(),
@@ -91,8 +75,8 @@ fn scale(
             fb.vector_shuffle(size, size, &idx)?
         }
     };
-    let f = f32_ty(fb)?;
-    let ty = vec(fb, f, lanes)?;
+    let f = fb.f32_ty()?;
+    let ty = fb.vec_of(f, lanes)?;
     let fsize = fb.convert(ConvOp::ConvertUToF, plane, ty)?;
     fb.binary(BinOp::FDiv, x, fsize)
 }
@@ -141,7 +125,7 @@ pub fn bias_gradients(
     bias: SValue,
     lanes: u8,
 ) -> BResult<(SValue, SValue)> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let i32_ = fb.module().ty(SType::Int {
         width: 32,
         signed: true,
@@ -164,21 +148,21 @@ pub fn bias_gradients(
     let down = if lanes == 1 {
         down
     } else {
-        let ty = vec(fb, i32_, lanes)?;
+        let ty = fb.vec_of(i32_, lanes)?;
         fb.composite_construct(ty, &vec![down; usize::from(lanes)])?
     };
     let nx = fb.glsl(GlslOp::Ldexp, &[dx, down])?;
     let ny = fb.glsl(GlslOp::Ldexp, &[dy, down])?;
     let ef = fb.convert(ConvOp::ConvertSToF, e, f)?;
     let t = fb.binary(BinOp::FAdd, bias, ef)?;
-    let lo = f32_const(fb, BIAS_EXPONENT_MIN.to_bits())?;
-    let hi = f32_const(fb, BIAS_EXPONENT_MAX.to_bits())?;
+    let lo = fb.f32_value(f32::from_bits(BIAS_EXPONENT_MIN.to_bits()))?;
+    let hi = fb.f32_value(f32::from_bits(BIAS_EXPONENT_MAX.to_bits()))?;
     let t = fb.glsl(GlslOp::FClamp, &[t, lo, hi])?;
     let scale = fb.glsl(GlslOp::Exp2, &[t])?;
     let scale = if lanes == 1 {
         scale
     } else {
-        let ty = vec(fb, f, lanes)?;
+        let ty = fb.vec_of(f, lanes)?;
         fb.composite_construct(ty, &vec![scale; usize::from(lanes)])?
     };
     Ok((
@@ -238,16 +222,10 @@ fn half_rounded_bits(bits: u32) -> u32 {
 /// `1/64` (a product by a power of two, exact), and the clamp into Metal's range; a NaN bias
 /// selects itself.
 pub(super) fn metal_bias(fb: &mut FunctionBuilder<'_>, b: SValue) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let u = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let fc = |fb: &mut FunctionBuilder<'_>, x: f32| f32_const(fb, x.to_bits());
-    let uc = |fb: &mut FunctionBuilder<'_>, x: u32| -> BResult<SValue> {
-        let c = fb.u32_const(x)?;
-        fb.module().const_value(c)
-    };
+    let f = fb.f32_ty()?;
+    let u = fb.uint_ty(32)?;
+    let fc = |fb: &mut FunctionBuilder<'_>, x: f32| fb.f32_value(f32::from_bits(x.to_bits()));
+    let uc = |fb: &mut FunctionBuilder<'_>, x: u32| -> BResult<SValue> { fb.u32_value(x) };
     let (lo, hi) = (fc(fb, -METAL_BIAS_REACH)?, fc(fb, METAL_BIAS_REACH)?);
     let x = fb.glsl(GlslOp::FClamp, &[b, lo, hi])?;
     // The rounding of the bits ([`half_rounded_bits`]).
@@ -334,8 +312,8 @@ fn scaled_axis_gradients(
     size: SValue,
     size_lanes: u8,
 ) -> BResult<(SValue, SValue)> {
-    let f = f32_ty(fb)?;
-    let v2 = vec(fb, f, 2)?;
+    let f = fb.f32_ty()?;
+    let v2 = fb.vec_of(f, 2)?;
     let plane = match size_lanes {
         2 => size,
         _ => fb.vector_shuffle(size, size, &[0, 1])?,
@@ -349,7 +327,7 @@ fn scaled_axis_gradients(
     let shorter_len = fb.glsl(GlslOp::FMin, &[lx, ly])?;
     let longer_len = fb.glsl(GlslOp::FMax, &[lx, ly])?;
     let bool_ = fb.module().ty(SType::Bool)?;
-    let b2 = vec(fb, bool_, 2)?;
+    let b2 = fb.vec_of(bool_, 2)?;
     let pick = fb.composite_construct(b2, &[x_shorter, x_shorter])?;
     let shorter = fb.select(pick, dx, dy)?;
     let longer = fb.select(pick, dy, dx)?;
@@ -359,10 +337,10 @@ fn scaled_axis_gradients(
     // The floor: a sixteenth of the longer, where the scaled shorter falls below it, as the
     // unscaled shorter brought to that length, or, where it vanishes, the longer's perpendicular
     // in texels, `(-l_y · h / w, l_x · w / h) / 16`, whose texel length is the floor too.
-    let sixteenth = f32_const(fb, (1.0f32 / 16.0).to_bits())?;
+    let sixteenth = fb.f32_value(f32::from_bits((1.0f32 / 16.0).to_bits()))?;
     let floor_len = fb.binary(BinOp::FMul, longer_len, sixteenth)?;
     let below = fb.binary(BinOp::FOrdLessThan, reach, floor_len)?;
-    let tiny = f32_const(fb, 2f32.powi(-100).to_bits())?;
+    let tiny = fb.f32_value(f32::from_bits(2f32.powi(-100).to_bits()))?;
     let least = fb.binary(BinOp::FMul, floor_len, tiny)?;
     let vanishes = fb.binary(BinOp::FOrdLessThanEqual, shorter_len, least)?;
     let lift = fb.binary(BinOp::FDiv, floor_len, shorter_len)?;
@@ -386,9 +364,9 @@ fn scaled_axis_gradients(
     let shorter = fb.select(below, lifted, scaled)?;
     // The longer's raise: `max(1, shorter · 2^B / longer)`, 1 for a zero pair.
     let ratio = fb.binary(BinOp::FDiv, reach, longer_len)?;
-    let one = f32_const(fb, 1f32.to_bits())?;
+    let one = fb.f32_value(f32::from_bits(1f32.to_bits()))?;
     let raise = fb.glsl(GlslOp::FMax, &[ratio, one])?;
-    let zero = f32_const(fb, 0)?;
+    let zero = fb.f32_value(f32::from_bits(0))?;
     let some = fb.binary(BinOp::FOrdGreaterThan, longer_len, zero)?;
     let raise = fb.select(some, raise, one)?;
     let longer = fb.binary(BinOp::VectorTimesScalar, longer, raise)?;
@@ -489,10 +467,10 @@ fn face_gradients(
     p: SValue,
     (dx, dy): (SValue, SValue),
 ) -> BResult<(SValue, SValue)> {
-    let f = f32_ty(fb)?;
-    let triple = vec(fb, f, 3)?;
+    let f = fb.f32_ty()?;
+    let triple = fb.vec_of(f, 3)?;
     let m = Major::of(fb, p)?;
-    let zero = f32_const(fb, 0)?;
+    let zero = fb.f32_value(f32::from_bits(0))?;
     // `ρ` is -1 where `m_a` is negative on an `x` or `y` face, positive on a `z` face.
     let [px, py, pz] = components(fb, p)?;
     let pa = fb.select(m.y, py, px)?;
@@ -528,10 +506,10 @@ fn tangent_length(
     p: SValue,
     (dx, dy): (SValue, SValue),
 ) -> BResult<(SValue, SValue)> {
-    let f = f32_ty(fb)?;
-    let triple = vec(fb, f, 3)?;
+    let f = fb.f32_ty()?;
+    let triple = fb.vec_of(f, 3)?;
     let m = Major::of(fb, p)?;
-    let zero = f32_const(fb, 0)?;
+    let zero = fb.f32_value(f32::from_bits(0))?;
     let one = |fb: &mut FunctionBuilder<'_>, g: SValue| -> BResult<SValue> {
         let [gx, gy, gz] = components(fb, g)?;
         // The face's two tangents: `y` and `z` on an `x` face, `x` and `z` on a `y` face, `x`
@@ -574,10 +552,8 @@ pub(super) fn by_anisotropy(
     (ax, ay): (SValue, SValue),
     (ix, iy): (SValue, SValue),
 ) -> BResult<(SValue, SValue)> {
-    let bit = fb.u32_const(SamplerWord::ANISOTROPIC)?;
-    let bit = fb.module().const_value(bit)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
+    let bit = fb.u32_value(SamplerWord::ANISOTROPIC)?;
+    let zero = fb.u32_value(0)?;
     let have = fb.binary(BinOp::BitwiseAnd, word, bit)?;
     let anisotropic = fb.binary(BinOp::INotEqual, have, zero)?;
     Ok((
@@ -604,6 +580,20 @@ pub(super) struct Parts {
     pub(super) sampler: SValue,
 }
 
+/// The parts of a sampling of heap element `element` through `sampler`, and its image facts.
+fn of_element(element: &HeapElement, sampler: SValue) -> (Parts, CombinedImage) {
+    let parts = Parts {
+        img: element.img,
+        sampler,
+    };
+    let image = CombinedImage {
+        plane: super::plane_of(element.decl.dim),
+        arrayed: element.decl.arrayed,
+        texel: element.decl.texel,
+    };
+    (parts, image)
+}
+
 /// [`sampled_image`]'s image and sampler, before `OpSampledImage` joins them, and its image facts.
 /// Where `padded`, a handle that names a padded plane
 /// reads the null element (`texture::sampled_heap_element`).
@@ -622,13 +612,8 @@ pub(super) fn sampled_parts(
         }
         // The slot's image, through the element of the sampler handle's table entry.
         Source::SlotSampler { key, sampler } => {
-            let identity = &cx.plan.families.sampler.slot_sampler_identity;
-            let Some(i) = identity.get(&key).copied() else {
-                return Err(cx.fail(format!("slot sampler {key:?} has no identity sampling")));
-            };
-            let Some(g) = cx.decl.families.sampler.identity.get(&i.use_).copied() else {
-                return Err(cx.fail(format!("the sampler array of {:?} is not declared", i.use_)));
-            };
+            let i = slot_sampling(cx, key.texture, key.compare)?;
+            let g = sampler_array(cx, i.use_)?;
             let img = slot_image(cx, fb, key.texture, i.class)?;
             let sampler = heap_sampler(cx, fb, sampler, g)?;
             Ok((Parts { img, sampler }, i.combined()))
@@ -636,42 +621,21 @@ pub(super) fn sampled_parts(
         // The heap element through the slot's or constexpr sampler's element of the set-1 sampler
         // array of the use, as a texture slot's sampling reads it.
         Source::Heap { handle, key } => {
-            let Some(use_) = cx.plan.families.sampler.heap_identity.get(&key).copied() else {
-                return Err(cx.fail(format!("heap sampler {key:?} has no identity use")));
-            };
+            let use_ = heap_use(cx, key.group, key.compare)?;
             let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
             let sampler = identity_sampler(cx, fb, key.sampler, use_)?;
-            let image = CombinedImage {
-                plane: super::plane_of(element.decl.dim),
-                arrayed: element.decl.arrayed,
-                texel: element.decl.texel,
-            };
-            let parts = Parts {
-                img: element.img,
-                sampler,
-            };
-            Ok((parts, image))
+            Ok(of_element(&element, sampler))
         }
         Source::HeapSampler {
             handle,
             sampler,
             key,
         } => {
-            let Some(g) = cx.decl.families.sampler.heap_samplers.get(&key).copied() else {
-                return Err(cx.fail(format!("argument sampler array {key:?} is not declared")));
-            };
+            let use_ = heap_use(cx, key.group, key.compare)?;
+            let g = sampler_array(cx, use_)?;
             let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
             let sampler = heap_sampler(cx, fb, sampler, g)?;
-            let image = CombinedImage {
-                plane: super::plane_of(element.decl.dim),
-                arrayed: element.decl.arrayed,
-                texel: element.decl.texel,
-            };
-            let parts = Parts {
-                img: element.img,
-                sampler,
-            };
-            Ok((parts, image))
+            Ok(of_element(&element, sampler))
         }
         // The heap element through the set-1 sampler array's element at the pushed index of the
         // candidate the handle names.
@@ -681,32 +645,14 @@ pub(super) fn sampled_parts(
             key,
             ..
         } => {
-            let Some(use_) = (cx.plan.families.sampler.heap_array_identity)
-                .get(&key)
-                .copied()
-            else {
-                return Err(cx.fail(format!(
-                    "constexpr sampler array {key:?} has no identity use"
-                )));
-            };
-            let Some(g) = cx.decl.families.sampler.identity.get(&use_).copied() else {
-                return Err(cx.fail(format!("the sampler array of {use_:?} is not declared")));
-            };
+            let use_ = heap_use(cx, key.group, key.compare)?;
+            let g = sampler_array(cx, use_)?;
             let element = sampled_heap_element(cx, fb, (key.group, handle), padded, index)?;
             let index = identity_element(cx, fb, sampler, key, use_)?;
             let base = fb.module().global_value(g)?;
             let p = fb.access_chain_non_uniform(base, index)?;
             let sampler = fb.load(p, MemAccess::default())?;
-            let image = CombinedImage {
-                plane: super::plane_of(element.decl.dim),
-                arrayed: element.decl.arrayed,
-                texel: element.decl.texel,
-            };
-            let parts = Parts {
-                img: element.img,
-                sampler,
-            };
-            Ok((parts, image))
+            Ok(of_element(&element, sampler))
         }
     }
 }
@@ -729,14 +675,11 @@ pub(super) fn array_element(
     let (first, len) = (array.first, array.samplers.len());
     let len = u32::try_from(len).map_err(|_| cx.fail("a constexpr sampler array past u32"))?;
     let h = cx.operand(fb, sampler)?;
-    let first = fb.u32_const(first)?;
-    let first = fb.module().const_value(first)?;
+    let first = fb.u32_value(first)?;
     let i = fb.binary(BinOp::ISub, h, first)?;
-    let len = fb.u32_const(len)?;
-    let len = fb.module().const_value(len)?;
+    let len = fb.u32_value(len)?;
     let named = fb.binary(BinOp::ULessThan, i, len)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
+    let zero = fb.u32_value(0)?;
     Ok((fb.select(named, i, zero)?, named))
 }
 
@@ -770,8 +713,7 @@ fn identity_element(
         index = Some(match index {
             None => pushed,
             Some(v) => {
-                let k = fb.u32_const(k)?;
-                let k = fb.module().const_value(k)?;
+                let k = fb.u32_value(k)?;
                 let is = fb.binary(BinOp::IEqual, element, k)?;
                 fb.select(is, pushed, v)?
             }
@@ -978,7 +920,7 @@ fn sampled_native(
         // The routines return the held texel, a `half` result already rounded; the word is 0.
         let x = super::bicubic::emit(cx, fb, s, si, image, b)?;
         let x = super::chroma::sampled(cx, fb, s, image, x)?;
-        return with_word(cx, fb, &s.result, x, None);
+        return with_word(cx, fb, &s.result, x);
     }
     let (mut coord, mut grad) = plane_and_gradients(cx, fb, s, grads)?;
     // Pixel coordinates: the plane coordinate (or its texel's centre) and any gradient over the
@@ -987,11 +929,7 @@ fn sampled_native(
     if let (Pixel::Spec(n), Source::Combined(key)) = (s.pixel, s.source) {
         (coord, grad) = pair_scaled(cx, fb, s, (key, n), image, (coord, grad))?;
     } else if let Some(spec) = pixel_coordinates(cx, fb, s)? {
-        let img = fb.image(si)?;
-        let zero = fb.u32_const(0)?;
-        let zero = fb.module().const_value(zero)?;
-        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
-        let size_lanes = image.plane + u8::from(image.arrayed);
+        let (size, size_lanes) = base_size(cx, fb, s, si, image)?;
         let position = centre(cx, fb, s, image)?;
         (coord, grad) = scaled(
             fb,
@@ -1035,7 +973,7 @@ fn sampled_native(
                 });
                 let texel = super::xr_srgb::chosen(cx, fb, s, (site, coord), device)?;
                 let held = held_form(cx, fb, s, image, texel)?;
-                return with_word(cx, fb, &s.result, held, None);
+                return with_word(cx, fb, &s.result, held);
             }
             sampled = Some((coord, ops));
             let x = device_sample(cx, fb, s, si, (coord, ops, dref, beyond))?;
@@ -1222,10 +1160,14 @@ fn pair_scaled(
     )?;
     let size_lanes = image.plane + u8::from(image.arrayed);
     let factor = cx.pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR), |cx, fb| {
-        let (img, _) = identity_image(cx, fb, key)?;
-        let zero = fb.u32_const(0)?;
-        let zero = fb.module().const_value(zero)?;
-        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+        let (size, size_lanes) = match pushed_plane(cx, fb, key.texture, lanes)? {
+            Some(size) => (size, lanes),
+            None => {
+                let (img, _) = identity_image(cx, fb, key)?;
+                let zero = fb.u32_value(0)?;
+                (fb.query(ImageQuery::SizeLod(zero), img)?, size_lanes)
+            }
+        };
         pair_factor(fb, pixel, size, (lanes, size_lanes))
     })?;
     let centred = match s.position {
@@ -1248,6 +1190,54 @@ fn pair_scaled(
         None => None,
     };
     Ok((coord, grad))
+}
+
+/// The base level's size `s` scales or clamps its plane coordinate by, and its components: the
+/// pushed one of its texture slot ([`pushed_plane`]), else image `image`'s, queried of sampled
+/// image `si`, its layer count with it.
+fn base_size(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    si: SValue,
+    image: super::CombinedImage,
+) -> BResult<(SValue, u8)> {
+    let slot = match s.source {
+        Source::Combined(key) => Some(key.texture),
+        Source::SlotSampler { key, .. } => Some(key.texture),
+        _ => None,
+    };
+    if let Some(slot) = slot {
+        if let Some(size) = pushed_plane(cx, fb, slot, s.lanes)? {
+            return Ok((size, s.lanes));
+        }
+    }
+    let img = fb.image(si)?;
+    let zero = fb.u32_value(0)?;
+    let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+    Ok((size, image.plane + u8::from(image.arrayed)))
+}
+
+/// The pushed size of texture slot `texture`'s first level (`texture::pushed_size`) as `lanes`
+/// plane components, where the function pushes it.
+fn pushed_plane(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    texture: u32,
+    lanes: u8,
+) -> BResult<Option<SValue>> {
+    let Some([width, height]) = crate::lower::texture::pushed_size(cx, fb, texture)? else {
+        return Ok(None);
+    };
+    match lanes {
+        1 => Ok(Some(width)),
+        2 => {
+            let u32_ = fb.uint_ty(32)?;
+            let ty = fb.vec_of(u32_, 2)?;
+            fb.composite_construct(ty, &[width, height]).map(Some)
+        }
+        _ => Err(cx.fail("a pushed size of a texture of three plane axes")),
+    }
 }
 
 /// A pair's factor ([`pair_scaled`]) of `lanes` floats: `1 / N` of the level-0 size `size`
@@ -1345,6 +1335,24 @@ fn sampler_id(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, n: u32) -> BRes
     cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))
 }
 
+/// What a sampling of texture slot `texture`, with comparison or without, reads.
+pub(super) fn slot_sampling(
+    cx: &mut EmitCx<'_>,
+    texture: u32,
+    compare: bool,
+) -> BResult<super::IdentitySampling> {
+    let samplings = &cx.plan.families.sampler.slot_samplings;
+    (samplings.get(&(texture, compare)).copied())
+        .ok_or_else(|| cx.fail(format!("texture slot {texture} has no planned sampling")))
+}
+
+/// The sampler array's use a sampling of heap group `group`, with comparison or without, reads.
+fn heap_use(cx: &mut EmitCx<'_>, group: u32, compare: bool) -> BResult<SamplerUse> {
+    let uses = &cx.plan.families.sampler.heap_uses;
+    (uses.get(&(group, compare)).copied())
+        .ok_or_else(|| cx.fail(format!("heap group {group} has no planned sampling")))
+}
+
 /// Under the identity domains, the image of combined binding `key`, loaded in the open block: the
 /// texture slot's element of its class's set-1 array at the index its pushed resource ID holds,
 /// with the binding's identity sampling ([`super::IdentitySampling`]).
@@ -1353,9 +1361,7 @@ pub(super) fn identity_image(
     fb: &mut FunctionBuilder<'_>,
     key: super::BindingKey,
 ) -> BResult<(SValue, super::IdentitySampling)> {
-    let Some(i) = cx.plan.families.sampler.identity.get(&key).copied() else {
-        return Err(cx.fail(format!("combined binding {key:?} has no identity sampling")));
-    };
+    let i = slot_sampling(cx, key.texture, key.compare)?;
     Ok((slot_image(cx, fb, key.texture, i.class)?, i))
 }
 
@@ -1394,6 +1400,14 @@ fn heap_sampler(
     fb.load(p, MemAccess::default())
 }
 
+/// The set-1 sampler array of use `use_`.
+pub(crate) fn sampler_array(cx: &mut EmitCx<'_>, use_: SamplerUse) -> BResult<GlobalId> {
+    match cx.decl.families.sampler.arrays.get(&use_) {
+        Some(&samplers) => Ok(samplers),
+        None => Err(cx.fail(format!("the sampler array of {use_:?} is not declared"))),
+    }
+}
+
 /// Under the identity domains, sampler `sampler` in use `use_`: the element of the set-1 sampler
 /// array of the use at the index a runtime sampler slot's pushed resource ID holds, or at a
 /// constexpr sampler's pushed index (`PushField::ConstexprSampler`), uniform over the call. A
@@ -1404,9 +1418,7 @@ fn identity_sampler(
     sampler: SamplerRef,
     use_: SamplerUse,
 ) -> BResult<SValue> {
-    let Some(samplers) = cx.decl.families.sampler.identity.get(&use_).copied() else {
-        return Err(cx.fail(format!("the sampler array of {use_:?} is not declared")));
-    };
+    let samplers = sampler_array(cx, use_)?;
     let element = identity_sampler_element(cx, fb, sampler, use_)?;
     let base = fb.module().global_value(samplers)?;
     let p = fb.access_chain(base, &[element])?;
@@ -1434,7 +1446,7 @@ pub(super) fn identity_sampler_element(
 
 /// Field `field` of the sampler table entry an argument buffer's sampler handle `handle` names: the
 /// handle is the entry's index, the null entry's 0 for a missed or null id. Under the identity
-/// domains the handle is the sampler's resource ID (`access::handle::emit_identity_sampler`): the
+/// domains the handle is the sampler's resource ID (`access::handle::identity_sampler_id`): the
 /// element is its guarded index and the flags its word.
 fn heap_sampler_field(
     cx: &mut EmitCx<'_>,
@@ -1454,11 +1466,9 @@ fn heap_sampler_field(
 /// `bool`): every predicate a sampling tests of a runtime sampler is a pixel sampler's, with the
 /// other fields of `mask` at their zero values ([`SamplerWord::nearest_pixel`]).
 fn word_states(fb: &mut FunctionBuilder<'_>, word: SValue, mask: u32) -> BResult<SValue> {
-    let m = fb.u32_const(mask)?;
-    let m = fb.module().const_value(m)?;
+    let m = fb.u32_value(mask)?;
     let have = fb.binary(BinOp::BitwiseAnd, word, m)?;
-    let pixel = fb.u32_const(SamplerWord::PIXEL_COORDINATES)?;
-    let pixel = fb.module().const_value(pixel)?;
+    let pixel = fb.u32_value(SamplerWord::PIXEL_COORDINATES)?;
     fb.binary(BinOp::IEqual, have, pixel)
 }
 
@@ -1495,8 +1505,8 @@ pub(super) fn centre(
                 ..
             } => {
                 let o = metal_offset(cx, fb, *v, s.lanes)?;
-                let f = f32_ty(fb)?;
-                let ty = vec(fb, f, s.lanes)?;
+                let f = fb.f32_ty()?;
+                let ty = fb.vec_of(f, s.lanes)?;
                 Centre::Moved(fb.convert(ConvOp::ConvertSToF, o, ty)?)
             }
             _ => Centre::Texel,
@@ -1524,15 +1534,12 @@ pub(super) fn centre(
 
 /// The `lanes`-float splat of the `f32` of bits `bits`.
 fn f32_splat(fb: &mut FunctionBuilder<'_>, bits: u32, lanes: u8) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: f,
-        bits: ConstBits(u64::from(bits)),
-    })?;
+    let f = fb.f32_ty()?;
+    let c = fb.module().scalar_const(f, u64::from(bits))?;
     let c = match lanes {
         1 => c,
         n => {
-            let ty = vec(fb, f, n)?;
+            let ty = fb.vec_of(f, n)?;
             fb.module().constant(Constant::Composite {
                 ty,
                 parts: vec![c; usize::from(n)].into(),
@@ -1607,9 +1614,9 @@ pub(super) fn layered(
     let Some(l) = layer else {
         return Ok((coord, None));
     };
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let lf = fb.convert(ConvOp::ConvertUToF, l, f)?;
-    let ty = vec(fb, f, s.lanes + 1)?;
+    let ty = fb.vec_of(f, s.lanes + 1)?;
     Ok((fb.composite_construct(ty, &[coord, lf])?, layer))
 }
 
@@ -1658,15 +1665,8 @@ fn arm_selector(
         width: 32,
         signed: true,
     })?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let eight = fb.module().constant(Constant::Scalar {
-        ty: i32_,
-        bits: ConstBits(8),
-    })?;
-    let eight = fb.module().const_value(eight)?;
+    let u32_ = fb.uint_ty(32)?;
+    let eight = fb.scalar_value(i32_, 8)?;
     let mut selector = None;
     let dynamic =
         (0..u32::from(lanes)).filter(|k| arms.lanes.get(*k as usize).is_some_and(Option::is_none));
@@ -1681,8 +1681,7 @@ fn arm_selector(
         let x = match j {
             0 => x,
             _ => {
-                let shift = fb.u32_const(4 * j as u32)?;
-                let shift = fb.module().const_value(shift)?;
+                let shift = fb.u32_value(4 * j as u32)?;
                 fb.binary(BinOp::ShiftLeftLogical, x, shift)?
             }
         };
@@ -1732,8 +1731,7 @@ pub(super) fn sample_operands(
                         // A sampled image is consumed in the block that makes it.
                         let (si, image) = sampled_image(cx, fb, s.source)?;
                         let img = fb.image(si)?;
-                        let zero = fb.u32_const(0)?;
-                        let zero = fb.module().const_value(zero)?;
+                        let zero = fb.u32_value(0)?;
                         let size = fb.query(ImageQuery::SizeLod(zero), img)?;
                         Some((size, image.plane + u8::from(image.arrayed)))
                     }
@@ -1765,7 +1763,7 @@ pub(super) fn sample_operands(
             }
         }
         Lod::Level(Some(l)) => ops.lod = Some(cx.operand(fb, *l)?),
-        Lod::Level(None) => ops.lod = Some(f32_const(fb, 0)?),
+        Lod::Level(None) => ops.lod = Some(fb.f32_value(f32::from_bits(0))?),
         Lod::Base { bias, min } => ops.lod = Some(base_level(cx, fb, *bias, *min)?),
         Lod::Grad(..) | Lod::CubeGrad(..) | Lod::Hoisted => ops.grad = grad,
     }
@@ -1822,8 +1820,8 @@ pub(super) fn reference(
     if !s.clamp_reference {
         return Ok(r);
     }
-    let zero = f32_const(fb, 0)?;
-    let one = f32_const(fb, 1.0f32.to_bits())?;
+    let zero = fb.f32_value(f32::from_bits(0))?;
+    let one = fb.f32_value(f32::from_bits(1.0f32.to_bits()))?;
     let is_nan = fb.unary(UnOp::IsNan, r)?;
     let r = fb.select(is_nan, zero, r)?;
     fb.glsl(GlslOp::NClamp, &[r, zero, one])
@@ -1867,11 +1865,11 @@ fn past_limit(
     let sum = if sampler_bias_bits & 0x7fff_ffff == 0 {
         b
     } else {
-        let own = f32_const(fb, sampler_bias_bits)?;
+        let own = fb.f32_value(f32::from_bits(sampler_bias_bits))?;
         fb.binary(BinOp::FAdd, b, own)?
     };
     let magnitude = fb.glsl(GlslOp::FAbs, &[sum])?;
-    let max = f32_const(fb, max_bias_bits)?;
+    let max = fb.f32_value(f32::from_bits(max_bias_bits))?;
     fb.binary(BinOp::FOrdGreaterThan, magnitude, max)
 }
 
@@ -1891,7 +1889,7 @@ pub(super) fn metal_offset(
         width: 32,
         signed: true,
     })?;
-    let ivec = vec(fb, i32_, lanes)?;
+    let ivec = fb.vec_of(i32_, lanes)?;
     let v = cx.operand(fb, v)?;
     // The operand is a signed vector; a lowered `i32` lane may be held unsigned.
     let v = if fb.value_ty(v)? == ivec {
@@ -1899,10 +1897,8 @@ pub(super) fn metal_offset(
     } else {
         fb.convert(ConvOp::Bitcast, v, ivec)?
     };
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let bits = fb.u32_const(super::METAL_TEXEL_OFFSET_BITS)?;
-    let bits = fb.module().const_value(bits)?;
+    let zero = fb.u32_value(0)?;
+    let bits = fb.u32_value(super::METAL_TEXEL_OFFSET_BITS)?;
     fb.bit_field_extract(true, v, zero, bits)
 }
 
@@ -1917,8 +1913,8 @@ fn query_level(
     min: Option<MinLevel>,
 ) -> BResult<SValue> {
     let min = match min {
-        None | Some(MinLevel::Const(0)) => return f32_const(fb, 0),
-        Some(MinLevel::Const(v)) => f32_const(fb, (v as f32 / 64.0).to_bits())?,
+        None | Some(MinLevel::Const(0)) => return fb.f32_value(f32::from_bits(0)),
+        Some(MinLevel::Const(v)) => fb.f32_value(f32::from_bits((v as f32 / 64.0).to_bits()))?,
         Some(MinLevel::Slot(n)) => {
             let word = sampler_word(cx, fb, Pixel::Spec(n))?;
             word_min_level(fb, word)?
@@ -1926,10 +1922,9 @@ fn query_level(
     };
     let img = fb.image(si)?;
     let levels = fb.query(ImageQuery::Levels, img)?;
-    let one = fb.u32_const(1)?;
-    let one = fb.module().const_value(one)?;
+    let one = fb.u32_value(1)?;
     let last = fb.binary(BinOp::ISub, levels, one)?;
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let last = fb.convert(ConvOp::ConvertUToF, last, f)?;
     fb.glsl(GlslOp::FMin, &[min, last])
 }
@@ -1942,10 +1937,7 @@ fn query_level(
 /// (`metal::sampler::query_min_level`); MSL leaves the query undefined outside a fragment function
 /// (MSL 6.13).
 fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
-    let u32_const = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> {
-        let c = fb.u32_const(v)?;
-        fb.module().const_value(c)
-    };
+    let u32_const = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> { fb.u32_value(v) };
     let shift = u32_const(fb, SamplerWord::LEVEL_MIN_SHIFT)?;
     let level = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
     let mask = u32_const(fb, SamplerWord::LEVEL_MIN >> SamplerWord::LEVEL_MIN_SHIFT)?;
@@ -1955,7 +1947,7 @@ fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue>
     let zero = u32_const(fb, 0)?;
     let none = fb.binary(BinOp::IEqual, mip, zero)?;
     let level = fb.select(none, zero, level)?;
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     fb.convert(ConvOp::ConvertUToF, level, f)
 }
 
@@ -1969,8 +1961,8 @@ fn metal_length(fb: &mut FunctionBuilder<'_>, x: SValue, y: SValue) -> BResult<S
     let big = fb.glsl(GlslOp::FMax, &[x, y])?;
     let small = fb.glsl(GlslOp::FMin, &[x, y])?;
     let term = |fb: &mut FunctionBuilder<'_>, p: f32, q: f32| -> BResult<SValue> {
-        let pc = f32_const(fb, p.to_bits())?;
-        let qc = f32_const(fb, q.to_bits())?;
+        let pc = fb.f32_value(f32::from_bits(p.to_bits()))?;
+        let qc = fb.f32_value(f32::from_bits(q.to_bits()))?;
         let a = fb.binary_with(BinOp::FMul, big, pc, Contraction::Forbidden)?;
         let b = fb.binary_with(BinOp::FMul, small, qc, Contraction::Forbidden)?;
         fb.binary_with(BinOp::FAdd, a, b, Contraction::Forbidden)
@@ -1978,15 +1970,6 @@ fn metal_length(fb: &mut FunctionBuilder<'_>, x: SValue, y: SValue) -> BResult<S
     let first = term(fb, 1.0, 0.1875)?;
     let second = term(fb, 0.765_625, 0.656_25)?;
     fb.glsl(GlslOp::FMax, &[first, second])
-}
-
-fn f32_const(fb: &mut FunctionBuilder<'_>, bits: u32) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: f,
-        bits: ConstBits(u64::from(bits)),
-    })?;
-    fb.module().const_value(c)
 }
 
 /// The explicit level of a sample outside a fragment function (`Lod::Base`): Metal's default level
@@ -2000,7 +1983,7 @@ pub(super) fn base_level(
 ) -> BResult<SValue> {
     let mut level = match bias {
         Some(b) => cx.operand(fb, b)?,
-        None => f32_const(fb, 0)?,
+        None => fb.f32_value(f32::from_bits(0))?,
     };
     if let Some(m) = min {
         let m = cx.operand(fb, m)?;
@@ -2048,22 +2031,24 @@ fn pixel_fetch(
     offset: Option<&Offset>,
 ) -> BResult<(SValue, SValue)> {
     let img = fb.image(si)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let size = fb.query(ImageQuery::SizeLod(zero), img)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let zero = fb.u32_value(0)?;
+    // An array's layer count is asked of the image, and its size with it.
+    let (size, size_lanes) = match s.layer {
+        Some(_) => {
+            let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+            (size, image.plane + u8::from(image.arrayed))
+        }
+        None => base_size(cx, fb, s, si, image)?,
+    };
+    let u32_ = fb.uint_ty(32)?;
     let i32_ = fb.module().ty(SType::Int {
         width: 32,
         signed: true,
     })?;
     let lanes = s.lanes;
-    let ivec = vec(fb, i32_, lanes)?;
-    let uvec = vec(fb, u32_, lanes)?;
+    let ivec = fb.vec_of(i32_, lanes)?;
+    let uvec = fb.vec_of(u32_, lanes)?;
     // The plane components of the size, and of the constant 1.
-    let size_lanes = image.plane + u8::from(image.arrayed);
     let plane = match (lanes, size_lanes) {
         (l, n) if l == n => size,
         (1, _) => fb.composite_extract(size, &[0])?,
@@ -2073,14 +2058,11 @@ fn pixel_fetch(
         }
     };
     let one = |fb: &mut FunctionBuilder<'_>, ty: crate::spirv::ids::TypeId, n: u8| {
-        let c = fb.module().constant(Constant::Scalar {
-            ty,
-            bits: ConstBits(1),
-        })?;
+        let c = fb.module().scalar_const(ty, 1)?;
         let c = if n == 1 {
             c
         } else {
-            let vt = vec(fb, ty, n)?;
+            let vt = fb.vec_of(ty, n)?;
             fb.module().constant(Constant::Composite {
                 ty: vt,
                 parts: vec![c; usize::from(n)].into(),
@@ -2123,7 +2105,7 @@ fn pixel_fetch(
     };
     let at = match layer {
         Some(l) => {
-            let ty = vec(fb, u32_, lanes + 1)?;
+            let ty = fb.vec_of(u32_, lanes + 1)?;
             fb.composite_construct(ty, &[texel, l])?
         }
         None => texel,
@@ -2150,7 +2132,7 @@ pub(super) fn texel_value(
     texel: SValue,
 ) -> BResult<SValue> {
     let held = held_value(cx, fb, s, image, texel)?;
-    with_word(cx, fb, &s.result, held, None)
+    with_word(cx, fb, &s.result, held)
 }
 
 /// The held texel of sampling `s`'s image texel `texel`: an 8-bit sRGB texel's raw code decoded

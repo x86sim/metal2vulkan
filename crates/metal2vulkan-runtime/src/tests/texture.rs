@@ -16,9 +16,6 @@
 //!   reads it.
 //! - The linear row rounding starts at the texel's bytes: rows laid at the row itself answer the
 //!   texel's bytes, rows padded to a power of two answer it, and rows padded otherwise answer none.
-//! - Over every venue's linear layout, a render target over a buffer stays in place only where the
-//!   subresource and its backing end within its own rows and the buffer. A sampled texture
-//!   keeps the bound of its texels.
 //! - Under a device cfg, on every device of the cfg's kind: bytes written with `replace_region`
 //!   read back with `get_bytes`, the same, for a level of a 2D texture, rows apart at a pitch with
 //!   padding, a 3D region two images deep, a slice of an array, a cube's face, a depth texture,
@@ -31,16 +28,10 @@
 //! - Under a device cfg, `replace_region` reads its bytes in place through `HostBytes::from_raw`,
 //!   from memory no slice covers, and copies the region's bytes once: `bytes_copied` grows by the
 //!   region's rows alone, not the padding between them, and the texture reads them back.
-//! - The zero source's copies over a block-compressed image write each element of every level,
-//!   layer and slice once, each within the zero source. Under a device cfg, a new texture reads
-//!   zero in every subresource in the place another texture wrote and gave back, Shared and
-//!   Private, colour, depth and block-compressed, and each counts one clear of its image's bytes;
-//!   the device's first texture, in memory no resource used, reads zero too, by one clear on every
-//!   device.
 
 use crate::arrays::Grants;
 use crate::error::{Error, Limit, Refusal};
-use crate::texture::{combined, components, linear_rounding, plane_within, shape};
+use crate::texture::{combined, linear_rounding, plane_within, shape};
 use crate::{IndexClass, PixelFormat, TextureDescriptor, TextureType};
 use ash::vk;
 use metal2vulkan::metal::format as formats;
@@ -275,43 +266,6 @@ fn an_index_has_one_owner_the_object_placed_there_last() {
     );
 }
 
-#[test]
-fn a_views_components_are_the_swizzle_over_the_formats_mapping() {
-    use vk::ComponentSwizzle as C;
-    let mapping = |r, g, b, a| vk::ComponentMapping { r, g, b, a };
-    // `ash`'s mapping has no `PartialEq`: compare its four parts.
-    let parts =
-        |m: Option<vk::ComponentMapping>| m.map(|m| [m.r, m.g, m.b, m.a].map(|c| c.as_raw()));
-    let components = |m, swizzle| parts(components(m, swizzle));
-    let identity = vk::ComponentMapping::default();
-    assert_eq!(
-        components(identity, TextureSwizzleChannels::DEFAULT),
-        parts(Some(mapping(C::R, C::G, C::B, C::A)))
-    );
-    let swizzle = TextureSwizzleChannels::new(
-        TextureSwizzle::Blue,
-        TextureSwizzle::Zero,
-        TextureSwizzle::One,
-        TextureSwizzle::Red,
-    );
-    assert_eq!(
-        components(identity, swizzle),
-        parts(Some(mapping(C::B, C::ZERO, C::ONE, C::R)))
-    );
-    // `A8Unorm` held in red: Metal's alpha is the image's red.
-    let alpha_in_red = mapping(C::ZERO, C::ZERO, C::ZERO, C::R);
-    let alpha_everywhere = TextureSwizzleChannels::new(
-        TextureSwizzle::Alpha,
-        TextureSwizzle::Alpha,
-        TextureSwizzle::Red,
-        TextureSwizzle::One,
-    );
-    assert_eq!(
-        components(alpha_in_red, alpha_everywhere),
-        parts(Some(mapping(C::R, C::R, C::ZERO, C::ONE)))
-    );
-}
-
 /// A surface plane is checked against what the image format query answers of its image with its
 /// import's handle type (a Direct3D 11 plane's, `d3d11_plane_form`), which can be less than the
 /// query without the handle answers: a plane 64 wide where the import answers 63 is
@@ -381,6 +335,7 @@ fn a_views_swizzle_reads_its_parents_swizzled_channels() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use super::refused;
+    use crate::tests::blit::on_device::pattern;
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::{
         BufferLayout, Device, DeviceOptions, Error, Gap, IndexClass, MemoryClass, PixelFormat,
@@ -389,13 +344,6 @@ mod on_device {
     };
     use metal2vulkan::metal::resource_word::TextureWord;
     use metal2vulkan::metal::TextureSwizzleChannels;
-
-    /// A byte pattern of `len` bytes, different at every offset of one call and between calls.
-    fn pattern(len: usize, seed: u8) -> Vec<u8> {
-        (0..len)
-            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
-            .collect()
-    }
 
     /// One round trip: `bytes_per_row` and `bytes_per_image` apart, the region's rows of `row`
     /// bytes, `rows` of them in each of `images`.
@@ -680,18 +628,11 @@ mod on_device {
     /// refused by name of the device, of a heap and by the heap's size query, as Metal has it.
     #[test]
     fn every_device_refuses_a_depth_or_stencil_texture_of_a_1d_or_3d_type() {
-        use crate::tests::command::on_device::each_device;
-        use crate::tests::labels::Label;
-        use crate::HeapRange;
+        use crate::tests::command::on_device::{each_device, private_heap_of};
         use TextureType as T;
         const LEN: u64 = 1 << 20;
-        each_device(Label::TextureDepthStencilTypes, |name, _, device| {
-            let block = (device.take_block(MemoryClass::Private, LEN)).expect("a block");
-            let heap = HeapRange {
-                block: block.id,
-                offset: 0,
-                len: LEN,
-            };
+        each_device(|name, _, device| {
+            let (block, heap) = private_heap_of(name, &device, LEN);
             let mut refusals = 0;
             for pixel_format in [
                 PixelFormat::Depth16Unorm,
@@ -748,7 +689,6 @@ mod on_device {
     #[test]
     fn every_device_reads_replace_region_bytes_in_place_once() {
         use crate::tests::command::on_device::each_device;
-        use crate::tests::labels::Label;
         use crate::HostBytes;
         use std::alloc::Layout;
         // Five texels of four bytes in each of three rows, the rows 32 bytes apart.
@@ -756,7 +696,7 @@ mod on_device {
         const USED: usize = 20;
         const ROWS: usize = 3;
         const LEN: usize = (ROWS - 1) * ROW + USED;
-        each_device(Label::HostBytes, |name, _, device| {
+        each_device(|name, _, device| {
             let mut d = descriptor(TextureType::Type2D, PixelFormat::RGBA8Unorm, [8, 4, 1]);
             d.storage_mode = StorageMode::Shared;
             // No shader usage, and no index of its own (a colour render target takes one at
@@ -815,7 +755,7 @@ mod on_device {
     /// no device enables `VK_EXT_zero_initialize_device_memory`.
     #[test]
     fn every_device_reads_zero_from_a_new_texture_where_another_was_written() {
-        use crate::tests::command::on_device::{finished, within};
+        use crate::tests::command::on_device::{ran, within};
         use crate::texture::TextureObject;
         const OLD: u8 = 0xa5;
         let instance = crate::tests::validation::instance(&[]);
@@ -903,7 +843,7 @@ mod on_device {
                 "{name}: the first texture"
             );
             let after = counters.metrics();
-            let size = first.image_size();
+            let size = first.object().image_size();
             assert_eq!(
                 (
                     after.texture_clears - before.texture_clears,
@@ -989,9 +929,7 @@ mod on_device {
                         });
                     }
                     encoder.end_encoding();
-                    command_buffer.commit().expect("a commit");
-                    finished(&name, &command_buffer);
-                    assert_eq!(command_buffer.error(), None, "{name}: {format:?}");
+                    ran(&format!("{name}: {format:?}"), &command_buffer);
                     // SAFETY: the buffer is alive, `end` bytes long, and its copies completed.
                     let read =
                         unsafe { std::slice::from_raw_parts(contents.as_ptr(), end as usize) };
@@ -1033,7 +971,7 @@ mod on_device {
                     for image in images(&old) {
                         assert!(image.iter().all(|&byte| byte == OLD), "{name}: {format:?}");
                     }
-                    let place = old.placed_memory();
+                    let place = old.object().placed_memory();
                     drop(old);
                     within("the written texture's place freed", || {
                         counters.gauges().textures == textures
@@ -1043,7 +981,7 @@ mod on_device {
                     let new = (device.new_texture(&d, Some(4097)))
                         .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
                     assert_eq!(
-                        new.placed_memory(),
+                        new.object().placed_memory(),
                         place,
                         "{name}: {format:?} {storage:?}: its memory"
                     );
@@ -1060,7 +998,7 @@ mod on_device {
                             after.texture_clears - before.texture_clears,
                             after.texture_clear_bytes - before.texture_clear_bytes,
                         ),
-                        (1, new.image_size()),
+                        (1, new.object().image_size()),
                         "{name}: {format:?} {storage:?}: the clears"
                     );
                     cleared += 1;
@@ -1085,7 +1023,7 @@ mod on_device {
     /// clears and one such barrier, and both read zero.
     #[test]
     fn every_device_counts_one_zeroing_barrier_for_an_upload_that_clears_two_textures() {
-        use crate::tests::command::on_device::{finished, within};
+        use crate::tests::command::on_device::{ran, within};
         use crate::texture::TextureObject;
         const SIDE: u32 = 64;
         const ROW: u64 = SIDE as u64 * 4;
@@ -1144,9 +1082,7 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 }
                 encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(&name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}");
+                ran(&name, &command_buffer);
                 // SAFETY: the buffer is alive, `len` bytes long, and its copies completed.
                 unsafe { std::slice::from_raw_parts(contents.as_ptr(), len as usize) }.to_vec()
             };

@@ -1,6 +1,6 @@
 //! Render pass objects: how a device without the attachment feedback loop renders a pass.
 //!
-//! Such a device (`Core::feedback_loop` false) renders every pass through a core render pass
+//! Such a device (`floor::Capabilities::feedback_loop` false) renders every pass through a core render pass
 //! object (`vkCmdBeginRenderPass2`), with a framebuffer of its views, in place of
 //! dynamic rendering, and makes every render pipeline against a render pass object of its
 //! attachments' formats and samples ([`RenderPasses::compat`]), in one of two forms:
@@ -30,7 +30,7 @@
 //! passes of one subpass may differ in. Each input reference names its colour attachment itself,
 //! so the input attachments of both alias the same colour slots.
 //!
-//! Where a single subpass can miss colour writes (`Core::separate_input_stores`), a pass
+//! Where a single subpass can miss colour writes (`DriverBug::InputAttachmentReads`), a pass
 //! with single-sample inputs uses them again in a second subpass that records no draws and
 //! preserves its other attachments.
 //! The pipeline and the pass agree on this from their form, formats and samples alone.
@@ -53,23 +53,24 @@
 //! and one whose object or a view is gone matches no pass and goes at the next miss. It may
 //! outlive them, as Vulkan destroys objects in any order but a parent after its children, and "when
 //! destroying or freeing an object, implementations must not access any memory or other objects
-//! that may otherwise be accessed when the object is accessed" (the same section). A pass with a
-//! view no texture's list holds (a plane's stand-in, a resolve image's view) makes a framebuffer of
-//! its own. A command buffer keeps each framebuffer it began a pass through until it retires,
-//! whether or not the device's list still holds it, so none is freed while pending work names it.
+//! that may otherwise be accessed when the object is accessed" (the same section). A command
+//! buffer keeps each framebuffer it began a pass through until it retires, whether or not the
+//! device's list still holds it, so none is freed while pending work names it.
 //! An imageless framebuffer, which names no view, is not taken: it states each attachment's format
 //! list, at least the attachment's format (`VUID-VkFramebufferCreateInfo-flags-03205`), equal to the
 //! list its image was made with (`VUID-VkRenderPassBeginInfo-framebuffer-03214`), and a drawable's
 //! swapchain may make its images with none. A depth or stencil format's aspect the pass does not
 //! attach is loaded and not stored (`VK_ATTACHMENT_STORE_OP_NONE`), so its texels stay as they
-//! were, as a dynamic rendering without that attachment leaves them.
+//! were, as a dynamic rendering without that attachment leaves them. So is an aspect of a resolve's
+//! format that the pass does not resolve.
 
 use crate::counters::Gauge;
 use crate::device::{lock, Core};
 use crate::error::Error;
-use crate::pass::{Pass, RenderPassDescriptor, StoreAction, Target};
+use crate::last_used::LastUsed;
+use crate::pass::{Pass, RenderPassDescriptor, Resolve, StoreAction, Target};
 use crate::reaper::{Free, Job};
-use crate::texture::AttachmentView;
+use crate::texture::{Attachment, AttachmentView};
 use ash::vk;
 use metal2vulkan::pipeline::IN_PLACE_COLORS;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -247,7 +248,7 @@ impl Shape {
 
     /// The same object with every attachment but a resolve's loaded: a pass's begin again after
     /// its encoder ended its rendering early, which loads what it stored. A resolve's attachment,
-    /// which each resolve writes whole, keeps its load.
+    /// of which each resolve writes an aspect whole or not at all, keeps its loads.
     pub(crate) fn resumed(&self) -> Shape {
         let mut shape = self.clone();
         for a in &mut shape.attachments {
@@ -287,13 +288,16 @@ impl Shape {
             .collect()
     }
 
-    /// Makes the render pass object on `core`'s device. For the device tests, the make fails out of
-    /// device memory in place of the driver's call while `Core::fail_render_passes` takes one.
+    /// Makes the render pass object on `core`'s device. For the device tests, the make first runs
+    /// `Stands::render_pass_makes`, and fails out of device memory in place of the driver's call
+    /// while `Stands::fail_render_passes` takes one.
     ///
     /// Err: [`Error::Vulkan`] where it cannot be made.
     fn make(&self, core: &Arc<Core>) -> Result<Arc<Object>, Error> {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        if crate::record::fails(&core.fail_render_passes) {
+        crate::encoded::at(&core.stands.render_pass_makes);
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if crate::record::fails(&core.stands.fail_render_passes) {
             return Err(Error::Vulkan {
                 call: "vkCreateRenderPass2",
                 result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
@@ -344,7 +348,7 @@ impl Shape {
             .input_attachments(&inputs);
         // Only the own inputs form can read colours through input attachments. Order those
         // reads after the colour writes of earlier primitives in the same draw.
-        let ordered = self.inputs.is_some() && core.raster_order;
+        let ordered = self.inputs.is_some() && core.capabilities.raster_order;
         if ordered {
             subpass = subpass.flags(
                 vk::SubpassDescriptionFlags::RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT,
@@ -385,7 +389,8 @@ impl Shape {
         // Input references count as uses even with no draws. The colour stores happen in
         // the last subpass that uses them (Vulkan, Render Pass Store Operations). The
         // drawing subpass and the pipelines made against it still have index zero.
-        let separate = core.separate_input_stores && self.can_separate_stores();
+        let separate = core.has_bug(crate::floor::DriverBug::InputAttachmentReads)
+            && self.can_separate_stores();
         let preserved = match separate {
             true => self.preserved(),
             false => Vec::new(),
@@ -468,81 +473,9 @@ impl Drop for Framebuffer {
     }
 }
 
-/// The last [`KEPT`] values made, by key, each with the number of its last use.
-pub(crate) struct Kept<K, V> {
-    entries: Vec<(K, V, u64)>,
-    uses: u64,
-}
-
-impl<K: PartialEq, V: Clone> Kept<K, V> {
-    pub(crate) fn find(&mut self, key: &K) -> Option<V> {
-        self.find_by(|k| k == key)
-    }
-}
-
-impl<K, V: Clone> Kept<K, V> {
-    pub(crate) const fn new() -> Kept<K, V> {
-        Kept {
-            entries: Vec::new(),
-            uses: 0,
-        }
-    }
-
-    /// The value of the first key `matches` takes, now the most recently used.
-    fn find_by(&mut self, matches: impl Fn(&K) -> bool) -> Option<V> {
-        self.uses += 1;
-        let uses = self.uses;
-        let (_, value, used) = self.entries.iter_mut().find(|(k, _, _)| matches(k))?;
-        *used = uses;
-        Some(value.clone())
-    }
-
-    /// Forgets every value whose key `keep` does not take, and answers them: the caller drops
-    /// them, so a value whose drop does work (a framebuffer's, given to the reaper) does it
-    /// outside any lock the caller holds over the values.
-    pub(crate) fn retain(&mut self, keep: impl Fn(&K) -> bool) -> Vec<V> {
-        let mut gone = Vec::new();
-        let mut at = 0;
-        while at < self.entries.len() {
-            if keep(&self.entries[at].0) {
-                at += 1;
-            } else {
-                gone.push(self.entries.swap_remove(at).1);
-            }
-        }
-        gone
-    }
-
-    /// Keeps `value` under `key`, in place of the least recently used past [`KEPT`], whose value
-    /// it answers, for the caller to drop as [`Kept::retain`]'s.
-    pub(crate) fn keep(&mut self, key: K, value: V) -> Option<V> {
-        let mut evicted = None;
-        if self.entries.len() >= KEPT {
-            let least = (self.entries.iter().enumerate())
-                .min_by_key(|(_, (_, _, used))| *used)
-                .map(|(at, _)| at);
-            if let Some(at) = least {
-                evicted = Some(self.entries.swap_remove(at).1);
-            }
-        }
-        self.uses += 1;
-        self.entries.push((key, value, self.uses));
-        evicted
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-    }
-}
-
 /// What a framebuffer the device keeps was made of: the render pass object it was made with, its
-/// render area and layers, and each of its views as its texture's list holds it, by its place in
-/// the object's attachments. Each is held weakly, so a kept framebuffer keeps no object or view
+/// render area and layers, and each of its views as its texture holds it, by its place in the
+/// object's attachments. Each is held weakly, so a kept framebuffer keeps no object or view
 /// alive: a `Weak` keeps only its allocation, which no other object or view can then take.
 struct Framed {
     pass: Weak<Object>,
@@ -551,21 +484,31 @@ struct Framed {
     views: Vec<Weak<AttachmentView>>,
 }
 
+impl PartialEq for Framed {
+    /// Of the same object and views, each by its allocation.
+    fn eq(&self, other: &Framed) -> bool {
+        self.pass.ptr_eq(&other.pass)
+            && self.reach == other.reach
+            && self.layers == other.layers
+            && self.views.len() == other.views.len()
+            && (self.views.iter().zip(&other.views)).all(|(a, b)| a.ptr_eq(b))
+    }
+}
+
 impl Framed {
     /// Whether the framebuffer is the one a pass of `p` begins through `pass` and the views of
     /// `laid`: of the same object and the same views, by address, and of the same render area and
-    /// layers. The pass holds `pass` and each view by an `Arc`, so each is alive, and a view is not
-    /// evicted from its texture's list while a hold of it lives (`crate::texture::AttachmentView`),
-    /// so its handle is valid. A `Weak` of the same address is of that same allocation, as a
+    /// layers. The pass holds `pass` and each view by an `Arc`, so each is alive, and a view is
+    /// freed neither by its texture's list while a hold of it lives, nor, a stand-in's or a resolve
+    /// image's, while its texture does, which the pass holds (`crate::texture::AttachmentView`), so
+    /// its handle is valid. A `Weak` of the same address is of that same allocation, as a
     /// `Weak` keeps its allocation, and no other object or view takes it while the `Weak` lives:
     /// so a match is a framebuffer made with that live object and those live views, and one whose
     /// object or a view is gone, which Vulkan forbids beginning ("must not be accessed again ...
     /// via access through another object"), matches no pass. No `Weak` is upgraded: the pass's own
     /// holds prove them alive.
     fn matches(&self, pass: &Arc<Object>, p: &Pass, laid: &[Laid]) -> bool {
-        let same = |w: &Weak<AttachmentView>, l: &Laid| {
-            (l.held).is_some_and(|held| Weak::as_ptr(w) == Arc::as_ptr(held))
-        };
+        let same = |w: &Weak<AttachmentView>, l: &Laid| Weak::as_ptr(w) == Arc::as_ptr(l.view);
         Weak::as_ptr(&self.pass) == Arc::as_ptr(pass)
             && self.reach == p.reach
             && self.layers == p.layers
@@ -580,64 +523,10 @@ impl Framed {
 }
 
 /// The render pass objects and framebuffers a device without the feedback loop keeps for its
-/// recent passes.
+/// recent passes: the last [`KEPT`] of each.
 struct Keeps {
-    passes: Kept<Shape, Arc<Object>>,
-    framebuffers: Kept<Framed, Arc<Framebuffer>>,
-}
-
-impl Keeps {
-    /// The render pass object of `shape`: the one the device keeps, else a new one, which it
-    /// keeps.
-    ///
-    /// Err: [`Error::Vulkan`] where it cannot be made.
-    fn pass(&mut self, core: &Arc<Core>, shape: &Shape) -> Result<Arc<Object>, Error> {
-        if let Some(kept) = self.passes.find(shape) {
-            return Ok(kept);
-        }
-        let made = shape.make(core)?;
-        // A render pass object's drop frees nothing at once; it goes here.
-        drop(self.passes.keep(shape.clone(), Arc::clone(&made)));
-        Ok(made)
-    }
-
-    /// The framebuffer of `p`'s views, `laid`, made with `pass`: the one the device keeps
-    /// ([`Framed::matches`]), else a new one, which it keeps in place of every one it keeps whose
-    /// object or a view is gone. Where a view is held by no texture's list, a new one of the
-    /// pass's alone: such a view may be freed while the framebuffer lives, and its handle given
-    /// to another view. The framebuffers it stops keeping go into `gone`, for the caller to
-    /// drop once it no longer holds the device's lock over them: each drop gives the reaper a
-    /// job, and a lane that did that under the lock held every other lane's pass begins behind
-    /// the reaper's lock and its wake.
-    ///
-    /// Err: [`Error::Vulkan`] where it cannot be made.
-    fn framebuffer(
-        &mut self,
-        core: &Arc<Core>,
-        pass: &Arc<Object>,
-        p: &Pass,
-        laid: &[Laid],
-        gone: &mut Vec<Arc<Framebuffer>>,
-    ) -> Result<Arc<Framebuffer>, Error> {
-        if laid.iter().any(|l| l.held.is_none()) {
-            return framebuffer(core, pass, laid, p);
-        }
-        if let Some(kept) = self.framebuffers.find_by(|f| f.matches(pass, p, laid)) {
-            return Ok(kept);
-        }
-        let made = framebuffer(core, pass, laid, p)?;
-        gone.extend(self.framebuffers.retain(Framed::lives));
-        let framed = Framed {
-            pass: Arc::downgrade(pass),
-            reach: p.reach,
-            layers: p.layers,
-            views: (laid.iter())
-                .filter_map(|l| l.held.map(Arc::downgrade))
-                .collect(),
-        };
-        gone.extend(self.framebuffers.keep(framed, Arc::clone(&made)));
-        Ok(made)
-    }
+    passes: LastUsed<Shape, Arc<Object>>,
+    framebuffers: LastUsed<Framed, Arc<Framebuffer>>,
 }
 
 /// A render pass object pipelines are made against: of `form`, of the own inputs form where
@@ -653,6 +542,9 @@ pub(crate) struct RenderPasses {
     /// The render pass objects pipelines are made against, held by the pipeline contents made
     /// against each.
     compat: Mutex<Vec<Compat>>,
+    /// Held to look and to keep alone: a pass whose objects are kept begins while the driver
+    /// makes another's, and what the lists let go drops, a job for the reaper each, once it is let
+    /// go.
     kept: Mutex<Keeps>,
 }
 
@@ -661,8 +553,8 @@ impl RenderPasses {
         RenderPasses {
             compat: Mutex::new(Vec::new()),
             kept: Mutex::new(Keeps {
-                passes: Kept::new(),
-                framebuffers: Kept::new(),
+                passes: LastUsed::new(KEPT),
+                framebuffers: LastUsed::new(KEPT),
             }),
         }
     }
@@ -670,15 +562,16 @@ impl RenderPasses {
     /// For the device tests: this thread's begins since [`log_begins`], whose log ends here, while
     /// the device still keeps their objects. Each reads as its contents, `inline` or `secondary`,
     /// then each attachment's load and store, in the object's order: the colours by index with the
-    /// holes skipped, then depth and stencil (the two stores in that order), then the resolves.
+    /// holes skipped, then depth and stencil (the two stores in that order), then the resolves;
+    /// after a depth and stencil resolve's, its stencil's where they are not its depth's.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn begins(&self) -> Vec<String> {
         let kept = lock(&self.kept);
         let begun = BEGINS.take().expect("the begins are logged");
         (begun.into_iter())
             .map(|(pass, contents)| {
-                let (shape, _, _) = (kept.passes.entries.iter())
-                    .find(|(_, object, _)| object.pass == pass)
+                let (shape, _) = (kept.passes.each())
+                    .find(|(_, object)| object.pass == pass)
                     .expect("the device keeps the render pass object");
                 let mut text = String::from(match contents {
                     vk::SubpassContents::SECONDARY_COMMAND_BUFFERS => "secondary",
@@ -689,20 +582,89 @@ impl RenderPasses {
                     vk::AttachmentStoreOp::DONT_CARE => "/discard",
                     _ => "/none",
                 };
+                let load = |op| match op {
+                    vk::AttachmentLoadOp::LOAD => " load",
+                    vk::AttachmentLoadOp::CLEAR => " clear",
+                    _ => " any",
+                };
                 for (at, a) in shape.attachments.iter().enumerate() {
-                    text.push_str(match a.load {
-                        vk::AttachmentLoadOp::LOAD => " load",
-                        vk::AttachmentLoadOp::CLEAR => " clear",
-                        _ => " any",
-                    });
+                    text.push_str(load(a.load));
                     text.push_str(store(a.store));
                     if shape.depth_stencil == Some(at as u32) {
+                        text.push_str(store(a.stencil_store));
+                    }
+                    let into = shape.depth_stencil_resolve.map(|(at, _, _)| at);
+                    let stencil = (a.stencil_load, a.stencil_store);
+                    if into == Some(at as u32) && stencil != (a.load, a.store) {
+                        text.push_str(" stencil");
+                        text.push_str(load(a.stencil_load));
                         text.push_str(store(a.stencil_store));
                     }
                 }
                 text
             })
             .collect()
+    }
+
+    /// The render pass object of `shape`: the one the device keeps, else a new one, which it
+    /// keeps.
+    ///
+    /// Err: [`Error::Vulkan`] where it cannot be made.
+    fn pass(&self, core: &Arc<Core>, shape: &Shape) -> Result<Arc<Object>, Error> {
+        let kept = lock(&self.kept).passes.find(|s| s == shape);
+        match kept {
+            Some(kept) => Ok(kept),
+            None => self.make_pass(core, shape),
+        }
+    }
+
+    /// A new render pass object of `shape`, which the device keeps, or the one another thread
+    /// kept meanwhile.
+    ///
+    /// Err: [`Error::Vulkan`] where it cannot be made.
+    fn make_pass(&self, core: &Arc<Core>, shape: &Shape) -> Result<Arc<Object>, Error> {
+        let made = shape.make(core)?;
+        let (kept, _gone) = lock(&self.kept).passes.keep(shape.clone(), made);
+        Ok(kept)
+    }
+
+    /// The render pass object of `shape` and the framebuffer of `p`'s views, `laid`, made with
+    /// it: the ones the device keeps ([`Framed::matches`]), else new ones, which it keeps, a
+    /// framebuffer in place of every one whose object or a view is gone.
+    ///
+    /// Err: [`Error::Vulkan`] where one cannot be made.
+    fn begin(
+        &self,
+        core: &Arc<Core>,
+        shape: &Shape,
+        p: &Pass,
+        laid: &[Laid],
+    ) -> Result<(Arc<Object>, Arc<Framebuffer>), Error> {
+        let mut kept = lock(&self.kept);
+        let object = kept.passes.find(|s| s == shape);
+        let framebuffer = (object.as_ref())
+            .and_then(|object| (kept.framebuffers).find(|f| f.matches(object, p, laid)));
+        drop(kept);
+        let object = match object {
+            Some(object) => object,
+            None => self.make_pass(core, shape)?,
+        };
+        if let Some(framebuffer) = framebuffer {
+            return Ok((object, framebuffer));
+        }
+        let made = framebuffer_of(core, &object, laid, p)?;
+        let framed = Framed {
+            pass: Arc::downgrade(&object),
+            reach: p.reach,
+            layers: p.layers,
+            views: laid.iter().map(|l| Arc::downgrade(l.view)).collect(),
+        };
+        let mut kept = lock(&self.kept);
+        let dead = kept.framebuffers.retain(Framed::lives);
+        let (framebuffer, gone) = kept.framebuffers.keep(framed, made);
+        drop(kept);
+        drop((dead, gone));
+        Ok((object, framebuffer))
     }
 
     /// The render pass object a render pipeline of `form` is made against, of the own inputs
@@ -716,15 +678,22 @@ impl RenderPasses {
         form: &Form,
         inputs: bool,
     ) -> Result<Arc<Object>, Error> {
+        let of = |compat: &[Compat]| {
+            (compat.iter())
+                .find(|c| c.form == *form && c.inputs == inputs)
+                .and_then(|c| c.object.upgrade())
+        };
+        let held = of(&lock(&self.compat));
+        if let Some(held) = held {
+            return Ok(held);
+        }
+        // Made with no lock held, and dropped past it where another thread's is held by now.
+        let made = Shape::of(form, inputs).make(core)?;
         let mut compat = lock(&self.compat);
-        if let Some(held) = (compat.iter())
-            .find(|c| c.form == *form && c.inputs == inputs)
-            .and_then(|c| c.object.upgrade())
-        {
+        if let Some(held) = of(&compat) {
             return Ok(held);
         }
         compat.retain(|c| c.object.strong_count() > 0);
-        let made = Shape::of(form, inputs).make(core)?;
         compat.push(Compat {
             form: form.clone(),
             inputs,
@@ -737,9 +706,10 @@ impl RenderPasses {
     /// each holds the core.
     pub(crate) fn clear(&self) {
         let mut kept = lock(&self.kept);
-        kept.framebuffers.clear();
-        kept.passes.clear();
+        let framebuffers = kept.framebuffers.retain(|_| false);
+        let passes = kept.passes.retain(|_| false);
         drop(kept);
+        drop((framebuffers, passes));
         lock(&self.compat).clear();
     }
 }
@@ -796,9 +766,11 @@ pub(crate) fn own_input(t: &Target) -> bool {
 }
 
 /// Whether `pass` renders through the own inputs form: each colour attachment (including any
-/// second plane) below [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
-pub(crate) fn own_inputs(pass: &Pass) -> bool {
+/// second plane) below [`IN_PLACE_COLORS`] is its own input ([`own_input`]), and the driver reads
+/// an input at the layer the fragment renders (`DriverBug::LayeredInputReads`).
+pub(crate) fn own_inputs(core: &Core, pass: &Pass) -> bool {
     pass.input_colors().flatten().all(own_input)
+        && (pass.layers == 1 || !core.has_bug(crate::floor::DriverBug::LayeredInputReads))
 }
 
 /// Transient multisample colours, each resolved into a persistent texture. A copy out of a
@@ -888,7 +860,7 @@ impl Begun {
         let resumed = held.shape.resumed();
         let twin = match resumed == held.shape {
             true => Arc::clone(&held.begin),
-            false => lock(&core.render_passes.kept).pass(core, &resumed)?,
+            false => core.render_passes.pass(core, &resumed)?,
         };
         // Only the pass's encoder sets it, and it found it empty above.
         held.twin.get_or_init(|| twin);
@@ -964,9 +936,7 @@ impl Begun {
             let core = &held.begin.core;
             held.twin.get_or_init(|| {
                 let shape = held.shape.discarding_sources();
-                lock(&core.render_passes.kept)
-                    .pass(core, &shape)
-                    .unwrap_or_else(|_| Arc::clone(&held.begin))
+                (core.render_passes.pass(core, &shape)).unwrap_or_else(|_| Arc::clone(&held.begin))
             })
         } else {
             &held.begin
@@ -1025,14 +995,19 @@ fn stencil_clear(t: &Target) -> u32 {
     unsafe { t.clear.depth_stencil.stencil }
 }
 
-/// One attachment of a pass as its render pass object takes it: its description, its view, the
-/// view as its texture's list holds it (`None` for a stand-in's and a resolve image's, which no
-/// list holds) and its clear value.
+/// One attachment of a pass as its render pass object takes it: its description, its view and its
+/// clear value.
 struct Laid<'a> {
     described: Described,
-    view: vk::ImageView,
-    held: Option<&'a Arc<AttachmentView>>,
+    view: &'a Arc<AttachmentView>,
     clear: vk::ClearValue,
+}
+
+/// The view a pass renders `a` through.
+fn view(a: &Attachment) -> &Arc<AttachmentView> {
+    a.held
+        .as_ref()
+        .expect("an attachment a pass renders has a view")
 }
 
 /// A colour attachment `t` of `pass`, in place or through its stand-in.
@@ -1042,30 +1017,28 @@ fn color(t: &Target) -> Laid<'_> {
     match &t.stand_in {
         Some(s) => Laid {
             described: Described::color(a.format, a.samples, ops, s.layout),
-            view: s.view,
-            held: None,
+            view: &s.view,
             clear: t.clear,
         },
         None => Laid {
             described: Described::color(a.format, a.samples, ops, t.layout),
-            view: a.view,
-            held: a.held.as_ref(),
+            view: view(a),
             clear: t.clear,
         },
     }
 }
 
 /// A resolve `r` of a pass, in place or through its stand-in: written whole by each resolve as the
-/// rendering ends.
-fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
+/// rendering ends, a depth and stencil one in both aspects.
+fn resolved(r: &Resolve) -> Laid<'_> {
     let ops = (
         vk::AttachmentLoadOp::DONT_CARE,
         vk::AttachmentStoreOp::STORE,
     );
     let a = &r.attachment;
-    let (view, layout, held) = match &r.stand_in {
-        Some(s) => (s.view, s.layout, None),
-        None => (a.view, r.layout, a.held.as_ref()),
+    let (view, layout) = match &r.stand_in {
+        Some(s) => (&s.view, s.layout),
+        None => (view(a), r.layout),
     };
     let mut described = Described::color(a.format, a.samples, ops, layout);
     if a.aspects != vk::ImageAspectFlags::COLOR {
@@ -1074,7 +1047,6 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
     Laid {
         described,
         view,
-        held,
         clear: vk::ClearValue::default(),
     }
 }
@@ -1084,7 +1056,6 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
 ///
 /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
 pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun, Error> {
-    let passes = &core.render_passes;
     let mut laid: Vec<Laid> = Vec::new();
     let mut push = |l| {
         laid.push(l);
@@ -1132,8 +1103,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
                     stencil_store,
                     layout: t.layout,
                 },
-                view: a.view,
-                held: a.held.as_ref(),
+                view: view(a),
                 clear,
             }))
         }
@@ -1153,15 +1123,22 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
         };
     let depth_resolve = pass.depth.as_ref().and_then(|t| t.resolve.as_deref());
     let stencil_resolve = pass.stencil.as_ref().and_then(|t| t.resolve.as_deref());
+    // An aspect of the resolve's format that the pass does not resolve keeps its texels too.
     let depth_stencil_resolve = depth_resolve.or(stencil_resolve).map(|r| {
-        (
-            resolve(r),
-            depth_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
-            stencil_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
-        )
+        let mut into = resolved(r);
+        let ops = &mut into.described;
+        let keeps = |mine: Option<_>, flag| mine.is_none() && r.attachment.aspects.contains(flag);
+        if keeps(depth_resolve, vk::ImageAspectFlags::DEPTH) {
+            (ops.load, ops.store) = kept_ops;
+        }
+        if keeps(stencil_resolve, vk::ImageAspectFlags::STENCIL) {
+            (ops.stencil_load, ops.stencil_store) = kept_ops;
+        }
+        let mode = |r: Option<&Resolve>| r.map_or(vk::ResolveModeFlags::NONE, |r| r.mode);
+        (push(into), mode(depth_resolve), mode(stencil_resolve))
     });
     // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
-    let inputs = own_inputs(pass);
+    let inputs = own_inputs(core, pass);
     let bound = colors.len().min(IN_PLACE_COLORS as usize);
     let input_refs = inputs.then(|| colors[..bound].to_vec());
     let mut shape = Shape {
@@ -1176,7 +1153,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
     // pass without inputs. A first draw reading in place can still choose the other
     // form, or a later one resume in it. Keep transient attachments in one rendering.
     let deferred_inputs = defer
-        && core.separate_input_stores
+        && core.has_bug(crate::floor::DriverBug::InputAttachmentReads)
         && shape.can_separate_stores()
         && pass.planes.is_empty()
         && !pass.targets().any(|t| {
@@ -1187,13 +1164,7 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
     if deferred_inputs {
         shape.inputs = None;
     }
-    // Declared before the lock, so they drop after it, on every way out.
-    let mut gone = Vec::new();
-    let mut kept = lock(&passes.kept);
-    let begin = kept.pass(core, &shape)?;
-    let framebuffer = kept.framebuffer(core, &begin, pass, &laid, &mut gone)?;
-    drop(kept);
-    drop(gone);
+    let (begin, framebuffer) = core.render_passes.begin(core, &shape, pass, &laid)?;
     Ok(Begun {
         held: Arc::new(BegunHeld {
             begin,
@@ -1207,17 +1178,20 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass, defer: bool) -> Result<Begun,
     })
 }
 
-/// A framebuffer of the views of `laid`, made with `pass`, at `p`'s render area and layers.
+/// A framebuffer of the views of `laid`, made with `pass`, at `p`'s render area and layers. For
+/// the device tests, the make first runs `Stands::render_pass_makes`.
 ///
 /// Err: [`Error::Vulkan`] where it cannot be made.
-fn framebuffer(
+fn framebuffer_of(
     core: &Arc<Core>,
     pass: &Object,
     laid: &[Laid],
     p: &Pass,
 ) -> Result<Arc<Framebuffer>, Error> {
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    crate::encoded::at(&core.stands.render_pass_makes);
     let [width, height] = p.reach;
-    let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
+    let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view.handle()).collect();
     let info = vk::FramebufferCreateInfo::default()
         .render_pass(pass.pass)
         .attachments(&views)

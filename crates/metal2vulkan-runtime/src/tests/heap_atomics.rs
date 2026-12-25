@@ -44,24 +44,23 @@
 //! (`StorageTexelBufferReadWithoutFormat`) and `shaderStorageImageReadWithoutFormat` refuses the
 //! pipeline of a kernel that also reads it, naming the format. Each device runs once more as one
 //! whose formats all lack both. Any other refusal fails it. The test reports every wrong kernel
-//! with its count of wrong texels and wrong stored values before it fails. `llvm-as` assembles the
-//! kernels; without it the test skips visibly.
+//! with its count of wrong texels and wrong stored values before it fails.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, each_device_with, finished, Arena};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, each_device_with, ran, Arena};
+    use crate::tests::draw::on_device::put;
     use crate::tests::storage_element::on_device::place_id;
     use crate::tests::texture_buffers::on_device::{described, no_formatless_texel_buffers};
     use crate::{
         Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType,
-        FunctionDescriptor, Gap, HostBytes, IndexClass, Instance, Library, MemoryClass,
-        PixelFormat, Region, Resource, ResourceUsage, StageSource, StorageElementCase, Texture,
-        TextureBacking, TextureDescriptor, TextureType, TextureUsage,
+        FunctionDescriptor, Gap, IndexClass, Instance, Library, MemoryClass, PixelFormat, Region,
+        Resource, ResourceUsage, StageSource, StorageElementCase, Texture, TextureBacking,
+        TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::device::FormatUsage;
     use metal2vulkan::error::Feature;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// Threads per dispatch.
     const THREADS: u32 = 64;
@@ -572,34 +571,15 @@ declare void @air.fence_texture_buffer_1d(ptr addrspace(1))
             _ => (2, 4),
         };
         for slice in 0..slices {
-            let region = Region {
-                origin: [0; 3],
-                size: [4, rows, 1],
-            };
             let at = (slice * 64) as usize;
-            (texture.replace_region(
-                region,
-                0,
-                slice,
-                HostBytes::from(&bytes[at..at + 16 * rows as usize]),
-                16,
-                u64::from(16 * rows),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: {kernel}: {error}"));
+            put(&texture, 0, slice, &bytes[at..at + 16 * rows as usize]);
         }
         texture
     }
 
     #[test]
     fn every_device_takes_a_heap_texture_s_atomic_min_and_max_in_its_signedness() {
-        let library = match llvm_assemble_text(&kernels()) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("the heap atomic kernels: {error:?}"),
-        };
+        let library = Library::from_air(&llvm_assemble_text(&kernels())).expect("the library");
         let mut wrong = Vec::new();
         let mut case = |name: &str, _: &Instance, device: Device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 24))
@@ -674,9 +654,7 @@ declare void @air.fence_texture_buffer_1d(ptr addrspace(1))
                         (encoder.set_compute_pipeline_state(&pipeline)).expect("the state");
                         let dispatched = encoder.dispatch_threadgroups([1, 1, 1], [THREADS, 1, 1]);
                         encoder.end_encoding();
-                        command_buffer.commit().expect("a commit");
-                        finished("heap texture atomics", &command_buffer);
-                        assert_eq!(command_buffer.error(), None, "{name}: {kernel}");
+                        ran(&format!("{name}: {kernel}"), &command_buffer);
                         let both = layers(name, &shape, &texture);
                         let (layer0, layer1) = both.split_at(TEXELS as usize);
                         // A declared write of a texture buffer whose format the device does not
@@ -752,12 +730,8 @@ declare void @air.fence_texture_buffer_1d(ptr addrspace(1))
                 }
             }
         };
-        each_device(Label::HeapTextureAtomics, &mut case);
-        each_device_with(
-            Label::HeapTextureAtomicsWithoutFormatlessTexelBuffers,
-            described(no_formatless_texel_buffers),
-            &mut case,
-        );
+        each_device(&mut case);
+        each_device_with(described(no_formatless_texel_buffers), &mut case);
         assert!(wrong.is_empty(), "wrong: {wrong:#?}");
     }
 
@@ -768,39 +742,20 @@ declare void @air.fence_texture_buffer_1d(ptr addrspace(1))
         d.array_length = 2;
         d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
         let texture = device.new_texture(&d, Some(index)).expect("a texture");
-        let region = Region {
-            origin: [0; 3],
-            size: [4, 4, 1],
-        };
         for slice in 0..2 {
             let at = slice as usize * 64;
-            (texture.replace_region(
-                region,
-                0,
-                slice,
-                HostBytes::from(&bytes[at..at + 64]),
-                16,
-                64,
-            ))
-            .expect("the texels");
+            put(&texture, 0, slice, &bytes[at..at + 64]);
         }
         texture
     }
 
     #[test]
     fn every_device_reads_each_member_of_a_heap_atomic_s_group_in_its_own_format() {
-        let library = match llvm_assemble_text(MIXED) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("the mixed kernel: {error:?}"),
-        };
+        let library = Library::from_air(&llvm_assemble_text(MIXED)).expect("the library");
         // Texel `i` of slice `s` of the `RGBA8Uint` texture.
         let rgba = |s: u32, i: u32| [i, i + 16, i + 32 + 64 * s, 200 - i].map(|b| b as u8);
         let mut wrong = Vec::new();
-        each_device(Label::HeapAtomicGroupMembers, |name, _, device| {
+        each_device(|name, _, device| {
             let pipeline = state(&device, &library, "heap_mixed")
                 .unwrap_or_else(|error| panic!("{name}: heap_mixed: {error}"));
             // Both classes of the group are in the module: the atomic's R32 one and the formatless
@@ -839,9 +794,7 @@ declare void @air.fence_texture_buffer_1d(ptr addrspace(1))
                 (encoder.dispatch_threadgroups([1, 1, 1], [TEXELS, 1, 1]))
                     .unwrap_or_else(|error| panic!("{name}: {member}: {error}"));
                 encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished("heap atomic group members", &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}: {member}");
+                ran(&format!("{name}: {member}"), &command_buffer);
                 let stored = words(&out, 4 * TEXELS as usize);
                 let shape = &SHAPES[0];
                 let after = layers(name, shape, &texture);
@@ -872,34 +825,26 @@ declare void @air.fence_texture_buffer_1d(ptr addrspace(1))
     }
     #[test]
     fn every_device_reads_a_heap_texel_again_after_its_atomic() {
-        rereads(false, Label::HeapAtomicRereads);
+        rereads(false);
     }
 
     #[test]
     fn every_device_reads_a_slot_s_texel_again_after_its_atomic() {
-        rereads(true, Label::SlotAtomicRereads);
+        rereads(true);
     }
 
     /// Runs `heap_reread`, or `slot_reread` (`slot`), over a texture buffer of each format on every
     /// device: each thread's two reads and the texels left are those Metal gives.
-    fn rereads(slot: bool, label: Label) {
+    fn rereads(slot: bool) {
         let kernel = if slot { "slot_reread" } else { "heap_reread" };
         let mut libraries = Vec::new();
         for (sign, format) in [('u', PixelFormat::R32Uint), ('s', PixelFormat::R32Sint)] {
-            match llvm_assemble_text(&reread(slot, sign)) {
-                Ok(bitcode) => {
-                    libraries.push((format, Library::from_air(&bitcode).expect("the library")));
-                }
-                Err(AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED: {why}");
-                    return;
-                }
-                Err(error) => panic!("{kernel}: {error:?}"),
-            }
+            let bitcode = llvm_assemble_text(&reread(slot, sign));
+            libraries.push((format, Library::from_air(&bitcode).expect("the library")));
         }
         let shape = &SHAPES[2];
         let mut wrong = Vec::new();
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut arena = Arena::new(&device);
@@ -949,9 +894,7 @@ declare void @air.fence_texture_buffer_1d(ptr addrspace(1))
                 (encoder.dispatch_threadgroups([1, 1, 1], [2 * TEXELS, 1, 1]))
                     .unwrap_or_else(|error| panic!("{name}: {kernel} {format:?}: {error}"));
                 encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished("texel buffer rereads", &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}: {kernel} {format:?}");
+                ran(&format!("{name}: {kernel} {format:?}"), &command_buffer);
                 let begun: Vec<u32> = (0..2)
                     .flat_map(|layer| (0..TEXELS).map(move |i| start(layer, i)))
                     .collect();

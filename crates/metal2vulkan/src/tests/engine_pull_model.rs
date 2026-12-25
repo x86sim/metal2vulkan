@@ -17,15 +17,11 @@
 //! - A function that reads a perspective interpolant at a sample or an offset records
 //!   `PrecisionNote::ExtrapolatedInterpolation` on every profile, and no other does.
 //! - A centroid read of a multisampled pixel compiles on every profile whose reads it needs.
-//! - An offset read at a run-time offset past the first block (`pm_offset_after_discard`, behind a
-//!   branch to a discard) is not lowered on any profile, `NotImplemented(DivergentInterpolation)`.
-//! - An interpolant chosen at run time (a `select` of two) is not lowered,
-//!   `NotImplemented(PullModelInterpolation)`.
 //!
-//! Every pipeline that compiles passes L3 (`spirv-val` and requirements within the profile) for each
-//! stage module. `llvm-as` assembles the fixture; a missing tool skips visibly. No GPU is used.
+//! Every pipeline that compiles passes L3 (`spirv-val` and requirements within the profile) for
+//! each stage module. No GPU is used.
 
-use super::engine_multisample::{description, library, stems};
+use super::engine_multisample::{library, stems};
 use crate::budget::Budget;
 use crate::device::Device;
 use crate::error::{Error, Feature, Needs};
@@ -33,6 +29,7 @@ use crate::metal::PixelFormat;
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 };
+use crate::pipeline::testing::description;
 
 const VERTEX: &str = "pm_place";
 
@@ -61,12 +58,10 @@ fn render(
 /// not lowered on any profile: `NotImplemented(PullModelInterpolation)`.
 #[test]
 fn an_interpolant_chosen_at_run_time_is_not_lowered() {
-    let Some(lib) = library("pull_model_interpolants") else {
-        return;
-    };
+    let lib = library("pull_model_interpolants");
     let mut checked = 0;
     for stem in stems() {
-        let dev = Device::from_queries(description(&stem)).expect("device");
+        let dev = Device::from_queries(description(&stem).expect("description")).expect("device");
         for samples in [1, 4] {
             let what = format!("{stem} pm_selected at {samples}");
             let d = render(&lib, "pm_selected", (PixelFormat::RGBA32Float, 1), samples);
@@ -97,13 +92,11 @@ fn an_interpolant_chosen_at_run_time_is_not_lowered() {
 /// profile that compiles it or refuses it otherwise fails the count.
 #[test]
 fn an_offset_read_where_the_quad_may_have_left_is_not_lowered() {
-    let Some(lib) = library("pull_model_interpolants") else {
-        return;
-    };
+    let lib = library("pull_model_interpolants");
     let stems = stems();
     let mut refused = [0; 2];
     for stem in &stems {
-        let dev = Device::from_queries(description(stem)).expect("device");
+        let dev = Device::from_queries(description(stem).expect("description")).expect("device");
         for (at, samples) in [1, 4].into_iter().enumerate() {
             let what = format!("{stem} pm_offset_after_discard at {samples}");
             let d = render(
@@ -140,12 +133,10 @@ fn an_offset_read_where_the_quad_may_have_left_is_not_lowered() {
 /// it before it does.
 #[test]
 fn the_graphics_state_states_whether_the_fragment_module_interpolates_at_a_sample() {
-    let Some(lib) = library("pull_model_interpolants") else {
-        return;
-    };
+    let lib = library("pull_model_interpolants");
     let mut checked = [0; 2];
     for stem in stems() {
-        let dev = Device::from_queries(description(&stem)).expect("device");
+        let dev = Device::from_queries(description(&stem).expect("description")).expect("device");
         for (fragment, want) in [
             ("pm_center", false),
             ("pm_centroid", false),

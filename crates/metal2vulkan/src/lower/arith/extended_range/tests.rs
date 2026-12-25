@@ -11,7 +11,7 @@ use crate::metal::format::padded_srgb::{R10X6_SRGB_ENCODE_FIRST, RG10X12_SRGB_WR
 use crate::metal::format::ExtendedRange;
 use crate::metal::TextureWriteRoundingMode;
 use crate::pipeline::lower_inputs::ExtendedRangeColor;
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::{buffer_slot, spirv_insts};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{GlobalId, TypeId, Value};
@@ -37,14 +37,6 @@ enum Op {
     Output(bool, FloatFmt),
 }
 
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 fn storage_buffer(b: &mut ModuleBuilder, index: u32, elem: TypeId) -> BResult<GlobalId> {
     let rta = b.ty(Type::RuntimeArray {
         elem,
@@ -55,7 +47,7 @@ fn storage_buffer(b: &mut ModuleBuilder, index: u32, elem: TypeId) -> BResult<Gl
         members: [rta].into(),
         layout: Some(layout),
     })?;
-    b.resource(slot(index), StorageClass::StorageBuffer, block)
+    b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
 }
 
 /// Word `k` of invocation `i`'s `n` words in `buf`.
@@ -154,12 +146,12 @@ fn run(form: ExtendedRange, op: Op, lanes: &[[u32; 4]]) -> Vec<[u32; 4]> {
     let res = Resources {
         buffers: vec![
             Buffer {
-                slot: Some(slot(0)),
+                slot: Some(buffer_slot(0)),
                 address: None,
                 bytes,
             },
             Buffer {
-                slot: Some(slot(1)),
+                slot: Some(buffer_slot(1)),
                 address: None,
                 bytes: vec![0xAB; lanes.len() * 16],
             },
@@ -365,14 +357,12 @@ fn module_words(m: TypedModule) -> Vec<u32> {
 /// Whether `words` hold a `GLSL.std.450` `Pow` and an initialized `Private` variable (a table).
 fn pow_and_table(words: &[u32]) -> (bool, bool) {
     let (mut pow, mut table) = (false, false);
-    let mut at = 5;
-    while at < words.len() {
-        let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
         // `OpExtInst` 12 (instruction number 26, `Pow`); `OpVariable` 59 with an initializer in
         // `Private` (6).
-        pow |= op == 12 && words.get(at + 4) == Some(&26);
-        table |= op == 59 && count == 5 && words.get(at + 3) == Some(&6);
-        at += count.max(1);
+        pow |= op == 12 && inst.get(4) == Some(&26);
+        table |= op == 59 && inst.len() == 5 && inst.get(3) == Some(&6);
     }
     (pow, table)
 }
@@ -407,9 +397,14 @@ fn srgb_forms_take_the_transfer_by_the_devices_pow() {
 /// The MSL transfer in `f64` (`f32` lanes of the device differ by its `Pow`'s error): the encode
 /// of `x` in `[0, 1]`, and the decode.
 fn srgb_encode(x: f64) -> f64 {
+    srgb_encode_by(x, 1.0 / 2.4)
+}
+
+/// [`srgb_encode`] with `power` for `1 / 2.4`.
+fn srgb_encode_by(x: f64, power: f64) -> f64 {
     match x < 0.003_130_8 {
         true => 12.92 * x,
-        false => 1.055 * x.powf(1.0 / 2.4) - 0.055,
+        false => 1.055 * x.powf(power) - 0.055,
     }
 }
 
@@ -422,9 +417,10 @@ fn srgb_decode(c: f64) -> f64 {
 }
 
 /// The transfer meets Metal's measured tables within `DevicePackConversion`'s bound, as the
-/// module docs state: half a `2^-13` step of every extended-range decode step, a code of every
-/// encode on the `2^-13` grid (32 of them apart), a code of `R10Unorm_X6_sRGB`'s encode, and a code
-/// of `RG10Unorm_X12_sRGB`'s write of every linear code (36 apart).
+/// module docs state: half a `2^-13` step of every extended-range decode step, every encode on the
+/// `2^-13` grid with the extended-range forms' power (32 of them a code apart with `1 / 2.4`), a
+/// code of `R10Unorm_X6_sRGB`'s encode, and a code of `RG10Unorm_X12_sRGB`'s write of every linear
+/// code (36 apart).
 #[test]
 fn the_transfer_meets_metals_tables_within_the_note() {
     for (n, &s) in SRGB_DECODE_STEPS.iter().enumerate() {
@@ -435,10 +431,10 @@ fn the_transfer_meets_metals_tables_within_the_note() {
     let mut apart = 0;
     for i in 0..=2 * 8192u32 {
         let x = f64::from(i) / 8192.0;
-        let ours = (srgb_encode(x) * 510.0).round_ties_even().min(639.0) as i64;
+        let code = |t: f64| (t * 510.0).round_ties_even().min(639.0) as i64;
         let metal = first(&SRGB_ENCODE_FIRST, i);
-        assert!((ours - metal).abs() <= 1, "{x}");
-        apart += usize::from(ours != metal);
+        assert_eq!(code(srgb_encode_by(x, super::XR_SRGB_POWER)), metal, "{x}");
+        apart += usize::from(code(srgb_encode(x)) != metal);
     }
     assert_eq!(apart, 32);
     for i in 0..=8192u32 {
@@ -763,25 +759,53 @@ fn bfloat_attachments_store_metals_codes() {
     }
 }
 
-/// The BGR10_XR_sRGB writer quantizes the input to 1/8192 before encoding it.
-/// These 32 exceptions make the shader's analytic transfer select Metal's table
-/// index at every one of the 16,385 possible quantized inputs.
+/// The step the `BGR10_XR_sRGB` writer rounds a magnitude to, in `1 / 8192`s, encoded as the shader
+/// does, each operation in `f32`, stores Metal's code at every one of the 16,385 steps, with a
+/// `Pow` up to 6 `f32` steps from the exact power on either side. A step that a device could store
+/// the neighbour of takes its code from the shader's own rows ([`super::BGR10_SRGB_NEAR_TIES`]).
 #[test]
-fn bgr10_srgb_encode_corrections_match_metals_table() {
-    let expected = |input: u32| {
-        SRGB_ENCODE_FIRST
-            .partition_point(|&first| u32::from(first) <= input)
-            .saturating_sub(1) as u32
+fn bgr10_srgb_writes_store_metals_code_whatever_the_devices_pow() {
+    let metal = |step: u32| SRGB_ENCODE_FIRST.partition_point(|&f| u32::from(f) <= step) as u32 - 1;
+    let encoded = |step: u32, off: i32| {
+        let x = step as f32 / 8192.0;
+        let t = match x < 0.003_130_8 {
+            true => x * 12.92,
+            false => {
+                let p = f64::from(x).powf(f64::from(super::XR_SRGB_POWER as f32)) as f32;
+                f32::from_bits(p.to_bits().wrapping_add_signed(off)) * 1.055 - 0.055
+            }
+        };
+        (t * 510.0).round_ties_even().min(639.0) as u32
     };
-    for input in 0..=2 * 8192 {
-        let value = f64::from(input) / 8192.0;
-        let analytic = (srgb_encode(value) * 510.0)
-            .round_ties_even()
-            .clamp(0.0, 639.0) as u32;
-        let corrected = super::BGR10_SRGB_ENCODE_OVERRIDES
-            .iter()
-            .find_map(|&(step, code)| (step == input).then_some(code))
-            .unwrap_or(analytic);
-        assert_eq!(corrected, expected(input), "input {input}");
+    let rows = super::BGR10_SRGB_NEAR_TIES;
+    for (step, code) in rows {
+        assert_eq!(code, metal(step), "row {step}");
     }
+    for step in 0..=2 * 8192 {
+        if rows.iter().any(|&(row, _)| row == step) {
+            continue;
+        }
+        for off in -6..=6 {
+            assert_eq!(
+                encoded(step, off),
+                metal(step),
+                "step {step}, Pow off by {off}"
+            );
+        }
+    }
+}
+
+/// The `BGR10_XR_sRGB` writer compares a channel with its rows alone (32 of them before the
+/// transfer had the table's power).
+#[test]
+fn a_bgr10_srgb_write_holds_a_compare_a_row() {
+    let words =
+        module_words(kernel(ExtendedRange::Bgr10 { srgb: true }, Op::Encode).expect("kernel"));
+    let (mut compares, mut at) = (0, 5);
+    while at < words.len() {
+        // `OpIEqual` 170.
+        compares += usize::from(words[at] & 0xFFFF == 170);
+        at += (words[at] >> 16).max(1) as usize;
+    }
+    assert_eq!(compares, 5);
 }

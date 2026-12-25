@@ -81,19 +81,9 @@ define <4 x float> @paint(<4 x float> %0, <4 x float> %1) {
 const VARYING: &str =
     r#"!"air.fragment_input", !"generated(5colorDv4_f)", !"air.center", !"air.perspective""#;
 
-/// `None` where `llvm-as` is missing.
 fn function(text: &str, name: &str) -> Option<FunctionDescriptor> {
     let text = format!("{HEAD}{text}{TAIL}");
-    let bitcode = match metal2vulkan_devtools::llvm_assemble_text(&text) {
-        Ok(bitcode) => bitcode,
-        Err(metal2vulkan_devtools::AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return None;
-        }
-        Err(metal2vulkan_devtools::AssembleError::Rejected(why)) => {
-            panic!("llvm-as rejected the module: {why}")
-        }
-    };
+    let bitcode = metal2vulkan_devtools::llvm_assemble_text(&text);
     let library = Library::from_air(&bitcode).expect("the module decodes");
     Some(FunctionDescriptor::new(
         library.function(name).expect("the function"),

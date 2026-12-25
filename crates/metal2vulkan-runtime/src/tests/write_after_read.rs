@@ -8,17 +8,16 @@
 //! Vulkan's rasterization order holds the "blending, logic operations, and color writes" of a
 //! sample, not the reads of a fragment shader (vkspec 1.4.366, 34.3 and Fragment Shading), so the
 //! runtime records one by-region barrier before the later draw where the reading one wrote no
-//! colour, and none where it wrote one, whose own colour write its read goes before; so does a draw
-//! that returns nothing for the colour it reads in place, whose function stores what it read
-//! (`metal2vulkan::pipeline::StageIo::kept_colors`). The functions,
+//! colour, and none where it wrote one, whose own colour write its read goes before. The functions,
 //! of the owned fixture `engine/slow_reads`, read after a loop whose length a buffer gives, so the
 //! later draw's short one has the time to overtake them where a device lets it.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::tests::command::on_device::ran;
     use crate::tests::command::on_device::{each_device_and_without, Without};
-    use crate::tests::draw::on_device::{floats, library, run, state};
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::{floats, library, state};
+    use crate::tests::skips::skipped;
     use crate::{
         ColorAttachmentDescriptor, Device, Error, FunctionDescriptor, IndexClass, Library,
         LoadAction, MemoryClass, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
@@ -106,13 +105,6 @@ mod on_device {
         (device.new_texture(&d, Some(index))).unwrap_or_else(|error| panic!("{name}: {error}"))
     }
 
-    /// Whether a function that reads colour 0 and returns nothing for it stores what it read: in
-    /// place through an input attachment.
-    fn keeps(device: &Device, color: &Texture) -> bool {
-        use crate::texture::TextureObject as _;
-        !device.core().feedback_loop && color.takes_input()
-    }
-
     /// The colour pass `at`'s solid draw writes, its two low bytes `at`'s, so no two passes in a
     /// row write one colour.
     fn written(at: u32) -> [u8; 4] {
@@ -121,14 +113,11 @@ mod on_device {
 
     #[test]
     fn every_device_reads_a_colour_in_place_before_a_later_draw_writes_it() {
-        let Some(library) = library(&engine_dir().join("slow_reads.ll")) else {
-            return;
-        };
-        let test = Label::WriteAfterRead;
-        each_device_and_without(test, Without::FeedbackLoop, |name, _, device| {
+        let library = library(&engine_dir().join("slow_reads.ll"));
+        each_device_and_without(Without::FeedbackLoop, |name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let looped = device.core().feedback_loop;
+            let looped = device.core().capabilities.feedback_loop;
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let solid = state(name, &device, &descriptor(&library, "slow_solid"));
             let color = target(name, &device, 4096);
@@ -188,7 +177,7 @@ mod on_device {
                     ok(encoder.set_fragment_bytes(&floats(&solid_color), 0));
                     ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                     encoder.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                     if at == 0 {
                         continue;
                     }
@@ -223,8 +212,7 @@ mod on_device {
                 );
                 // One before the later draw of each pass whose reading draw wrote no colour. A tile
                 // image's read is in rasterization order with the attachment's writes.
-                let alone = reads.stores() && !keeps(&device, &color);
-                let owes = alone && !device.core().tile_image_color_read;
+                let owes = reads.stores() && !device.core().capabilities.tile_image_color_read;
                 assert_eq!(
                     after.in_pass_barriers - before.in_pass_barriers,
                     if owes { u64::from(PASSES) } else { 0 },
@@ -233,7 +221,7 @@ mod on_device {
                 );
                 assert_eq!(
                     after.colorless_attachment_reads - before.colorless_attachment_reads,
-                    if alone { u64::from(PASSES) } else { 0 },
+                    if reads.stores() { u64::from(PASSES) } else { 0 },
                     "{name}: reads by draws that write no colour, {}",
                     reads.function(),
                 );
@@ -252,15 +240,12 @@ mod on_device {
     /// none.
     #[test]
     fn every_device_orders_a_colour_read_before_the_first_draw_that_writes_that_colour() {
-        let Some(library) = library(&engine_dir().join("slow_reads.ll")) else {
-            return;
-        };
-        let test = Label::WriteAfterReadBarriers;
-        each_device_and_without(test, Without::FeedbackLoop, |name, _, device| {
+        let library = library(&engine_dir().join("slow_reads.ll"));
+        each_device_and_without(Without::FeedbackLoop, |name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
-            let tiled = device.core().tile_image_color_read;
+            let tiled = device.core().capabilities.tile_image_color_read;
             // The state of `function` over colours of `samples` samples, colour 1's write mask none
             // where `masked`.
             let made = |function, masked, samples| {
@@ -309,7 +294,7 @@ mod on_device {
                     }
                 }
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let after = device.counters().metrics();
                 [
                     after.in_pass_barriers - before.in_pass_barriers,
@@ -317,7 +302,7 @@ mod on_device {
                 ]
             };
             let inside = |draws: &[Option<&RenderPipelineState>]| barriers(&colors, draws)[0];
-            let fetches = u64::from(!tiled && !keeps(&device, &colors[0]));
+            let fetches = u64::from(!tiled);
             // The next draw that writes the colour pays, once.
             assert_eq!(
                 inside(&[Some(&stored), Some(&solid), Some(&solid)]),
@@ -326,9 +311,10 @@ mod on_device {
             );
             // A draw that writes the other colour alone pays nothing for it. This one fetches the
             // colour itself, after an earlier draw, and records the barrier that read owes, where
-            // its pipeline does not order the read after that draw. In place without that order
-            // the rendering ends and begins again before it instead (`order_fetch_split`).
-            let fetched = u64::from(!tiled && !keeps(&device, &colors[0]));
+            // its pipeline does not order the read after that draw.
+            let ordered = !device.core().capabilities.feedback_loop
+                && device.core().capabilities.raster_order;
+            let fetched = u64::from(!tiled && !ordered);
             assert_eq!(
                 inside(&[Some(&stored), Some(&beside)]),
                 fetched,
@@ -352,7 +338,8 @@ mod on_device {
             );
             // In a multisampled pass, whose regions order no read of a pixel, through the loop:
             // the rendering ended around a global barrier.
-            if !device.core().feedback_loop || tiled {
+            if !device.core().capabilities.feedback_loop || tiled {
+                skipped(name, "reads no colour through the feedback loop");
                 return;
             }
             let colors = [4098, 4099].map(|index| {

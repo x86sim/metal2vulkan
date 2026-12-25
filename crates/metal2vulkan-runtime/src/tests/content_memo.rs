@@ -2,10 +2,7 @@
 //! bindings, or the textures alive on the device ask of it (`RenderPipelineState::for_pass`,
 //! `RenderPipelineState::for_draws`, `PipelineInner::variant`), each found in the device's map of
 //! contents or made, every lookup counted (`Metrics::content_lookups_at_encode`). A state keeps
-//! the last two it took (`kernel_map::Memo`).
-//!
-//! - The memo filled past its bound holds two, forgets the least recently used (a find counts as a
-//!   use), and keeps the entry it holds when a key is kept twice.
+//! the last two it took (`crate::last_used::LastUsed`).
 //!
 //! Under a device cfg, on every device of the cfg's kind:
 //!
@@ -28,53 +25,19 @@
 //!   thread, two states in turn, with no 4:2:2 texture alive and with one, printed per set and
 //!   draw in an optimised build where the kernel offers the counter (`crate::tests::budget`), and
 //!   held to lavapipe's bars on a CPU device.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
-
-use crate::kernel_map::{Memo, MEMO_ENTRIES};
-
-/// The memo filled past its bound: the least recently used goes first, a find is a use, and a key
-/// kept twice keeps the first value and lets the second go.
-#[test]
-fn the_memo_holds_two_and_forgets_the_least_recently_used() {
-    assert_eq!(MEMO_ENTRIES, 2);
-    let mut memo: Memo<u32, &str> = Memo::default();
-    assert_eq!(memo.keep(1, "one"), ("one", None));
-    assert_eq!(memo.keep(2, "two"), ("two", None));
-    assert_eq!(memo.len(), 2);
-    // 2 is now the least recently used.
-    assert_eq!(memo.find(|&key| key == 1), Some("one"));
-    assert_eq!(memo.keep(3, "three"), ("three", Some("two")));
-    assert_eq!(memo.len(), 2);
-    assert_eq!(memo.find(|&key| key == 2), None);
-    assert_eq!(
-        memo.keep(1, "uno"),
-        ("one", Some("uno")),
-        "the entry held stays"
-    );
-    // 3 is now the least recently used.
-    assert_eq!(memo.keep(4, "four"), ("four", Some("three")));
-    for key in 5..100 {
-        memo.keep(key, "more");
-    }
-    assert_eq!(memo.len(), 2);
-    for (key, held) in [(99, Some("more")), (98, Some("more")), (4, None), (1, None)] {
-        assert_eq!(memo.find(|&k| k == key), held, "key {key}");
-    }
-}
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, run, state, target, vertices, Buffers,
+        descriptor, examples, floats, library, pass, stage, state, target, vertices, Buffers,
     };
-    use crate::tests::labels::Label;
     use crate::{
         Buffer, ColorAttachmentDescriptor, ComputePipelineDescriptor, ComputePipelineState, Device,
-        DispatchType, FunctionDescriptor, IndexClass, Library, Metrics, PixelFormat, PrimitiveType,
+        DispatchType, IndexClass, Library, Metrics, PixelFormat, PrimitiveType,
         RenderPipelineDescriptor, RenderPipelineState, Resource, ResourceUsage, SamplerDescriptor,
-        SamplerState, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
+        SamplerState, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::metal::ColorWriteMask;
     use metal2vulkan_devtools::engine_dir;
@@ -86,19 +49,12 @@ mod on_device {
     const TEXTURE: u32 = 4096;
     const SAMPLER: u32 = 7;
 
-    /// `function` of `library`.
-    fn function(library: &Library, function: &str) -> StageSource {
-        StageSource::Function(FunctionDescriptor::new(
-            library.function(function).expect("the function"),
-        ))
-    }
-
     /// `rd_entry_vertex` and `rd_entry_fragment` of `engine/resident_draws`, drawing into one
     /// `RGBA8Unorm` colour attachment that writes the channels of `mask`
     /// (`MTLColorWriteMask`'s bits).
     fn entry_descriptor(library: &Library, mask: u32) -> RenderPipelineDescriptor {
-        let mut d = RenderPipelineDescriptor::new(function(library, "rd_entry_vertex"));
-        d.fragment = Some(function(library, "rd_entry_fragment"));
+        let mut d = RenderPipelineDescriptor::new(stage(library, "rd_entry_vertex"));
+        d.fragment = Some(stage(library, "rd_entry_fragment"));
         let mut color = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
         color.write_mask = ColorWriteMask::try_from(mask).expect("a write mask");
         d.color_attachments[0] = Some(color);
@@ -206,7 +162,7 @@ mod on_device {
             }
         }
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
     }
 
     /// What moved between two reads of the metrics: the lookups of the map at encode, the
@@ -227,13 +183,11 @@ mod on_device {
     /// looks the map up twice, once a state.
     #[test]
     fn every_device_looks_up_a_state_s_content_once_for_its_draws_passes_and_dispatches() {
-        let (Some(engine), Some(examples), Some(edges)) = (
+        let (engine, examples, edges) = (
             library(&engine_dir().join("resident_draws.ll")),
             examples(),
             library(&engine_dir().join("px_edges.ll")),
-        ) else {
-            return;
-        };
+        );
         let masks = [
             ColorWriteMask::ALL,
             ColorWriteMask::RED | ColorWriteMask::GREEN,
@@ -247,8 +201,8 @@ mod on_device {
             d
         });
         let kernels = ["pe_argument_sample", "pe_argument_gather"]
-            .map(|kernel| ComputePipelineDescriptor::new(function(&edges, kernel)));
-        each_device(Label::ContentMemoLookups, |name, _, device| {
+            .map(|kernel| ComputePipelineDescriptor::new(stage(&edges, kernel)));
+        each_device(|name, _, device| {
             let mut buffers = Buffers::new(&device);
             let named = Named::new(name, &device, &mut buffers);
             let entry = named.entry(&device, &mut buffers);
@@ -297,7 +251,7 @@ mod on_device {
                 }
             }
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let [lookups, made, ..] = moved(&before, &device.counters().metrics());
             println!(
                 "{name}: passes: {lookups} lookups of the map, {made} contents made at encode"
@@ -343,7 +297,7 @@ mod on_device {
                 dispatch(encoder.dispatch_threads([4, 1, 1], [4, 1, 1]));
             }
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let [lookups, made, chroma, launches] = moved(&before, &device.counters().metrics());
             println!(
                 "{name}: dispatches: {lookups} lookups of the map, {made} contents made at encode \
@@ -373,13 +327,11 @@ mod on_device {
     fn every_device_makes_a_state_s_content_once_past_the_map_s_bound() {
         const STATES: u32 = 12;
         const ROUNDS: u64 = 3;
-        let Some(engine) = library(&engine_dir().join("resident_draws.ll")) else {
-            return;
-        };
+        let engine = library(&engine_dir().join("resident_draws.ll"));
         let descriptors: Vec<RenderPipelineDescriptor> = (16 - STATES..16)
             .map(|mask| entry_descriptor(&engine, mask))
             .collect();
-        each_device(Label::ContentMemoBound, |name, _, device| {
+        each_device(|name, _, device| {
             device.core().kernels.set_cap(8);
             let mut buffers = Buffers::new(&device);
             let named = Named::new(name, &device, &mut buffers);
@@ -419,16 +371,16 @@ mod on_device {
     /// The most user-space instructions a set of a render state that may reach a texture through
     /// a handle and a draw may retire on the encoding thread, two such states in turn, with no
     /// 4:2:2 texture alive, on a device opened without the validation layer, in an optimised
-    /// build: lavapipe's 2,691 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits, on an AMD
-    /// Zen 4), measured at the runtime of 3c13d71e93, plus a tenth, rounded up. No card measured
-    /// it, so it holds where the device's type is a CPU's (lavapipe's) alone.
-    const HANDLE_SET_DRAW_INSTRUCTIONS: u64 = 2_961;
+    /// build: lavapipe's 2,792 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits, on an AMD
+    /// Zen 4), plus 50, as `small_draws`' bars. No card measured it, so it holds where the device's
+    /// type is a CPU's (lavapipe's) alone.
+    const HANDLE_SET_DRAW_INSTRUCTIONS: u64 = 2_842;
 
     /// The same with a 4:2:2 texture alive, each state drawing through its content for 4:2:2
     /// textures reached through handles, which it takes from the last two it kept, with no key of
-    /// its descriptor and no lookup of the device's map: lavapipe's 3,005 in the lavapipe image
-    /// at the same runtime, plus a tenth, rounded up, measured on no card.
-    const HANDLE_SET_DRAW_ALIVE_INSTRUCTIONS: u64 = 3_306;
+    /// its descriptor and no lookup of the device's map: lavapipe's 3,130 in the lavapipe image,
+    /// plus 50, measured on no card.
+    const HANDLE_SET_DRAW_ALIVE_INSTRUCTIONS: u64 = 3_180;
 
     /// The user-space instructions a set of a render state that may reach a texture through a
     /// handle and a draw retire on the encoding thread, two such states set in turn with one draw
@@ -445,13 +397,10 @@ mod on_device {
     fn every_device_sets_and_draws_with_a_four_two_two_texture_alive_within_the_instruction_budget()
     {
         const ROUNDS: u64 = 512;
-        let Some(engine) = library(&engine_dir().join("resident_draws.ll")) else {
-            return;
-        };
+        let engine = library(&engine_dir().join("resident_draws.ll"));
         let descriptors = [0xf, 0xc].map(|mask| entry_descriptor(&engine, mask));
-        let test = Label::DrawChromaAliveInstructions;
-        let instance = crate::tests::validation::unlayered(test.name());
-        crate::tests::command::on_device::on_each_device(test, &instance, |name, _, device| {
+        let instance = crate::tests::validation::unlayered();
+        crate::tests::command::on_device::on_each_device(&instance, |name, _, device| {
             let Some(mut counter) = crate::tests::budget::counter(name) else {
                 return;
             };
@@ -499,7 +448,7 @@ mod on_device {
                         true => counted = counter.measure(record).expect("a count").1,
                     }
                     encoder.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                 }
                 drop(chroma);
                 per_draw.push(counted / (2 * ROUNDS));
@@ -519,7 +468,7 @@ mod on_device {
                  {HANDLE_SET_DRAW_ALIVE_INSTRUCTIONS}){}",
                 if held { "" } else { "; no bar on this device" }
             );
-            crate::tests::budget::measured(test.name(), name);
+            crate::tests::budget::measured(name);
             assert!(
                 !held || plain <= HANDLE_SET_DRAW_INSTRUCTIONS,
                 "{name}: a set and draw {plain} instructions, over {HANDLE_SET_DRAW_INSTRUCTIONS}"

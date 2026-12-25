@@ -11,17 +11,21 @@
 //!
 //! Metal announces no degrade notice, so this side announces none: a notice in a transcript is
 //! ours, and a case that holds one must name what justifies it.
+mod api_probes;
+mod memory_probes;
+mod open_cl;
+
 use crate::archives::{
     Added, Bytes, Created, DynamicSource, LibraryAt, Observation, Program, Scratch, Step,
 };
 use crate::argument_encoders::{ArgumentDescriptorSpec, ArgumentWrite, EncoderFacts};
 use crate::case::{
     Answer, ArgumentSlot, Bindings, CommandCopier, CommandCopies, CommandDraw, CoordinateProbe,
-    CopyState, EncodedRange, Failure, FragmentFill, FragmentFilled, Handle, HostCall,
-    MappedCoordinates, MeshCommand, MeshFunctions, MeshReflectionSpec, MeshStep, PassOutcome,
-    RangeWrite, RateMapFacts, RateMapForm, RateMapLayer, RateMapRequest, SamplerSpec, ShaderSource,
-    Side, StageInRegion, StageInput, TextureRole, TextureSpec, TileFacts, TilePipelineSpec,
-    TileStep, Venue,
+    CopyState, EncodedRange, Failure, FragmentFill, FragmentFilled, Handle, HostCall, Linking,
+    MappedCoordinates, MeshCommand, MeshFunctions, MeshReflectionSpec, MeshSlots, MeshStage,
+    MeshStep, PassOutcome, RangeWrite, RateMapFacts, RateMapForm, RateMapLayer, RateMapRequest,
+    SamplerSpec, ShaderSource, Side, StageInRegion, StageInput, TextureRole, TextureSpec,
+    TileFacts, TilePipelineSpec, TileStep, Venue,
 };
 use crate::command_buffer_facts::CommandBufferFacts;
 use crate::compute_descriptors::{
@@ -44,6 +48,7 @@ use crate::indirect_commands::{
     CommandsMade, ComputeCommandStep, EncodedCommand, IcbDescriptor, RenderCommandStep,
 };
 use crate::library_facts::{FunctionDescriptorSpec, LibraryFacts};
+use crate::linked_runs::{word_bytes, Defining, LinkedOutcome, LinkedRun, MadeBy, Ran, Second};
 use crate::mesh_descriptors::{
     DescriptorLimits as MeshDescriptorLimits, DescriptorSpec as MeshDescriptorSpec,
     MeshDescriptorFacts, SuppliedLists as MeshSuppliedLists, AWAY as MESH_AWAY,
@@ -63,10 +68,14 @@ use crate::pipeline_limits::{
 };
 use crate::pipeline_option_reflection::UnderOptions;
 use crate::pipeline_options::{OptionOutcome, FRAGMENT_STAGE, KERNEL_STAGE, VERTEX_STAGE};
+use crate::queue_orders::{
+    DuringAHandler, EnqueueOrder, FarEventValues, HeldTimes, Told, BOUND, FAR_VALUES, FILL, FILLS,
+    FILLS_AHEAD, RUNNING_BYTES, RUNNING_FILLS, RUNNING_TRIES,
+};
 use crate::queue_slots::QueueSlots;
 use crate::render::{
-    Dispatch, Plane, RenderPass, RenderPipelineSpec, RenderStep, RenderWork, StageFunction,
-    StepResource, TargetSpec, VertexStride,
+    Blend, ColorState, Dispatch, Plane, RenderPass, RenderPipelineSpec, RenderStep, RenderWork,
+    StageFunction, StepResource, TargetSpec, VertexStride,
 };
 use crate::render_descriptors::{
     AttributeFacts as DescriptorAttributeFacts, ColorAway, ColorFacts, DescriptorSpec, LayoutFacts,
@@ -90,7 +99,7 @@ use crate::transcript::Value;
 use crate::values::{PurgeableState, SparsePageSize, VisibilityResultType};
 use crate::visible_tables::{
     Asked, Binding, Entry, HandleFacts, LinkedList as SpecLinkedList, Made as MadeTable, Maker,
-    TableFacts, TableOutcome, TableSpec, Writes, FRAGMENT_VERTEX,
+    TableFacts, TableOutcome, TableSpec, Writes, FRAGMENT_VERTEX, RANGE_BINDS,
 };
 use metal2vulkan::library::LibraryType;
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
@@ -102,7 +111,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, ClassType};
 use objc2_foundation::{
-    NSArray, NSDictionary, NSError, NSObjectProtocol, NSRange, NSString, NSUInteger, NSURL,
+    NSArray, NSDictionary, NSError, NSNumber, NSObjectProtocol, NSRange, NSString, NSUInteger,
+    NSURL,
 };
 use objc2_metal::MTLBlitOption;
 use objc2_metal::MTLGPUFamily;
@@ -124,19 +134,20 @@ use objc2_metal::{
     MTLMultisampleDepthResolveFilter, MTLMultisampleStencilResolveFilter, MTLMutability,
     MTLObjectPayloadBinding, MTLOrigin, MTLPipelineBufferDescriptor,
     MTLPipelineBufferDescriptorArray, MTLPipelineOption, MTLPixelFormat, MTLPointerType,
-    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLPurgeableState,
+    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLPurgeableState, MTLRasterizationRateLayerArray,
     MTLRasterizationRateLayerDescriptor, MTLRasterizationRateMap,
-    MTLRasterizationRateMapDescriptor, MTLRegion, MTLRenderCommandEncoder,
-    MTLRenderPassAttachmentDescriptor, MTLRenderPassColorAttachmentDescriptor,
-    MTLRenderPassColorAttachmentDescriptorArray, MTLRenderPassDepthAttachmentDescriptor,
-    MTLRenderPassDescriptor, MTLRenderPassStencilAttachmentDescriptor,
-    MTLRenderPipelineColorAttachmentDescriptor, MTLRenderPipelineColorAttachmentDescriptorArray,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineFunctionsDescriptor, MTLRenderPipelineReflection,
-    MTLRenderPipelineState, MTLRenderStages, MTLResource, MTLResourceOptions,
-    MTLResourceStateCommandEncoder, MTLResourceUsage, MTLSamplePosition, MTLSamplerAddressMode,
-    MTLSamplerBorderColor, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
-    MTLSamplerReductionMode, MTLSamplerState, MTLScissorRect, MTLSharedEvent, MTLSharedEventHandle,
-    MTLSize, MTLSparsePageSize, MTLSparseTextureMappingMode, MTLSparseTextureRegionAlignmentMode,
+    MTLRasterizationRateMapDescriptor, MTLRasterizationRateSampleArray, MTLRegion,
+    MTLRenderCommandEncoder, MTLRenderPassAttachmentDescriptor,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassColorAttachmentDescriptorArray,
+    MTLRenderPassDepthAttachmentDescriptor, MTLRenderPassDescriptor,
+    MTLRenderPassStencilAttachmentDescriptor, MTLRenderPipelineColorAttachmentDescriptor,
+    MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineFunctionsDescriptor, MTLRenderPipelineReflection, MTLRenderPipelineState,
+    MTLRenderStages, MTLResource, MTLResourceOptions, MTLResourceStateCommandEncoder,
+    MTLResourceUsage, MTLSamplePosition, MTLSamplerAddressMode, MTLSamplerBorderColor,
+    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerReductionMode,
+    MTLSamplerState, MTLScissorRect, MTLSharedEvent, MTLSharedEventHandle, MTLSize,
+    MTLSparsePageSize, MTLSparseTextureMappingMode, MTLSparseTextureRegionAlignmentMode,
     MTLStageInputOutputDescriptor, MTLStencilDescriptor, MTLStencilOperation, MTLStepFunction,
     MTLStorageMode, MTLStoreAction, MTLStoreActionOptions, MTLStructMember, MTLStructType,
     MTLTessellationControlPointIndexType, MTLTessellationFactorFormat,
@@ -435,6 +446,28 @@ fn our_stage_input_attributes(
     Ok(Some(found))
 }
 
+/// The function `entry` of `library`: `newFunctionWithName:constantValues:error:` where a case
+/// states constants, else `newFunctionWithName:`.
+fn made_function(
+    library: &ProtocolObject<dyn MTLLibrary>,
+    entry: &str,
+    constants: Option<&[ConstantValue]>,
+) -> Answer<Retained<ProtocolObject<dyn MTLFunction>>> {
+    let name = NSString::from_str(entry);
+    match constants {
+        Some(constants) => library
+            .newFunctionWithName_constantValues_error(&name, &constant_values(constants))
+            .map_err(|error| {
+                Failure::named(
+                    "NewFunctionWithConstantValues",
+                    error.localizedDescription().to_string(),
+                )
+            }),
+        None => (library.newFunctionWithName(&name))
+            .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned())),
+    }
+}
+
 /// The `MTLFunctionConstantValues` the case's values build, each through the setter its
 /// [`ConstantAt`] names.
 fn constant_values(values: &[ConstantValue]) -> Retained<MTLFunctionConstantValues> {
@@ -553,10 +586,6 @@ fn our_texture_type(raw: usize) -> Answer<metal2vulkan::metal::TextureType> {
         .map_err(|_| Failure::named("UnknownTextureType", format!("MTLTextureType({raw})")))
 }
 
-/// One binding of Metal's reflection, in the vocabulary both sides answer in.
-///
-/// Which subprotocol to read is decided by the binding's own `type`, which is how Metal states it:
-/// `MTLBindingTypeBuffer` is the fact that the binding conforms to `MTLBufferBinding`.
 /// The `name` of each function of one of an `MTLRenderPipelineFunctionsDescriptor`'s three
 /// properties, in order; a nil property has none, which is the fold
 /// [`crate::pipeline_functions`] states.
@@ -569,6 +598,10 @@ fn function_names(list: Option<&NSArray<ProtocolObject<dyn MTLFunction>>>) -> Ve
         .collect()
 }
 
+/// One binding of Metal's reflection, in the vocabulary both sides answer in.
+///
+/// Which subprotocol to read is decided by the binding's own `type`, which is how Metal states it:
+/// `MTLBindingTypeBuffer` is the fact that the binding conforms to `MTLBufferBinding`.
 fn metal_binding(binding: &ProtocolObject<dyn MTLBinding>) -> Answer<BindingFacts> {
     let kind = binding.r#type();
     let mut facts = BindingFacts {
@@ -863,22 +896,27 @@ impl MetalSide {
     /// Encode step `at` of `program`, answering whether it closed its command buffer.
     ///
     /// Each arm is one Metal call, with the program's indices resolved through the handles it
-    /// made. The open encoder is passed in rather than held on the side, because a program's
+    /// made. The program's `state` is passed in rather than held on the side, because a program's
     /// encoders live exactly as long as its own run.
-    #[allow(clippy::too_many_arguments)]
     fn sparse_step(
         &mut self,
-        program: &SparseMappingProgram,
+        made: &MappingObjects<'_>,
         at: usize,
-        textures: &[Handle],
-        buffers: &[Handle],
-        fences: &[Retained<ProtocolObject<dyn MTLFence>>],
-        scratch: &[Handle],
-        scratch_at: &mut usize,
-        pending: &mut Vec<(usize, usize)>,
-        command_buffer: &mut Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
-        open: &mut OpenEncoder,
+        state: &mut MappingState,
     ) -> Answer<Commits> {
+        let MappingObjects {
+            program,
+            textures,
+            buffers,
+            fences,
+            scratch,
+        } = made;
+        let MappingState {
+            command_buffer,
+            open,
+            scratch_at,
+            pending,
+        } = state;
         let texture_at = |at: usize| -> Answer<Handle> {
             textures
                 .get(at)
@@ -1101,11 +1139,7 @@ impl MetalSide {
         command_buffer: &mut Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     ) -> Answer<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         if command_buffer.is_none() {
-            *command_buffer = Some(
-                self.queue
-                    .commandBuffer()
-                    .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?,
-            );
+            *command_buffer = Some(command_buffer_of(&self.queue)?);
         }
         Ok(command_buffer
             .clone()
@@ -1123,9 +1157,7 @@ impl MetalSide {
         }
         open.end();
         let buffer = self.open_command_buffer(command_buffer)?;
-        let encoder = buffer
-            .blitCommandEncoder()
-            .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil".to_owned()))?;
+        let encoder = blit_encoder(&buffer)?;
         *open = OpenEncoder::Blit(encoder.clone());
         Ok(encoder)
     }
@@ -1178,13 +1210,8 @@ impl MetalSide {
                     format!("{length} bytes returned nil"),
                 )
             })?;
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
-        let blit = command_buffer
-            .blitCommandEncoder()
-            .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil".to_owned()))?;
+        let command_buffer = command_buffer_of(&self.queue)?;
+        let blit = blit_encoder(&command_buffer)?;
         // SAFETY: the buffer holds `size[1]` rows of `row_pitch` bytes, which is what the copy
         // writes, and the texture holds level 0 of that extent.
         unsafe {
@@ -1206,7 +1233,7 @@ impl MetalSide {
         }
         blit.endEncoding();
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        waited(&command_buffer);
         let mut bytes = vec![0u8; length];
         // SAFETY: the buffer is shared storage of at least `length` bytes and the copy into it has
         // completed.
@@ -1267,13 +1294,8 @@ impl MetalSide {
             .get(pipeline.0 as usize)
             .ok_or_else(|| Failure::named("NoSuchHandle", format!("pipeline {}", pipeline.0)))?
             .clone();
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
-        let encoder = command_buffer
-            .computeCommandEncoder()
-            .ok_or_else(|| Failure::named("ComputeCommandEncoder", "returned nil".to_owned()))?;
+        let command_buffer = command_buffer_of(&self.queue)?;
+        let encoder = compute_encoder(&command_buffer)?;
         encoder.setComputePipelineState(&state);
         for (at, buffer) in bound.iter().enumerate() {
             // SAFETY: the buffer is at least as long as the kernel's binding, and the encoder
@@ -1341,6 +1363,26 @@ const QUEUE_LABELS: [&str; 2] = ["conformance-queue-a", "conformance-queue-b"];
 /// wrote is a value the side put there rather than whatever the allocator left.
 const READ_GUARD: u8 = 0x7e;
 
+/// A sparse mapping program with the objects its steps name by index, and a buffer for each fill
+/// and each read, in the order of the steps.
+struct MappingObjects<'a> {
+    program: &'a SparseMappingProgram,
+    textures: Vec<Handle>,
+    buffers: Vec<Handle>,
+    fences: Vec<Retained<ProtocolObject<dyn MTLFence>>>,
+    scratch: Vec<Handle>,
+}
+
+/// Where a sparse mapping program is: the command buffer and encoder its next command goes into,
+/// the buffer its next fill or read takes, and the reads (that buffer's place and the bytes) its
+/// next commit owes.
+struct MappingState {
+    command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    open: OpenEncoder,
+    scratch_at: usize,
+    pending: Vec<(usize, usize)>,
+}
+
 /// Which encoder of a sparse mapping program's command buffer is open.
 ///
 /// Metal takes one encoder at a time of a command buffer, so a program whose next command needs
@@ -1403,6 +1445,48 @@ fn tile_region(region: &TileRect) -> MTLRegion {
     }
 }
 
+/// `commandBuffer` of `queue`.
+fn command_buffer_of(
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+) -> Answer<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+    (queue.commandBuffer()).ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))
+}
+
+/// `blitCommandEncoder` of `command_buffer`.
+fn blit_encoder(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Answer<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>> {
+    (command_buffer.blitCommandEncoder())
+        .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))
+}
+
+/// `computeCommandEncoder` of `command_buffer`.
+fn compute_encoder(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Answer<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>> {
+    (command_buffer.computeCommandEncoder())
+        .ok_or_else(|| Failure::named("ComputeCommandEncoder", "returned nil"))
+}
+
+/// The range of `length` bytes from `offset`, where `buffer` holds it.
+fn range_inside(
+    buffer: &ProtocolObject<dyn MTLBuffer>,
+    offset: u64,
+    length: u64,
+) -> Answer<objc2_foundation::NSRange> {
+    let held = buffer.length() as u64;
+    match offset.checked_add(length) {
+        Some(end) if end <= held => Ok(objc2_foundation::NSRange::new(
+            offset as usize,
+            length as usize,
+        )),
+        _ => Err(Failure::named(
+            "PastTheBuffer",
+            format!("{length} bytes at {offset} of {held}"),
+        )),
+    }
+}
+
 /// Three axes as Metal's size.
 fn size(axes: [u32; 3]) -> MTLSize {
     MTLSize {
@@ -1450,13 +1534,13 @@ const STRIDE_DYNAMIC: usize = usize::MAX;
 fn state_descriptor(descriptor: &Retained<MTLRenderPipelineDescriptor>) {
     descriptor.setLabel(Some(&NSString::from_str(AWAY.label)));
     // `sampleCount` is the **deprecated** spelling of the raster sample count, and this is the
-    // only one this side sends: the case reads both getters back, which is what says the two are
-    // one field of the runtime's. The deprecation is Apple's and the coverage map still lists the
-    // property as implemented, so there is no non-deprecated way to send the selector a case must
-    // send; the attribute is on the two call sites alone, with no `deprecated` anywhere else in
-    // this file inside it.
-    #[allow(deprecated)]
-    descriptor.setSampleCount(AWAY.sample_count as usize);
+    // only one this side sets: the case reads both getters back, which is what says the two are
+    // one field of the runtime's. `objc2-metal` marks its method deprecated, as Apple's header
+    // does, so the selector is sent by name.
+    // SAFETY: the property's setter, which every descriptor of this class answers.
+    unsafe {
+        let _: () = objc2::msg_send![&**descriptor, setSampleCount: AWAY.sample_count as usize];
+    }
     descriptor.setAlphaToCoverageEnabled(AWAY.alpha_to_coverage);
     descriptor.setAlphaToOneEnabled(AWAY.alpha_to_one);
     descriptor.setRasterizationEnabled(AWAY.rasterization_enabled);
@@ -1548,6 +1632,9 @@ fn read_descriptor(
     descriptor: &Retained<MTLRenderPipelineDescriptor>,
     supplied: bool,
 ) -> RenderDescriptorFacts {
+    // Apple's deprecated spelling, sent by name as `state_descriptor` sets it.
+    // SAFETY: the property's getter, which answers an `NSUInteger`.
+    let sample_count: usize = unsafe { objc2::msg_send![&**descriptor, sampleCount] };
     let colors: Retained<MTLRenderPipelineColorAttachmentDescriptorArray> =
         descriptor.colorAttachments();
     let mut attachments = Vec::new();
@@ -1571,9 +1658,7 @@ fn read_descriptor(
             || VertexDescriptorFacts::empty(READ_VERTEX_SLOTS),
             read_vertex_descriptor,
         ),
-        // `sampleCount` is Apple's deprecated spelling; see `state_descriptor`.
-        #[allow(deprecated)]
-        sample_count: descriptor.sampleCount() as u64,
+        sample_count: sample_count as u64,
         raster_sample_count: descriptor.rasterSampleCount() as u64,
         alpha_to_coverage_enabled: descriptor.isAlphaToCoverageEnabled(),
         alpha_to_one_enabled: descriptor.isAlphaToOneEnabled(),
@@ -1756,11 +1841,11 @@ fn read_compute_supplied(
         descriptor.preloadedLibraries();
     // `insertLibraries` is Apple's **deprecated** spelling of the same property, and this reads it
     // beside `preloadedLibraries` so that the two answering alike is a recorded fact rather than an
-    // assumption. The deprecation is Apple's and the coverage map still lists the property as
-    // implemented, so there is no undeprecated way to send the selector a case must send.
-    #[allow(deprecated)]
+    // assumption. `objc2-metal` marks its method deprecated too, so the selector is sent by name.
+    // SAFETY: the property's getter, which every descriptor of this class answers with an array of
+    // dynamic libraries or nil.
     let inserted: Option<Retained<NSArray<ProtocolObject<dyn MTLDynamicLibrary>>>> =
-        descriptor.insertLibraries();
+        unsafe { objc2::msg_send![&**descriptor, insertLibraries] };
     let linked: Option<Retained<MTLLinkedFunctions>> = descriptor.linkedFunctions();
     ComputeSuppliedLists {
         preloaded_libraries: preloaded.len() as u64,
@@ -1768,6 +1853,21 @@ fn read_compute_supplied(
         linked_functions: linked
             .as_ref()
             .map_or_else(LinkedCounts::default, linked_counts),
+    }
+}
+
+/// Give a tile render pipeline descriptor [`crate::tile_descriptors::AWAY`]'s colours as objects,
+/// each changed after its assignment.
+fn assign_tile_colors(descriptor: &Retained<MTLTileRenderPipelineDescriptor>) {
+    let colors: Retained<MTLTileRenderPipelineColorAttachmentDescriptorArray> =
+        descriptor.colorAttachments();
+    for (index, format) in TILE_AWAY.colors {
+        let attachment: Retained<MTLTileRenderPipelineColorAttachmentDescriptor> =
+            MTLTileRenderPipelineColorAttachmentDescriptor::new();
+        attachment.setPixelFormat(MTLPixelFormat(format.as_raw() as usize));
+        // SAFETY: the index is below the eight colour attachments every tile descriptor holds.
+        unsafe { colors.setObject_atIndexedSubscript(&attachment, *index as usize) };
+        attachment.setPixelFormat(MTLPixelFormat::R8Unorm);
     }
 }
 
@@ -2056,30 +2156,103 @@ fn set_tessellation(
     descriptor: &MTLRenderPipelineDescriptor,
     state: &crate::render::TessellationState,
 ) {
+    let crate::render::TessellationState {
+        max_factor,
+        partition,
+        factor_format,
+        factor_step,
+        winding,
+        control_point_index_type,
+        factor_scale_enabled,
+    } = *state;
     // SAFETY: each value is an enumerator of the SDK's own table or, for the factor, a count the
     // case keeps inside `MTLDevice`'s documented 1..=64, and the descriptor is the caller's own.
     // The three setters `objc2` marks unsafe take a raw `NSUInteger`.
     unsafe {
-        descriptor.setMaxTessellationFactor(state.max_factor as usize);
+        descriptor.setMaxTessellationFactor(max_factor as usize);
         descriptor.setTessellationPartitionMode(MTLTessellationPartitionMode(
-            state.partition.as_raw() as usize,
+            partition.as_raw() as usize
         ));
         descriptor.setTessellationControlPointIndexType(MTLTessellationControlPointIndexType(
-            state.control_point_index_type.as_raw() as usize,
+            control_point_index_type.as_raw() as usize,
         ));
     }
-    descriptor.setTessellationFactorFormat(MTLTessellationFactorFormat(
-        state.factor_format.as_raw() as usize,
-    ));
+    descriptor
+        .setTessellationFactorFormat(MTLTessellationFactorFormat(factor_format.as_raw() as usize));
     descriptor.setTessellationFactorStepFunction(MTLTessellationFactorStepFunction(
-        state.factor_step.as_raw() as usize,
+        factor_step.as_raw() as usize,
     ));
-    descriptor.setTessellationOutputWindingOrder(MTLWinding(state.winding.as_raw() as usize));
-    descriptor.setTessellationFactorScaleEnabled(state.factor_scale_enabled);
+    descriptor.setTessellationOutputWindingOrder(MTLWinding(winding.as_raw() as usize));
+    descriptor.setTessellationFactorScaleEnabled(factor_scale_enabled);
 }
 
-/// Metal's vertex descriptor for `layout`. The case's enumerations are Metal's own, so each one
-/// crosses as its raw value.
+/// What a case states of one color attachment, set on Metal's descriptor of it.
+fn state_color(attachment: &MTLRenderPipelineColorAttachmentDescriptor, color: &ColorState) {
+    let ColorState {
+        format,
+        write_mask,
+        blend,
+    } = color;
+    attachment.setPixelFormat(MTLPixelFormat(format.as_raw() as usize));
+    attachment.setWriteMask(MTLColorWriteMask(write_mask.as_raw() as usize));
+    if let Some(blend) = blend {
+        let Blend {
+            source_rgb,
+            destination_rgb,
+            rgb,
+            source_alpha,
+            destination_alpha,
+            alpha,
+        } = *blend;
+        let factor =
+            |factor: metal2vulkan::metal::BlendFactor| MTLBlendFactor(factor.as_raw() as usize);
+        let operation = |operation: metal2vulkan::metal::BlendOperation| {
+            MTLBlendOperation(operation.as_raw() as usize)
+        };
+        attachment.setBlendingEnabled(true);
+        attachment.setSourceRGBBlendFactor(factor(source_rgb));
+        attachment.setDestinationRGBBlendFactor(factor(destination_rgb));
+        attachment.setRgbBlendOperation(operation(rgb));
+        attachment.setSourceAlphaBlendFactor(factor(source_alpha));
+        attachment.setDestinationAlphaBlendFactor(factor(destination_alpha));
+        attachment.setAlphaBlendOperation(operation(alpha));
+    }
+}
+
+/// What a case states of one vertex attribute, set on Metal's descriptor of it. The case's
+/// enumerations are Metal's own, so each one crosses as its raw value.
+fn state_attribute(
+    held: &MTLVertexAttributeDescriptor,
+    attribute: &crate::render::VertexAttribute,
+) {
+    held.setFormat(MTLVertexFormat(attribute.format.as_raw() as usize));
+    // SAFETY: the offset and the buffer index are the case's own numbers, both inside the
+    // record the case binds and the buffer array the descriptor holds.
+    unsafe {
+        held.setOffset(attribute.offset as usize);
+        held.setBufferIndex(attribute.buffer as usize);
+    }
+}
+
+/// What a case states of one vertex buffer layout, set on Metal's descriptor of it.
+fn state_layout(
+    held: &MTLVertexBufferLayoutDescriptor,
+    buffer: &crate::render::VertexBufferLayout,
+) {
+    held.setStepFunction(MTLVertexStepFunction(buffer.step.as_raw() as usize));
+    // SAFETY: the stride is the case's own record size, or Metal's own
+    // `MTLBufferLayoutStrideDynamic`, and the rate is the step function's own, 0 for the
+    // constant step and 1 otherwise.
+    unsafe {
+        held.setStride(match buffer.stride {
+            VertexStride::Bytes(stride) => stride as usize,
+            VertexStride::Dynamic => STRIDE_DYNAMIC,
+        });
+        held.setStepRate(buffer.rate as usize);
+    }
+}
+
+/// Metal's vertex descriptor for `layout`.
 fn vertex_descriptor(layout: &crate::render::VertexLayout<'_>) -> Retained<MTLVertexDescriptor> {
     let descriptor = MTLVertexDescriptor::vertexDescriptor();
     for attribute in layout.attributes {
@@ -2090,13 +2263,7 @@ fn vertex_descriptor(layout: &crate::render::VertexLayout<'_>) -> Retained<MTLVe
                 .attributes()
                 .objectAtIndexedSubscript(attribute.index as usize)
         };
-        held.setFormat(MTLVertexFormat(attribute.format.as_raw() as usize));
-        // SAFETY: the offset and the buffer index are the case's own numbers, both inside the
-        // record the case binds and the buffer array the descriptor holds.
-        unsafe {
-            held.setOffset(attribute.offset as usize);
-            held.setBufferIndex(attribute.buffer as usize);
-        }
+        state_attribute(&held, attribute);
     }
     for buffer in layout.layouts {
         // SAFETY: as the attributes', for the layout array.
@@ -2105,20 +2272,71 @@ fn vertex_descriptor(layout: &crate::render::VertexLayout<'_>) -> Retained<MTLVe
                 .layouts()
                 .objectAtIndexedSubscript(buffer.index as usize)
         };
-        held.setStepFunction(MTLVertexStepFunction(buffer.step.as_raw() as usize));
-        // SAFETY: the stride is the case's own record size, or Metal's own
-        // `MTLBufferLayoutStrideDynamic`, and the rate is the step function's own, 0 for the
-        // constant step and 1 otherwise.
-        unsafe {
-            held.setStride(match buffer.stride {
-                VertexStride::Bytes(stride) => stride as usize,
-                VertexStride::Dynamic => STRIDE_DYNAMIC,
-            });
-            held.setStepRate(buffer.rate as usize);
-        }
+        state_layout(&held, buffer);
     }
     descriptor
 }
+
+/// [`vertex_descriptor`]'s, by [`RenderPipelineSpec::assigning_arrays`]' calls: entries of two
+/// slots no case states, `reset`, then each entry given another value, nil, and its object, which
+/// is changed after it is assigned.
+fn assigned_vertex_descriptor(
+    layout: &crate::render::VertexLayout<'_>,
+) -> Retained<MTLVertexDescriptor> {
+    let descriptor = MTLVertexDescriptor::vertexDescriptor();
+    let other_attribute = crate::render::VertexAttribute::new(
+        ASSIGNED_SPARE,
+        metal2vulkan::metal::VertexFormat::Float4,
+        0,
+        ASSIGNED_SPARE,
+    );
+    let other_layout = crate::render::VertexBufferLayout::constant(ASSIGNED_SPARE, 32);
+    let attributes: Retained<MTLVertexAttributeDescriptorArray> = descriptor.attributes();
+    let layouts: Retained<MTLVertexBufferLayoutDescriptorArray> = descriptor.layouts();
+    // SAFETY: the index is below the 31 entries of each array.
+    unsafe {
+        let spare = ASSIGNED_SPARE as usize;
+        state_attribute(
+            &attributes.objectAtIndexedSubscript(spare),
+            &other_attribute,
+        );
+        state_layout(&layouts.objectAtIndexedSubscript(spare), &other_layout);
+    }
+    descriptor.reset();
+    // The arrays again, because `reset` may give the descriptor others.
+    let attributes: Retained<MTLVertexAttributeDescriptorArray> = descriptor.attributes();
+    let layouts: Retained<MTLVertexBufferLayoutDescriptorArray> = descriptor.layouts();
+    for attribute in layout.attributes {
+        let at = attribute.index as usize;
+        let made: Retained<MTLVertexAttributeDescriptor> = MTLVertexAttributeDescriptor::new();
+        state_attribute(&made, attribute);
+        // SAFETY: as above.
+        unsafe {
+            state_attribute(&attributes.objectAtIndexedSubscript(at), &other_attribute);
+            attributes.setObject_atIndexedSubscript(None, at);
+            attributes.setObject_atIndexedSubscript(Some(&made), at);
+        }
+        state_attribute(&made, &other_attribute);
+    }
+    for buffer in layout.layouts {
+        let at = buffer.index as usize;
+        let made: Retained<MTLVertexBufferLayoutDescriptor> =
+            MTLVertexBufferLayoutDescriptor::new();
+        state_layout(&made, buffer);
+        // SAFETY: as above.
+        unsafe {
+            state_layout(&layouts.objectAtIndexedSubscript(at), &other_layout);
+            layouts.setObject_atIndexedSubscript(None, at);
+            layouts.setObject_atIndexedSubscript(Some(&made), at);
+        }
+        state_layout(&made, &other_layout);
+    }
+    descriptor
+}
+
+/// The attribute and layout slot [`assigned_vertex_descriptor`] writes before its `reset`: no
+/// case states it.
+const ASSIGNED_SPARE: u32 = 20;
 
 /// Metal's stage-input descriptor for `stage_input`. The case's enumerations are Metal's own, so
 /// each reaches `MTLAttributeFormat`, `MTLStepFunction` and `MTLIndexType` by its raw ordinal.
@@ -2304,13 +2522,7 @@ impl Side for MetalSide {
     }
 
     fn compute_pipeline(&mut self, library: Handle, entry: &str) -> Answer<Handle> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(entry))
-            .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))?;
+        let function = self.function_of(library, entry)?;
         let pipeline = self
             .device
             .newComputePipelineStateWithFunction_error(&function)
@@ -2324,10 +2536,7 @@ impl Side for MetalSide {
         entry: &str,
         constants: &[ConstantValue],
     ) -> Answer<Handle> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let library = self.held_library(library)?;
         let values = constant_values(constants);
         let function = library
             .newFunctionWithName_constantValues_error(&NSString::from_str(entry), &values)
@@ -2344,22 +2553,117 @@ impl Side for MetalSide {
         Ok(keep(&mut self.pipelines, pipeline))
     }
 
+    fn compute_pipeline_linking(
+        &mut self,
+        library: Handle,
+        entry: &str,
+        linking: &Linking<'_>,
+    ) -> Answer<Handle> {
+        let named = |library: &ProtocolObject<dyn MTLLibrary>, name: &str| {
+            library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| Failure::named("NewFunctionWithName", name.to_owned()))
+        };
+        let defining = self.held_library(linking.library)?;
+        let functions = (linking.functions.iter())
+            .map(|name| named(&defining, name))
+            .collect::<Answer<Vec<_>>>()?;
+        let linked = MTLLinkedFunctions::linkedFunctions();
+        linked.setFunctions(Some(&NSArray::from_retained_slice(&functions)));
+        let descriptor = MTLComputePipelineDescriptor::new();
+        let library = self.held_library(library)?;
+        descriptor.setComputeFunction(Some(&*named(&library, entry)?));
+        descriptor.setLinkedFunctions(Some(&linked));
+        descriptor.setMaxCallStackDepth(linking.depth as usize);
+        let state = self
+            .device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &descriptor,
+                MTLPipelineOption::None,
+                None,
+            )
+            .map_err(|error| Failure::named("NewComputePipelineState", error.to_string()))?;
+        Ok(keep(&mut self.pipelines, state))
+    }
+
+    fn compute_pipeline_loading(
+        &mut self,
+        caller: &ShaderSource<'_>,
+        exporter: &ShaderSource<'_>,
+    ) -> Answer<Handle> {
+        let serial = self.pipelines.len();
+        let at = |what: &str| (self.scratch.dir()).join(format!("loading-{serial}-{what}"));
+        // The install name is the file's own path, where Metal looks for the library.
+        let (dynamic, linked) = (at("dynamic.metallib"), at("linked.metallib"));
+        let build = || -> Result<(), String> {
+            let assembled = |source: &ShaderSource<'_>, what: &str| -> Result<_, String> {
+                let (text, air) = (at(&format!("{what}.air.ll")), at(&format!("{what}.air")));
+                std::fs::write(&text, source.air_text)
+                    .map_err(|error| format!("{}: {error}", text.display()))?;
+                let arguments = [text.as_os_str(), "-o".as_ref(), air.as_os_str()];
+                xcrun("metal-as", &arguments)?;
+                Ok(air)
+            };
+            let (exporter, caller) = (
+                assembled(exporter, "exporter")?,
+                assembled(caller, "caller")?,
+            );
+            xcrun(
+                "metal",
+                &[
+                    "-dynamiclib".as_ref(),
+                    "-install_name".as_ref(),
+                    dynamic.as_os_str(),
+                    exporter.as_os_str(),
+                    "-o".as_ref(),
+                    dynamic.as_os_str(),
+                ],
+            )?;
+            xcrun(
+                "metal",
+                &[
+                    caller.as_os_str(),
+                    dynamic.as_os_str(),
+                    "-o".as_ref(),
+                    linked.as_os_str(),
+                ],
+            )
+        };
+        build().map_err(|why| Failure::named("MetalToolFailed", why))?;
+        let (dynamic, linked) = (file_url(&dynamic)?, file_url(&linked)?);
+        let preloaded = self
+            .device
+            .newDynamicLibraryWithURL_error(&dynamic)
+            .map_err(|error| Failure::named("NewDynamicLibraryWithURL", error.to_string()))?;
+        let library = self
+            .device
+            .newLibraryWithURL_error(&linked)
+            .map_err(|error| Failure::named("NewLibraryWithURL", error.to_string()))?;
+        let function = library
+            .newFunctionWithName(&NSString::from_str(caller.entry))
+            .ok_or_else(|| Failure::named("NewFunctionWithName", caller.entry.to_owned()))?;
+        let descriptor = MTLComputePipelineDescriptor::new();
+        descriptor.setComputeFunction(Some(&function));
+        descriptor.setPreloadedLibraries(&NSArray::from_retained_slice(&[preloaded]));
+        let state = self
+            .device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &descriptor,
+                MTLPipelineOption::None,
+                None,
+            )
+            .map_err(|error| Failure::named("NewComputePipelineState", error.to_string()))?;
+        Ok(keep(&mut self.pipelines, state))
+    }
+
     fn visible_function_table(
         &mut self,
         caller: Handle,
         functions: Handle,
         spec: &TableSpec<'_>,
     ) -> Answer<TableOutcome> {
-        let caller = self
-            .libraries
-            .get(caller.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", caller.0)))?
-            .clone();
-        let defining = self
-            .libraries
-            .get(functions.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", functions.0)))?
-            .clone();
+        let caller = self.held_library(caller)?;
+        let defining = self.held_library(functions)?;
         let named = |library: &ProtocolObject<dyn MTLLibrary>,
                      name: &str|
          -> Answer<Retained<ProtocolObject<dyn MTLFunction>>> {
@@ -2466,8 +2770,8 @@ impl Side for MetalSide {
                     .as_ref()
                     .map(
                         |handle: &Retained<ProtocolObject<dyn MTLFunctionHandle>>| HandleFacts {
-                            name: handle.name().to_string(),
-                            device_is_the_cases: handle.device().registryID() == registry,
+                            name: Ok(handle.name().to_string()),
+                            device_is_the_cases: Ok(handle.device().registryID() == registry),
                         },
                     );
             handles.push(Asked::answered(facts));
@@ -2500,7 +2804,7 @@ impl Side for MetalSide {
                         )
                     },
                 ),
-                device_is_the_cases: table.device().registryID() == registry,
+                device_is_the_cases: Ok(table.device().registryID() == registry),
             },
         );
         // The entries, by whichever setter the case names. Metal's setters answer nothing, so a
@@ -2562,23 +2866,38 @@ impl Side for MetalSide {
             .ok_or_else(|| Failure::named("NewBuffer", "returned nil".to_owned()))?;
         let bound: Option<&ProtocolObject<dyn MTLVisibleFunctionTable>> =
             (table.as_deref()).filter(|_| spec.binding == Binding::Bound);
+        // The pointers of each range bind, where the case binds by range.
+        let ranges: Vec<[*const ProtocolObject<dyn MTLVisibleFunctionTable>; 2]> = table
+            .as_deref()
+            .filter(|_| spec.binding == Binding::InRange)
+            .map(|table| {
+                RANGE_BINDS
+                    .map(|slots| {
+                        slots.map(|held| match held {
+                            true => table as *const _,
+                            false => std::ptr::null(),
+                        })
+                    })
+                    .to_vec()
+            })
+            .unwrap_or_default();
+        let range = NSRange::new(TABLE_INDEX, 2);
         let command_buffer = match &maker {
             MetalMaker::Compute(state) => {
-                let command_buffer = self
-                    .queue
-                    .commandBuffer()
-                    .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
-                let encoder = command_buffer.computeCommandEncoder().ok_or_else(|| {
-                    Failure::named("ComputeCommandEncoder", "returned nil".to_owned())
-                })?;
+                let command_buffer = command_buffer_of(&self.queue)?;
+                let encoder = compute_encoder(&command_buffer)?;
                 encoder.setComputePipelineState(state);
-                // SAFETY: the buffer is `threads * 4` bytes, which is what the kernel writes at
-                // slot 0, the table is this state's own, `TABLE_INDEX` is the index the fixture
+                // SAFETY: `ranges` holds one pointer a slot of `range`, each the table or null; the
+                // buffer is `threads * 4` bytes, which is what the kernel writes at slot 0, the table is this state's own, `TABLE_INDEX` is the index the fixture
                 // declares its `visible_function_table` at, and the encoder outlives the calls.
                 unsafe {
                     encoder.setBuffer_offset_atIndex(Some(&out), 0, 0);
                     if bound.is_some() {
                         encoder.setVisibleFunctionTable_atBufferIndex(bound, TABLE_INDEX);
+                    }
+                    for tables in &ranges {
+                        encoder
+                            .setVisibleFunctionTables_withBufferRange(array_head(tables)?, range);
                     }
                 }
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(
@@ -2590,7 +2909,7 @@ impl Side for MetalSide {
             }
             MetalMaker::Render(state, stage) => {
                 let target = self.render_target(threads, 1)?;
-                let (command_buffer, encoder) = self.pass(&[target])?;
+                let (command_buffer, encoder) = self.pass(&[target], None)?;
                 let encoder: &ProtocolObject<dyn MTLRenderCommandEncoder> = &encoder;
                 encoder.setRenderPipelineState(state);
                 // SAFETY: as the dispatch's bindings, each at the stage whose function the case's
@@ -2603,6 +2922,12 @@ impl Side for MetalSide {
                             encoder
                                 .setFragmentVisibleFunctionTable_atBufferIndex(bound, TABLE_INDEX);
                         }
+                        for tables in &ranges {
+                            encoder.setFragmentVisibleFunctionTables_withBufferRange(
+                                array_head(tables)?,
+                                range,
+                            );
+                        }
                         encoder.drawPrimitives_vertexStart_vertexCount(
                             MTLPrimitiveType::Triangle,
                             0,
@@ -2612,6 +2937,12 @@ impl Side for MetalSide {
                         encoder.setVertexBuffer_offset_atIndex(Some(&out), 0, 0);
                         if bound.is_some() {
                             encoder.setVertexVisibleFunctionTable_atBufferIndex(bound, TABLE_INDEX);
+                        }
+                        for tables in &ranges {
+                            encoder.setVertexVisibleFunctionTables_withBufferRange(
+                                array_head(tables)?,
+                                range,
+                            );
                         }
                         encoder.drawPrimitives_vertexStart_vertexCount(
                             MTLPrimitiveType::Point,
@@ -2625,7 +2956,7 @@ impl Side for MetalSide {
             }
         };
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        waited(&command_buffer);
         let status = Value::unit_variant(status_word(command_buffer.status()));
         // SAFETY: the buffer is `threads * 4` bytes of shared storage the host reaches, and the
         // wait above returned before they are read.
@@ -2647,6 +2978,373 @@ impl Side for MetalSide {
             words,
             status,
         })
+    }
+
+    fn linked_run(
+        &mut self,
+        caller: Handle,
+        functions: Handle,
+        run: &LinkedRun,
+    ) -> Answer<LinkedOutcome> {
+        let caller: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(caller)?;
+        let functions: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(functions)?;
+        let mut held = Vec::new();
+        for linked in &run.linked {
+            let library = match linked.defining {
+                Defining::Caller => &caller,
+                Defining::Functions => &functions,
+            };
+            // Every function a case links is one its library makes: a creation refused here is no
+            // answer of the pipeline's.
+            let made = match linked.binary {
+                true => binary_made(library, linked.name, &linked.made),
+                false => function_made(library, linked.name, &linked.made)?,
+            };
+            held.push(made.ok_or_else(|| Failure::named("NewFunction", linked.name))?);
+        }
+        let Some(entry) = function_made(&caller, run.entry, &run.made)? else {
+            return Ok(LinkedOutcome::REFUSED);
+        };
+        let descriptor = MTLComputePipelineDescriptor::new();
+        descriptor.setComputeFunction(Some(&entry));
+        if !held.is_empty() {
+            let linked = MTLLinkedFunctions::linkedFunctions();
+            let of = |binary| -> Vec<_> {
+                let both = held.iter().zip(&run.linked);
+                both.filter(|(_, linked)| linked.binary == binary)
+                    .map(|(function, _)| function.clone())
+                    .collect()
+            };
+            linked.setFunctions(Some(&NSArray::from_retained_slice(&of(false))));
+            let binary = of(true);
+            if !binary.is_empty() {
+                linked.setBinaryFunctions(Some(&NSArray::from_retained_slice(&binary)));
+            }
+            descriptor.setLinkedFunctions(Some(&linked));
+        }
+        if let Some(recursion) = &run.recursion {
+            descriptor.setMaxCallStackDepth(recursion.call_stack as usize);
+        }
+        let Ok(state) = self
+            .device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &descriptor,
+                MTLPipelineOption::None,
+                None,
+            )
+        else {
+            return Ok(LinkedOutcome::REFUSED);
+        };
+        if run.threads == 0 {
+            return Ok(LinkedOutcome {
+                refused: false,
+                ran: None,
+            });
+        }
+        let mut tables: Vec<Retained<ProtocolObject<dyn MTLVisibleFunctionTable>>> = Vec::new();
+        for entries in &run.tables {
+            let wanted = MTLVisibleFunctionTableDescriptor::visibleFunctionTableDescriptor();
+            // SAFETY: the count is the case's own few entries.
+            unsafe { wanted.setFunctionCount(entries.len()) };
+            let table = (state.newVisibleFunctionTableWithDescriptor(&wanted))
+                .ok_or_else(|| Failure::named("NewVisibleFunctionTable", "returned nil"))?;
+            for (at, entry) in entries.iter().enumerate() {
+                let handle = entry.and_then(|entry| state.functionHandleWithFunction(&held[entry]));
+                // SAFETY: the handle is of the state that made the table, and `at` is below its
+                // count.
+                unsafe { table.setFunction_atIndex(handle.as_deref(), at) };
+            }
+            tables.push(table);
+        }
+        let length = run.words as usize * 4;
+        let out = self.zeroed_buffer(length)?;
+        let second = match &run.second {
+            Second::Unbound | Second::Table(_) => None,
+            Second::Output => Some(self.zeroed_buffer(length)?),
+            Second::Words(words) => Some(self.buffer(&word_bytes(words))?),
+            Second::TableIds { at, tables: ids } => {
+                let mut bytes = vec![0; *at];
+                for id in ids {
+                    let id = id.map_or(0, |id| tables[id].gpuResourceID().to_raw());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Some(self.buffer(&bytes)?)
+            }
+        };
+        let depths = match &run.recursion {
+            Some(recursion) => Some(self.buffer(&word_bytes(&recursion.depths))?),
+            None => None,
+        };
+        let command_buffer = command_buffer_of(&self.queue)?;
+        let encoder = compute_encoder(&command_buffer)?;
+        encoder.setComputePipelineState(&state);
+        // SAFETY: buffer 0 holds the words the kernel's threads write, what lies at indices 1 and
+        // 2 is what the kernel declares there, and each outlives the wait below.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(self.held(out)?), 0, 0);
+            if let Some(second) = second {
+                encoder.setBuffer_offset_atIndex(Some(self.held(second)?), 0, 1);
+            }
+            if let Second::Table(at) = run.second {
+                encoder.setVisibleFunctionTable_atBufferIndex(Some(&tables[at]), 1);
+            }
+            if let Some(depths) = depths {
+                encoder.setBuffer_offset_atIndex(Some(self.held(depths)?), 0, 2);
+            }
+        }
+        for table in &tables {
+            encoder.useResource_usage(ProtocolObject::from_ref(&**table), MTLResourceUsage::Read);
+        }
+        let threads = size([run.threads, 1, 1]);
+        encoder.dispatchThreads_threadsPerThreadgroup(threads, threads);
+        encoder.endEncoding();
+        command_buffer.commit();
+        waited(&command_buffer);
+        let status = Value::unit_variant(status_word(command_buffer.status()));
+        let words = self.read_buffer(out, 0, length)?;
+        let second = match (&run.second, second) {
+            (Second::Output, Some(second)) => Some(self.read_buffer(second, 0, length)?),
+            _ => None,
+        };
+        Ok(LinkedOutcome {
+            refused: false,
+            ran: Some(Ran {
+                status,
+                words,
+                second,
+            }),
+        })
+    }
+
+    fn enqueue_order(&mut self) -> Answer<EnqueueOrder> {
+        use crate::event_orders::{Status, COMPLETION};
+        objc2::rc::autoreleasepool(|_| {
+            let queue = new_queue(&self.device)?;
+            let bytes = self.probe_buffer(FILL, MTLResourceOptions::StorageModeShared)?;
+            let mut log = HandlerLog::new();
+            let mut made = Vec::new();
+            for (name, byte) in [("first", 1), ("second", 2)] {
+                let command_buffer = command_buffer_of(&queue)?;
+                command_buffer.enqueue();
+                fill_range(&command_buffer, &bytes, 0..FILL, byte)?;
+                // SAFETY: the log keeps the block alive for as long as this probe runs.
+                log.add(name, |block| unsafe {
+                    command_buffer.addCompletedHandler(block)
+                });
+                made.push(command_buffer);
+            }
+            let [first, second] = &made[..] else {
+                unreachable!("two command buffers were made")
+            };
+            second.commit();
+            let second_before_the_first_commit = Status::read(status_word(second.status()));
+            first.commit();
+            log.wait_for("second", COMPLETION);
+            log.wait_for("first", COMPLETION);
+            Ok(EnqueueOrder {
+                second_before_the_first_commit,
+                handlers: log.names(),
+                bytes: shared_bytes(&bytes, FILL),
+            })
+        })
+    }
+
+    fn waits_during_a_handler(&mut self) -> Answer<DuringAHandler> {
+        use crate::event_orders::{Status, COMPLETION};
+        use std::sync::mpsc;
+        objc2::rc::autoreleasepool(|_| {
+            let (queue, other) = (new_queue(&self.device)?, new_queue(&self.device)?);
+            let scratch = self.probe_buffer(FILL, MTLResourceOptions::StorageModePrivate)?;
+            let event = self
+                .device
+                .newSharedEvent()
+                .ok_or_else(|| Failure::named("NewSharedEvent", "returned nil"))?;
+            let both_ran = self
+                .device
+                .newSharedEvent()
+                .ok_or_else(|| Failure::named("NewSharedEvent", "returned nil"))?;
+            let long = self.probe_buffer(RUNNING_BYTES, MTLResourceOptions::StorageModePrivate)?;
+            let first = command_buffer_of(&queue)?;
+            fill_range(&first, &scratch, 0..FILL, 3)?;
+            let (at_work, holding) = mpsc::channel();
+            let (go, gone) = mpsc::channel::<()>();
+            let ahead_of_both = block2::RcBlock::new(
+                move |_: std::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    let _ = at_work.send(());
+                    let _ = gone.recv_timeout(COMPLETION);
+                },
+            );
+            // SAFETY: the block lives in `ahead_of_both` until the command buffers behind its own
+            // have completed.
+            unsafe { first.addCompletedHandler(block2::RcBlock::as_ptr(&ahead_of_both)) };
+            let earlier = command_buffer_of(&queue)?;
+            fill_range(&earlier, &scratch, 0..FILL, 1)?;
+            let later = command_buffer_of(&queue)?;
+            fill_range(&later, &scratch, 0..FILL, 2)?;
+            later.encodeSignalEvent_value(ProtocolObject::from_ref(&*both_ran), 1);
+            let (entered, entering) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let held = block2::RcBlock::new(
+                move |own: std::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // SAFETY: Metal hands the handler its own command buffer, which is alive for
+                    // the call.
+                    let status = unsafe { own.as_ref() }.status();
+                    let _ = entered.send(status_word(status));
+                    // Bounded, so the handler leaves Metal's thread whatever the probe does.
+                    let _ = released.recv_timeout(COMPLETION);
+                },
+            );
+            // SAFETY: the block lives in `held` until the probe has seen the command buffer
+            // complete and the handler leave.
+            unsafe { later.addCompletedHandler(block2::RcBlock::as_ptr(&held)) };
+            first.commit();
+            let _ = holding.recv_timeout(COMPLETION);
+            earlier.commit();
+            later.commit();
+            both_ran.waitUntilSignaledValue_timeoutMS(1, COMPLETION.as_millis() as u64);
+            let _ = go.send(());
+            let inside_the_handler =
+                (entering.recv_timeout(COMPLETION)).map_or(Status::NeverSettled, Status::read);
+            let (answered, answer) = mpsc::channel();
+            let ahead = Waited(earlier.clone());
+            // On a thread of its own, since Metal's wait takes no bound.
+            std::thread::spawn(move || {
+                ahead.wait_until_completed();
+                let _ = answered.send(());
+            });
+            let earlier_wait = answer.recv_timeout(BOUND).is_ok();
+            let signalling = command_buffer_of(&other)?;
+            for _ in 0..FILLS_AHEAD {
+                fill_range(&signalling, &long, 0..RUNNING_BYTES, 1)?;
+            }
+            signalling.encodeSignalEvent_value(ProtocolObject::from_ref(&*event), 1);
+            signalling.commit();
+            let asked = std::time::Instant::now();
+            let event_wait = event.waitUntilSignaledValue_timeoutMS(1, BOUND.as_millis() as u64)
+                && asked.elapsed() < BOUND / 2;
+            let _ = release.send(());
+            waited(&later);
+            waited(&signalling);
+            Ok(DuringAHandler {
+                earlier_wait,
+                event_wait,
+                inside_the_handler,
+            })
+        })
+    }
+
+    fn far_event_values(&mut self) -> Answer<FarEventValues> {
+        objc2::rc::autoreleasepool(|_| {
+            let (signalling, waiting) = (new_queue(&self.device)?, new_queue(&self.device)?);
+            let bytes = self.probe_buffer(FILLS, MTLResourceOptions::StorageModeShared)?;
+            let event = self
+                .device
+                .newSharedEvent()
+                .ok_or_else(|| Failure::named("NewSharedEvent", "returned nil"))?;
+            let as_event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*event);
+            let mut answers = FarEventValues {
+                signaled: Vec::new(),
+                waiting: Vec::new(),
+                bytes: Vec::new(),
+            };
+            for (at, value) in (0u8..).zip(FAR_VALUES) {
+                let held = command_buffer_of(&waiting)?;
+                held.encodeWaitForEvent_value(as_event, value);
+                let from = u64::from(at) * FILL;
+                fill_range(&held, &bytes, from..from + FILL, at + 1)?;
+                let held_done = completion_channel(&held);
+                held.commit();
+                let signal = command_buffer_of(&signalling)?;
+                signal.encodeSignalEvent_value(as_event, value);
+                let signalled = completion_channel(&signal);
+                signal.commit();
+                settled(&signalled, &signal);
+                answers.waiting.push(settled(&held_done, &held));
+                answers.signaled.push(event.signaledValue());
+            }
+            answers.bytes = shared_bytes(&bytes, FILLS);
+            Ok(answers)
+        })
+    }
+
+    fn memory_probe(
+        &mut self,
+        probe: crate::memory_probes::MemoryProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_memory(probe, library)
+    }
+
+    fn held_times(&mut self) -> Answer<HeldTimes> {
+        use crate::event_orders::{Status, COMPLETION, HELD_FOR};
+        use std::sync::mpsc;
+        objc2::rc::autoreleasepool(|_| {
+            let queue = new_queue(&self.device)?;
+            let scratch = self.probe_buffer(FILL, MTLResourceOptions::StorageModePrivate)?;
+            let event = self
+                .device
+                .newSharedEvent()
+                .ok_or_else(|| Failure::named("NewSharedEvent", "returned nil"))?;
+            let command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>> =
+                command_buffer_of(&queue)?;
+            command_buffer.encodeWaitForEvent_value(ProtocolObject::from_ref(&*event), 1);
+            fill_range(&command_buffer, &scratch, 0..FILL, 1)?;
+            let done = completion_channel(&command_buffer);
+            command_buffer.commit();
+            std::thread::sleep(HELD_FOR);
+            let held = Status::read(status_word(command_buffer.status()));
+            let while_held = told(&command_buffer);
+            event.setSignaledValue(1);
+            settled(&done, &command_buffer);
+            let once_completed = told(&command_buffer);
+            let long = self.probe_buffer(RUNNING_BYTES, MTLResourceOptions::StorageModePrivate)?;
+            let scheduled = MTLCommandBufferStatus::Scheduled;
+            let mut in_the_scheduled_handler = (Status::NeverSettled, Told::default());
+            let mut while_running = None;
+            for _ in 0..RUNNING_TRIES {
+                let running = command_buffer_of(&queue)?;
+                for _ in 0..RUNNING_FILLS {
+                    fill_range(&running, &long, 0..RUNNING_BYTES, 1)?;
+                }
+                let (entered, entering) = mpsc::channel();
+                let block = block2::RcBlock::new(
+                    move |own: std::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        // SAFETY: Metal hands the handler its own command buffer, which is alive
+                        // for the call.
+                        let own = unsafe { own.as_ref() };
+                        let _ = entered.send((status_word(own.status()), told(own)));
+                    },
+                );
+                // SAFETY: the block lives in `block` until the command buffer has completed below.
+                unsafe { running.addScheduledHandler(block2::RcBlock::as_ptr(&block)) };
+                let done = completion_channel(&running);
+                running.commit();
+                if let Ok((status, read)) = entering.recv_timeout(COMPLETION) {
+                    in_the_scheduled_handler = (Status::read(status), read);
+                }
+                let (before, read, after) = (running.status(), told(&running), running.status());
+                settled(&done, &running);
+                if before == scheduled && after == scheduled {
+                    while_running = Some(read);
+                    break;
+                }
+            }
+            Ok(HeldTimes {
+                held,
+                while_held,
+                once_completed,
+                in_the_scheduled_handler,
+                while_running,
+            })
+        })
+    }
+
+    fn api_probe(
+        &mut self,
+        probe: crate::api_probes::ApiProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_probe(probe, library)
     }
 
     fn static_threadgroup_memory_length(&mut self, pipeline: Handle) -> Answer<u64> {
@@ -2680,6 +3378,24 @@ impl Side for MetalSide {
                 Failure::named(
                     "NewBufferWithLength",
                     format!("{length} bytes returned nil"),
+                )
+            })?;
+        Ok(keep(&mut self.buffers, buffer))
+    }
+
+    fn buffer_of_address(&mut self, of: Handle) -> Answer<Handle> {
+        let address: u64 = self.held(of)?.gpuAddress();
+        self.buffer(&address.to_le_bytes())
+    }
+
+    fn managed_buffer(&mut self, length: usize) -> Answer<Handle> {
+        let buffer = self
+            .device
+            .newBufferWithLength_options(length.max(1), MTLResourceOptions::StorageModeManaged)
+            .ok_or_else(|| {
+                Failure::named(
+                    "NewBufferWithLength",
+                    format!("{length} managed bytes returned nil"),
                 )
             })?;
         Ok(keep(&mut self.buffers, buffer))
@@ -2721,84 +3437,6 @@ impl Side for MetalSide {
         })?;
         self.host_pages.push(pages);
         Ok(keep(&mut self.buffers, buffer))
-    }
-
-    fn texture_2d(
-        &mut self,
-        format: PixelFormat,
-        size: [u32; 2],
-        row_pitch: u32,
-        bytes: &[u8],
-    ) -> Answer<Handle> {
-        // SAFETY: the descriptor constructor reads only the format and the size it is given.
-        let descriptor = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat(format.as_raw() as usize),
-                size[0] as usize,
-                size[1] as usize,
-                false,
-            )
-        };
-        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
-        descriptor.setStorageMode(MTLStorageMode::Shared);
-        let texture = self
-            .device
-            .newTextureWithDescriptor(&descriptor)
-            .ok_or_else(|| {
-                Failure::named(
-                    "NewTextureWithDescriptor",
-                    format!("{format:?} {}x{} returned nil", size[0], size[1]),
-                )
-            })?;
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: MTLSize {
-                width: size[0] as usize,
-                height: size[1] as usize,
-                depth: 1,
-            },
-        };
-        if bytes.len() < row_pitch as usize * size[1] as usize {
-            return Err(Failure::named(
-                "TooFewBytes",
-                format!("{} bytes for {} rows of {row_pitch}", bytes.len(), size[1]),
-            ));
-        }
-        // SAFETY: `bytes` holds `size[1]` rows of `row_pitch` bytes, checked just above, which is
-        // the region the call writes.
-        unsafe {
-            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region,
-                0,
-                std::ptr::NonNull::from(bytes).cast(),
-                row_pitch as usize,
-            );
-        }
-        Ok(keep(&mut self.textures, texture))
-    }
-
-    fn read_texture(&mut self, texture: Handle, size: [u32; 2], row_pitch: u32) -> Answer<Vec<u8>> {
-        let texture = self.held_texture(texture)?;
-        let mut bytes = vec![0u8; row_pitch as usize * size[1] as usize];
-        let region = MTLRegion {
-            origin: MTLOrigin { x: 0, y: 0, z: 0 },
-            size: MTLSize {
-                width: size[0] as usize,
-                height: size[1] as usize,
-                depth: 1,
-            },
-        };
-        // SAFETY: `bytes` is `size[1]` rows of `row_pitch` bytes, which is the region the call
-        // reads, and the caller waited for the command buffer that wrote the texture.
-        unsafe {
-            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                std::ptr::NonNull::from(bytes.as_mut_slice()).cast(),
-                row_pitch as usize,
-                region,
-                0,
-            );
-        }
-        Ok(bytes)
     }
 
     fn texture_2d_in_role(&mut self, spec: &TextureSpec, bytes: &[u8]) -> Answer<Handle> {
@@ -2877,6 +3515,8 @@ impl Side for MetalSide {
             }) => {
                 let held: Retained<ProtocolObject<dyn MTLBuffer>> =
                     Retained::from(self.held(buffer)?);
+                // A texture over a buffer is of the buffer's own storage.
+                descriptor.setStorageMode(held.storageMode());
                 held.newTextureWithDescriptor_offset_bytesPerRow(
                     &descriptor,
                     offset as usize,
@@ -3031,7 +3671,7 @@ impl Side for MetalSide {
         let mut words = Vec::with_capacity(slots.len() * 8);
         let mut named = Vec::new();
         for slot in slots {
-            let id = match *slot {
+            let word = match *slot {
                 ArgumentSlot::Texture(handle) => {
                     named.push(handle);
                     self.held_texture(handle)?.gpuResourceID().to_raw()
@@ -3039,8 +3679,12 @@ impl Side for MetalSide {
                 ArgumentSlot::Sampler(handle) => {
                     self.held_sampler(handle)?.gpuResourceID().to_raw()
                 }
+                ArgumentSlot::Address { buffer, offset } => {
+                    self.held(buffer)?.gpuAddress() + offset
+                }
+                ArgumentSlot::Plain(word) => word,
             };
-            words.extend(id.to_le_bytes());
+            words.extend(word.to_le_bytes());
         }
         let buffer = self.buffer(&words)?;
         self.argument_residents.push((buffer, named));
@@ -3053,13 +3697,7 @@ impl Side for MetalSide {
         entry: &str,
         buffer_index: u32,
     ) -> Answer<Handle> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(entry))
-            .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))?;
+        let function = self.function_of(library, entry)?;
         // SAFETY: the case names a buffer index the function really takes an argument buffer at,
         // which is what its own fixture declares; Metal raises for any other index, so a case of
         // that shape is not written here.
@@ -3438,13 +4076,7 @@ impl Side for MetalSide {
         library: Handle,
         entry: &str,
     ) -> Answer<Vec<BindingFacts>> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(entry))
-            .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))?;
+        let function = self.function_of(library, entry)?;
         let mut reflection = None;
         // SAFETY: the function is of this library, and `reflection` is this call's own
         // out-parameter.
@@ -3540,13 +4172,7 @@ impl Side for MetalSide {
         entry: &str,
         options: u64,
     ) -> Answer<OptionOutcome> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(entry))
-            .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))?;
+        let function = self.function_of(library, entry)?;
         let mut reflection = None;
         // SAFETY: the function is of this library, and `reflection` is this call's own
         // out-parameter. The option is the case's own raw value, which Metal accepts whole: it
@@ -3576,7 +4202,7 @@ impl Side for MetalSide {
                     found.push(metal_binding(&binding)?);
                 }
                 OptionOutcome {
-                    reflected: true,
+                    reflected: Ok(true),
                     stages: vec![(KERNEL_STAGE, Some(found))],
                 }
             }
@@ -3595,10 +4221,7 @@ impl Side for MetalSide {
         attachment: PixelFormat,
         options: u64,
     ) -> Answer<OptionOutcome> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let library = self.held_library(library)?;
         let function = |name: &str| -> Answer<Retained<ProtocolObject<dyn MTLFunction>>> {
             library
                 .newFunctionWithName(&NSString::from_str(name))
@@ -3641,7 +4264,7 @@ impl Side for MetalSide {
                     stages.push((stage, Some(found)));
                 }
                 OptionOutcome {
-                    reflected: true,
+                    reflected: Ok(true),
                     stages,
                 }
             }
@@ -3663,10 +4286,7 @@ impl Side for MetalSide {
         library: Handle,
         spec: &FunctionsDescriptorSpec<'_>,
     ) -> Answer<FunctionsDescriptorFacts> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let library = self.held_library(library)?;
         let mut made: Vec<(&str, Retained<ProtocolObject<dyn MTLFunction>>)> = Vec::new();
         for name in spec.names() {
             let function = library
@@ -3717,6 +4337,35 @@ impl Side for MetalSide {
             fragment: function_names(fragment.as_deref()),
             tile: function_names(tile.as_deref()),
         })
+    }
+
+    fn open_cl_library(&mut self, source: &ShaderSource<'_>) -> Answer<Handle> {
+        self.packed_open_cl(source)
+    }
+
+    fn open_cl_bindings(
+        &mut self,
+        library: Handle,
+        entry: &str,
+    ) -> Answer<Vec<crate::function_bindings::BindingFacts>> {
+        self.reflected_open_cl(library, entry)
+    }
+
+    fn open_cl_source(&mut self, source: &str, _bitcode: &[u8]) -> Answer<Handle> {
+        self.compiled_open_cl(source)
+    }
+
+    fn open_cl_max_threads(&mut self, library: Handle, entry: &str) -> Answer<u64> {
+        let (state, _) = self.open_cl_pipeline(library, entry)?;
+        Ok(state.maxTotalThreadsPerThreadgroup() as u64)
+    }
+
+    fn open_cl_dispatch(
+        &mut self,
+        library: Handle,
+        dispatch: &crate::opencl_arguments::OpenClDispatch<'_>,
+    ) -> Answer<Vec<Vec<u8>>> {
+        self.dispatched_open_cl(library, dispatch)
     }
 
     fn compute_pipeline_with_descriptor(
@@ -3775,10 +4424,7 @@ impl Side for MetalSide {
         library: Handle,
         spec: &DescriptorSpec<'_>,
     ) -> Answer<RenderDescriptorFacts> {
-        let held: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let held: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         let function = |entry: &str| {
             held.newFunctionWithName(&NSString::from_str(entry))
                 .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))
@@ -3810,10 +4456,7 @@ impl Side for MetalSide {
         library: Handle,
         spec: &ComputeDescriptorSpec<'_>,
     ) -> Answer<ComputeDescriptorFacts> {
-        let held: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let held: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         let kernel = || {
             held.newFunctionWithName(&NSString::from_str(spec.kernel))
                 .ok_or_else(|| Failure::named("NoSuchFunction", spec.kernel.to_owned()))
@@ -3838,10 +4481,7 @@ impl Side for MetalSide {
         library: Handle,
         spec: &TileDescriptorSpec<'_>,
     ) -> Answer<TileDescriptorFacts> {
-        let held: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let held: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         let tile = || {
             held.newFunctionWithName(&NSString::from_str(spec.tile))
                 .ok_or_else(|| Failure::named("NoSuchFunction", spec.tile.to_owned()))
@@ -3853,6 +4493,9 @@ impl Side for MetalSide {
         unsafe { descriptor.setTileFunction(&*tile()?) };
         if spec.shape.sets() {
             state_tile_descriptor(&descriptor, spec.shape.resets());
+        }
+        if spec.assigned {
+            assign_tile_colors(&descriptor);
         }
         if spec.shape.resets() {
             descriptor.reset();
@@ -3867,10 +4510,7 @@ impl Side for MetalSide {
         library: Handle,
         spec: &MeshDescriptorSpec<'_>,
     ) -> Answer<MeshDescriptorFacts> {
-        let held: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let held: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         let function = |entry: &str| {
             held.newFunctionWithName(&NSString::from_str(entry))
                 .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))
@@ -3903,10 +4543,7 @@ impl Side for MetalSide {
         library: Handle,
         spec: &MeshLimitsSpec<'_>,
     ) -> Answer<Creation<MeshStateLimits>> {
-        let held: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let held: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         let function = |entry: &str| {
             held.newFunctionWithName(&NSString::from_str(entry))
                 .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))
@@ -3964,10 +4601,7 @@ impl Side for MetalSide {
         library: Handle,
         spec: &ComputeLimitsSpec<'_>,
     ) -> Answer<Creation<ComputeStateLimits>> {
-        let held: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let held: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         let function = held
             .newFunctionWithName(&NSString::from_str(spec.entry))
             .ok_or_else(|| Failure::named("NoSuchFunction", spec.entry.to_owned()))?;
@@ -4096,10 +4730,7 @@ impl Side for MetalSide {
         constants: &[ConstantValue],
     ) -> Answer<FunctionFacts> {
         let registry = self.device.registryID();
-        let library: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let library: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         let name = NSString::from_str(entry);
         let function: Retained<ProtocolObject<dyn MTLFunction>> = match constants.is_empty() {
             true => library
@@ -4122,10 +4753,7 @@ impl Side for MetalSide {
 
     fn library_facts(&mut self, library: Handle) -> Answer<LibraryFacts> {
         let registry = self.device.registryID();
-        let library: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let library: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         // Bound to a local of its declared type, as the facts walks do: the coverage derivation
         // types a receiver from what bound it, so a call made inside a `for` header names no type.
         let names: Retained<NSArray<NSString>> = library.functionNames();
@@ -4146,10 +4774,7 @@ impl Side for MetalSide {
         descriptor: &FunctionDescriptorSpec,
     ) -> Answer<FunctionFacts> {
         let registry = self.device.registryID();
-        let library: &Retained<ProtocolObject<dyn MTLLibrary>> = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let library: Retained<ProtocolObject<dyn MTLLibrary>> = self.held_library(library)?;
         let made: Retained<MTLFunctionDescriptor> = MTLFunctionDescriptor::functionDescriptor();
         made.setName(Some(&NSString::from_str(&descriptor.name)));
         if !descriptor.constants.is_empty() {
@@ -4212,13 +4837,7 @@ impl Side for MetalSide {
         entry: &str,
         stage_input: &StageInput,
     ) -> Answer<Handle> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(entry))
-            .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))?;
+        let function = self.function_of(library, entry)?;
         let descriptor = MTLComputePipelineDescriptor::new();
         descriptor.setComputeFunction(Some(&function));
         descriptor.setStageInputDescriptor(Some(&stage_input_descriptor(stage_input)));
@@ -4256,7 +4875,7 @@ impl Side for MetalSide {
                     format!("command buffer {}", command_buffer.0),
                 )
             })?;
-        command_buffer.waitUntilCompleted();
+        waited(command_buffer);
         Ok(Value::unit_variant(status_word(command_buffer.status())))
     }
 
@@ -4409,13 +5028,7 @@ impl Side for MetalSide {
         entry: &str,
         stage_input: Option<&StageInput>,
     ) -> Answer<Handle> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(entry))
-            .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))?;
+        let function = self.function_of(library, entry)?;
         let descriptor = MTLComputePipelineDescriptor::new();
         descriptor.setComputeFunction(Some(&function));
         descriptor.setSupportIndirectCommandBuffers(true);
@@ -4438,33 +5051,53 @@ impl Side for MetalSide {
         spec: &IcbDescriptor,
         commands: &[EncodedCommand],
     ) -> Answer<CommandsMade> {
+        let IcbDescriptor {
+            command_types,
+            inherit_pipeline_state,
+            inherit_buffers,
+            max_vertex_buffer_bind_count,
+            max_fragment_buffer_bind_count,
+            max_kernel_buffer_bind_count,
+            max_kernel_threadgroup_memory_bind_count,
+            max_object_buffer_bind_count,
+            max_mesh_buffer_bind_count,
+            max_object_threadgroup_memory_bind_count,
+            support_dynamic_attribute_stride,
+            support_color_attachment_mapping,
+            inherit_depth_stencil_state,
+            inherit_depth_bias,
+            inherit_depth_clip_mode,
+            inherit_cull_mode,
+            inherit_front_facing_winding,
+            inherit_triangle_fill_mode,
+        } = *spec;
         let descriptor = MTLIndirectCommandBufferDescriptor::new();
         descriptor.setCommandTypes(MTLIndirectCommandType::from_bits_retain(
-            spec.command_types.as_raw() as usize,
+            command_types.as_raw() as usize,
         ));
-        descriptor.setInheritPipelineState(spec.inherit_pipeline_state);
-        descriptor.setInheritBuffers(spec.inherit_buffers);
-        descriptor.setMaxVertexBufferBindCount(spec.max_vertex_buffer_bind_count as usize);
-        descriptor.setMaxFragmentBufferBindCount(spec.max_fragment_buffer_bind_count as usize);
-        descriptor.setMaxKernelBufferBindCount(spec.max_kernel_buffer_bind_count as usize);
-        descriptor.setSupportDynamicAttributeStride(spec.support_dynamic_attribute_stride);
-        descriptor.setSupportColorAttachmentMapping(spec.support_color_attachment_mapping);
-        descriptor.setInheritDepthStencilState(spec.inherit_depth_stencil_state);
-        descriptor.setInheritDepthBias(spec.inherit_depth_bias);
-        descriptor.setInheritDepthClipMode(spec.inherit_depth_clip_mode);
-        descriptor.setInheritCullMode(spec.inherit_cull_mode);
-        descriptor.setInheritFrontFacingWinding(spec.inherit_front_facing_winding);
-        descriptor.setInheritTriangleFillMode(spec.inherit_triangle_fill_mode);
+        descriptor.setInheritPipelineState(inherit_pipeline_state);
+        descriptor.setInheritBuffers(inherit_buffers);
+        descriptor.setMaxVertexBufferBindCount(max_vertex_buffer_bind_count as usize);
+        descriptor.setMaxFragmentBufferBindCount(max_fragment_buffer_bind_count as usize);
+        descriptor.setMaxKernelBufferBindCount(max_kernel_buffer_bind_count as usize);
+        descriptor.setSupportDynamicAttributeStride(support_dynamic_attribute_stride);
+        descriptor.setSupportColorAttachmentMapping(support_color_attachment_mapping);
+        descriptor.setInheritDepthStencilState(inherit_depth_stencil_state);
+        descriptor.setInheritDepthBias(inherit_depth_bias);
+        descriptor.setInheritDepthClipMode(inherit_depth_clip_mode);
+        descriptor.setInheritCullMode(inherit_cull_mode);
+        descriptor.setInheritFrontFacingWinding(inherit_front_facing_winding);
+        descriptor.setInheritTriangleFillMode(inherit_triangle_fill_mode);
         // SAFETY: each count is the bindings the case's own commands set, at or below Metal's 31,
         // and a count of 0 is Metal's own default for the three object and mesh properties.
         unsafe {
             descriptor.setMaxKernelThreadgroupMemoryBindCount(
-                spec.max_kernel_threadgroup_memory_bind_count as usize,
+                max_kernel_threadgroup_memory_bind_count as usize,
             );
-            descriptor.setMaxObjectBufferBindCount(spec.max_object_buffer_bind_count as usize);
-            descriptor.setMaxMeshBufferBindCount(spec.max_mesh_buffer_bind_count as usize);
+            descriptor.setMaxObjectBufferBindCount(max_object_buffer_bind_count as usize);
+            descriptor.setMaxMeshBufferBindCount(max_mesh_buffer_bind_count as usize);
             descriptor.setMaxObjectThreadgroupMemoryBindCount(
-                spec.max_object_threadgroup_memory_bind_count as usize,
+                max_object_threadgroup_memory_bind_count as usize,
             );
         }
         let count = commands.len().max(1);
@@ -4544,7 +5177,7 @@ impl Side for MetalSide {
             .iter()
             .map(|handle| self.held(*handle).map(ProtocolObject::from_ref))
             .collect::<Answer<Vec<_>>>()?;
-        let (command_buffer, encoder) = self.pass(targets)?;
+        let (command_buffer, encoder) = self.pass(targets, None)?;
         let stages = MTLRenderStages::Object | MTLRenderStages::Mesh | MTLRenderStages::Fragment;
         for resource in &resident {
             encoder.useResource_usage_stages(
@@ -4562,14 +5195,14 @@ impl Side for MetalSide {
         }
         encoder.endEncoding();
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        waited(&command_buffer);
         // Metal's calls answer nothing, so no step of this side can refuse: one `None` per
         // resident resource, one for the execution and one for the commit, as the runtime side
         // answers them.
         let refused = vec![None; resident.len() + 2];
         let error = command_buffer
             .error()
-            .map(|error| Value::unit_variant(format!("code {}", error.code())));
+            .map(|error| Value::unit_variant(crate::work::error_word(error.code())));
         let status = Value::unit_variant(status_word(command_buffer.status()));
         keep(&mut self.command_buffers, command_buffer);
         Ok(PassOutcome {
@@ -4582,9 +5215,7 @@ impl Side for MetalSide {
     fn fragment_fill(&mut self, fill: &FragmentFill<'_>) -> Answer<FragmentFilled> {
         let format = MTLPixelFormat(fill.format.as_raw() as usize);
         let (vertex, fragment) = {
-            let library = self.libraries.get(fill.library.0 as usize).ok_or_else(|| {
-                Failure::named("NoSuchHandle", format!("library {}", fill.library.0))
-            })?;
+            let library = self.held_library(fill.library)?;
             let function = |name: &str| {
                 library
                     .newFunctionWithName(&NSString::from_str(name))
@@ -4636,10 +5267,7 @@ impl Side for MetalSide {
         color.setTexture(Some(&target));
         color.setLoadAction(MTLLoadAction::DontCare);
         color.setStoreAction(MTLStoreAction::Store);
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+        let command_buffer = command_buffer_of(&self.queue)?;
         let encoder = command_buffer
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil".to_owned()))?;
@@ -4660,7 +5288,7 @@ impl Side for MetalSide {
         }
         encoder.endEncoding();
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        waited(&command_buffer);
         let status = Value::unit_variant(status_word(command_buffer.status()));
         keep(&mut self.command_buffers, command_buffer);
         let bytes = self.blit_out(&target, fill.size, fill.row_pitch)?;
@@ -4674,10 +5302,7 @@ impl Side for MetalSide {
                         library: Handle,
                         name: &str|
          -> Answer<Retained<ProtocolObject<dyn MTLFunction>>> {
-            let library = side
-                .libraries
-                .get(library.0 as usize)
-                .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+            let library = side.held_library(library)?;
             library
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or_else(|| Failure::named("NoSuchFunction", name.to_owned()))
@@ -4850,16 +5475,11 @@ impl Side for MetalSide {
                     format!("{width}x{height} render target returned nil"),
                 )
             })?;
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+        let command_buffer = command_buffer_of(&self.queue)?;
 
         // The kernel encodes the commands, one thread a command.
         if let Some(kernel) = &kernel {
-            let compute = command_buffer.computeCommandEncoder().ok_or_else(|| {
-                Failure::named("ComputeCommandEncoder", "returned nil".to_owned())
-            })?;
+            let compute = compute_encoder(&command_buffer)?;
             compute.setComputePipelineState(kernel);
             // SAFETY: each buffer is at least as long as the kernel's binding reads, and the
             // encoder outlives the calls.
@@ -4891,9 +5511,7 @@ impl Side for MetalSide {
             ..
         }) = run.copied
         {
-            let blit = command_buffer
-                .blitCommandEncoder()
-                .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil".to_owned()))?;
+            let blit = blit_encoder(&command_buffer)?;
             // SAFETY: the case's ranges lie in both buffers' commands.
             unsafe {
                 blit.copyIndirectCommandBuffer_sourceRange_destination_destinationIndex(
@@ -4912,9 +5530,7 @@ impl Side for MetalSide {
         match &copier {
             None => {}
             Some((CopyState::Kernel(kernel), buffers, count)) => {
-                let compute = command_buffer.computeCommandEncoder().ok_or_else(|| {
-                    Failure::named("ComputeCommandEncoder", "returned nil".to_owned())
-                })?;
+                let compute = compute_encoder(&command_buffer)?;
                 compute.setComputePipelineState(kernel);
                 for (index, buffer) in buffers.iter().enumerate() {
                     // SAFETY: each buffer is at least as long as the kernel's binding reads, and
@@ -4974,9 +5590,7 @@ impl Side for MetalSide {
 
         if let RangeWrite::Copied { from } = run.written {
             let from = self.held(from)?;
-            let blit = command_buffer
-                .blitCommandEncoder()
-                .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil".to_owned()))?;
+            let blit = blit_encoder(&command_buffer)?;
             // SAFETY: the case's source holds 8 bytes and the range buffer 8 at the offset.
             unsafe {
                 blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
@@ -5052,7 +5666,7 @@ impl Side for MetalSide {
         }
         encoder.endEncoding();
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        waited(&command_buffer);
         let status = Value::unit_variant(status_word(command_buffer.status()));
         keep(&mut self.command_buffers, command_buffer);
         let bytes = self.blit_out(&target, run.size, run.row_pitch)?;
@@ -5100,32 +5714,13 @@ impl Side for MetalSide {
         Ok(found)
     }
 
-    fn render_target(&mut self, width: u32, height: u32) -> Answer<Handle> {
-        // SAFETY: the extent is a case's own small one, and the descriptor is this call's own.
-        let descriptor = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                TARGET_PIXEL_FORMAT,
-                width as usize,
-                height as usize,
-                false,
-            )
-        };
-        descriptor.setUsage(MTLTextureUsage::RenderTarget);
-        descriptor.setStorageMode(MTLStorageMode::Shared);
-        let texture = self
-            .device
-            .newTextureWithDescriptor(&descriptor)
-            .ok_or_else(|| {
-                Failure::named(
-                    "NewTextureWithDescriptor",
-                    format!("{width}x{height} returned nil"),
-                )
-            })?;
-        Ok(keep(&mut self.textures, texture))
-    }
-
-    fn mesh_pass(&mut self, targets: &[Handle], steps: &[MeshStep]) -> Answer<PassOutcome> {
-        let (command_buffer, encoder) = self.pass(targets)?;
+    fn mesh_pass(
+        &mut self,
+        targets: &[Handle],
+        depth: Option<Handle>,
+        steps: &[MeshStep],
+    ) -> Answer<PassOutcome> {
+        let (command_buffer, encoder) = self.pass(targets, depth)?;
         // Metal's encoder methods answer nothing, so no step of this side can refuse. A refusal
         // of ours then compares against Metal's answer and reads as a refusal.
         let refused = vec![None; steps.len()];
@@ -5133,18 +5728,7 @@ impl Side for MetalSide {
             self.encode_step(&encoder, step)?;
         }
         encoder.endEncoding();
-        command_buffer.commit();
-        command_buffer.waitUntilCompleted();
-        let error = command_buffer
-            .error()
-            .map(|error| Value::unit_variant(format!("code {}", error.code())));
-        let status = Value::unit_variant(status_word(command_buffer.status()));
-        keep(&mut self.command_buffers, command_buffer);
-        Ok(PassOutcome {
-            refused,
-            status,
-            error,
-        })
+        Ok(self.finished(command_buffer, refused))
     }
 
     fn rate_map(&mut self, request: &RateMapRequest<'_>) -> Answer<Handle> {
@@ -5166,7 +5750,12 @@ impl Side for MetalSide {
         let layers = request
             .layers
             .iter()
-            .map(layer_descriptor)
+            .map(|layer| match request.form {
+                RateMapForm::SampleStorage
+                | RateMapForm::SampleSubscripts
+                | RateMapForm::SampleCountSet => written_layer_descriptor(layer, request.form),
+                _ => layer_descriptor(layer),
+            })
             .collect::<Answer<Vec<_>>>()?;
         let descriptor = match request.form {
             // The two class methods that take their layers with them. Each is one call, so there
@@ -5207,14 +5796,26 @@ impl Side for MetalSide {
                     Failure::named("RateMapDescriptorWithLayers", "returned nil".to_owned())
                 })?
             }
-            // The three forms that start from an empty descriptor and set their layers into it.
+            // The forms that start from an empty descriptor and set their layers into it.
             _ => {
+                // The size-set form starts one pixel wider and taller, so a setter that changed
+                // nothing compiles another map.
+                let sized = request.form == RateMapForm::ScreenSizeSet;
+                let first = MTLSize {
+                    width: screen.width + usize::from(sized),
+                    height: screen.height + usize::from(sized),
+                    depth: 0,
+                };
                 // SAFETY: as above, the screen size is inside Metal's validation bound.
                 let descriptor = unsafe {
                     MTLRasterizationRateMapDescriptor::rasterizationRateMapDescriptorWithScreenSize(
-                        screen,
+                        first,
                     )
                 };
+                if sized {
+                    // SAFETY: as above.
+                    unsafe { descriptor.setScreenSize(screen) };
+                }
                 let holed = request.form == RateMapForm::Holed;
                 for (at, layer) in layers.iter().enumerate() {
                     // The holed form sets every layer one index up, leaving index 0 nil: the shape
@@ -5257,6 +5858,38 @@ impl Side for MetalSide {
                     "{:?} built a descriptor of {built} layers, not {wanted}",
                     request.form
                 ),
+            ));
+        }
+        // Each layer reads back through both getters.
+        let array: Retained<MTLRasterizationRateLayerArray> = descriptor.layers();
+        for index in 0..built {
+            // SAFETY: the index is below the descriptor's count of layers, and the getter takes
+            // nothing and answers an `MTLSize`.
+            let counts = unsafe {
+                [
+                    array.objectAtIndexedSubscript(index),
+                    descriptor.layerAtIndex(index),
+                ]
+                .map(|layer| {
+                    layer.map(|layer| -> MTLSize { objc2::msg_send![&*layer, sampleCount] })
+                })
+            };
+            let layer = &request.layers[index];
+            let wanted = [layer.horizontal.len(), layer.vertical.len()];
+            for count in counts {
+                if count.map(|count| [count.width, count.height]) != Some(wanted) {
+                    return Err(Failure::named(
+                        "FormBuiltAnotherDescriptor",
+                        format!("{:?} reads layer {index} as {count:?}", request.form),
+                    ));
+                }
+            }
+        }
+        let size = descriptor.screenSize();
+        if (size.width, size.height) != (screen.width, screen.height) {
+            return Err(Failure::named(
+                "FormBuiltAnotherDescriptor",
+                format!("{:?} built a screen of {size:?}", request.form),
             ));
         }
         let map = self
@@ -5403,10 +6036,7 @@ impl Side for MetalSide {
         fragment: &str,
         attachment: PixelFormat,
     ) -> Answer<Handle> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let library = self.held_library(library)?;
         let function = |name: &str| -> Answer<Retained<ProtocolObject<dyn MTLFunction>>> {
             library
                 .newFunctionWithName(&NSString::from_str(name))
@@ -5611,25 +6241,11 @@ impl Side for MetalSide {
             self.encode_tile_step(&encoder, step)?;
         }
         encoder.endEncoding();
-        command_buffer.commit();
-        command_buffer.waitUntilCompleted();
-        let error = command_buffer
-            .error()
-            .map(|error| Value::unit_variant(format!("code {}", error.code())));
-        let status = Value::unit_variant(status_word(command_buffer.status()));
-        keep(&mut self.command_buffers, command_buffer);
-        Ok(PassOutcome {
-            refused,
-            status,
-            error,
-        })
+        Ok(self.finished(command_buffer, refused))
     }
 
     fn compute_pass(&mut self, pass: &ComputePass<'_>) -> Answer<ComputePassOutcome> {
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+        let command_buffer = command_buffer_of(&self.queue)?;
         // The type is written out rather than inferred from the `match`, so that the coverage
         // derivation can resolve the receiver of the getter below: a call whose receiver does not
         // type is attributed to no item at all, which is how `dispatchType` came to read
@@ -5658,10 +6274,10 @@ impl Side for MetalSide {
         }
         encoder.endEncoding();
         command_buffer.commit();
-        command_buffer.waitUntilCompleted();
+        waited(&command_buffer);
         let error = command_buffer
             .error()
-            .map(|error| Value::unit_variant(format!("code {}", error.code())));
+            .map(|error| Value::unit_variant(crate::work::error_word(error.code())));
         let status = Value::unit_variant(status_word(command_buffer.status()));
         keep(&mut self.command_buffers, command_buffer);
         Ok(ComputePassOutcome {
@@ -5690,6 +6306,7 @@ impl Side for MetalSide {
         };
         descriptor.setUsage(target_usage(spec));
         descriptor.setStorageMode(match (spec.shared, spec.managed) {
+            _ if spec.memoryless => MTLStorageMode::Memoryless,
             (true, _) => MTLStorageMode::Shared,
             (false, true) => MTLStorageMode::Managed,
             (false, false) => MTLStorageMode::Private,
@@ -5793,10 +6410,7 @@ impl Side for MetalSide {
     }
 
     fn render(&mut self, work: &[RenderWork]) -> Answer<PassOutcome> {
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+        let command_buffer = command_buffer_of(&self.queue)?;
         // Metal's encoder methods answer nothing, so no piece of this side's program can refuse. A
         // refusal of ours then compares against Metal's answer and reads as a refusal.
         let refused = vec![None; work.len()];
@@ -5819,6 +6433,48 @@ impl Side for MetalSide {
                     *row_pitch,
                     *plane,
                 )?,
+                RenderWork::WriteTexture {
+                    from,
+                    offset,
+                    row_pitch,
+                    size,
+                    texture,
+                } => {
+                    let source: Retained<ProtocolObject<dyn MTLBuffer>> =
+                        Retained::from(self.held(*from)?);
+                    let texture: Retained<ProtocolObject<dyn MTLTexture>> =
+                        Retained::from(self.held_texture(*texture)?);
+                    let bytes = u64::from(*row_pitch) * u64::from(size[1]);
+                    let held = u64::try_from(source.length()).unwrap_or(0);
+                    if offset.checked_add(bytes).is_none_or(|end| end > held) {
+                        return Err(Failure::named(
+                            "PastTheBuffer",
+                            format!("{bytes} bytes at {offset} of a buffer of {held}"),
+                        ));
+                    }
+                    let blit = blit_encoder(&command_buffer)?;
+                    // SAFETY: the buffer holds `size[1]` rows of `row_pitch` bytes from `offset`,
+                    // checked just above, and the region is inside the texture, as the case
+                    // states.
+                    unsafe {
+                        blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            &source,
+                            *offset as usize,
+                            *row_pitch as usize,
+                            0,
+                            MTLSize {
+                                width: size[0] as usize,
+                                height: size[1] as usize,
+                                depth: 1,
+                            },
+                            &texture,
+                            0,
+                            0,
+                            MTLOrigin { x: 0, y: 0, z: 0 },
+                        );
+                    }
+                    blit.endEncoding();
+                }
                 RenderWork::Dispatch(dispatch) => {
                     self.encode_dispatch(&command_buffer, dispatch)?;
                 }
@@ -5845,9 +6501,7 @@ impl Side for MetalSide {
                             ));
                         }
                     }
-                    let blit = command_buffer.blitCommandEncoder().ok_or_else(|| {
-                        Failure::named("BlitCommandEncoder", "returned nil".to_owned())
-                    })?;
+                    let blit = blit_encoder(&command_buffer)?;
                     // SAFETY: both ranges lie inside their own buffer, checked just above.
                     unsafe {
                         blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
@@ -5859,6 +6513,35 @@ impl Side for MetalSide {
                         );
                     }
                     blit.endEncoding();
+                }
+                RenderWork::FillBuffer {
+                    buffer,
+                    offset,
+                    length,
+                    value,
+                } => {
+                    let buffer: Retained<ProtocolObject<dyn MTLBuffer>> =
+                        Retained::from(self.held(*buffer)?);
+                    let range = range_inside(&buffer, *offset, *length)?;
+                    let blit = blit_encoder(&command_buffer)?;
+                    blit.fillBuffer_range_value(&buffer, range, *value);
+                    blit.endEncoding();
+                }
+                RenderWork::ModifyBuffer {
+                    buffer,
+                    offset,
+                    bytes,
+                } => {
+                    let buffer: Retained<ProtocolObject<dyn MTLBuffer>> =
+                        Retained::from(self.held(*buffer)?);
+                    let range = range_inside(&buffer, *offset, bytes.len() as u64)?;
+                    // SAFETY: the range lies inside the buffer, checked just above, the host reaches
+                    // a managed buffer's contents, and no command running reads them.
+                    unsafe {
+                        let to = (buffer.contents().as_ptr().cast::<u8>()).add(range.location);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+                    }
+                    buffer.didModifyRange(range);
                 }
                 RenderWork::ComputeCommands {
                     commands,
@@ -5875,9 +6558,7 @@ impl Side for MetalSide {
                 } => {
                     let icb = self.held_commands(*commands)?;
                     let range = commands_range(&icb, *first, *count, "the buffer")?;
-                    let blit = command_buffer.blitCommandEncoder().ok_or_else(|| {
-                        Failure::named("BlitCommandEncoder", "returned nil".to_owned())
-                    })?;
+                    let blit = blit_encoder(&command_buffer)?;
                     // SAFETY: the range lies inside the buffer's commands, checked just above,
                     // and the buffer outlives the call.
                     unsafe { blit.resetCommandsInBuffer_withRange(&icb, range) };
@@ -5897,9 +6578,7 @@ impl Side for MetalSide {
                     // Metal and its validation stops neither, so the side refuses it here rather
                     // than asking a device what a corruption reads as.
                     commands_range(&destination, *into_index, *count, "the destination")?;
-                    let blit = command_buffer.blitCommandEncoder().ok_or_else(|| {
-                        Failure::named("BlitCommandEncoder", "returned nil".to_owned())
-                    })?;
+                    let blit = blit_encoder(&command_buffer)?;
                     // SAFETY: the source range lies inside the source and the same count from
                     // `into_index` lies inside the destination, both checked just above, and both
                     // buffers outlive the call.
@@ -5920,9 +6599,7 @@ impl Side for MetalSide {
                 } => {
                     let icb = self.held_commands(*commands)?;
                     let range = commands_range(&icb, *first, *count, "the buffer")?;
-                    let blit = command_buffer.blitCommandEncoder().ok_or_else(|| {
-                        Failure::named("BlitCommandEncoder", "returned nil".to_owned())
-                    })?;
+                    let blit = blit_encoder(&command_buffer)?;
                     // SAFETY: the range lies inside the buffer's commands, checked just above,
                     // and the buffer outlives the call.
                     unsafe { blit.optimizeIndirectCommandBuffer_withRange(&icb, range) };
@@ -5930,18 +6607,7 @@ impl Side for MetalSide {
                 }
             }
         }
-        command_buffer.commit();
-        command_buffer.waitUntilCompleted();
-        let error = command_buffer
-            .error()
-            .map(|error| Value::unit_variant(format!("code {}", error.code())));
-        let status = Value::unit_variant(status_word(command_buffer.status()));
-        keep(&mut self.command_buffers, command_buffer);
-        Ok(PassOutcome {
-            refused,
-            status,
-            error,
-        })
+        Ok(self.finished(command_buffer, refused))
     }
 
     fn heap_texture_size_and_align(&mut self, query: &HeapTextureQuery) -> Answer<SizeAndAlign> {
@@ -5969,6 +6635,18 @@ impl Side for MetalSide {
 
     fn supports_vertex_amplification_count(&mut self, count: u64) -> Answer<bool> {
         Ok(self.device.supportsVertexAmplificationCount(count as usize))
+    }
+
+    fn default_sample_positions(&mut self, count: u32) -> Answer<Vec<[f32; 2]>> {
+        let mut positions = vec![MTLSamplePosition { x: 0.0, y: 0.0 }; count as usize];
+        let into = std::ptr::NonNull::from(positions.as_mut_slice()).cast();
+        // SAFETY: `into` is `count` positions, which the call writes, and a case asks only counts
+        // the device renders, as its trait's document says.
+        unsafe {
+            self.device
+                .getDefaultSamplePositions_count(into, count as usize);
+        }
+        Ok(positions.iter().map(|at| [at.x, at.y]).collect())
     }
 
     fn read_write_texture_tier(&mut self) -> Answer<ReadWriteTextureTier> {
@@ -6172,13 +6850,10 @@ impl Side for MetalSide {
             // and a loop that makes several without a pool that drains keeps every one of them
             // alive.
             objc2::rc::autoreleasepool(|_| {
-                let command_buffer = self
-                    .queue
-                    .commandBuffer()
-                    .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+                let command_buffer = command_buffer_of(&self.queue)?;
                 command_buffer.encodeSignalEvent_value(as_event, value);
                 command_buffer.commit();
-                command_buffer.waitUntilCompleted();
+                waited(&command_buffer);
                 Ok(event.signaledValue())
             })
         };
@@ -6232,9 +6907,7 @@ impl Side for MetalSide {
                         length: u64,
                         byte: u8|
              -> Result<(), Failure> {
-                let encoder = command_buffer
-                    .blitCommandEncoder()
-                    .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+                let encoder = blit_encoder(command_buffer)?;
                 encoder.fillBuffer_range_value(
                     &scratch,
                     objc2_foundation::NSRange::new(offset as usize, length as usize),
@@ -6243,14 +6916,10 @@ impl Side for MetalSide {
                 encoder.endEncoding();
                 Ok(())
             };
-            let waiting = waiting_queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let waiting = command_buffer_of(&waiting_queue)?;
             waiting.encodeWaitForEvent_value(&event, 1);
             fill(&waiting, 0, HALF, WAITING_BYTE)?;
-            let signalling = signalling_queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let signalling = command_buffer_of(&signalling_queue)?;
             fill(&signalling, HALF, HALF, SIGNALLING_BYTE)?;
             signalling.encodeSignalEvent_value(&event, 1);
             // Bounded completion, rather than `waitUntilCompleted`, which Metal has no bounded
@@ -6303,12 +6972,8 @@ impl Side for MetalSide {
                 .ok_or_else(|| Failure::named("NewBuffer", "returned nil"))?;
             let mut done = Vec::new();
             for (queue, &value) in queues.iter().zip(&values) {
-                let command_buffer = queue
-                    .commandBuffer()
-                    .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
-                let encoder = command_buffer
-                    .blitCommandEncoder()
-                    .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+                let command_buffer = command_buffer_of(queue)?;
+                let encoder = blit_encoder(&command_buffer)?;
                 encoder.fillBuffer_range_value(
                     &scratch,
                     objc2_foundation::NSRange::new(0, SCRATCH as usize),
@@ -6362,9 +7027,7 @@ impl Side for MetalSide {
             let fill = |command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
                         byte: u8|
              -> Result<(), Failure> {
-                let encoder = command_buffer
-                    .blitCommandEncoder()
-                    .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+                let encoder = blit_encoder(command_buffer)?;
                 encoder.fillBuffer_range_value(
                     &scratch,
                     objc2_foundation::NSRange::new(0, SCRATCH as usize),
@@ -6374,9 +7037,7 @@ impl Side for MetalSide {
                 Ok(())
             };
             let mut log = HandlerLog::new();
-            let held = held_queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let held = command_buffer_of(&held_queue)?;
             held.encodeWaitForEvent_value(as_event, 1);
             fill(&held, 1)?;
             // SAFETY: each block is a valid heap block the log keeps alive for as long as this
@@ -6388,15 +7049,11 @@ impl Side for MetalSide {
                 held.addCompletedHandler(block)
             });
             held.commit();
-            let behind = held_queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let behind = command_buffer_of(&held_queue)?;
             fill(&behind, 2)?;
             let behind_done = completion_channel(&behind);
             behind.commit();
-            let other = other_queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let other = command_buffer_of(&other_queue)?;
             fill(&other, 3)?;
             let other_done = completion_channel(&other);
             other.commit();
@@ -6426,6 +7083,226 @@ impl Side for MetalSide {
                 handlers_at_the_end,
                 held_at_the_end,
                 behind_at_the_end,
+            })
+        })
+    }
+
+    fn host_writes_behind_a_wait(
+        &mut self,
+        states: crate::host_writes::States,
+    ) -> Answer<crate::host_writes::HostWrites> {
+        use crate::host_writes::{
+            HostWrites, Seen, AFTER, BEFORE, DRAWN_BYTES, PARAMS, READ_BYTES, SIDE, TEXTURE_BYTES,
+        };
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: the descriptor constructor reads only the format and the size it is given.
+            let descriptor = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::RGBA8Unorm,
+                    SIDE as usize,
+                    SIDE as usize,
+                    false,
+                )
+            };
+            descriptor.setUsage(MTLTextureUsage::ShaderRead);
+            descriptor.setStorageMode(MTLStorageMode::Shared);
+            let row = 4 * SIDE as usize;
+            let size = MTLSize {
+                width: SIDE as usize,
+                height: SIDE as usize,
+                depth: 1,
+            };
+            let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+            let write = |texture: &ProtocolObject<dyn MTLTexture>, byte: u8| {
+                let bytes = vec![byte; TEXTURE_BYTES as usize];
+                // SAFETY: `bytes` holds the region's `SIDE` rows of `row` bytes.
+                unsafe {
+                    texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                        MTLRegion { origin, size },
+                        0,
+                        std::ptr::NonNull::from(&bytes[..]).cast(),
+                        row,
+                    );
+                }
+            };
+            let shared = |length: u64| {
+                (self.device)
+                    .newBufferWithLength_options(
+                        length as usize,
+                        MTLResourceOptions::StorageModeShared,
+                    )
+                    .ok_or_else(|| Failure::named("NewBuffer", "returned nil"))
+            };
+            let read = |buffer: &ProtocolObject<dyn MTLBuffer>, length: u64| {
+                // SAFETY: the buffer is Shared and `length` bytes long, and the command buffer that
+                // writes it completed or is recorded as one that never did.
+                unsafe {
+                    std::slice::from_raw_parts(
+                        buffer.contents().cast::<u8>().as_ptr(),
+                        length as usize,
+                    )
+                }
+                .to_vec()
+            };
+
+            let copied = shared(TEXTURE_BYTES)?;
+            let texture = (self.device.newTextureWithDescriptor(&descriptor))
+                .ok_or_else(|| Failure::named("NewTextureWithDescriptor", "returned nil"))?;
+            write(&texture, BEFORE);
+            let status = self.held_while(
+                |held| {
+                    let blit = blit_encoder(held)?;
+                    // SAFETY: the copy is the texture's whole level, whose rows fill the buffer.
+                    unsafe {
+                        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                            &texture,
+                            0,
+                            0,
+                            origin,
+                            size,
+                            &copied,
+                            0,
+                            row,
+                            TEXTURE_BYTES as usize,
+                        );
+                    }
+                    blit.endEncoding();
+                    Ok(())
+                },
+                || {
+                    write(&texture, AFTER);
+                    Ok(())
+                },
+            )?;
+            let texture = Seen {
+                status,
+                bytes: read(&copied, TEXTURE_BYTES),
+            };
+
+            let state = self.held_render_state(states.draws)?;
+            let drawn = shared(DRAWN_BYTES)?;
+            let made = MTLIndirectCommandBufferDescriptor::new();
+            made.setCommandTypes(MTLIndirectCommandType::Draw);
+            made.setInheritPipelineState(true);
+            made.setInheritBuffers(true);
+            // SAFETY: a count of two commands, which every index below is under.
+            let commands = unsafe {
+                (self.device).newIndirectCommandBufferWithDescriptor_maxCommandCount_options(
+                    &made,
+                    2,
+                    MTLResourceOptions::StorageModeShared,
+                )
+            }
+            .ok_or_else(|| Failure::named("NewIndirectCommandBuffer", "returned nil"))?;
+            let draw = |instance: usize| {
+                // SAFETY: `instance` is 0 or 1, and the draw reads no buffer of its own.
+                unsafe {
+                    (commands.indirectRenderCommandAtIndex(instance))
+                        .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::Point,
+                            0,
+                            3,
+                            1,
+                            instance,
+                        );
+                }
+            };
+            // SAFETY: the range is the buffer's two commands.
+            unsafe { commands.resetWithRange(NSRange::new(0, 2)) };
+            draw(0);
+            let status = self.held_while(
+                |held| {
+                    let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+                    pass.setRenderTargetWidth(16);
+                    pass.setRenderTargetHeight(16);
+                    pass.setDefaultRasterSampleCount(1);
+                    let render = (held.renderCommandEncoderWithDescriptor(&pass))
+                        .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil"))?;
+                    render.setRenderPipelineState(&state);
+                    let params = PARAMS;
+                    // SAFETY: the bytes are the two words the vertex function reads at index 0,
+                    // the buffer holds the 32 words it writes at index 1, and the range is the
+                    // command buffer's two commands.
+                    unsafe {
+                        render.setVertexBytes_length_atIndex(
+                            std::ptr::NonNull::from(&params).cast(),
+                            8,
+                            0,
+                        );
+                        render.setVertexBuffer_offset_atIndex(Some(&drawn), 0, 1);
+                        render.executeCommandsInBuffer_withRange(&commands, NSRange::new(0, 2));
+                    }
+                    render.endEncoding();
+                    Ok(())
+                },
+                || {
+                    // SAFETY: the range is the first of the two commands.
+                    unsafe { commands.resetWithRange(NSRange::new(0, 1)) };
+                    draw(1);
+                    Ok(())
+                },
+            )?;
+            let commands = Seen {
+                status,
+                bytes: read(&drawn, DRAWN_BYTES),
+            };
+
+            let state = (self.pipelines.get(states.reads.0 as usize))
+                .ok_or_else(|| Failure::named("NoSuchHandle", "the reads' compute pipeline"))?;
+            let names = shared(8)?;
+            let texel = shared(READ_BYTES)?;
+            let fits = self
+                .device
+                .heapTextureSizeAndAlignWithDescriptor(&descriptor);
+            let of_heap = MTLHeapDescriptor::new();
+            of_heap.setStorageMode(MTLStorageMode::Shared);
+            of_heap.setSize(fits.size.max(1 << 16));
+            let heap = (self.device.newHeapWithDescriptor(&of_heap))
+                .ok_or_else(|| Failure::named("NewHeapWithDescriptor", "returned nil"))?;
+            let mut made = None;
+            let status = self.held_while(
+                |held| {
+                    let compute = compute_encoder(held)?;
+                    compute.setComputePipelineState(state);
+                    // SAFETY: the kernel reads one resource ID of buffer 0 and writes one texel's
+                    // four floats to buffer 1, which hold them.
+                    unsafe {
+                        compute.setBuffer_offset_atIndex(Some(&names), 0, 0);
+                        compute.setBuffer_offset_atIndex(Some(&texel), 0, 1);
+                    }
+                    compute.useHeap(&heap);
+                    let one = MTLSize {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    };
+                    compute.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+                    compute.endEncoding();
+                    Ok(())
+                },
+                || {
+                    let texture =
+                        (heap.newTextureWithDescriptor(&descriptor)).ok_or_else(|| {
+                            Failure::named("NewTextureWithDescriptor", "on the heap returned nil")
+                        })?;
+                    write(&texture, AFTER);
+                    let id = texture.gpuResourceID().to_raw();
+                    // SAFETY: the buffer is Shared and holds 8 bytes, and the one command that
+                    // reads them waits for the event the host has not yet set.
+                    unsafe { names.contents().cast::<u64>().as_ptr().write(id) };
+                    made = Some(texture);
+                    Ok(())
+                },
+            )?;
+            drop(made);
+            let heap_texture = Seen {
+                status,
+                bytes: read(&texel, READ_BYTES),
+            };
+            Ok(HostWrites {
+                texture,
+                commands,
+                heap_texture,
             })
         })
     }
@@ -6488,12 +7365,8 @@ impl Side for MetalSide {
                 )
                 .ok_or_else(|| Failure::named("NewBuffer", "returned nil"))?;
             // The long job: fills alone, ahead of the signal.
-            let signalling = signalling_queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
-            let encoder = signalling
-                .blitCommandEncoder()
-                .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+            let signalling = command_buffer_of(&signalling_queue)?;
+            let encoder = blit_encoder(&signalling)?;
             for fill in 0..LONG_FILLS {
                 encoder.fillBuffer_range_value(
                     &long,
@@ -6505,13 +7378,9 @@ impl Side for MetalSide {
             signalling.encodeSignalEvent_value(ProtocolObject::from_ref(&*landed), 1);
             signalling.encodeSignalEvent_value(as_event, 1);
             let signalling_done = completion_channel(&signalling);
-            let waiting = waiting_queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let waiting = command_buffer_of(&waiting_queue)?;
             waiting.encodeWaitForEvent_value(as_event, 1);
-            let encoder = waiting
-                .blitCommandEncoder()
-                .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+            let encoder = blit_encoder(&waiting)?;
             encoder.fillBuffer_range_value(
                 &scratch,
                 objc2_foundation::NSRange::new(0, SCRATCH as usize),
@@ -6711,7 +7580,7 @@ impl Side for MetalSide {
             };
             let updater_at_the_end = settled(&updater_done, &updater);
             for ahead in &busy {
-                ahead.waitUntilCompleted();
+                waited(ahead);
             }
             // SAFETY: Y's `BYTES` bytes of shared memory, read once the waiter completed.
             let copied = unsafe {
@@ -6750,13 +7619,9 @@ impl Side for MetalSide {
                     MTLResourceOptions::StorageModePrivate,
                 )
                 .ok_or_else(|| Failure::named("NewBuffer", "returned nil"))?;
-            let command_buffer = queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let command_buffer = command_buffer_of(&queue)?;
             let fill = |byte: u8| -> Result<(), Failure> {
-                let encoder = command_buffer
-                    .blitCommandEncoder()
-                    .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+                let encoder = blit_encoder(&command_buffer)?;
                 encoder.fillBuffer_range_value(
                     &scratch,
                     objc2_foundation::NSRange::new(0, SCRATCH as usize),
@@ -6816,12 +7681,8 @@ impl Side for MetalSide {
                 .device
                 .newCommandQueue()
                 .ok_or_else(|| Failure::named("NewCommandQueue", "returned nil"))?;
-            let command_buffer = queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
-            let encoder = command_buffer
-                .blitCommandEncoder()
-                .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+            let command_buffer = command_buffer_of(&queue)?;
+            let encoder = blit_encoder(&command_buffer)?;
             // The command buffer has to *use* the buffer: a submission that named it is the only
             // thing that can hold it, and a detach asked about a buffer nothing took is a
             // different question.
@@ -6882,12 +7743,8 @@ impl Side for MetalSide {
                     MTLResourceOptions::StorageModePrivate,
                 )
                 .ok_or_else(|| Failure::named("NewBuffer", "returned nil"))?;
-            let command_buffer = queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
-            let encoder = command_buffer
-                .blitCommandEncoder()
-                .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+            let command_buffer = command_buffer_of(&queue)?;
+            let encoder = blit_encoder(&command_buffer)?;
             encoder.fillBuffer_range_value(
                 &scratch,
                 objc2_foundation::NSRange::new(0, SCRATCH as usize),
@@ -6980,41 +7837,241 @@ impl Side for MetalSide {
         })
     }
 
-    fn plane_texture(
+    fn handlers_with_an_encoder_open(
         &mut self,
-        buffer: Handle,
-        over: &crate::case::PlaneTexture,
-    ) -> Answer<Handle> {
-        self.texture_over_planes(buffer, over, metal2vulkan::metal::TextureUsage::SHADER_READ)
+        encoder: crate::scheduled_handlers::OpenEncoder,
+    ) -> Answer<crate::scheduled_handlers::HandlersWithAnEncoderOpen> {
+        use crate::event_orders::{Status, COMPLETED, SCHEDULED, SCRATCH};
+        use crate::scheduled_handlers::{HandlersWithAnEncoderOpen, OpenEncoder, ARRIVAL, ENDED};
+        use std::sync::{mpsc, Arc, Mutex};
+        objc2::rc::autoreleasepool(|_| {
+            let queue = self
+                .device
+                .newCommandQueue()
+                .ok_or_else(|| Failure::named("NewCommandQueue", "returned nil"))?;
+            let scratch = self
+                .device
+                .newBufferWithLength_options(
+                    SCRATCH as usize,
+                    MTLResourceOptions::StorageModePrivate,
+                )
+                .ok_or_else(|| Failure::named("NewBuffer", "returned nil"))?;
+            let command_buffer = command_buffer_of(&queue)?;
+            let order: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (done, last) = mpsc::channel();
+            // Each handler records its name, and the last sends the status it reads.
+            let named = |name: &'static str| {
+                let (order, done) = (Arc::clone(&order), done.clone());
+                block2::RcBlock::new(
+                    move |own: std::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        if let Ok(mut order) = order.lock() {
+                            order.push(name.to_owned());
+                        }
+                        if name == ENDED {
+                            // SAFETY: Metal hands the handler its own command buffer, which is
+                            // alive for the call.
+                            let status = unsafe { own.as_ref() }.status();
+                            let _ = done.send(status_word(status).to_owned());
+                        }
+                    },
+                )
+            };
+            let [scheduled, completed, ended] = [SCHEDULED, COMPLETED, ENDED].map(named);
+            let open = || {
+                // SAFETY: both blocks are valid heap blocks held in `scheduled` and `completed`
+                // for the rest of this probe, and Metal copies each block it is given.
+                unsafe {
+                    command_buffer.addScheduledHandler(block2::RcBlock::as_ptr(&scheduled));
+                    command_buffer.addCompletedHandler(block2::RcBlock::as_ptr(&completed));
+                }
+                command_buffer.enqueue();
+                Status::read(status_word(command_buffer.status()))
+            };
+            let after_the_enqueue = match encoder {
+                OpenEncoder::Blit => {
+                    let blit = blit_encoder(&command_buffer)?;
+                    let answered = open();
+                    let whole = objc2_foundation::NSRange::new(0, SCRATCH as usize);
+                    blit.fillBuffer_range_value(&scratch, whole, 1);
+                    blit.endEncoding();
+                    answered
+                }
+                OpenEncoder::Compute => {
+                    let compute = compute_encoder(&command_buffer)?;
+                    let answered = open();
+                    compute.endEncoding();
+                    answered
+                }
+                OpenEncoder::Render => {
+                    let pass = MTLRenderPassDescriptor::renderPassDescriptor();
+                    pass.setRenderTargetWidth(4);
+                    pass.setRenderTargetHeight(4);
+                    pass.setDefaultRasterSampleCount(1);
+                    let render = command_buffer
+                        .renderCommandEncoderWithDescriptor(&pass)
+                        .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil"))?;
+                    let answered = open();
+                    render.endEncoding();
+                    answered
+                }
+            };
+            // SAFETY: as in `open`.
+            unsafe { command_buffer.addCompletedHandler(block2::RcBlock::as_ptr(&ended)) };
+            command_buffer.commit();
+            let in_the_last_handler = match last.recv_timeout(ARRIVAL) {
+                Ok(word) => Status::read(word),
+                Err(_) => Status::NeverSettled,
+            };
+            Ok(HandlersWithAnEncoderOpen {
+                after_the_enqueue,
+                handler_order: order.lock().map(|order| order.clone()).unwrap_or_default(),
+                in_the_last_handler,
+            })
+        })
     }
 
-    fn plane_target(
-        &mut self,
-        buffer: Handle,
-        over: &crate::case::PlaneTexture,
-        usage: crate::case::TargetUsage,
-    ) -> Answer<Handle> {
-        if over.ostype.is_none() {
-            return Err(Failure::named(
-                "NotOverASurface",
-                "a render target over the buffer itself is not plane_target's".to_owned(),
-            ));
-        }
-        self.texture_over_planes(buffer, over, usage.usage())
-    }
-
-    fn plane_texture_of_usage(
+    /// A texture over one plane of a real IOSurface laid out as the case says its stand-in buffer
+    /// is (`newTextureWithDescriptor:iosurface:plane:`), or over the buffer itself.
+    ///
+    /// A case's stated matrix other than BT.601 is attached to the surface as its
+    /// `IOSurfaceYCbCrMatrix` (`metal_surface::Surface::attach_matrix`); BT.601 is a
+    /// surface with none, as Metal reads one. The range is the surface's OSType's alone.
+    ///
+    /// The surface is the only way Metal makes a texture of a two-plane YCbCr format at all: the
+    /// descriptor alone answers nil for every one of the 69, which is what
+    /// `ycbcr-two-plane-format-descriptors` records. So this is where the buffer the case states
+    /// becomes the thing Metal takes — same plane offsets, same row pitches, same bytes from byte
+    /// 0 — and the surface is kept beside the texture so it outlives it. A texture over a surface
+    /// takes `usage`: shader read for [`Side::plane_texture`], the [`Side::plane_target`] usage's,
+    /// or [`Side::plane_texture_of_usage`]'s own.
+    fn texture_over_planes(
         &mut self,
         buffer: Handle,
         over: &crate::case::PlaneTexture,
         usage: metal2vulkan::metal::TextureUsage,
     ) -> Answer<Handle> {
-        if over.ostype.is_none() {
-            return Err(Failure::unavailable(
-                "plane_texture_of_usage of a texture over the buffer itself",
-            ));
+        let bytes = {
+            let held = self.held(buffer)?;
+            let length = held.length();
+            // SAFETY: the buffer's own shared storage, whole, and no command uses it yet.
+            unsafe {
+                std::slice::from_raw_parts(held.contents().as_ptr().cast::<u8>(), length).to_vec()
+            }
+        };
+        let [width, height] = over.size;
+        // The descriptor and the texture are autoreleased, and a case may make several over a 24
+        // MiB surface, so they are made inside a pool rather than left to a thread that drains
+        // none.
+        let made = objc2::rc::autoreleasepool(|_| {
+            let descriptor = MTLTextureDescriptor::new();
+            descriptor.setTextureType(MTLTextureType::Type2D);
+            descriptor.setPixelFormat(MTLPixelFormat(over.format as usize));
+            // SAFETY: the case's own extent; the setters read nothing but the value given.
+            unsafe {
+                descriptor.setWidth(width as usize);
+                descriptor.setHeight(height as usize);
+            }
+            descriptor.setStorageMode(MTLStorageMode::Shared);
+            match over.ostype {
+                Some(ostype) => {
+                    descriptor.setUsage(MTLTextureUsage(usage.as_raw() as usize));
+                    let format = PixelFormat::try_from(over.format).map_err(|problem| {
+                        Failure::named("NoSuchPixelFormat", format!("{}: {problem}", over.format))
+                    })?;
+                    let planes = crate::metal_surface::planes_of(format, over.size, over.planes)
+                        .map_err(|why| Failure::named("NoSuchPlaneLayout", why))?;
+                    crate::metal_surface::planes_hold_their_texels(&planes, bytes.len())
+                        .map_err(|why| Failure::named("PlanesPastTheBuffer", why))?;
+                    let surface = crate::metal_surface::Surface::two_plane(
+                        ostype,
+                        over.size,
+                        &planes,
+                        bytes.len(),
+                    )
+                    .map_err(|why| Failure::named("NoSurface", why))?;
+                    surface
+                        .planes_are_as_asked(&planes)
+                        .map_err(|why| Failure::named("SurfaceLaidOtherwise", why))?;
+                    surface
+                        .fill(&bytes)
+                        .map_err(|why| Failure::named("SurfaceNotFilled", why))?;
+                    // The matrix the case states, on the surface, where Metal reads it as it makes
+                    // the texture; the range is the surface's OSType's.
+                    if let Some((_, matrix)) = over.conversion {
+                        let value = crate::metal_surface::matrix_value(matrix)
+                            .map_err(|why| Failure::named("NoSuchMatrix", why))?;
+                        if let Some(value) = value {
+                            surface
+                                .attach_matrix(value)
+                                .map_err(|why| Failure::named("MatrixNotAttached", why))?;
+                        }
+                    }
+                    let device: &ProtocolObject<dyn MTLDevice> = &self.device;
+                    let descriptor: &MTLTextureDescriptor = &descriptor;
+                    let plane = over.plane as usize;
+                    require_selector(
+                        device,
+                        objc2::sel!(newTextureWithDescriptor:iosurface:plane:),
+                        "MTLDevice newTextureWithDescriptor:iosurface:plane:",
+                    )?;
+                    // SAFETY: `newTextureWithDescriptor:iosurface:plane:` of a live surface whose
+                    // planes it states, at one of them; the surface is kept below, so it outlives
+                    // the texture that reads it.
+                    let texture: Option<Retained<ProtocolObject<dyn MTLTexture>>> = unsafe {
+                        objc2::msg_send![device, newTextureWithDescriptor: descriptor, iosurface: surface.as_ptr(), plane: plane]
+                    };
+                    let texture = texture.ok_or_else(|| {
+                        Failure::named(
+                            "NewTextureWithIOSurfacePlane",
+                            format!(
+                                "format {} over plane {} of a {width}x{height} '{}' surface \
+                                 returned nil",
+                                over.format,
+                                over.plane,
+                                crate::metal_surface::four_cc(ostype)
+                            ),
+                        )
+                    })?;
+                    Ok((texture, Some(surface)))
+                }
+                None => {
+                    // The usage the runtime side's texture over a buffer takes.
+                    descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+                    let (offset, row) = over.planes[0];
+                    let held = self.held(buffer)?;
+                    let texture = held
+                        .newTextureWithDescriptor_offset_bytesPerRow(
+                            &descriptor,
+                            offset as usize,
+                            row as usize,
+                        )
+                        .ok_or_else(|| {
+                            Failure::named(
+                                "NewTextureWithDescriptorOffsetBytesPerRow",
+                                format!(
+                                    "format {} {width}x{height} at {offset} of {row} a row \
+                                     returned nil",
+                                    over.format
+                                ),
+                            )
+                        })?;
+                    Ok((texture, None))
+                }
+            }
+        })?;
+        let (texture, surface) = made;
+        let handle = keep(&mut self.textures, texture);
+        if let Some(surface) = surface {
+            // The surface holds what a pass stores into the texture, which `read_plane` reads back
+            // as long as the case's buffer.
+            self.planes.push(PlaneAt {
+                handle,
+                at: self.surfaces.len(),
+                length: bytes.len(),
+            });
+            self.surfaces.push(surface);
         }
-        self.texture_over_planes(buffer, over, usage)
+        Ok(handle)
     }
 
     fn texture_usage(&mut self, texture: Handle) -> Answer<u64> {
@@ -7657,40 +8714,36 @@ impl Side for MetalSide {
         let mut refused: Vec<Option<Failure>> = Vec::with_capacity(program.steps.len());
         let mut statuses = Vec::new();
         let mut reads = Vec::new();
-        let mut pending: Vec<(usize, usize)> = Vec::new();
-        let mut scratch_at = 0usize;
-        let mut command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = None;
-        let mut open = OpenEncoder::None;
+        let made = MappingObjects {
+            program,
+            textures,
+            buffers,
+            fences,
+            scratch,
+        };
+        let mut state = MappingState {
+            command_buffer: None,
+            open: OpenEncoder::None,
+            scratch_at: 0,
+            pending: Vec::new(),
+        };
         for at in 0..program.steps.len() {
-            let answered = self.sparse_step(
-                program,
-                at,
-                &textures,
-                &buffers,
-                &fences,
-                &scratch,
-                &mut scratch_at,
-                &mut pending,
-                &mut command_buffer,
-                &mut open,
-            );
-            refused.push(match answered {
+            refused.push(match self.sparse_step(&made, at, &mut state) {
                 Ok(Commits::No) => None,
                 Ok(Commits::Yes) => {
-                    let status = match command_buffer.take() {
+                    let status = match state.command_buffer.take() {
                         Some(buffer) => {
                             buffer.commit();
-                            buffer.waitUntilCompleted();
+                            waited(&buffer);
                             Value::unit_variant(status_word(buffer.status()))
                         }
                         None => Value::Absent,
                     };
                     statuses.push(status);
                     used_size.push(self.heap_facts(heap_handle)?.used_size);
-                    for &(slot, length) in &pending {
-                        reads.push(self.read_buffer(scratch[slot], 0, length)?);
+                    for (slot, length) in state.pending.drain(..) {
+                        reads.push(self.read_buffer(made.scratch[slot], 0, length)?);
                     }
-                    pending.clear();
                     None
                 }
                 Err(failure) => Some(failure),
@@ -7698,7 +8751,7 @@ impl Side for MetalSide {
         }
         // A program that left an encoder open closes it and does not commit: its steps' answers
         // stand, and the case's own guard holds every program to ending on a commit.
-        open.end();
+        state.open.end();
         Ok(SparseMapped {
             refused,
             used_size,
@@ -7711,10 +8764,7 @@ impl Side for MetalSide {
     fn command_buffer_facts(&mut self) -> Answer<CommandBufferFacts> {
         let scratch = self.buffer(&[0u8; TIMED_BYTES])?;
         let target = Retained::from(self.held(scratch)?);
-        let made = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+        let made = command_buffer_of(&self.queue)?;
         // Each getter is read through a binding of its own declared type, never as the scrutinee
         // of an expression: the coverage derivation types a call's receiver from the expression
         // before the dot, and a receiver it cannot type is attributed to no item at all.
@@ -7744,23 +8794,19 @@ impl Side for MetalSide {
         let gpu_before = [held.GPUStartTime(), held.GPUEndTime()];
         // One blit of a few bytes of the side's own buffer: enough work that the GPU ran, and no
         // shader, draw or dispatch at all.
-        let encoder = held
-            .blitCommandEncoder()
-            .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil".to_owned()))?;
+        let encoder = blit_encoder(&held)?;
         encoder.fillBuffer_range_value(&target, NSRange::new(0, TIMED_BYTES), 0xa5);
         encoder.endEncoding();
         held.commit();
-        held.waitUntilCompleted();
+        waited(&held);
         let status = Value::unit_variant(status_word(held.status()));
         let kernel_after = [held.kernelStartTime(), held.kernelEndTime()];
         let gpu_after = [held.GPUStartTime(), held.GPUEndTime()];
 
         // A command buffer of its own for the encoder, so the timings above are of a command
         // buffer that only blitted and this one only opens an encoder.
-        let state_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>> = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+        let state_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>> =
+            command_buffer_of(&self.queue)?;
         let opened = state_buffer.resourceStateCommandEncoder();
         let resource_state_encoder_opened = opened.is_some();
         if let Some(encoder) = opened {
@@ -7768,18 +8814,62 @@ impl Side for MetalSide {
             encoder.endEncoding();
         }
         state_buffer.commit();
-        state_buffer.waitUntilCompleted();
+        waited(&state_buffer);
         let state_encoder_status = Value::unit_variant(status_word(state_buffer.status()));
         Ok(CommandBufferFacts::new(
             device_is_the_queues,
             queue_label_is_its_own,
-            kernel_before,
-            kernel_after,
+            (kernel_before, kernel_after),
             Ok((gpu_before, gpu_after)),
             resource_state_encoder_opened,
             status,
             state_encoder_status,
         ))
+    }
+
+    fn managed_first_bytes(&mut self, bytes: &[u8]) -> Answer<Vec<u8>> {
+        let managed = self.managed_buffer(bytes.len())?;
+        let managed: Retained<ProtocolObject<dyn MTLBuffer>> = Retained::from(self.held(managed)?);
+        let out = self.zeroed_buffer(bytes.len())?;
+        let out: Retained<ProtocolObject<dyn MTLBuffer>> = Retained::from(self.held(out)?);
+        let whole = NSRange::new(0, bytes.len());
+        let other: Retained<ProtocolObject<dyn MTLCommandBuffer>> = command_buffer_of(&self.queue)?;
+        let encoder = blit_encoder(&other)?;
+        encoder.fillBuffer_range_value(&out, whole, 0x5a);
+        encoder.endEncoding();
+        other.commit();
+        waited(&other);
+        // SAFETY: the buffer holds `bytes.len()` bytes the host reaches, and no command that uses
+        // it was committed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                managed.contents().as_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        let reader: Retained<ProtocolObject<dyn MTLCommandBuffer>> =
+            command_buffer_of(&self.queue)?;
+        let encoder = blit_encoder(&reader)?;
+        // SAFETY: both ranges are the whole of two buffers of that length.
+        unsafe {
+            encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &managed,
+                0,
+                &out,
+                0,
+                bytes.len(),
+            );
+        }
+        encoder.endEncoding();
+        reader.commit();
+        waited(&reader);
+        // SAFETY: the buffer holds `bytes.len()` bytes of shared storage, and the command buffer
+        // that wrote them completed.
+        let read = unsafe {
+            std::slice::from_raw_parts(out.contents().as_ptr().cast::<u8>(), bytes.len())
+        };
+        Ok(read.to_vec())
     }
 
     fn empty_command_buffers(
@@ -7820,9 +8910,7 @@ impl Side for MetalSide {
                 .ok_or_else(|| Failure::named("NewCommandQueue", "returned nil"))?;
             let order: Arc<Mutex<Vec<String>>> = Arc::default();
             // Alone on an idle queue.
-            let alone: Retained<ProtocolObject<dyn MTLCommandBuffer>> = queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let alone: Retained<ProtocolObject<dyn MTLCommandBuffer>> = command_buffer_of(&queue)?;
             let (scheduled, in_scheduled) = sender(None, &order);
             let (completed, in_completed) = sender(None, &order);
             // SAFETY: both blocks are valid heap blocks held for the rest of this probe, which
@@ -7834,7 +8922,7 @@ impl Side for MetalSide {
             let kernel_before = [alone.kernelStartTime(), alone.kernelEndTime()];
             let gpu_before = [alone.GPUStartTime(), alone.GPUEndTime()];
             alone.commit();
-            alone.waitUntilCompleted();
+            waited(&alone);
             let after_the_wait = Status::read(status_word(alone.status()));
             let statuses = [
                 settled(&in_scheduled),
@@ -7856,18 +8944,12 @@ impl Side for MetalSide {
                     MTLResourceOptions::StorageModePrivate,
                 )
                 .ok_or_else(|| Failure::named("NewBuffer", "returned nil"))?;
-            let fill: Retained<ProtocolObject<dyn MTLCommandBuffer>> = queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
-            let encoder = fill
-                .blitCommandEncoder()
-                .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil"))?;
+            let fill: Retained<ProtocolObject<dyn MTLCommandBuffer>> = command_buffer_of(&queue)?;
+            let encoder = blit_encoder(&fill)?;
             encoder.fillBuffer_range_value(&target, NSRange::new(0, FILL_BYTES as usize), 0x5a);
             encoder.endEncoding();
             let (filled, _) = sender(Some(FILL), &order);
-            let empty: Retained<ProtocolObject<dyn MTLCommandBuffer>> = queue
-                .commandBuffer()
-                .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+            let empty: Retained<ProtocolObject<dyn MTLCommandBuffer>> = command_buffer_of(&queue)?;
             // The empty one's completed handler records itself and reads the fill's status.
             let (fills_status, fill_read) = mpsc::channel();
             let emptied: Block = {
@@ -7889,10 +8971,10 @@ impl Side for MetalSide {
             }
             fill.commit();
             empty.commit();
-            empty.waitUntilCompleted();
+            waited(&empty);
             let after_the_wait = Status::read(status_word(empty.status()));
             let fills_status = settled(&fill_read);
-            fill.waitUntilCompleted();
+            waited(&fill);
             let handler_order = order.lock().map(|order| order.clone()).unwrap_or_default();
             let behind = Behind::new(
                 handler_order,
@@ -7997,150 +9079,6 @@ pub struct Made(pub Retained<ProtocolObject<dyn MTLCommandBuffer>>);
 unsafe impl Send for Made {}
 
 impl MetalSide {
-    /// A texture over one plane of a real IOSurface laid out as the case says its stand-in buffer
-    /// is (`newTextureWithDescriptor:iosurface:plane:`), or over the buffer itself.
-    ///
-    /// A case's stated matrix other than BT.601 is attached to the surface as its
-    /// `IOSurfaceYCbCrMatrix` (`metal_surface::Surface::attach_matrix`); BT.601 is a
-    /// surface with none, as Metal reads one. The range is the surface's OSType's alone.
-    ///
-    /// The surface is the only way Metal makes a texture of a two-plane YCbCr format at all: the
-    /// descriptor alone answers nil for every one of the 69, which is what
-    /// `ycbcr-two-plane-format-descriptors` records. So this is where the buffer the case states
-    /// becomes the thing Metal takes — same plane offsets, same row pitches, same bytes from byte
-    /// 0 — and the surface is kept beside the texture so it outlives it. A texture over a surface
-    /// takes `usage`: shader read for [`Side::plane_texture`], the [`Side::plane_target`] usage's,
-    /// or [`Side::plane_texture_of_usage`]'s own.
-    fn texture_over_planes(
-        &mut self,
-        buffer: Handle,
-        over: &crate::case::PlaneTexture,
-        usage: metal2vulkan::metal::TextureUsage,
-    ) -> Answer<Handle> {
-        let bytes = {
-            let held = self.held(buffer)?;
-            let length = held.length();
-            // SAFETY: the buffer's own shared storage, whole, and no command uses it yet.
-            unsafe {
-                std::slice::from_raw_parts(held.contents().as_ptr().cast::<u8>(), length).to_vec()
-            }
-        };
-        let [width, height] = over.size;
-        // The descriptor and the texture are autoreleased, and a case may make several over a 24
-        // MiB surface, so they are made inside a pool rather than left to a thread that drains
-        // none.
-        let made = objc2::rc::autoreleasepool(|_| {
-            let descriptor = MTLTextureDescriptor::new();
-            descriptor.setTextureType(MTLTextureType::Type2D);
-            descriptor.setPixelFormat(MTLPixelFormat(over.format as usize));
-            // SAFETY: the case's own extent; the setters read nothing but the value given.
-            unsafe {
-                descriptor.setWidth(width as usize);
-                descriptor.setHeight(height as usize);
-            }
-            descriptor.setStorageMode(MTLStorageMode::Shared);
-            match over.ostype {
-                Some(ostype) => {
-                    descriptor.setUsage(MTLTextureUsage(usage.as_raw() as usize));
-                    let format = PixelFormat::try_from(over.format).map_err(|problem| {
-                        Failure::named("NoSuchPixelFormat", format!("{}: {problem}", over.format))
-                    })?;
-                    let planes = crate::metal_surface::planes_of(format, over.size, over.planes)
-                        .map_err(|why| Failure::named("NoSuchPlaneLayout", why))?;
-                    crate::metal_surface::planes_hold_their_texels(&planes, bytes.len())
-                        .map_err(|why| Failure::named("PlanesPastTheBuffer", why))?;
-                    let surface = crate::metal_surface::Surface::two_plane(
-                        ostype,
-                        over.size,
-                        &planes,
-                        bytes.len(),
-                    )
-                    .map_err(|why| Failure::named("NoSurface", why))?;
-                    surface
-                        .planes_are_as_asked(&planes)
-                        .map_err(|why| Failure::named("SurfaceLaidOtherwise", why))?;
-                    surface
-                        .fill(&bytes)
-                        .map_err(|why| Failure::named("SurfaceNotFilled", why))?;
-                    // The matrix the case states, on the surface, where Metal reads it as it makes
-                    // the texture; the range is the surface's OSType's.
-                    if let Some((_, matrix)) = over.conversion {
-                        let value = crate::metal_surface::matrix_value(matrix)
-                            .map_err(|why| Failure::named("NoSuchMatrix", why))?;
-                        if let Some(value) = value {
-                            surface
-                                .attach_matrix(value)
-                                .map_err(|why| Failure::named("MatrixNotAttached", why))?;
-                        }
-                    }
-                    let device: &ProtocolObject<dyn MTLDevice> = &self.device;
-                    let descriptor: &MTLTextureDescriptor = &descriptor;
-                    let plane = over.plane as usize;
-                    require_selector(
-                        device,
-                        objc2::sel!(newTextureWithDescriptor:iosurface:plane:),
-                        "MTLDevice newTextureWithDescriptor:iosurface:plane:",
-                    )?;
-                    // SAFETY: `newTextureWithDescriptor:iosurface:plane:` of a live surface whose
-                    // planes it states, at one of them; the surface is kept below, so it outlives
-                    // the texture that reads it.
-                    let texture: Option<Retained<ProtocolObject<dyn MTLTexture>>> = unsafe {
-                        objc2::msg_send![device, newTextureWithDescriptor: descriptor, iosurface: surface.as_ptr(), plane: plane]
-                    };
-                    let texture = texture.ok_or_else(|| {
-                        Failure::named(
-                            "NewTextureWithIOSurfacePlane",
-                            format!(
-                                "format {} over plane {} of a {width}x{height} '{}' surface \
-                                 returned nil",
-                                over.format,
-                                over.plane,
-                                crate::metal_surface::four_cc(ostype)
-                            ),
-                        )
-                    })?;
-                    Ok((texture, Some(surface)))
-                }
-                None => {
-                    // The usage the runtime side's texture over a buffer takes.
-                    descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
-                    let (offset, row) = over.planes[0];
-                    let held = self.held(buffer)?;
-                    let texture = held
-                        .newTextureWithDescriptor_offset_bytesPerRow(
-                            &descriptor,
-                            offset as usize,
-                            row as usize,
-                        )
-                        .ok_or_else(|| {
-                            Failure::named(
-                                "NewTextureWithDescriptorOffsetBytesPerRow",
-                                format!(
-                                    "format {} {width}x{height} at {offset} of {row} a row \
-                                     returned nil",
-                                    over.format
-                                ),
-                            )
-                        })?;
-                    Ok((texture, None))
-                }
-            }
-        })?;
-        let (texture, surface) = made;
-        let handle = keep(&mut self.textures, texture);
-        if let Some(surface) = surface {
-            // The surface holds what a pass stores into the texture, which `read_plane` reads back
-            // as long as the case's buffer.
-            self.planes.push(PlaneAt {
-                handle,
-                at: self.surfaces.len(),
-                length: bytes.len(),
-            });
-            self.surfaces.push(surface);
-        }
-        Ok(handle)
-    }
-
     /// The plane behind the texture `target`.
     fn held_plane(&self, target: Handle) -> Answer<(&crate::metal_surface::Surface, usize)> {
         self.planes
@@ -8385,6 +9323,139 @@ fn queried_descriptor(query: &HeapTextureQuery) -> Retained<MTLTextureDescriptor
     descriptor.setStorageMode(storage_mode(query.storage).0);
     descriptor.setAllowGPUOptimizedContents(query.gpu_optimized);
     descriptor
+}
+
+/// Send `descriptor` the private setters `state` states, and no other.
+fn set_private_state(
+    descriptor: &MTLRenderPipelineDescriptor,
+    state: &crate::render::PrivateState,
+) -> Answer<()> {
+    let crate::render::PrivateState {
+        sample_mask,
+        sample_coverage,
+        sample_coverage_invert,
+        alpha_test,
+        logic_operation,
+        open_gl_mode,
+        depth_stencil_write_disabled,
+        clip_distance_enable_mask,
+        point_coord_lower_left,
+        point_size_output_vs,
+        two_side,
+        fragment_depth_compare_clamp_mask,
+    } = *state;
+    let on = objc2::runtime::Bool::YES;
+    if let Some(bits) = sample_coverage {
+        require_selector(
+            descriptor,
+            objc2::sel!(setSampleCoverage:),
+            "setSampleCoverage:",
+        )?;
+        let coverage = f32::from_bits(bits);
+        // SAFETY: the descriptor answers the selector, whose one argument is a `float`.
+        let () = unsafe { objc2::msg_send![descriptor, setSampleCoverage: coverage] };
+    }
+    if let Some(mask) = clip_distance_enable_mask {
+        require_selector(
+            descriptor,
+            objc2::sel!(setClipDistanceEnableMask:),
+            "setClipDistanceEnableMask:",
+        )?;
+        // SAFETY: the descriptor answers the selector, whose one argument is a `uint8_t`.
+        let () = unsafe { objc2::msg_send![descriptor, setClipDistanceEnableMask: mask] };
+    }
+    if let Some(mask) = fragment_depth_compare_clamp_mask {
+        require_selector(
+            descriptor,
+            objc2::sel!(setFragmentDepthCompareClampMask:),
+            "setFragmentDepthCompareClampMask:",
+        )?;
+        // SAFETY: the descriptor answers the selector, whose one argument is a `uint32_t`.
+        let () = unsafe { objc2::msg_send![descriptor, setFragmentDepthCompareClampMask: mask] };
+    }
+    if let Some(mask) = sample_mask {
+        require_selector(descriptor, objc2::sel!(setSampleMask:), "setSampleMask:")?;
+        // SAFETY: the descriptor answers the selector, whose one argument is an `NSUInteger`.
+        let () = unsafe { objc2::msg_send![descriptor, setSampleMask: mask as usize] };
+    }
+    if let Some(function) = alpha_test {
+        require_selector(
+            descriptor,
+            objc2::sel!(setAlphaTestFunction:),
+            "setAlphaTestFunction:",
+        )?;
+        // SAFETY: the descriptor answers the pair, a `BOOL` and an `MTLCompareFunction`.
+        let () = unsafe { objc2::msg_send![descriptor, setAlphaTestEnabled: on] };
+        let function = MTLCompareFunction(function as usize);
+        // SAFETY: as above.
+        let () = unsafe { objc2::msg_send![descriptor, setAlphaTestFunction: function] };
+    }
+    if let Some(operation) = logic_operation {
+        require_selector(
+            descriptor,
+            objc2::sel!(setLogicOperation:),
+            "setLogicOperation:",
+        )?;
+        // SAFETY: the descriptor answers the pair, a `BOOL` and an `NSUInteger`.
+        let () = unsafe { objc2::msg_send![descriptor, setLogicOperationEnabled: on] };
+        // SAFETY: as above.
+        let () = unsafe { objc2::msg_send![descriptor, setLogicOperation: operation as usize] };
+    }
+    if sample_coverage_invert {
+        require_selector(
+            descriptor,
+            objc2::sel!(setSampleCoverageInvert:),
+            "setSampleCoverageInvert:",
+        )?;
+        // SAFETY: the descriptor answers the selector, whose one argument is a `BOOL`.
+        let () = unsafe { objc2::msg_send![descriptor, setSampleCoverageInvert: on] };
+    }
+    if depth_stencil_write_disabled {
+        require_selector(
+            descriptor,
+            objc2::sel!(setDepthStencilWriteDisabled:),
+            "setDepthStencilWriteDisabled:",
+        )?;
+        // SAFETY: the descriptor answers the selector, whose one argument is a `BOOL`.
+        let () = unsafe { objc2::msg_send![descriptor, setDepthStencilWriteDisabled: on] };
+    }
+    if point_coord_lower_left {
+        require_selector(
+            descriptor,
+            objc2::sel!(setPointCoordLowerLeft:),
+            "setPointCoordLowerLeft:",
+        )?;
+        // SAFETY: the descriptor answers the selector, whose one argument is a `BOOL`.
+        let () = unsafe { objc2::msg_send![descriptor, setPointCoordLowerLeft: on] };
+    }
+    if point_size_output_vs {
+        require_selector(
+            descriptor,
+            objc2::sel!(setPointSizeOutputVS:),
+            "setPointSizeOutputVS:",
+        )?;
+        // SAFETY: the descriptor answers the selector, whose one argument is a `BOOL`.
+        let () = unsafe { objc2::msg_send![descriptor, setPointSizeOutputVS: on] };
+    }
+    if two_side {
+        require_selector(
+            descriptor,
+            objc2::sel!(setTwoSideEnabled:),
+            "setTwoSideEnabled:",
+        )?;
+        // SAFETY: the descriptor answers the selector, whose one argument is a `BOOL`.
+        let () = unsafe { objc2::msg_send![descriptor, setTwoSideEnabled: on] };
+    }
+    if open_gl_mode {
+        require_selector(
+            descriptor,
+            objc2::sel!(setOpenGLModeEnabled:),
+            "setOpenGLModeEnabled:",
+        )?;
+        // SAFETY: the descriptor answers the selector, whose one argument is a `BOOL`.
+        let () = unsafe { objc2::msg_send![descriptor, setOpenGLModeEnabled: on] };
+    }
+    Ok(())
 }
 
 /// The usage a render target's descriptor states.
@@ -8804,19 +9875,42 @@ impl MetalSide {
         Ok(BothPaths::new(handled, synchronous))
     }
 
+    /// The library `library` names.
+    fn held_library(&self, library: Handle) -> Answer<Retained<ProtocolObject<dyn MTLLibrary>>> {
+        (self.libraries.get(library.0 as usize).cloned())
+            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))
+    }
+
     /// `newFunctionWithName:` of `entry` in the library `library` names.
     fn function_of(
         &self,
         library: Handle,
         entry: &str,
     ) -> Answer<Retained<ProtocolObject<dyn MTLFunction>>> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        library
+        self.held_library(library)?
             .newFunctionWithName(&NSString::from_str(entry))
             .ok_or_else(|| Failure::named("NoSuchFunction", entry.to_owned()))
+    }
+
+    /// `command_buffer` committed and waited for, then kept: what it ended as, with what each step
+    /// `refused`.
+    fn finished(
+        &mut self,
+        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        refused: Vec<Option<Failure>>,
+    ) -> PassOutcome {
+        command_buffer.commit();
+        waited(&command_buffer);
+        let error = command_buffer
+            .error()
+            .map(|error| Value::unit_variant(crate::work::error_word(error.code())));
+        let status = Value::unit_variant(status_word(command_buffer.status()));
+        keep(&mut self.command_buffers, command_buffer);
+        PassOutcome {
+            refused,
+            status,
+            error,
+        }
     }
 
     /// The `MTLComputePipelineDescriptor` `spec` describes, of `library`'s kernel.
@@ -8830,13 +9924,7 @@ impl MetalSide {
         library: Handle,
         spec: &ComputeStateSpec<'_>,
     ) -> Answer<Retained<MTLComputePipelineDescriptor>> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(spec.entry))
-            .ok_or_else(|| Failure::named("NoSuchFunction", spec.entry.to_owned()))?;
+        let function = self.function_of(library, spec.entry)?;
         let descriptor = MTLComputePipelineDescriptor::new();
         descriptor.setComputeFunction(Some(&function));
         // Set only where the case states one. `setLabel:nil` on a pipeline descriptor fails an
@@ -8861,75 +9949,98 @@ impl MetalSide {
         library: Handle,
         spec: &RenderPipelineSpec<'_>,
     ) -> Answer<Retained<MTLRenderPipelineDescriptor>> {
+        let RenderPipelineSpec {
+            vertex,
+            fragment,
+            colors,
+            depth_format,
+            stencil_format,
+            samples,
+            vertex_layout,
+            rasterization,
+            label,
+            support_indirect_command_buffers,
+            tessellation,
+            alpha_to_coverage,
+            alpha_to_one,
+            input_primitive_topology,
+            private,
+            assigned_arrays,
+        } = spec;
         let function = |stage: &StageFunction<'_>| {
             let named = stage.library.unwrap_or(library);
-            let held = self
-                .libraries
-                .get(named.0 as usize)
-                .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", named.0)))?;
-            held.newFunctionWithName(&NSString::from_str(stage.entry))
-                .ok_or_else(|| Failure::named("NoSuchFunction", stage.entry.to_owned()))
+            let held = self.held_library(named)?;
+            made_function(&held, stage.entry, stage.constants)
         };
         let descriptor = MTLRenderPipelineDescriptor::new();
-        descriptor.setVertexFunction(Some(&*function(&spec.vertex)?));
-        if let Some(fragment) = &spec.fragment {
+        descriptor.setVertexFunction(Some(&*function(vertex)?));
+        if let Some(fragment) = fragment {
             descriptor.setFragmentFunction(Some(&*function(fragment)?));
         }
         // Set only where the case states one: `setLabel:nil` ends Metal's process, as the
         // compute descriptor's does.
-        if let Some(label) = spec.label {
+        if let Some(label) = label {
             descriptor.setLabel(Some(&NSString::from_str(label)));
         }
-        descriptor.setSupportIndirectCommandBuffers(spec.support_indirect_command_buffers);
-        descriptor.setRasterSampleCount(spec.samples as usize);
-        descriptor.setRasterizationEnabled(spec.rasterization);
-        descriptor.setAlphaToCoverageEnabled(spec.alpha_to_coverage);
-        descriptor.setAlphaToOneEnabled(spec.alpha_to_one);
+        descriptor.setSupportIndirectCommandBuffers(*support_indirect_command_buffers);
+        descriptor.setRasterSampleCount(*samples as usize);
+        descriptor.setRasterizationEnabled(*rasterization);
+        descriptor.setAlphaToCoverageEnabled(*alpha_to_coverage);
+        descriptor.setAlphaToOneEnabled(*alpha_to_one);
         // SAFETY: the value is an enumerator of the SDK's own `MTLPrimitiveTopologyClass` table,
         // and the descriptor is this call's own. The setter takes a raw `NSUInteger`, which is why
         // `objc2` marks it unsafe.
         unsafe {
             descriptor.setInputPrimitiveTopology(MTLPrimitiveTopologyClass(
-                spec.input_primitive_topology.as_raw() as usize,
+                input_primitive_topology.as_raw() as usize,
             ));
         }
-        descriptor.setSupportIndirectCommandBuffers(spec.support_indirect_command_buffers);
         // Every tessellation field, and only where the case states them: a pipeline that names no
         // tessellation state leaves Metal's own defaults alone, which is what every other family's
         // pipeline has always been made with.
-        if let Some(state) = &spec.tessellation {
+        if let Some(state) = tessellation {
             set_tessellation(&descriptor, state);
         }
-        if let Some(layout) = &spec.vertex_layout {
-            descriptor.setVertexDescriptor(Some(&vertex_descriptor(layout)));
+        set_private_state(&descriptor, private)?;
+        if let Some(layout) = vertex_layout {
+            let made = match assigned_arrays {
+                false => vertex_descriptor(layout),
+                true => assigned_vertex_descriptor(layout),
+            };
+            descriptor.setVertexDescriptor(Some(&made));
         }
-        if let Some(format) = spec.depth_format {
+        if let Some(format) = depth_format {
             descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat(format.as_raw() as usize));
         }
-        if let Some(format) = spec.stencil_format {
+        if let Some(format) = stencil_format {
             descriptor.setStencilAttachmentPixelFormat(MTLPixelFormat(format.as_raw() as usize));
         }
-        for (at, color) in spec.colors.iter().enumerate() {
-            let Some(color) = color else { continue };
-            // SAFETY: `at` is below the eight color attachments every Metal pipeline holds, which
-            // the case's own guard keeps it to.
-            let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(at) };
-            attachment.setPixelFormat(MTLPixelFormat(color.format.as_raw() as usize));
-            attachment.setWriteMask(MTLColorWriteMask(color.write_mask.as_raw() as usize));
-            if let Some(blend) = &color.blend {
-                let factor = |factor: metal2vulkan::metal::BlendFactor| {
-                    MTLBlendFactor(factor.as_raw() as usize)
-                };
-                let operation = |operation: metal2vulkan::metal::BlendOperation| {
-                    MTLBlendOperation(operation.as_raw() as usize)
-                };
-                attachment.setBlendingEnabled(true);
-                attachment.setSourceRGBBlendFactor(factor(blend.source_rgb));
-                attachment.setDestinationRGBBlendFactor(factor(blend.destination_rgb));
-                attachment.setRgbBlendOperation(operation(blend.rgb));
-                attachment.setSourceAlphaBlendFactor(factor(blend.source_alpha));
-                attachment.setDestinationAlphaBlendFactor(factor(blend.destination_alpha));
-                attachment.setAlphaBlendOperation(operation(blend.alpha));
+        let attachments: Retained<MTLRenderPipelineColorAttachmentDescriptorArray> =
+            descriptor.colorAttachments();
+        for (at, color) in colors.iter().enumerate() {
+            // `at` is below the eight color attachments every Metal pipeline holds, which the
+            // case's own guard keeps it to.
+            if *assigned_arrays {
+                // SAFETY: the same index.
+                unsafe {
+                    let before = attachments.objectAtIndexedSubscript(at);
+                    before.setPixelFormat(MTLPixelFormat::R8Uint);
+                    before.setWriteMask(MTLColorWriteMask::None);
+                    attachments.setObject_atIndexedSubscript(None, at);
+                }
+                let Some(color) = color else { continue };
+                let made: Retained<MTLRenderPipelineColorAttachmentDescriptor> =
+                    MTLRenderPipelineColorAttachmentDescriptor::new();
+                state_color(&made, color);
+                // SAFETY: as above.
+                unsafe { attachments.setObject_atIndexedSubscript(Some(&made), at) };
+                made.setPixelFormat(MTLPixelFormat::R8Uint);
+                made.setWriteMask(MTLColorWriteMask::None);
+            } else if let Some(color) = color {
+                // SAFETY: as above.
+                let held: Retained<MTLRenderPipelineColorAttachmentDescriptor> =
+                    unsafe { attachments.objectAtIndexedSubscript(at) };
+                state_color(&held, color);
             }
         }
         Ok(descriptor)
@@ -8943,13 +10054,7 @@ impl MetalSide {
         library: Handle,
         spec: &TilePipelineSpec<'_>,
     ) -> Answer<Retained<MTLTileRenderPipelineDescriptor>> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = library
-            .newFunctionWithName(&NSString::from_str(spec.entry))
-            .ok_or_else(|| Failure::named("NoSuchFunction", spec.entry.to_owned()))?;
+        let function = self.function_of(library, spec.entry)?;
         let descriptor = MTLTileRenderPipelineDescriptor::new();
         // SAFETY: the function is of this library, and the descriptor is this call's own.
         unsafe { descriptor.setTileFunction(&function) };
@@ -8973,15 +10078,8 @@ impl MetalSide {
         library: Handle,
         functions: &MeshFunctions<'_>,
     ) -> Answer<Retained<MTLMeshRenderPipelineDescriptor>> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
-        let function = |name: &str| {
-            library
-                .newFunctionWithName(&NSString::from_str(name))
-                .ok_or_else(|| Failure::named("NoSuchFunction", name.to_owned()))
-        };
+        let library = self.held_library(library)?;
+        let function = |name: &str| made_function(&library, name, functions.constants);
         let descriptor = MTLMeshRenderPipelineDescriptor::new();
         // SAFETY: each function is of this library, and the descriptor is this call's own.
         unsafe {
@@ -8997,6 +10095,9 @@ impl MetalSide {
                     .setPixelFormat(TARGET_PIXEL_FORMAT);
             }
         }
+        if functions.depth {
+            descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        }
         Ok(descriptor)
     }
 
@@ -9006,10 +10107,7 @@ impl MetalSide {
         library: Handle,
         spec: &MeshReflectionSpec<'_>,
     ) -> Answer<Retained<MTLMeshRenderPipelineDescriptor>> {
-        let library = self
-            .libraries
-            .get(library.0 as usize)
-            .ok_or_else(|| Failure::named("NoSuchHandle", format!("library {}", library.0)))?;
+        let library = self.held_library(library)?;
         let function = |name: &str| {
             library
                 .newFunctionWithName(&NSString::from_str(name))
@@ -9054,15 +10152,8 @@ impl MetalSide {
     }
 
     /// One command buffer and one render encoder over `targets`, each attachment cleared to zero
-    /// and stored.
-    #[allow(clippy::type_complexity)]
-    fn pass(
-        &self,
-        targets: &[Handle],
-    ) -> Answer<(
-        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
-    )> {
+    /// and stored, and over `depth`, cleared to 1 and stored.
+    fn pass(&self, targets: &[Handle], depth: Option<Handle>) -> Answer<OpenPass> {
         let attachments: Vec<Retained<ProtocolObject<dyn MTLTexture>>> = targets
             .iter()
             .map(|handle| self.held_texture(*handle).map(Retained::from))
@@ -9081,10 +10172,14 @@ impl MetalSide {
             });
             attachment.setStoreAction(MTLStoreAction::Store);
         }
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+        if let Some(depth) = depth {
+            let attachment = pass.depthAttachment();
+            attachment.setTexture(Some(self.held_texture(depth)?));
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setClearDepth(1.0);
+            attachment.setStoreAction(MTLStoreAction::Store);
+        }
+        let command_buffer = command_buffer_of(&self.queue)?;
         let encoder = command_buffer
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil".to_owned()))?;
@@ -9093,15 +10188,7 @@ impl MetalSide {
 
     /// One command buffer and one render encoder over `targets` in `tile`-sized tiles, each
     /// attachment loaded and stored.
-    #[allow(clippy::type_complexity)]
-    fn loading_pass(
-        &self,
-        targets: &[Handle],
-        tile: [u32; 2],
-    ) -> Answer<(
-        Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
-    )> {
+    fn loading_pass(&self, targets: &[Handle], tile: [u32; 2]) -> Answer<OpenPass> {
         let attachments: Vec<Retained<ProtocolObject<dyn MTLTexture>>> = targets
             .iter()
             .map(|handle| self.held_texture(*handle).map(Retained::from))
@@ -9116,10 +10203,7 @@ impl MetalSide {
         }
         pass.setTileWidth(tile[0] as usize);
         pass.setTileHeight(tile[1] as usize);
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil".to_owned()))?;
+        let command_buffer = command_buffer_of(&self.queue)?;
         let encoder = command_buffer
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil".to_owned()))?;
@@ -9180,6 +10264,85 @@ impl MetalSide {
                     height: threads[1] as usize,
                     depth: threads[2] as usize,
                 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode a range setter of the object or the mesh stage.
+    fn encode_mesh_range(
+        &self,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        stage: MeshStage,
+        first: u32,
+        slots: &MeshSlots,
+    ) -> Answer<()> {
+        let object = stage == MeshStage::Object;
+        let range = |count: usize| NSRange::new(first as usize, count);
+        match slots {
+            MeshSlots::Buffers(buffers) => {
+                let mut held = self.buffer_range(buffers)?;
+                let mut pointers = raw_pointers(&held.held);
+                let range = range(pointers.len());
+                let at = array_pointer(&mut pointers, "NoBuffers")?;
+                let offsets = array_pointer(&mut held.offsets, "NoBuffers")?;
+                // SAFETY: both pointers are to as many entries as the range has slots, living for
+                // the call, over buffers the side's pool holds, and each binding the stage's
+                // function reads lies inside its buffer from its offset.
+                unsafe {
+                    match object {
+                        true => encoder.setObjectBuffers_offsets_withRange(at, offsets, range),
+                        false => encoder.setMeshBuffers_offsets_withRange(at, offsets, range),
+                    }
+                }
+            }
+            MeshSlots::Textures(textures) => {
+                let held = self.texture_range(textures)?;
+                let mut pointers = raw_pointers(&held);
+                let range = range(pointers.len());
+                let at = array_pointer(&mut pointers, "NoTextures")?;
+                // SAFETY: the pointer is to as many textures as the range has slots, living for
+                // the call, and the stage's function declares a texture at each of them.
+                unsafe {
+                    match object {
+                        true => encoder.setObjectTextures_withRange(at, range),
+                        false => encoder.setMeshTextures_withRange(at, range),
+                    }
+                }
+            }
+            MeshSlots::Samplers(samplers) => {
+                let held = self.sampler_range(samplers)?;
+                let mut pointers = raw_pointers(&held);
+                let range = range(pointers.len());
+                let at = array_pointer(&mut pointers, "NoSamplers")?;
+                // SAFETY: each pointer is to as many entries as the range has slots, living for
+                // the call, and the stage's function declares a sampler at each of them.
+                unsafe {
+                    match object {
+                        true => encoder.setObjectSamplerStates_withRange(at, range),
+                        false => encoder.setMeshSamplerStates_withRange(at, range),
+                    }
+                }
+            }
+            MeshSlots::ClampedSamplers(samplers) => {
+                let mut held = self.clamped_sampler_range(samplers)?;
+                let mut pointers = raw_pointers(&held.held);
+                let range = range(pointers.len());
+                let at = array_pointer(&mut pointers, "NoSamplers")?;
+                let low = array_pointer(&mut held.minimums, "NoSamplers")?;
+                let high = array_pointer(&mut held.maximums, "NoSamplers")?;
+                // SAFETY: each pointer is to as many entries as the range has slots, living for
+                // the call, and the stage's function declares a sampler at each of them.
+                unsafe {
+                    match object {
+                        true => encoder.setObjectSamplerStates_lodMinClamps_lodMaxClamps_withRange(
+                            at, low, high, range,
+                        ),
+                        false => encoder.setMeshSamplerStates_lodMinClamps_lodMaxClamps_withRange(
+                            at, low, high, range,
+                        ),
+                    }
+                }
             }
         }
         Ok(())
@@ -9261,6 +10424,86 @@ impl MetalSide {
                         *index as usize,
                     )
                 };
+            }
+            MeshStep::MeshBytes { bytes, index } => {
+                let pointer =
+                    std::ptr::NonNull::new(bytes.as_ptr().cast::<std::ffi::c_void>().cast_mut())
+                        .ok_or_else(|| Failure::named("NoBytes", "an empty inline binding"))?;
+                // SAFETY: `bytes` lives for the call, which copies them.
+                unsafe {
+                    encoder.setMeshBytes_length_atIndex(pointer, bytes.len(), *index as usize)
+                };
+            }
+            MeshStep::ObjectBufferOffset { offset, index } => {
+                // SAFETY: the index holds a buffer an earlier step bound, and the offset leaves
+                // the function's binding inside it.
+                unsafe { encoder.setObjectBufferOffset_atIndex(*offset as usize, *index as usize) };
+            }
+            MeshStep::MeshBufferOffset { offset, index } => {
+                // SAFETY: as the object buffer's.
+                unsafe { encoder.setMeshBufferOffset_atIndex(*offset as usize, *index as usize) };
+            }
+            MeshStep::ObjectTexture { texture, index } => {
+                let texture = self.held_texture(*texture)?;
+                // SAFETY: the object function declares a texture at that slot.
+                unsafe { encoder.setObjectTexture_atIndex(Some(texture), *index as usize) };
+            }
+            MeshStep::MeshTexture { texture, index } => {
+                let texture = self.held_texture(*texture)?;
+                // SAFETY: the mesh function declares a texture at that slot.
+                unsafe { encoder.setMeshTexture_atIndex(Some(texture), *index as usize) };
+            }
+            MeshStep::ObjectSampler {
+                sampler,
+                clamp,
+                index,
+            } => {
+                let sampler = Some(self.held_sampler(*sampler)?);
+                let index = *index as usize;
+                // SAFETY: the object function declares a sampler at that slot.
+                unsafe {
+                    match clamp {
+                        None => encoder.setObjectSamplerState_atIndex(sampler, index),
+                        Some(clamp) => encoder
+                            .setObjectSamplerState_lodMinClamp_lodMaxClamp_atIndex(
+                                sampler, clamp.min, clamp.max, index,
+                            ),
+                    }
+                }
+            }
+            MeshStep::MeshSampler {
+                sampler,
+                clamp,
+                index,
+            } => {
+                let sampler = Some(self.held_sampler(*sampler)?);
+                let index = *index as usize;
+                // SAFETY: the mesh function declares a sampler at that slot.
+                unsafe {
+                    match clamp {
+                        None => encoder.setMeshSamplerState_atIndex(sampler, index),
+                        Some(clamp) => encoder.setMeshSamplerState_lodMinClamp_lodMaxClamp_atIndex(
+                            sampler, clamp.min, clamp.max, index,
+                        ),
+                    }
+                }
+            }
+            MeshStep::Range {
+                stage,
+                first,
+                slots,
+            } => self.encode_mesh_range(encoder, *stage, *first, slots)?,
+            MeshStep::DepthStencilState(state) => {
+                let state = self
+                    .depth_stencil_states
+                    .get(state.0 as usize)
+                    .ok_or_else(|| {
+                        Failure::named("NoSuchHandle", format!("depth/stencil state {}", state.0))
+                    })?;
+                encoder.setDepthStencilState(Some(state));
+            }
+            MeshStep::DepthBias(values) => {
+                encoder.setDepthBias_slopeScale_clamp(values.bias, values.slope_scale, values.clamp)
             }
             MeshStep::DrawThreadgroups {
                 groups,
@@ -9453,12 +10696,26 @@ impl MetalSide {
                 pass.visibility_type.raw() as isize
             ));
         }
+        if pass.opengl_mode {
+            require_selector(
+                &*descriptor,
+                objc2::sel!(setOpenGLModeEnabled:),
+                "setOpenGLModeEnabled:",
+            )?;
+            // SAFETY: the descriptor answers the selector, which takes one `BOOL` and returns
+            // nothing.
+            let () = unsafe { objc2::msg_send![&descriptor, setOpenGLModeEnabled: true] };
+        }
         // Written whatever it is, since 0 is Metal's own default and the property takes it.
         descriptor.setRenderTargetArrayLength(pass.array_length as usize);
         if let Some(size) = pass.size {
             descriptor.setRenderTargetWidth(size[0] as usize);
             descriptor.setRenderTargetHeight(size[1] as usize);
-            descriptor.setDefaultRasterSampleCount(1);
+            // Never over attachments of more samples: a pass that stated 1 over 4-sample ones, its
+            // render area smaller than theirs, hung the GPU, by which of its parts is not known.
+            if self.pass_samples(pass)? == 1 {
+                descriptor.setDefaultRasterSampleCount(pass.raster_samples as usize);
+            }
         }
         if !pass.positions.is_empty() {
             // The one place the Metal leg encodes `setSamplePositions:count:`, so the guard that
@@ -9516,6 +10773,67 @@ impl MetalSide {
                 encoder.setDepthStencilState(Some(state));
             }
             RenderStep::StencilReference(value) => encoder.setStencilReferenceValue(*value),
+            RenderStep::LineWidth { bits } => {
+                require_selector(encoder, objc2::sel!(setLineWidth:), "setLineWidth:")?;
+                let width = f32::from_bits(*bits);
+                // SAFETY: the encoder answers the selector, which takes one `float` and returns
+                // nothing.
+                let () = unsafe { objc2::msg_send![encoder, setLineWidth: width] };
+            }
+            RenderStep::ProvokingVertexMode(mode) => {
+                require_selector(
+                    encoder,
+                    objc2::sel!(setProvokingVertexMode:),
+                    "setProvokingVertexMode:",
+                )?;
+                // SAFETY: the encoder answers the selector, which takes one `NSUInteger` and
+                // returns nothing.
+                let () =
+                    unsafe { objc2::msg_send![encoder, setProvokingVertexMode: *mode as usize] };
+            }
+            RenderStep::PrimitiveRestartIndex(index) | RenderStep::PrimitiveRestartOff(index) => {
+                let enabled = matches!(step, RenderStep::PrimitiveRestartIndex(_));
+                require_selector(
+                    encoder,
+                    objc2::sel!(setPrimitiveRestartEnabled:index:),
+                    "setPrimitiveRestartEnabled:index:",
+                )?;
+                // SAFETY: the encoder answers the selector, which takes one `BOOL` and one
+                // `NSUInteger` and returns nothing.
+                let () = unsafe {
+                    objc2::msg_send![
+                        encoder,
+                        setPrimitiveRestartEnabled: enabled,
+                        index: *index as usize
+                    ]
+                };
+            }
+            RenderStep::PrimitiveRestart(enabled) => {
+                require_selector(
+                    encoder,
+                    objc2::sel!(setPrimitiveRestartEnabled:),
+                    "setPrimitiveRestartEnabled:",
+                )?;
+                // SAFETY: the encoder answers the selector, which takes one `BOOL` and returns
+                // nothing.
+                let () = unsafe { objc2::msg_send![encoder, setPrimitiveRestartEnabled: *enabled] };
+            }
+            RenderStep::DrawMeshThreadgroups { groups, mesh } => encoder
+                .drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                    size(*groups),
+                    size([1; 3]),
+                    size(*mesh),
+                ),
+            RenderStep::AlphaTestReference { bits } => {
+                require_selector(
+                    encoder,
+                    objc2::sel!(setAlphaTestReferenceValue:),
+                    "setAlphaTestReferenceValue:",
+                )?;
+                let value = f32::from_bits(*bits);
+                // SAFETY: as `setLineWidth:`'s.
+                let () = unsafe { objc2::msg_send![encoder, setAlphaTestReferenceValue: value] };
+            }
             RenderStep::VertexBuffer {
                 buffer,
                 offset,
@@ -10017,14 +11335,18 @@ impl MetalSide {
                     );
                 }
             }
-            // Metal deprecated the four calls below in favour of the ones that name the stages,
-            // and `docs/METAL-COVERAGE.md` records the runtime implementing each as every stage.
-            // They are items of the SDK a program still calls, so the suite exercises them; the
-            // deprecation is Metal's and there is no other selector that makes this call.
-            #[allow(deprecated)]
+            // Metal deprecated the four calls below that name no stages in favour of the ones that
+            // do, and `docs/METAL-COVERAGE.md` records the runtime implementing each as every
+            // stage. They are items of the SDK a program still calls, so the suite exercises them;
+            // `objc2-metal` marks its methods deprecated too, so each selector is sent by name.
             RenderStep::UseResource { resource, usage } => {
                 let held = self.held_resource(*resource)?;
-                encoder.useResource_usage(held, MTLResourceUsage(usage.as_raw() as usize));
+                let usage = MTLResourceUsage(usage.as_raw() as usize);
+                // SAFETY: a selector of every render command encoder, sent a resource the side
+                // holds.
+                unsafe {
+                    let _: () = objc2::msg_send![encoder, useResource: held, usage: usage];
+                }
             }
             RenderStep::UseResourceInStages {
                 resource,
@@ -10038,20 +11360,17 @@ impl MetalSide {
                     MTLRenderStages(stages.as_raw() as usize),
                 );
             }
-            #[allow(deprecated)]
             RenderStep::UseResources { resources, usage } => {
                 let held = self.resource_range(resources)?;
                 let mut pointers = held_pointers(&held);
                 let count = pointers.len();
                 let at = array_pointer(&mut pointers, "NoResources")?;
+                let usage = MTLResourceUsage(usage.as_raw() as usize);
                 // SAFETY: `at` points to `count` resource pointers, over the resources `held`
                 // borrows from the side's pools for the whole call.
                 unsafe {
-                    encoder.useResources_count_usage(
-                        at,
-                        count,
-                        MTLResourceUsage(usage.as_raw() as usize),
-                    );
+                    let _: () =
+                        objc2::msg_send![encoder, useResources: at, count: count, usage: usage];
                 }
             }
             RenderStep::UseResourcesInStages {
@@ -10073,13 +11392,17 @@ impl MetalSide {
                     );
                 }
             }
-            #[allow(deprecated)]
-            RenderStep::UseHeap(heap) => encoder.useHeap(self.held_heap(*heap)?),
+            RenderStep::UseHeap(heap) => {
+                let held = self.held_heap(*heap)?;
+                // SAFETY: a selector of every render command encoder, sent a heap the side holds.
+                unsafe {
+                    let _: () = objc2::msg_send![encoder, useHeap: held];
+                }
+            }
             RenderStep::UseHeapInStages { heap, stages } => encoder.useHeap_stages(
                 self.held_heap(*heap)?,
                 MTLRenderStages(stages.as_raw() as usize),
             ),
-            #[allow(deprecated)]
             RenderStep::UseHeaps(heaps) => {
                 let held = self.heap_range(heaps)?;
                 let mut pointers = held_pointers(&held);
@@ -10087,7 +11410,9 @@ impl MetalSide {
                 let at = array_pointer(&mut pointers, "NoHeaps")?;
                 // SAFETY: `at` points to `count` heap pointers, over the heaps `held` borrows from
                 // the side's pool for the whole call.
-                unsafe { encoder.useHeaps_count(at, count) };
+                unsafe {
+                    let _: () = objc2::msg_send![encoder, useHeaps: at, count: count];
+                }
             }
             RenderStep::UseHeapsInStages { heaps, stages } => {
                 let held = self.heap_range(heaps)?;
@@ -10178,6 +11503,68 @@ impl MetalSide {
                         *base_instance as usize,
                     );
                 }
+            }
+            RenderStep::DrawPatchesIndirect {
+                control_points,
+                patch_indices,
+                patch_index_offset,
+                arguments,
+                offset,
+            } => {
+                let indices = patch_indices.map(|handle| self.held(handle)).transpose()?;
+                let arguments = self.held(*arguments)?;
+                // SAFETY: both buffers are this side's own, the case states the draw's four
+                // arguments whole inside the second, and they name patches inside the first.
+                unsafe {
+                    encoder.drawPatches_patchIndexBuffer_patchIndexBufferOffset_indirectBuffer_indirectBufferOffset(
+                        *control_points as usize,
+                        indices,
+                        *patch_index_offset as usize,
+                        arguments,
+                        *offset as usize,
+                    );
+                }
+            }
+            RenderStep::DrawIndexedPatchesIndirect {
+                control_points,
+                patch_indices,
+                patch_index_offset,
+                control_point_indices,
+                control_point_index_offset,
+                arguments,
+                offset,
+            } => {
+                let indices = patch_indices.map(|handle| self.held(handle)).transpose()?;
+                let control = self.held(*control_point_indices)?;
+                let arguments = self.held(*arguments)?;
+                // SAFETY: the buffers are this side's own, the case states the draw's four
+                // arguments whole inside the last, and they name indices inside the others.
+                unsafe {
+                    encoder.drawIndexedPatches_patchIndexBuffer_patchIndexBufferOffset_controlPointIndexBuffer_controlPointIndexBufferOffset_indirectBuffer_indirectBufferOffset(
+                        *control_points as usize,
+                        indices,
+                        *patch_index_offset as usize,
+                        control,
+                        *control_point_index_offset as usize,
+                        arguments,
+                        *offset as usize,
+                    );
+                }
+            }
+            RenderStep::ColorStoreAction { action, index } => {
+                // SAFETY: the case names an attachment the pass has, whose action is `Unknown`.
+                unsafe {
+                    encoder.setColorStoreAction_atIndex(
+                        MTLStoreAction(action.raw() as usize),
+                        *index as usize,
+                    );
+                }
+            }
+            RenderStep::DepthStoreAction(action) => {
+                encoder.setDepthStoreAction(MTLStoreAction(action.raw() as usize));
+            }
+            RenderStep::StencilStoreAction(action) => {
+                encoder.setStencilStoreAction(MTLStoreAction(action.raw() as usize));
             }
             RenderStep::VertexBufferWithStride {
                 buffer,
@@ -10751,6 +12138,45 @@ impl MetalSide {
     }
 }
 
+impl MetalSide {
+    /// `newBufferWithLength:options:` for a probe that keeps the buffer itself.
+    fn probe_buffer(
+        &self,
+        length: u64,
+        options: MTLResourceOptions,
+    ) -> Answer<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        (self.device)
+            .newBufferWithLength_options(length as usize, options)
+            .ok_or_else(|| Failure::named("NewBuffer", "returned nil"))
+    }
+
+    /// One command buffer of a queue of its own that waits for a shared event at 1 and then runs
+    /// what `encode` encodes; [`crate::host_writes::SETTLING`] after its commit `host` runs, then
+    /// the host sets the event, whatever `host` answered. Its status once it completed.
+    fn held_while(
+        &self,
+        encode: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Answer<()>,
+        host: impl FnOnce() -> Answer<()>,
+    ) -> Answer<crate::event_orders::Status> {
+        let event = (self.device.newSharedEvent())
+            .ok_or_else(|| Failure::named("NewSharedEvent", "returned nil"))?;
+        let as_event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*event);
+        let queue = (self.device.newCommandQueue())
+            .ok_or_else(|| Failure::named("NewCommandQueue", "returned nil"))?;
+        let held = (queue.commandBuffer())
+            .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+        held.encodeWaitForEvent_value(as_event, 1);
+        encode(&held)?;
+        let done = completion_channel(&held);
+        held.commit();
+        std::thread::sleep(crate::host_writes::SETTLING);
+        let wrote = host();
+        event.setSignaledValue(1);
+        let status = settled(&done, &held);
+        wrote.map(|()| status)
+    }
+}
+
 /// The render vocabulary ([`crate::render`]) on native Metal.
 impl MetalSide {
     /// The render pipeline state `handle` names.
@@ -10780,9 +12206,7 @@ impl MetalSide {
                 )
             })?
             .clone();
-        let encoder = command_buffer
-            .computeCommandEncoder()
-            .ok_or_else(|| Failure::named("ComputeCommandEncoder", "returned nil".to_owned()))?;
+        let encoder = compute_encoder(command_buffer)?;
         encoder.setComputePipelineState(&state);
         for (at, (buffer, offset)) in dispatch.buffers.iter().enumerate() {
             let held = self.held(*buffer)?;
@@ -11160,9 +12584,7 @@ impl MetalSide {
         used: &[(Handle, bool)],
     ) -> Answer<()> {
         let icb = self.held_commands(commands)?;
-        let encoder = command_buffer
-            .computeCommandEncoder()
-            .ok_or_else(|| Failure::named("ComputeCommandEncoder", "returned nil".to_owned()))?;
+        let encoder = compute_encoder(command_buffer)?;
         for (buffer, write) in used {
             let held = self.held(*buffer)?;
             let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(held);
@@ -11205,9 +12627,7 @@ impl MetalSide {
                 ),
             ));
         }
-        let encoder = command_buffer
-            .blitCommandEncoder()
-            .ok_or_else(|| Failure::named("BlitCommandEncoder", "returned nil".to_owned()))?;
+        let encoder = blit_encoder(command_buffer)?;
         let origin = MTLOrigin {
             x: 0,
             y: 0,
@@ -11217,6 +12637,15 @@ impl MetalSide {
             width: extent[0] as usize,
             height: extent[1] as usize,
             depth: 1,
+        };
+        let copy = PlaneCopy {
+            at,
+            origin,
+            size,
+            buffer: &buffer,
+            offset,
+            row_pitch,
+            bytes,
         };
         // Metal binds **two** selectors here and a plane at the default takes the one every
         // recording was taken through, not the optioned one with `MTLBlitOptionNone`. Apple's
@@ -11251,39 +12680,18 @@ impl MetalSide {
             Plane::Depth => Self::read_texture_plane(
                 &encoder,
                 &texture,
-                &buffer,
-                at,
-                origin,
-                size,
-                offset,
-                row_pitch,
-                bytes,
+                &copy,
                 MTLBlitOption::DepthFromDepthStencil,
             ),
             Plane::Stencil => Self::read_texture_plane(
                 &encoder,
                 &texture,
-                &buffer,
-                at,
-                origin,
-                size,
-                offset,
-                row_pitch,
-                bytes,
+                &copy,
                 MTLBlitOption::StencilFromDepthStencil,
             ),
-            Plane::RowLinearPvrtc => Self::read_texture_plane(
-                &encoder,
-                &texture,
-                &buffer,
-                at,
-                origin,
-                size,
-                offset,
-                row_pitch,
-                bytes,
-                MTLBlitOption::RowLinearPVRTC,
-            ),
+            Plane::RowLinearPvrtc => {
+                Self::read_texture_plane(&encoder, &texture, &copy, MTLBlitOption::RowLinearPVRTC)
+            }
         }
         encoder.endEncoding();
         Ok(())
@@ -11295,17 +12703,10 @@ impl MetalSide {
     /// one plane: the coverage generator gates a call by the variants of the arms around it, and
     /// a call under `A | B | C`, or under a closure defined outside the `match`, would claim the
     /// optioned selector for every module that reads a texture at all.
-    #[allow(clippy::too_many_arguments)]
     fn read_texture_plane(
         encoder: &ProtocolObject<dyn MTLBlitCommandEncoder>,
         texture: &ProtocolObject<dyn MTLTexture>,
-        buffer: &ProtocolObject<dyn MTLBuffer>,
-        at: crate::render::ReadAt,
-        origin: MTLOrigin,
-        size: MTLSize,
-        offset: u64,
-        row_pitch: u32,
-        bytes: u64,
+        copy: &PlaneCopy<'_>,
         option: MTLBlitOption,
     ) {
         // SAFETY: as [`MetalSide::encode_read_texture`] states: the buffer holds `bytes` from
@@ -11315,19 +12716,36 @@ impl MetalSide {
             encoder
                 .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                     texture,
-                    at.slice as usize,
-                    at.level as usize,
-                    origin,
-                    size,
-                    buffer,
-                    offset as usize,
-                    row_pitch as usize,
-                    bytes as usize,
+                    copy.at.slice as usize,
+                    copy.at.level as usize,
+                    copy.origin,
+                    copy.size,
+                    copy.buffer,
+                    copy.offset as usize,
+                    copy.row_pitch as usize,
+                    copy.bytes as usize,
                     option,
                 );
         }
     }
 }
+
+/// One texture-to-buffer copy: the place of the texture it reads, and the buffer's rows it fills.
+struct PlaneCopy<'a> {
+    at: crate::render::ReadAt,
+    origin: MTLOrigin,
+    size: MTLSize,
+    buffer: &'a ProtocolObject<dyn MTLBuffer>,
+    offset: u64,
+    row_pitch: u32,
+    bytes: u64,
+}
+
+/// A command buffer and the render encoder open on it.
+type OpenPass = (
+    Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
+);
 
 /// A command-buffer handler block the probes keep alive: the owning half of
 /// [`MTLCommandBufferHandler`], which is the raw pointer Metal's setters take.
@@ -11338,13 +12756,13 @@ type HandlerBlock =
 ///
 /// `objc2` gives `MTLCommandBuffer` no `Send`, because Metal documents a command buffer as unsafe
 /// to **encode into** from more than one thread. The probe encodes into none on that thread: it
-/// calls `waitUntilScheduled`, which Metal documents as a wait any thread may make, and then
+/// calls `waitUntilScheduled` or `waitUntilCompleted`, which any thread may wait in, and then
 /// releases the reference. Both are sound off the thread that made it, since the retain count is
 /// atomic.
 struct Waited(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
 
 // SAFETY: as the type's documentation states: the probe never encodes into it on the waiting
-// thread, and the only calls that cross threads are `waitUntilScheduled` and the release.
+// thread, and the only calls that cross threads are the two waits and the release.
 unsafe impl Send for Waited {}
 
 impl Waited {
@@ -11355,6 +12773,11 @@ impl Waited {
     /// wrapper — the thing this type's `Send` is about — would never be what crossed the thread.
     fn wait_until_scheduled(&self) {
         self.0.waitUntilScheduled();
+    }
+
+    /// `waitUntilCompleted`.
+    fn wait_until_completed(&self) {
+        waited(&self.0);
     }
 }
 
@@ -11402,8 +12825,111 @@ fn settled(
     {
         crate::event_orders::Status::NeverSettled
     } else {
+        stop_on_a_fault(command_buffer);
         crate::event_orders::Status::read(status_word(command_buffer.status()))
     }
+}
+
+/// Wait for `command_buffer` to complete, and stop the process where the GPU faulted under it
+/// ([`crate::gpu_fault`]): every wait of the native side is this one or [`settled`].
+pub(crate) fn waited(command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
+    command_buffer.waitUntilCompleted();
+    stop_on_a_fault(command_buffer);
+}
+
+/// Stop the process where `command_buffer`, which has completed, ended with a fault of the GPU.
+fn stop_on_a_fault(command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
+    if let Some(error) = command_buffer.error() {
+        crate::gpu_fault::check(
+            &error.domain().to_string(),
+            error.code() as i64,
+            &error.to_string(),
+        );
+    }
+}
+
+/// `newCommandQueue`.
+fn new_queue(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Answer<Retained<ProtocolObject<dyn MTLCommandQueue>>> {
+    (device.newCommandQueue()).ok_or_else(|| Failure::named("NewCommandQueue", "returned nil"))
+}
+
+/// One blit encoder on `command_buffer` filling `range` of `buffer` with `byte`.
+fn fill_range(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    buffer: &ProtocolObject<dyn MTLBuffer>,
+    range: std::ops::Range<u64>,
+    byte: u8,
+) -> Answer<()> {
+    let encoder = blit_encoder(command_buffer)?;
+    let length = (range.end - range.start) as usize;
+    encoder.fillBuffer_range_value(buffer, NSRange::new(range.start as usize, length), byte);
+    encoder.endEncoding();
+    Ok(())
+}
+
+/// The first `length` bytes of a Shared buffer of the probe's own, once the command buffers that
+/// wrote them completed.
+fn shared_bytes(buffer: &ProtocolObject<dyn MTLBuffer>, length: u64) -> Vec<u8> {
+    let contents = buffer.contents().as_ptr().cast::<u8>();
+    // SAFETY: the probe made the buffer at least `length` bytes long in Shared storage.
+    unsafe { std::slice::from_raw_parts(contents, length as usize) }.to_vec()
+}
+
+/// Which of the command buffer's four times are above 0.
+fn told(command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Told {
+    [
+        command_buffer.kernelStartTime(),
+        command_buffer.kernelEndTime(),
+        command_buffer.GPUStartTime(),
+        command_buffer.GPUEndTime(),
+    ]
+    .map(|time| time > 0.0)
+}
+
+/// A function of `library` as `made` makes it, or `None` where Metal refuses to make it.
+fn function_made(
+    library: &ProtocolObject<dyn MTLLibrary>,
+    name: &str,
+    made: &MadeBy,
+) -> Answer<Option<Retained<ProtocolObject<dyn MTLFunction>>>> {
+    let named = NSString::from_str(name);
+    Ok(match made {
+        MadeBy::Name => {
+            let function = library.newFunctionWithName(&named);
+            Some(function.ok_or_else(|| Failure::named("NewFunctionWithName", name))?)
+        }
+        MadeBy::Constants(values) => library
+            .newFunctionWithName_constantValues_error(&named, &constant_values(values))
+            .ok(),
+        MadeBy::Specialized(specialized, values) => {
+            let descriptor = MTLFunctionDescriptor::functionDescriptor();
+            descriptor.setName(Some(&named));
+            descriptor.setSpecializedName(Some(&NSString::from_str(specialized)));
+            descriptor.setConstantValues(Some(&constant_values(values)));
+            library.newFunctionWithDescriptor_error(&descriptor).ok()
+        }
+    })
+}
+
+/// The same function compiled to a binary (`MTLFunctionOptionCompileToBinary`), which only
+/// `newFunctionWithDescriptor:error:` makes.
+fn binary_made(
+    library: &ProtocolObject<dyn MTLLibrary>,
+    name: &str,
+    made: &MadeBy,
+) -> Option<Retained<ProtocolObject<dyn MTLFunction>>> {
+    let descriptor = MTLFunctionDescriptor::functionDescriptor();
+    descriptor.setName(Some(&NSString::from_str(name)));
+    descriptor.setOptions(MTLFunctionOptions::CompileToBinary);
+    if let MadeBy::Specialized(specialized, _) = made {
+        descriptor.setSpecializedName(Some(&NSString::from_str(specialized)));
+    }
+    if let MadeBy::Constants(values) | MadeBy::Specialized(_, values) = made {
+        descriptor.setConstantValues(Some(&constant_values(values)));
+    }
+    library.newFunctionWithDescriptor_error(&descriptor).ok()
 }
 
 /// The names a command buffer's handlers logged, in the order Metal called them, with each name
@@ -11727,12 +13253,8 @@ fn clear_pass_attachments(descriptor: &MTLRenderPassDescriptor) {
 /// from `vertical` and answers nil for an axis of none, which is why [`RateMapLayer`] holds at
 /// least one sample on each.
 ///
-/// The other initializer, `initWithSampleCount:`, zero-fills both axes (measured on an Apple M3
-/// Max: `maxSampleCount` and `sampleCount` both read the count it was given, and every sample of
-/// `horizontalSampleStorage` and of `horizontal` reads 0). Nothing here uses it, because a layer
-/// built that way and then filled through `horizontal[i] = q` reaches the same state this reaches
-/// in one call, and a case comparing the two would be comparing two spellings of one Metal state
-/// rather than anything Metal derives.
+/// The other initializer, `initWithSampleCount:`, zero-fills both axes:
+/// [`written_layer_descriptor`] writes a layer made that way.
 fn layer_descriptor(layer: &RateMapLayer) -> Answer<Retained<MTLRasterizationRateLayerDescriptor>> {
     let count = MTLSize {
         width: layer.horizontal.len(),
@@ -11751,6 +13273,85 @@ fn layer_descriptor(layer: &RateMapLayer) -> Answer<Retained<MTLRasterizationRat
                 .ok_or_else(|| Failure::named("NoSamples", "a layer axis of none"))?,
         )
     })
+}
+
+/// A layer made by `initWithSampleCount:`, whose samples are all 0, then written the way `form`
+/// says and read back both ways: through the storage pointers and by subscript.
+///
+/// The layer's own answers are a check on the leg, as [`Side::rate_map`]'s of the descriptor are:
+/// one that reads back another sample or another count fails here, by name.
+fn written_layer_descriptor(
+    layer: &RateMapLayer,
+    form: RateMapForm,
+) -> Answer<Retained<MTLRasterizationRateLayerDescriptor>> {
+    let spare = match form {
+        RateMapForm::SampleCountSet => 2,
+        _ => 0,
+    };
+    let count = |spare: usize| MTLSize {
+        width: layer.horizontal.len() + spare,
+        height: layer.vertical.len() + spare,
+        depth: 0,
+    };
+    // SAFETY: each axis's count is positive: a `RateMapLayer` holds a sample on each.
+    let made = unsafe {
+        MTLRasterizationRateLayerDescriptor::initWithSampleCount(
+            MTLRasterizationRateLayerDescriptor::alloc(),
+            count(spare),
+        )
+    };
+    if spare > 0 {
+        // SAFETY: the new count is below the one the layer was made with.
+        unsafe { made.setSampleCount(count(0)) };
+    }
+    // SAFETY: the getter takes nothing and answers an `MTLSize`; `objc2-metal` binds its setter
+    // alone.
+    let kept: MTLSize = unsafe { objc2::msg_send![&*made, sampleCount] };
+    let most = made.maxSampleCount();
+    if kept != count(0) || most != count(spare) {
+        return Err(Failure::named(
+            "LayerHoldsAnotherCount",
+            format!("{form:?} keeps {kept:?} samples of {most:?}"),
+        ));
+    }
+    let axes = [
+        (
+            &layer.horizontal,
+            made.horizontal(),
+            made.horizontalSampleStorage(),
+        ),
+        (
+            &layer.vertical,
+            made.vertical(),
+            made.verticalSampleStorage(),
+        ),
+    ];
+    for (samples, array, storage) in axes {
+        let array: Retained<MTLRasterizationRateSampleArray> = array;
+        for (at, sample) in samples.iter().enumerate() {
+            // SAFETY: `at` is below the axis's sample count, which bounds both the array and the
+            // storage the live descriptor holds.
+            let (stored, read) = unsafe {
+                match form {
+                    RateMapForm::SampleSubscripts => {
+                        array.setObject_atIndexedSubscript(&NSNumber::new_f32(*sample), at);
+                    }
+                    _ => storage.add(at).write(*sample),
+                }
+                (
+                    storage.add(at).read(),
+                    array.objectAtIndexedSubscript(at).floatValue(),
+                )
+            };
+            if stored != *sample || read != *sample {
+                return Err(Failure::named(
+                    "LayerHoldsAnotherSample",
+                    format!("{form:?} wrote {sample} at {at} and reads {stored} and {read}"),
+                ));
+            }
+        }
+    }
+    Ok(made)
 }
 
 /// What a compute pipeline state answers of itself, read off the state rather than off a handle.
@@ -11927,6 +13528,16 @@ struct Held {
     dynamics: Vec<Option<Retained<ProtocolObject<dyn MTLDynamicLibrary>>>>,
 }
 
+/// What the steps of an archive program read: the device and its registry ID, the scratch
+/// directory, and the program with its libraries built.
+struct ProgramRun<'a> {
+    device: &'a Retained<ProtocolObject<dyn MTLDevice>>,
+    scratch: &'a Scratch,
+    program: &'a Program<'a>,
+    built: Vec<BuiltLibrary>,
+    registry: u64,
+}
+
 /// Run an archive program on Metal ([`Side::archives`]).
 ///
 /// A free function rather than a method, because every step needs only the device and the scratch
@@ -11941,7 +13552,13 @@ fn metal_program(
     for (at, entry) in program.libraries.iter().enumerate() {
         built.push(metal_build_library(device, scratch, at, &entry.source)?);
     }
-    let registry = device.registryID();
+    let run = ProgramRun {
+        device,
+        scratch,
+        program,
+        built,
+        registry: device.registryID(),
+    };
     let mut held = Held {
         archives: Vec::new(),
         from_data: Vec::new(),
@@ -11952,16 +13569,7 @@ fn metal_program(
     let mut serial = 0usize;
     let mut out = Vec::with_capacity(program.steps.len());
     for (_, step) in program.steps {
-        out.push(metal_step(
-            device,
-            scratch,
-            program,
-            &built,
-            registry,
-            &mut held,
-            &mut serial,
-            step,
-        )?);
+        out.push(metal_step(&run, &mut held, &mut serial, step)?);
     }
     Ok(out)
 }
@@ -12117,17 +13725,19 @@ fn metal_function(
 }
 
 /// One step of a program on Metal.
-#[allow(clippy::too_many_arguments)]
 fn metal_step(
-    device: &Retained<ProtocolObject<dyn MTLDevice>>,
-    scratch: &Scratch,
-    program: &Program<'_>,
-    built: &[BuiltLibrary],
-    registry: u64,
+    run: &ProgramRun<'_>,
     held: &mut Held,
     serial: &mut usize,
     step: &Step,
 ) -> Answer<Observation> {
+    let &ProgramRun {
+        device,
+        scratch,
+        program,
+        ref built,
+        registry,
+    } = run;
     let listed = |held: &Held,
                   indices: &[usize]|
      -> Option<Retained<NSArray<ProtocolObject<dyn MTLBinaryArchive>>>> {

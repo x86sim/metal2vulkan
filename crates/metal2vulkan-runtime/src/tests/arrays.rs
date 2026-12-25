@@ -14,10 +14,6 @@
 //!   of it at every other index, and objects dropped one at a time give their index to the next,
 //!   more than 4,000 sampler states and 65,536 textures in all, the descriptor-slot gauge
 //!   counting each index once and back to zero after them.
-//! - On every device of the cfg's kind, a texture's or a texture buffer's placement and its
-//!   vacating each write their elements in one `vkUpdateDescriptorSets` call: a plain texture, a
-//!   texture that displaces it, a texture buffer that displaces that, a colour render target, and
-//!   the render target's and the texture buffer's vacating.
 //! - No such call leaves a view the last write of an image array, on every device of the cfg's
 //!   kind, and one function makes every such call once the sets are made.
 //! - On every device of the cfg's kind whose limits hold the second-plane array, the device
@@ -453,7 +449,8 @@ mod on_device {
 
     /// The floor's last item, asked of the created device: every device of the cfg's kind
     /// supports both of the runtime's set layouts (`vkGetDescriptorSetLayoutSupport`), the empty
-    /// set 0 and set 1 of the arrays, which `Device::new` asks before it makes them.
+    /// set 0 and set 1 of the arrays, which `Device::new` asks before it makes them. Each device
+    /// prints `TAILCARD <device> set 1 fetch tail <elements>`, 0 without the tail.
     #[test]
     fn every_device_supports_the_runtimes_set_layouts() {
         let instance = crate::tests::validation::instance(&[]);
@@ -475,14 +472,14 @@ mod on_device {
                 .profile()
                 .descriptors()
                 .null_descriptor;
-            let mut counts = layout_counts();
-            counts[crate::arrays::SAMPLED_BINDING as usize] += device.core().arrays.fetch_elements;
+            let tail = device.core().arrays.fetch_elements;
+            let counts = layout_counts(tail);
             with_arrays_layout(counts, occupancy, |info| {
                 // SAFETY: the device is live, with the floor's features.
                 unsafe { supported(raw, info, 1) }
             })
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-            println!("floor: {name}: set layouts 0 and 1 supported");
+            println!("TAILCARD {name} set 1 fetch tail {tail}");
             if device.core().translator.profile().second_planes() {
                 with_planes_layout(|info| {
                     // SAFETY: the device is live, with the floor's features.
@@ -532,7 +529,7 @@ mod on_device {
                 false => 0,
             };
             let planes = core.translator.profile().second_planes();
-            let inputs = !core.feedback_loop;
+            let inputs = !core.capabilities.feedback_loop;
             let made = (buffers, planes, inputs, core.arrays.fetch_elements);
             let memory = unsafe {
                 core.instance

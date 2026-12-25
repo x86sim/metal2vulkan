@@ -13,17 +13,15 @@
 //! Each runs in the device's own form, and again, a liberty, on the device described with its
 //! `maxStorageBufferRange` raised to `u32::MAX`, so that a device whose own range alone keeps it
 //! from binding a kernel's buffers (lavapipe's 128 MiB) binds them.
-//!
-//! `llvm-as` assembles the functions; without it the tests skip visibly.
 
-use crate::tests::command::on_device::{each_device_with, finished};
-use crate::tests::labels::Label;
+use crate::tests::command::on_device::{dispatched, each_device_with};
 use crate::tests::no_constexpr_samplers;
+use crate::tests::skips::skipped;
 use crate::{
-    Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DeviceOptions, DispatchType,
+    Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DeviceOptions,
     FunctionDescriptor, Library, MemoryClass, StageSource,
 };
-use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+use metal2vulkan_devtools::llvm_assemble_text;
 
 /// The kernels: `[[buffer(0)]]` is the bytes `p`, `[[buffer(1)]]` the length and the
 /// displacements of the destination and of the source, which `move_down` and `move_up` do not read,
@@ -111,16 +109,9 @@ const CASES: [(&str, [i32; 3]); 12] = [
     ("move_between", [301, 40, 0]),
 ];
 
-/// The library, or None where `llvm-as` is missing.
-fn moves() -> Option<Library> {
-    match llvm_assemble_text(MOVES) {
-        Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-        Err(AssembleError::Missing(why)) => {
-            println!("SKIPPED: {why}");
-            None
-        }
-        Err(error) => panic!("the moves: {error:?}"),
-    }
+/// The library.
+fn moves() -> Library {
+    Library::from_air(&llvm_assemble_text(MOVES)).expect("the library")
 }
 
 /// A Shared buffer of `bytes` in a block of its own.
@@ -150,20 +141,12 @@ fn moved(
     let buffer = shared(name, device, before);
     let args: Vec<u8> = args.iter().flat_map(|a| a.to_le_bytes()).collect();
     let args = shared(name, device, &args);
-    let queue = device.new_command_queue(1).expect("a queue");
-    let command_buffer = queue.command_buffer().expect("a command buffer");
-    let mut encoder =
-        (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-    encoder.set_compute_pipeline_state(state).expect("a state");
-    (encoder.set_buffer(Some(&buffer), BOUND as u64, 0)).expect("the bytes");
-    (encoder.set_buffer(Some(&args), 0, 1)).expect("the arguments");
-    (encoder.set_buffer(Some(&buffer), BOUND_TOO as u64, 2)).expect("the bytes again");
-    (encoder.dispatch_threads([1, 1, 1], [1, 1, 1]))
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
-    encoder.end_encoding();
-    command_buffer.commit().expect("a commit");
-    finished(name, &command_buffer);
-    assert_eq!(command_buffer.error(), None, "{name}");
+    dispatched(name, device, state, |encoder| {
+        encoder.set_buffer(Some(&buffer), BOUND as u64, 0)?;
+        encoder.set_buffer(Some(&args), 0, 1)?;
+        encoder.set_buffer(Some(&buffer), BOUND_TOO as u64, 2)?;
+        encoder.dispatch_threads([1, 1, 1], [1, 1, 1])
+    });
     let contents = (buffer.contents()).expect("a Shared buffer").cast::<u8>();
     (0..before.len())
         // SAFETY: the buffer is alive and holds the byte, and its work completed.
@@ -210,11 +193,8 @@ fn check(name: &str, device: &Device, library: &Library) {
 /// The moves in the device's own form.
 #[test]
 fn every_device_moves_overlapping_bytes_from_before_a_bound_address() {
-    let Some(library) = moves() else {
-        return;
-    };
-    let test = Label::MovesWithinABuffer;
-    each_device_with(test, DeviceOptions::default, |name, _, device| {
+    let library = moves();
+    each_device_with(DeviceOptions::default, |name, _, device| {
         check(name, &device, &library);
     });
 }
@@ -223,9 +203,7 @@ fn every_device_moves_overlapping_bytes_from_before_a_bound_address() {
 /// doc).
 #[test]
 fn every_device_moves_overlapping_bytes_from_before_a_bound_view_s_address() {
-    let Some(library) = moves() else {
-        return;
-    };
+    let library = moves();
     let raised = || DeviceOptions {
         described: Some(|mut description| {
             description.limits.max_storage_buffer_range = u32::MAX;
@@ -233,9 +211,9 @@ fn every_device_moves_overlapping_bytes_from_before_a_bound_view_s_address() {
         }),
         ..DeviceOptions::default()
     };
-    each_device_with(Label::MovesWithinABoundView, raised, |name, _, device| {
+    each_device_with(raised, |name, _, device| {
         if !device.translator().profile().binds_kernel_buffers() {
-            println!("SKIPPED: {name}: binds no kernel buffer");
+            skipped(name, "binds no kernel buffer");
             return;
         }
         check(name, &device, &library);

@@ -20,16 +20,16 @@
 //! as images of their own, which the host's bytes over their range leave as they were.
 //! A block-compressed texture no write reached is sampled: a texture of its own as zeroed blocks,
 //! and one in a Private heap, whose bytes are undefined, as some texel of its format.
-//!
-//! `llvm-as` assembles the kernels; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::device::lock;
     use crate::tests::command::on_device::{
-        each_device, each_device_in_both_forms, finished, shared_event, PATIENCE,
+        dispatched_on, each_device, each_device_in_both_forms, finished, private_heap_of, ran,
+        shared_event, within, PATIENCE,
     };
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::{half_bits, put, texels_of};
+    use crate::tests::skips::skipped;
     use crate::texture::TextureObject;
     use crate::{
         CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineDescriptor,
@@ -38,34 +38,17 @@ mod on_device {
         SamplerDescriptor, SamplerMinMagFilter, SamplerState, StageSource, StorageMode, Texture,
         TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
 
     /// The source's side; the middle texture's is half of it.
     const SIDE: u32 = 8;
     /// The constexpr sampler's index the test gives `sample_up`.
     const CONSTEXPR: u32 = 2;
 
-    /// The harness's library, or None where `llvm-as` is missing.
-    fn library() -> Option<Library> {
-        match llvm_assemble(&fixtures_dir().join("harness/workloads.ll")) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("workloads.ll: {error:?}"),
-        }
-    }
-
-    /// `x`'s `half` bits, for a value a `half` holds exactly: zero, or a normal one.
-    fn half(x: f32) -> u16 {
-        if x == 0.0 {
-            return 0;
-        }
-        let bits = x.to_bits();
-        let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-        assert!((1..31).contains(&exponent) && bits & 0x1fff == 0, "{x}");
-        ((bits >> 16) & 0x8000) as u16 | ((exponent as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+    /// The harness's library.
+    fn library() -> Library {
+        Library::from_air(&llvm_assemble(&fixtures_dir().join("harness/workloads.ll")))
+            .expect("the library")
     }
 
     /// The `float` of `half` bits `h` of a zero or a normal value.
@@ -92,22 +75,7 @@ mod on_device {
 
     /// The texels of `texture`, `side` a side, as `float`s, four a texel.
     fn texels(texture: &Texture, side: u32) -> Vec<f32> {
-        let mut bytes = vec![0u8; (side * side * 8) as usize];
-        let whole = Region {
-            origin: [0; 3],
-            size: [side, side, 1],
-        };
-        texture
-            .get_bytes(
-                &mut bytes,
-                u64::from(side * 8),
-                u64::from(side * side * 8),
-                whole,
-                0,
-                0,
-            )
-            .expect("the texels");
-        bytes
+        texels_of(texture, 0, 0, (side * side * 8) as usize)
             .as_chunks::<2>()
             .0
             .iter()
@@ -143,23 +111,17 @@ mod on_device {
     }
 
     /// Writes every texel of `source`, `SIDE` a side, [`texel`].
-    fn fill(name: &str, source: &Texture) {
-        fill_with(name, source, texel);
+    fn fill(source: &Texture) {
+        fill_with(source, texel);
     }
 
     /// Writes every texel `(x, y)` of `source`, `SIDE` a side, `texel(x, y)`.
-    fn fill_with(name: &str, source: &Texture, texel: fn(u32, u32) -> [f32; 4]) {
+    fn fill_with(source: &Texture, texel: fn(u32, u32) -> [f32; 4]) {
         let bytes: Vec<u8> = (0..SIDE)
             .flat_map(|y| (0..SIDE).flat_map(move |x| texel(x, y)))
-            .flat_map(|v| half(v).to_le_bytes())
+            .flat_map(|v| half_bits(v).to_le_bytes())
             .collect();
-        let whole = Region {
-            origin: [0; 3],
-            size: [SIDE, SIDE, 1],
-        };
-        let (row, image) = (u64::from(SIDE * 8), u64::from(SIDE * SIDE * 8));
-        (source.replace_region(whole, 0, 0, crate::HostBytes::from(&bytes[..]), row, image))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        put(source, 0, 0, &bytes);
     }
 
     /// What `sample_down` writes of the source: each texel of a texture half its side the mean of
@@ -202,9 +164,7 @@ mod on_device {
     ) {
         let command_buffer = queue.command_buffer().expect("a command buffer");
         encode_down(name, &command_buffer, pass, textures);
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert!(command_buffer.error().is_none(), "{name}");
+        ran(name, &command_buffer);
     }
 
     /// Encodes one dispatch of `sample_down` (`down`) into `command_buffer`, sampling `source`,
@@ -263,20 +223,11 @@ mod on_device {
         up: &ComputePipelineState,
         [middle, output]: [&Texture; 2],
     ) -> Vec<f32> {
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder = command_buffer
-            .compute_command_encoder(DispatchType::Serial)
-            .expect("an encoder");
-        encoder.set_compute_pipeline_state(up).expect("up");
-        encoder.set_texture(Some(middle), 0).expect("middle");
-        encoder.set_texture(Some(output), 1).expect("output");
-        encoder
-            .dispatch_threads([SIDE, SIDE, 1], [4, 4, 1])
-            .unwrap_or_else(|error| panic!("{name}: sample_up: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert!(command_buffer.error().is_none(), "{name}");
+        dispatched_on(name, queue, up, |encoder| {
+            encoder.set_texture(Some(middle), 0)?;
+            encoder.set_texture(Some(output), 1)?;
+            encoder.dispatch_threads([SIDE, SIDE, 1], [4, 4, 1])
+        });
         texels(output, SIDE)
     }
 
@@ -313,10 +264,8 @@ mod on_device {
 
     #[test]
     fn every_device_samples_through_runtime_and_constexpr_samplers() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SamplingRuntimeAndConstexpr, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let counters = device.counters();
             let _grants = [
                 (IndexClass::Texture, 4096),
@@ -332,7 +281,7 @@ mod on_device {
             let source = texture(&device, SIDE, read, 4096);
             let middle = texture(&device, SIDE / 2, read | TextureUsage::SHADER_WRITE, 1);
             let output = texture(&device, SIDE, read | TextureUsage::SHADER_WRITE, 2);
-            fill(name, &source);
+            fill(&source);
             let mut linear = SamplerDescriptor::new();
             linear.min_filter = SamplerMinMagFilter::Linear;
             linear.mag_filter = SamplerMinMagFilter::Linear;
@@ -409,9 +358,7 @@ mod on_device {
                 .dispatch_threads([SIDE, SIDE, 1], [4, 4, 1])
                 .unwrap_or_else(|error| panic!("{name}: sample_up: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert!(command_buffer.error().is_none(), "{name}");
+            ran(name, &command_buffer);
 
             let mean = means();
             let got = texels(&middle, half_side);
@@ -435,10 +382,8 @@ mod on_device {
     /// the linear filter's mean of the first.
     #[test]
     fn every_device_makes_a_texture_of_any_usage_at_any_index() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SamplingAnyUsageAtAnyIndex, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let range = IndexClass::Texture.range();
             let _grants = [
                 (IndexClass::Texture, range.start, range.end - range.start),
@@ -459,7 +404,7 @@ mod on_device {
                 [2, 5000],
                 "{name}"
             );
-            fill(name, &source);
+            fill(&source);
             let sampler = linear(name, &device, 1);
             let down = down_state(name, &device, &library);
             let queue = device.new_command_queue(4).expect("a queue");
@@ -483,10 +428,8 @@ mod on_device {
     /// still `Refusal::TextureIndex`.
     #[test]
     fn every_device_samples_and_writes_a_texture_through_its_views() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SamplingThroughViews, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let counters = device.counters();
             let _grants = [
                 (IndexClass::Texture, 4096, 4),
@@ -528,7 +471,7 @@ mod on_device {
                 [0, 0, 4096, 4097, 4098, 1, 2],
                 "{name}: the indices"
             );
-            fill(name, &source);
+            fill(&source);
             let sampler = linear(name, &device, 1);
             let down = down_state(name, &device, &library);
             let queue = device.new_command_queue(4).expect("a queue");
@@ -538,13 +481,7 @@ mod on_device {
             assert!(near(&got, &want), "{name}: 4096 into 1: {got:?} {want:?}");
             let half_side = SIDE / 2;
             let zeros = vec![0u8; (half_side * half_side * 8) as usize];
-            let whole = Region {
-                origin: [0; 3],
-                size: [half_side, half_side, 1],
-            };
-            let (row, image) = (u64::from(half_side * 8), zeros.len() as u64);
-            (target.replace_region(whole, 0, 0, crate::HostBytes::from(&zeros[..]), row, image))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&target, 0, 0, &zeros);
             let got = texels(&target, half_side);
             assert!(got.iter().all(|&v| v == 0.0), "{name}: zeroed {got:?}");
             sample_down(name, &queue, (&down, &sampler), [&of_twin, &written_twin]);
@@ -589,12 +526,10 @@ mod on_device {
     /// texture over a buffer placed in the heap past them reads the bytes the host wrote there.
     #[test]
     fn every_device_samples_textures_placed_in_a_shared_heap() {
-        let Some(library) = library() else {
-            return;
-        };
+        let library = library();
         // Each device's size answers in its own form, by its name.
         let mut answers = std::collections::HashMap::new();
-        each_device_in_both_forms(Label::SamplingSharedHeap, |name, _, device| {
+        each_device_in_both_forms(|name, _, device| {
             let core = device.core();
             let counters = device.counters();
             let unified = device.has_unified_memory();
@@ -701,7 +636,7 @@ mod on_device {
             if source_fit.align > 1 {
                 refused(source_fit.align / 2, "off the alignment");
             }
-            fill(name, &source);
+            fill(&source);
             let written: Vec<f32> = (0..SIDE)
                 .flat_map(|y| (0..SIDE).flat_map(move |x| texel(x, y)))
                 .collect();
@@ -743,7 +678,7 @@ mod on_device {
                 for x in 0..SIDE {
                     for (c, value) in texel(x, y as u32).into_iter().enumerate() {
                         let at = (x as usize * 4 + c) * 2;
-                        row[at..at + 2].copy_from_slice(&half(value).to_le_bytes());
+                        row[at..at + 2].copy_from_slice(&half_bits(value).to_le_bytes());
                     }
                 }
             }
@@ -772,10 +707,8 @@ mod on_device {
     /// alive and the validation layer silent.
     #[test]
     fn every_device_samples_a_block_compressed_texture_nothing_wrote() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SamplingUnwrittenBlocks, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let _grants = [(IndexClass::Texture, 1, 3), (IndexClass::Sampler, 1, 1)].map(
                 |(class, first, count)| {
                     (device.grant_indices(class, first, count))
@@ -789,19 +722,13 @@ mod on_device {
             let own = match device.new_texture(&d, Some(1)) {
                 Ok(texture) => texture,
                 Err(Error::Unsupported(Gap::TextureFormat { .. })) => {
-                    println!("SKIPPED: {name}: no BC1 texture on this device");
+                    skipped(name, "no BC1 texture on this device");
                     return;
                 }
                 Err(error) => panic!("{name}: BC1: {error}"),
             };
             let queue = device.new_command_queue(4).expect("a queue");
-            let block = (device.take_block(MemoryClass::Private, 1 << 20))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let heap = HeapRange {
-                block: block.id,
-                offset: 0,
-                len: 1 << 20,
-            };
+            let (block, heap) = private_heap_of(name, &device, 1 << 20);
             let under = (device.new_heap_buffer(heap, 0, heap.len))
                 .unwrap_or_else(|error| panic!("{name}: the heap's bytes: {error}"));
             let dirty = queue.command_buffer().expect("a command buffer");
@@ -820,7 +747,7 @@ mod on_device {
             let down = down_state(name, &device, &library);
             // What the kernel wrote of the target: the first half of each side.
             let sampled = |source: &Texture| -> Vec<f32> {
-                fill_with(name, &target, |_, _| [2.0; 4]);
+                fill_with(&target, |_, _| [2.0; 4]);
                 sample_down(name, &queue, (&down, &sampler), [source, &target]);
                 let (row, half) = (SIDE as usize * 4, SIDE as usize / 2);
                 (texels(&target, SIDE).chunks(row).take(half))
@@ -854,10 +781,8 @@ mod on_device {
     #[test]
     fn every_device_gives_an_index_to_the_texture_placed_there_last() {
         const AT: u32 = 3;
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SamplingIndexPlacedLast, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let counters = device.counters();
             let range = IndexClass::Texture.range();
             let _grants = [
@@ -872,7 +797,7 @@ mod on_device {
             let read = TextureUsage::SHADER_READ;
             let write = read | TextureUsage::SHADER_WRITE;
             let source = texture(&device, SIDE, read, 5000);
-            fill(name, &source);
+            fill(&source);
             let target = texture(&device, SIDE / 2, write, range.end - 1);
             let sampler = linear(name, &device, 1);
             let down = down_state(name, &device, &library);
@@ -884,7 +809,7 @@ mod on_device {
                 .collect();
 
             let d = texture(&device, SIDE, write, AT);
-            fill(name, &d);
+            fill(&d);
             let a = texture(&device, SIDE, read, AT);
             assert_eq!(counters.gauges().descriptor_slots, slots + 4, "{name}");
             pass([&source, &d]);
@@ -900,7 +825,7 @@ mod on_device {
                 [0.25, 0.5, 0.75, 1.0]
             }
             let b = texture(&device, SIDE, write, AT);
-            fill_with(name, &b, flat);
+            fill_with(&b, flat);
             drop(a);
             assert_eq!(counters.gauges().descriptor_slots, slots + 4, "{name}");
             pass([&b, &target]);
@@ -946,71 +871,66 @@ mod on_device {
     /// last state that numbers the constexpr sampler.
     #[test]
     fn every_device_gives_a_constexpr_sampler_s_index_to_the_object_placed_there_last() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(
-            Label::SamplingConstexprIndexPlacedLast,
-            |name, _, device| {
-                let counters = device.counters();
-                let _grants = [IndexClass::Texture, IndexClass::Sampler].map(|class| {
-                    (device.grant_indices(class, 1, 4))
-                        .unwrap_or_else(|error| panic!("{name}: {error}"))
-                });
-                let read = TextureUsage::SHADER_READ;
-                let write = read | TextureUsage::SHADER_WRITE;
-                let source = texture(&device, SIDE, read, 1);
-                let middle = texture(&device, SIDE / 2, write, 2);
-                let output = texture(&device, SIDE, write, 3);
-                fill(name, &source);
-                let sampler = linear(name, &device, 1);
-                let down = down_state(name, &device, &library);
-                let queue = device.new_command_queue(4).expect("a queue");
-                sample_down(name, &queue, (&down, &sampler), [&source, &middle]);
-                let mean = means();
-                let linear_up = upsampled(&mean);
-                // Nearest: each texel the middle texel it lies in.
-                let half_side = SIDE / 2;
-                let nearest_up: Vec<f32> = (0..SIDE)
-                    .flat_map(|y| (0..SIDE).flat_map(move |x| (0..4).map(move |c| (x, y, c))))
-                    .map(|(x, y, c)| mean[(4 * ((y / 2) * half_side + x / 2) + c) as usize])
-                    .collect();
-                let up_pass =
-                    |up: &ComputePipelineState| sample_up(name, &queue, up, [&middle, &output]);
+        let library = library();
+        each_device(|name, _, device| {
+            let counters = device.counters();
+            let _grants = [IndexClass::Texture, IndexClass::Sampler].map(|class| {
+                (device.grant_indices(class, 1, 4))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+            });
+            let read = TextureUsage::SHADER_READ;
+            let write = read | TextureUsage::SHADER_WRITE;
+            let source = texture(&device, SIDE, read, 1);
+            let middle = texture(&device, SIDE / 2, write, 2);
+            let output = texture(&device, SIDE, write, 3);
+            fill(&source);
+            let sampler = linear(name, &device, 1);
+            let down = down_state(name, &device, &library);
+            let queue = device.new_command_queue(4).expect("a queue");
+            sample_down(name, &queue, (&down, &sampler), [&source, &middle]);
+            let mean = means();
+            let linear_up = upsampled(&mean);
+            // Nearest: each texel the middle texel it lies in.
+            let half_side = SIDE / 2;
+            let nearest_up: Vec<f32> = (0..SIDE)
+                .flat_map(|y| (0..SIDE).flat_map(move |x| (0..4).map(move |c| (x, y, c))))
+                .map(|(x, y, c)| mean[(4 * ((y / 2) * half_side + x / 2) + c) as usize])
+                .collect();
+            let up_pass =
+                |up: &ComputePipelineState| sample_up(name, &queue, up, [&middle, &output]);
 
-                let slots = counters.gauges().descriptor_slots;
-                let up = up_state(name, &device, &library);
-                assert_eq!(counters.gauges().descriptor_slots, slots + 1, "{name}");
-                let got = up_pass(&up);
-                assert!(
-                    near(&got, &linear_up),
-                    "{name}: the constexpr sampler {got:?}"
-                );
+            let slots = counters.gauges().descriptor_slots;
+            let up = up_state(name, &device, &library);
+            assert_eq!(counters.gauges().descriptor_slots, slots + 1, "{name}");
+            let got = up_pass(&up);
+            assert!(
+                near(&got, &linear_up),
+                "{name}: the constexpr sampler {got:?}"
+            );
 
-                let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), CONSTEXPR))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                assert_eq!(counters.gauges().descriptor_slots, slots + 1, "{name}");
-                let got = up_pass(&up);
-                assert!(
-                    near(&got, &nearest_up),
-                    "{name}: the sampler state made over it {got:?}"
-                );
+            let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), CONSTEXPR))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(counters.gauges().descriptor_slots, slots + 1, "{name}");
+            let got = up_pass(&up);
+            assert!(
+                near(&got, &nearest_up),
+                "{name}: the sampler state made over it {got:?}"
+            );
 
-                let again = up_state(name, &device, &library);
-                assert_eq!(counters.gauges().descriptor_slots, slots + 1, "{name}");
-                let got = up_pass(&up);
-                assert!(near(&got, &linear_up), "{name}: taken back {got:?}");
-                drop(nearest);
-                let got = up_pass(&again);
-                assert!(
-                    near(&got, &linear_up),
-                    "{name}: once the sampler state went {got:?}"
-                );
-                drop((up, again));
-                assert_eq!(counters.gauges().descriptor_slots, slots, "{name}");
-                drop((queue, down, sampler, source, middle, output));
-            },
-        );
+            let again = up_state(name, &device, &library);
+            assert_eq!(counters.gauges().descriptor_slots, slots + 1, "{name}");
+            let got = up_pass(&up);
+            assert!(near(&got, &linear_up), "{name}: taken back {got:?}");
+            drop(nearest);
+            let got = up_pass(&again);
+            assert!(
+                near(&got, &linear_up),
+                "{name}: once the sampler state went {got:?}"
+            );
+            drop((up, again));
+            assert_eq!(counters.gauges().descriptor_slots, slots, "{name}");
+            drop((queue, down, sampler, source, middle, output));
+        });
     }
 
     /// The owner rule over objects the program released while work that used them is pending: a
@@ -1025,10 +945,8 @@ mod on_device {
     #[test]
     fn every_device_gives_a_released_object_s_index_to_the_next_at_once() {
         const AT: u32 = 3;
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SamplingReleasedIndexNext, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let counters = device.counters();
             let _grants =
                 [(IndexClass::Texture, 8), (IndexClass::Sampler, 1)].map(|(class, count)| {
@@ -1041,7 +959,7 @@ mod on_device {
                 [0.5, 0.25, 0.75, 1.0]
             }
             let a = texture(&device, SIDE, read, AT);
-            fill_with(name, &a, flat);
+            fill_with(&a, flat);
             let [first, second] = [5, 6].map(|index| texture(&device, SIDE / 2, write, index));
             let sa = linear(name, &device, 1);
             let down = down_state(name, &device, &library);
@@ -1062,7 +980,7 @@ mod on_device {
             );
             drop((a, sa));
             let b = texture(&device, SIDE, read, AT);
-            fill(name, &b);
+            fill(&b);
             let sb = linear(name, &device, 1);
             assert_eq!(counters.gauges().descriptor_slots, slots, "{name}");
             sample_down(name, &other, (&down, &sb), [&b, &second]);
@@ -1099,6 +1017,61 @@ mod on_device {
         });
     }
 
+    /// The owner rule over a texture the program released while a command buffer that samples it
+    /// was encoded, and never commits: texture B, made at A's index, is what the index reads
+    /// before and after the command buffer is dropped, and A with it. An index whose texture goes
+    /// so, with none made after it, is free: the descriptor-slot gauge falls by it.
+    #[test]
+    fn every_device_keeps_the_next_texture_at_an_index_its_uncommitted_work_named() {
+        const AT: u32 = 3;
+        let library = library();
+        each_device(|name, _, device| {
+            let counters = device.counters();
+            let _grants =
+                [(IndexClass::Texture, 8), (IndexClass::Sampler, 1)].map(|(class, count)| {
+                    (device.grant_indices(class, 1, count))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"))
+                });
+            let read = TextureUsage::SHADER_READ;
+            fn flat(_: u32, _: u32) -> [f32; 4] {
+                [0.5, 0.25, 0.75, 1.0]
+            }
+            let write = read | TextureUsage::SHADER_WRITE;
+            let target = texture(&device, SIDE / 2, write, 5);
+            let sampler = linear(name, &device, 1);
+            let down = down_state(name, &device, &library);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let slots = || counters.gauges().descriptor_slots;
+            let base = slots();
+            // A texture at the index, sampled by a command buffer the test drops uncommitted.
+            let encoded = || {
+                let a = texture(&device, SIDE, read, AT);
+                fill_with(&a, flat);
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                encode_down(name, &command_buffer, (&down, &sampler), [&a, &target]);
+                command_buffer
+            };
+            let uncommitted = encoded();
+            let b = texture(&device, SIDE, read, AT);
+            fill(&b);
+            let reads_b = |when: &str| {
+                assert_eq!(slots(), base + 1, "{name}: {when}: the index held once");
+                sample_down(name, &queue, (&down, &sampler), [&b, &target]);
+                let got = texels(&target, SIDE / 2);
+                assert!(near(&got, &means()), "{name}: {when}: {got:?}");
+            };
+            reads_b("while the command buffer is open");
+            drop(uncommitted);
+            reads_b("once it is dropped");
+            // The index's own texture gone last, with no command buffer and through one.
+            drop(b);
+            within("B's index free", || slots() == base);
+            drop(encoded());
+            within("A's index free", || slots() == base);
+            println!("{name}: an index named by work never committed goes to the next texture");
+        });
+    }
+
     /// An equal sampler state made at the index of one the program released, while a command
     /// buffer that samples through that index is held from completing, writes no element of the
     /// sampler arrays and makes no device sampler: the command buffer waits on an event ahead of
@@ -1108,10 +1081,8 @@ mod on_device {
     #[test]
     fn every_device_writes_no_element_for_an_equal_sampler_at_an_index_work_reads() {
         const AT: u32 = 3;
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SamplingEqualSamplerHeld, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let counters = device.counters();
             let _grants =
                 [(IndexClass::Texture, 8), (IndexClass::Sampler, 1)].map(|(class, count)| {
@@ -1120,7 +1091,7 @@ mod on_device {
                 });
             let read = TextureUsage::SHADER_READ;
             let a = texture(&device, SIDE, read, AT);
-            fill(name, &a);
+            fill(&a);
             let target = texture(&device, SIDE / 2, read | TextureUsage::SHADER_WRITE, 5);
             let sa = linear(name, &device, 1);
             let down = down_state(name, &device, &library);
@@ -1174,10 +1145,8 @@ mod on_device {
     /// the state took: the same state is made once the samplers have room.
     #[test]
     fn every_device_refuses_a_constexpr_sampler_past_its_samplers() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SamplingConstexprRefused, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let _grant = device
                 .grant_indices(IndexClass::Sampler, 1, 4)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1221,10 +1190,8 @@ mod on_device {
     /// call made: no wait, the same texels.
     #[test]
     fn every_device_runs_an_image_only_kernel_in_square_workgroups() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::Square, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let counters = device.counters();
             for (class, first) in [
                 (IndexClass::Texture, 4096),
@@ -1244,22 +1211,9 @@ mod on_device {
             let fill = |texture: &Texture, side: u32, value: [f32; 4]| {
                 let bytes: Vec<u8> = (0..side * side)
                     .flat_map(|_| value)
-                    .flat_map(|v| half(v).to_le_bytes())
+                    .flat_map(|v| half_bits(v).to_le_bytes())
                     .collect();
-                let whole = Region {
-                    origin: [0; 3],
-                    size: [side, side, 1],
-                };
-                texture
-                    .replace_region(
-                        whole,
-                        0,
-                        0,
-                        crate::HostBytes::from(&bytes[..]),
-                        u64::from(side * 8),
-                        u64::from(side * side * 8),
-                    )
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                put(texture, 0, 0, &bytes);
             };
             fill(&source, SIDE, texel);
             fill(&output, OUT, [0.0; 4]);
@@ -1305,23 +1259,12 @@ mod on_device {
                     );
                 }
                 let before = counters.metrics();
-                let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = command_buffer
-                    .compute_command_encoder(DispatchType::Serial)
-                    .expect("an encoder");
-                encoder.set_compute_pipeline_state(&down).expect("down");
-                encoder.set_texture(Some(&source), 0).expect("source");
-                encoder.set_texture(Some(&output), 1).expect("output");
-                encoder
-                    .set_sampler_state(Some(&sampler), 0)
-                    .expect("sampler");
-                encoder
-                    .dispatch_threads([grid[0], grid[1], depth], [4, 4, 1])
-                    .unwrap_or_else(|error| panic!("{name}: {depth} deep: {error}"));
-                encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert!(command_buffer.error().is_none(), "{name}: {depth} deep");
+                dispatched_on(&format!("{name}: {depth} deep"), &queue, &down, |encoder| {
+                    encoder.set_texture(Some(&source), 0)?;
+                    encoder.set_texture(Some(&output), 1)?;
+                    encoder.set_sampler_state(Some(&sampler), 0)?;
+                    encoder.dispatch_threads([grid[0], grid[1], depth], [4, 4, 1])
+                });
                 let after = counters.metrics();
                 assert_eq!(
                     after.first_use_waits - before.first_use_waits,

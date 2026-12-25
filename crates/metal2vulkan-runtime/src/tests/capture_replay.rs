@@ -189,19 +189,21 @@ fn a_capture_s_version_moves_with_what_it_means() {
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::counters::Site;
     use crate::fault::RangeKind;
     use crate::floor::DriverBug;
     use crate::memory::{MakerTest, Memory};
+    use crate::tests::command::on_device::idle_clock_held;
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::import::on_device::{free, host_memory, releasing};
+    use crate::tests::import::on_device::HostImport;
+    use crate::tests::skips::skipped;
     use crate::{
         BlockCaptureInfo, Buffer, BufferLayout, Device, DeviceOptions, Error, Gauges, IndexClass,
         Limit, MemoryClass, PhysicalDevice, PixelFormat, Refusal, ReplayDiffers, ReplayGap,
         TextureDescriptor, TexturePlace, TextureType, Unreplayable,
     };
-    use std::sync::atomic::Ordering;
+    use std::process::{Command, ExitStatus};
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -241,7 +243,7 @@ mod on_device {
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
-            let device = Device::new(physical, DeviceOptions::default())
+            let device = Device::new(physical, idle_clock_held())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let core = device.core();
             core.pool.await_internals();
@@ -469,18 +471,10 @@ mod on_device {
         for (name, physical) in &devices {
             let device = Device::new(physical, DeviceOptions::default())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
-                println!("capture_replay: {name}: imports no host memory");
+            let Some(host) = HostImport::sized(name, &device, 64 << 10) else {
                 continue;
             };
-            let len = (64u64 << 10).next_multiple_of(alignment);
-            let (pointer, mapping) = host_memory(len, alignment);
-            let (release, released) = releasing();
-            // SAFETY: the memory is the test's, allocated until it frees it after the import's
-            // release.
-            let (import, _) = unsafe { device.import_host_memory(pointer, len, release) }
-                .unwrap_or_else(|error| panic!("{name}: an import: {error}"));
-            let captured = import.capture_info();
+            let captured = host.block.capture_info();
             println!("capture_replay: {name}: an import's capture answered {captured:?}");
             match (device.buffer_device_address_capture_replay(), &captured) {
                 (
@@ -492,11 +486,7 @@ mod on_device {
                 | (false, Err(Error::Limit(Limit::NoCaptureReplay { .. }))) => {}
                 _ => panic!("{name}: an import's capture: {captured:?}"),
             }
-            drop(import);
-            wait_until(name, "the import's release", || {
-                released.load(Ordering::SeqCst)
-            });
-            free(mapping);
+            host.end(&device);
         }
     }
 
@@ -521,7 +511,7 @@ mod on_device {
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
-            let device = Device::new(physical, DeviceOptions::default())
+            let device = Device::new(physical, idle_clock_held())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let core = device.core();
             core.pool.await_internals();
@@ -666,7 +656,7 @@ mod on_device {
         let device = Device::new(physical, DeviceOptions::default())
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         if !device.buffer_device_address_capture_replay() {
-            println!("capture_replay: {name}: no capture and replay, nothing taken again");
+            skipped(name, "no capture and replay");
             return None;
         }
         let blocks: Vec<crate::Block> = (TAKES.iter())
@@ -741,7 +731,7 @@ mod on_device {
             // Never quiet meanwhile, and the zero source made: the thread allocates and frees
             // nothing.
             let _clock = core.pool.hold_idle_clock();
-            wait_until(name, "the zero source", || core.filler.get().is_some());
+            wait_until(name, "the zero source", || core.zero_source.get().is_some());
             own_memory(name, &device, &replayed);
         }
         let after = (device.take_block(MemoryClass::Shared, 1))
@@ -801,14 +791,13 @@ mod on_device {
                 RangeKind::RingBlock => rings += 1,
                 RangeKind::Import
                 | RangeKind::Export(_)
-                | RangeKind::Surface
                 | RangeKind::Sparse
                 | RangeKind::Preprocess => {
                     panic!("{name}: memory a replay could meet and not give up: {span:?}")
                 }
             }
         }
-        let zero_source = usize::from(core.filler.get().is_some());
+        let zero_source = usize::from(core.zero_source.get().is_some());
         assert_eq!(
             device.counters().gauges().blocks as usize,
             live.len() + zero_source,
@@ -834,7 +823,7 @@ mod on_device {
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
             for ring in [false, true] {
-                let device = Device::new(physical, DeviceOptions::default())
+                let device = Device::new(physical, idle_clock_held())
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 let core = device.core();
                 // Never quiet by the clock, so what the thread does not make is the replays' doing.
@@ -945,7 +934,7 @@ mod on_device {
             park.wait();
             drop(device);
             let Some(capture) = captured else {
-                println!("capture_replay: {name}: no capture and replay, nothing taken again");
+                skipped(name, "no capture and replay");
                 continue;
             };
             let device = Device::new(physical, DeviceOptions::default())
@@ -971,8 +960,8 @@ mod on_device {
     /// again, its identity and them.
     const REPLAY_CHILD: &str = "M2V_CAPTURE_REPLAY_CHILD";
 
-    /// A capture as its numbers, and back: what a consumer keeps of one across a process's end.
-    fn kept(capture: &BlockCaptureInfo) -> [u64; 8] {
+    /// A capture as its numbers: what a consumer keeps of one across a process's end.
+    pub(crate) fn numbers_of(capture: &BlockCaptureInfo) -> [u64; 8] {
         [
             (capture.class == MemoryClass::Shared).into(),
             capture.alloc_len,
@@ -983,6 +972,40 @@ mod on_device {
             capture.opaque_memory_address,
             capture.imported.into(),
         ]
+    }
+
+    /// The capture whose numbers ([`numbers_of`]) `next` gives in their order.
+    pub(crate) fn capture_of(next: &mut impl FnMut() -> u64) -> BlockCaptureInfo {
+        BlockCaptureInfo {
+            class: match next() {
+                1 => MemoryClass::Shared,
+                _ => MemoryClass::Private,
+            },
+            alloc_len: next(),
+            offset: next(),
+            len: next(),
+            gpu_address: next(),
+            opaque_buffer_address: next(),
+            opaque_memory_address: next(),
+            imported: next() == 1,
+        }
+    }
+
+    /// Runs the test at the path `test` alone in a process of its own, with `text` in the variable
+    /// `variable`, and prints what it printed: that, and how the process ended.
+    pub(crate) fn child(test: &str, variable: &str, text: &str) -> (String, ExitStatus) {
+        let output = Command::new(std::env::current_exe().expect("the test executable"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(variable, text)
+            .output()
+            .expect("a child");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        println!("{text}");
+        (text, output.status)
     }
 
     /// In a process of its own ([`REPLAY_CHILD`]): the captures of a device of the process that
@@ -996,21 +1019,7 @@ mod on_device {
         let mut next = || words.next().expect("a word");
         let place = next() as usize;
         let identity: Vec<u8> = (0..next()).map(|_| next() as u8).collect();
-        let captures: Vec<BlockCaptureInfo> = (0..next())
-            .map(|_| BlockCaptureInfo {
-                class: match next() {
-                    1 => MemoryClass::Shared,
-                    _ => MemoryClass::Private,
-                },
-                alloc_len: next(),
-                offset: next(),
-                len: next(),
-                gpu_address: next(),
-                opaque_buffer_address: next(),
-                opaque_memory_address: next(),
-                imported: next() == 1,
-            })
-            .collect();
+        let captures: Vec<_> = (0..next()).map(|_| capture_of(&mut next)).collect();
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         let (name, physical) = &devices[place];
@@ -1025,7 +1034,6 @@ mod on_device {
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
-        let executable = std::env::current_exe().expect("the test executable");
         for (place, (name, physical)) in devices.iter().enumerate() {
             let Some((captures, identity)) = captured(name, physical) else {
                 continue;
@@ -1034,29 +1042,17 @@ mod on_device {
                 .into_iter()
                 .chain(identity.iter().map(|&byte| byte.into()))
                 .chain([captures.len() as u64])
-                .chain(captures.iter().flat_map(kept))
+                .chain(captures.iter().flat_map(numbers_of))
                 .map(|word| word.to_string())
                 .collect();
-            let output = std::process::Command::new(&executable)
-                .args([
-                    "--exact",
-                    "tests::capture_replay::on_device::replay_child",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(REPLAY_CHILD, words.join(","))
-                .output()
-                .expect("a child");
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+            let (text, status) = child(
+                "tests::capture_replay::on_device::replay_child",
+                REPLAY_CHILD,
+                &words.join(","),
             );
-            println!("{text}");
             assert!(
-                output.status.success() && text.contains("taken again at their device addresses"),
-                "{name}: the new process: {:?}",
-                output.status
+                status.success() && text.contains("taken again at their device addresses"),
+                "{name}: the new process: {status:?}"
             );
         }
     }

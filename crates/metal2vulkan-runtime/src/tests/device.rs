@@ -35,6 +35,31 @@ fn the_handles_cross_threads() {
     send_sync::<SharedEvent>();
 }
 
+/// Each thread of the runtime's that may enter a driver's compiler has `COMPILE_STACK`: the helper
+/// that makes a render state's other form, the one thread `render.rs` starts, and in `device.rs`
+/// the threads that run the consumer's handlers and listeners, which may make a pipeline state. The
+/// sources are read, as no call answers a running thread's stack on every OS.
+#[test]
+fn the_threads_that_may_compile_have_the_compile_stack() {
+    let render = include_str!("../render.rs");
+    let device = include_str!("../device.rs");
+    let helper = (render.split_once("thread::Builder::new()"))
+        .and_then(|(_, rest)| rest.split_once("spawn_scoped"))
+        .expect("the helper's start");
+    assert!(helper
+        .0
+        .contains(".stack_size(crate::device::COMPILE_STACK)"));
+    assert!(!helper.1.contains("thread::Builder::new()"), "one thread");
+    let handlers = (device.split_once("fn spawn(name"))
+        .and_then(|(_, rest)| rest.split_once("start(builder"))
+        .expect("a runtime thread's start");
+    assert!(handlers
+        .0
+        .contains("let hands_on = role == Role::Submit || role.completes();"));
+    assert!(handlers.0.contains("if hands_on {"));
+    assert!(handlers.0.contains("stack_size(COMPILE_STACK)"));
+}
+
 /// A buffer's, a texture's and a sampler state's handle is two words, the object and the device,
 /// as an event's and a queue's are: what a command buffer keeps of them is the object alone.
 #[test]
@@ -229,6 +254,20 @@ fn every_device_of_the_cfgs_kind_opens_presents_and_tears_down_to_zero() {
                 vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
             )
         );
+        // The driver's answer where the device lists the extension that asks it, and none where
+        // not. Lavapipe, the one CPU device, answers its tile.
+        let granularity = device.render_area_granularity();
+        println!("{name}: render area granularity {granularity:?}");
+        let asked = (device.extensions().iter())
+            .any(|listed| listed.as_c_str() == ash::khr::maintenance5::NAME);
+        assert_eq!(granularity.is_some(), asked, "{name}: {granularity:?}");
+        assert!(
+            granularity.is_none_or(|[width, height]| width > 0 && height > 0),
+            "{name}: {granularity:?}"
+        );
+        if cpu {
+            assert_eq!(granularity, Some([64, 64]), "{name}");
+        }
 
         // The presenting queue runs a submission, from a thread other than the device's maker.
         let presenting = device.clone();
@@ -266,26 +305,6 @@ fn every_device_of_the_cfgs_kind_opens_presents_and_tears_down_to_zero() {
 
         drop(device);
         let gauges = counters.gauges();
-        for (kind, value) in [
-            ("buffers", gauges.buffers),
-            ("textures", gauges.textures),
-            ("samplers", gauges.samplers),
-            ("pipelines", gauges.pipelines),
-            ("libraries", gauges.libraries),
-            ("command_buffers", gauges.command_buffers),
-            ("descriptor_slots", gauges.descriptor_slots),
-            ("blocks", gauges.blocks),
-            ("events", gauges.events),
-            ("device_samplers", gauges.device_samplers),
-            ("lod_clamp_variants", gauges.lod_clamp_variants),
-            ("level_elements", gauges.level_elements),
-            ("kernel_variants", gauges.kernel_variants),
-        ] {
-            println!(
-                "M2V-MATRIX gauge {}/{kind}@drop {value}",
-                crate::tests::labels::Label::DeviceTeardown
-            );
-        }
         assert_eq!(gauges, Gauges::default(), "{name}: gauges after teardown");
         println!(
             "device: {name} opened; presenting on the runtime's queue, the first of {} in its \
@@ -338,33 +357,28 @@ fn sixteen_queues_a_family() -> DeviceOptions {
 #[test]
 fn every_device_is_made_with_one_queue_however_many_its_family_offers() {
     use crate::tests::command::on_device::each_device_with;
-    use crate::tests::labels::Label;
     use crate::tests::layouts::{queues_asked, QueueAsked, Recording};
     let _recording = Recording::start();
-    each_device_with(
-        Label::OneQueueMade,
-        sixteen_queues_a_family,
-        |name, _, device| {
-            let raw = device.raw();
-            // SAFETY: the physical device is the instance's.
-            let families = unsafe {
-                (raw.instance).get_physical_device_queue_family_properties(raw.physical_device)
-            };
-            let own = families[raw.queue_family_index as usize].queue_count;
-            let offered = own.max(16);
-            let asked = queues_asked(raw.device.handle())
-                .unwrap_or_else(|| panic!("{name}: the device was made while recording"));
-            let family = raw.queue_family_index;
-            println!("{name}: queue family {family} offers {own} queues, {offered} under the view");
-            println!("{name}: the device was made with {asked:?}");
-            let one = QueueAsked {
-                family,
-                count: 1,
-                flags: 0,
-            };
-            assert_eq!(asked, [one], "{name}: one queue, of the {offered} offered");
-        },
-    );
+    each_device_with(sixteen_queues_a_family, |name, _, device| {
+        let raw = device.raw();
+        // SAFETY: the physical device is the instance's.
+        let families = unsafe {
+            (raw.instance).get_physical_device_queue_family_properties(raw.physical_device)
+        };
+        let own = families[raw.queue_family_index as usize].queue_count;
+        let offered = own.max(16);
+        let asked = queues_asked(raw.device.handle())
+            .unwrap_or_else(|| panic!("{name}: the device was made while recording"));
+        let family = raw.queue_family_index;
+        println!("{name}: queue family {family} offers {own} queues, {offered} under the view");
+        println!("{name}: the device was made with {asked:?}");
+        let one = QueueAsked {
+            family,
+            count: 1,
+            flags: 0,
+        };
+        assert_eq!(asked, [one], "{name}: one queue, of the {offered} offered");
+    });
 }
 
 /// Every device of the cfg's kind gets its one queue once, and presents and submits on it, opened
@@ -376,56 +390,49 @@ fn every_device_is_made_with_one_queue_however_many_its_family_offers() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 #[test]
 fn every_device_gets_one_queue_and_presents_and_submits_on_it() {
-    use crate::tests::command::on_device::{each_device_with, fill, finished, word, Arena};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device_with, fill, ran, word, Arena};
     use crate::tests::layouts::{queues_gotten, submitted_on, Recording};
     let _recording = Recording::start();
-    each_device_with(
-        Label::OneQueueUsed,
-        sixteen_queues_a_family,
-        |name, _, device| {
-            let raw = device.raw();
-            let handle = raw.device.handle();
-            // Read before the test gets a queue of its own.
-            let gotten = queues_gotten(handle);
-            println!("{name}: the device's making got {gotten:?}");
-            assert_eq!(
-                gotten.len(),
-                1,
-                "{name}: the device's making gets one queue: {gotten:?}"
-            );
-            let queue = gotten[0].queue;
-            assert_eq!(
-                (gotten[0].family, gotten[0].index, gotten[0].flags),
-                (raw.queue_family_index, 0, 0),
-                "{name}: the queue the device gets is its family's first"
-            );
-            let presenting = device.with_present_queue(|presenting| presenting);
-            assert_eq!(
-                presenting, queue,
-                "{name}: the presenting queue is the queue the device got"
-            );
-            let mut arena = Arena::new(&device);
-            let buffer = arena.buffer();
-            let command_queue = device.new_command_queue(1).expect("a queue");
-            let command_buffer = command_queue.command_buffer().expect("a command buffer");
-            fill(&command_buffer, &buffer, 7);
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            assert_eq!(word(&buffer), 7, "{name}: the fill");
-            assert_eq!(
-                submitted_on(handle),
-                [queue],
-                "{name}: every vkQueueSubmit2 call of the device names its one queue"
-            );
-            assert_eq!(
-                queues_gotten(handle),
-                gotten,
-                "{name}: the device gets no queue after its making"
-            );
-        },
-    );
+    each_device_with(sixteen_queues_a_family, |name, _, device| {
+        let raw = device.raw();
+        let handle = raw.device.handle();
+        // Read before the test gets a queue of its own.
+        let gotten = queues_gotten(handle);
+        println!("{name}: the device's making got {gotten:?}");
+        assert_eq!(
+            gotten.len(),
+            1,
+            "{name}: the device's making gets one queue: {gotten:?}"
+        );
+        let queue = gotten[0].queue;
+        assert_eq!(
+            (gotten[0].family, gotten[0].index, gotten[0].flags),
+            (raw.queue_family_index, 0, 0),
+            "{name}: the queue the device gets is its family's first"
+        );
+        let presenting = device.with_present_queue(|presenting| presenting);
+        assert_eq!(
+            presenting, queue,
+            "{name}: the presenting queue is the queue the device got"
+        );
+        let mut arena = Arena::new(&device);
+        let buffer = arena.buffer();
+        let command_queue = device.new_command_queue(1).expect("a queue");
+        let command_buffer = command_queue.command_buffer().expect("a command buffer");
+        fill(&command_buffer, &buffer, 7);
+        ran(name, &command_buffer);
+        assert_eq!(word(&buffer), 7, "{name}: the fill");
+        assert_eq!(
+            submitted_on(handle),
+            [queue],
+            "{name}: every vkQueueSubmit2 call of the device names its one queue"
+        );
+        assert_eq!(
+            queues_gotten(handle),
+            gotten,
+            "{name}: the device gets no queue after its making"
+        );
+    });
 }
 
 /// A device that places the pool's allocations off a multiple of 16 (4 bytes past the address
@@ -437,13 +444,12 @@ fn every_device_gets_one_queue_and_presents_and_submits_on_it() {
 #[test]
 fn every_device_hands_out_no_block_at_an_address_off_16() {
     use crate::tests::command::on_device::each_device_with;
-    use crate::tests::labels::Label;
     use crate::{Error, Limit, MemoryClass};
     let placed_off = || DeviceOptions {
         placed_past: 4,
         ..DeviceOptions::default()
     };
-    each_device_with(Label::PlacedOff16, placed_off, |name, _, device| {
+    each_device_with(placed_off, |name, _, device| {
         for class in [MemoryClass::Private, MemoryClass::Shared] {
             match device.take_block(class, 64 << 10) {
                 Ok(block) => {
@@ -675,12 +681,6 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         let device =
             Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut expected: Vec<&CStr> = floor::DEVICE_EXTENSIONS.to_vec();
-        // The line rasterization extension, where the device lists it with Bresenham's lines.
-        let bresenham = (device.core().translator.profile().enabled().features)
-            .contains(&metal2vulkan::device::VkFeature::BresenhamLines);
-        if bresenham {
-            expected.extend(floor::LINE_EXTENSIONS);
-        }
         expected.extend(
             floor::OPTIONAL_EXTENSIONS
                 .iter()
@@ -688,10 +688,10 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
                 .filter(|&name| lists(name)),
         );
         // The attachment reads' extensions, where device creation took them.
-        if device.core().feedback_loop {
+        if device.core().capabilities.feedback_loop {
             expected.extend(floor::ATTACHMENT_READ_EXTENSIONS);
         }
-        if device.core().raster_order {
+        if device.core().capabilities.raster_order {
             expected.extend(floor::RASTER_ORDER_EXTENSIONS);
         }
         // The border swizzle's, where the device reports it from the image.
@@ -702,7 +702,7 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         if barycentric {
             expected.extend(floor::BARYCENTRIC_EXTENSIONS);
         }
-        // The indirect commands' pair, where device creation took it.
+        // The indirect commands' one, where device creation took it.
         if (device.core().indirect.as_ref()).is_some_and(|indirect| !indirect.reads_records()) {
             expected.extend(floor::INDIRECT_COMMANDS);
         }
@@ -710,13 +710,31 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         if mesh {
             expected.extend(floor::MESH_EXTENSIONS);
         }
+        // The restart index's, where device creation took it.
+        if device.core().capabilities.primitive_restart_index {
+            expected.extend(floor::RESTART_INDEX_EXTENSIONS);
+        }
+        // The list restart's, likewise.
+        if device.core().capabilities.primitive_restart_in_lists {
+            expected.extend(floor::LIST_RESTART_EXTENSIONS);
+        }
         // Unified image layouts', where the device reports its feature.
         if unified {
             expected.extend(floor::UNIFIED_LAYOUT_EXTENSIONS);
         }
+        // The line rasterization extension, a group of its own (`floor::GROUPS`), where the device lists it with Bresenham's lines.
+        let bresenham = (device.core().translator.profile().enabled().features)
+            .contains(&metal2vulkan::device::VkFeature::BresenhamLines);
+        if bresenham {
+            expected.extend(floor::LINE_EXTENSIONS);
+        }
         // The pipeline libraries' pair, where device creation took it.
-        if device.core().pipeline_libraries {
+        if device.core().capabilities.pipeline_libraries {
             expected.extend(floor::PIPELINE_LIBRARY_EXTENSIONS);
+        }
+        // The last provoking vertex's, where device creation took it.
+        if device.core().capabilities.provoking_vertex_last {
+            expected.extend(floor::PROVOKING_VERTEX_EXTENSIONS);
         }
         // The clock calibration's: the first of the floor's calibration extensions the device
         // lists whose time domains, by that extension's own query, hold both of the floor's.

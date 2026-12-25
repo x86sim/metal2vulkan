@@ -13,17 +13,15 @@
 //! Each runs in the device's own form, and again, a liberty, on the device described with its
 //! `maxStorageBufferRange` raised to `u32::MAX`, so that a device whose own range alone keeps it
 //! from binding a kernel's buffers (lavapipe's 128 MiB) binds them.
-//!
-//! `llvm-as` assembles the functions; without it the tests skip visibly.
 
-use crate::tests::command::on_device::{each_device_with, finished};
-use crate::tests::labels::Label;
+use crate::tests::command::on_device::{dispatched, each_device_with};
 use crate::tests::no_constexpr_samplers;
+use crate::tests::skips::skipped;
 use crate::{
-    Buffer, ComputeCommandEncoder, ComputePipelineDescriptor, Device, DeviceOptions, DispatchType,
+    Buffer, ComputeCommandEncoder, ComputePipelineDescriptor, Device, DeviceOptions,
     FunctionDescriptor, Library, MemoryClass, Resource, ResourceUsage, StageSource,
 };
-use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+use metal2vulkan_devtools::llvm_assemble_text;
 
 /// The kernels.
 const POINTERS: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
@@ -92,16 +90,9 @@ const CASES: [[i32; 2]; 7] = [
     [-8, 40],
 ];
 
-/// The library, or None where `llvm-as` is missing.
-fn pointers() -> Option<Library> {
-    match llvm_assemble_text(POINTERS) {
-        Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-        Err(AssembleError::Missing(why)) => {
-            println!("SKIPPED: {why}");
-            None
-        }
-        Err(error) => panic!("the pointers: {error:?}"),
-    }
+/// The library.
+fn pointers() -> Library {
+    Library::from_air(&llvm_assemble_text(POINTERS)).expect("the library")
 }
 
 /// A Shared buffer of `words` in a block of its own.
@@ -138,18 +129,10 @@ fn dispatch(
         ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(function)));
     let state = (device.new_compute_pipeline_state(&descriptor, no_constexpr_samplers))
         .unwrap_or_else(|error| panic!("{name}: {kernel}: {error}"));
-    let queue = device.new_command_queue(1).expect("a queue");
-    let command_buffer = queue.command_buffer().expect("a command buffer");
-    let mut encoder =
-        (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-    encoder.set_compute_pipeline_state(&state).expect("a state");
-    bind(&mut encoder);
-    (encoder.dispatch_threads([1, 1, 1], [1, 1, 1]))
-        .unwrap_or_else(|error| panic!("{name}: {kernel}: {error}"));
-    encoder.end_encoding();
-    command_buffer.commit().expect("a commit");
-    finished(name, &command_buffer);
-    assert_eq!(command_buffer.error(), None, "{name}: {kernel}");
+    dispatched(&format!("{name}: {kernel}"), device, &state, |encoder| {
+        bind(encoder);
+        encoder.dispatch_threads([1, 1, 1], [1, 1, 1])
+    });
 }
 
 /// Every case of [`CASES`] on `device`: the cases that are wrong fail together.
@@ -207,11 +190,8 @@ fn check(name: &str, device: &Device, library: &Library) {
 /// The pointers in the device's own form.
 #[test]
 fn every_device_keeps_the_address_of_a_pointer_before_a_bound_address() {
-    let Some(library) = pointers() else {
-        return;
-    };
-    let test = Label::PointersBeforeAnAddress;
-    each_device_with(test, DeviceOptions::default, |name, _, device| {
+    let library = pointers();
+    each_device_with(DeviceOptions::default, |name, _, device| {
         check(name, &device, &library);
     });
 }
@@ -220,9 +200,7 @@ fn every_device_keeps_the_address_of_a_pointer_before_a_bound_address() {
 /// doc).
 #[test]
 fn every_device_keeps_the_address_of_a_pointer_before_a_bound_view_s_address() {
-    let Some(library) = pointers() else {
-        return;
-    };
+    let library = pointers();
     let raised = || DeviceOptions {
         described: Some(|mut description| {
             description.limits.max_storage_buffer_range = u32::MAX;
@@ -230,15 +208,11 @@ fn every_device_keeps_the_address_of_a_pointer_before_a_bound_view_s_address() {
         }),
         ..DeviceOptions::default()
     };
-    each_device_with(
-        Label::PointersBeforeABoundView,
-        raised,
-        |name, _, device| {
-            if !device.translator().profile().binds_kernel_buffers() {
-                println!("SKIPPED: {name}: binds no kernel buffer");
-                return;
-            }
-            check(name, &device, &library);
-        },
-    );
+    each_device_with(raised, |name, _, device| {
+        if !device.translator().profile().binds_kernel_buffers() {
+            skipped(name, "binds no kernel buffer");
+            return;
+        }
+        check(name, &device, &library);
+    });
 }

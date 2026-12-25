@@ -1782,6 +1782,10 @@ mod tests {
                     ]
                 ),
                 (
+                    "public/linked/triangle_hit_filter.ll",
+                    vec!["accept_near_second_vertex".to_string()]
+                ),
+                (
                     "public/linked/ubh_visible_handles.ll",
                     vec!["ubh_shade".to_string(), "ubh_store".to_string()]
                 ),
@@ -1808,19 +1812,12 @@ mod tests {
             );
             let (typed, is_typed) = crate::source::public_metal_input(&module.label).unwrap();
             assert!(is_typed && typed.is_file(), "{}", typed.display());
-            match metal2vulkan_devtools::llvm_assemble(
+            let bitcode = metal2vulkan_devtools::llvm_assemble(
                 &crate::source::public_source_path(&module.label)
                     .map(|path| metal2vulkan_devtools::workspace_dir().join(path))
                     .unwrap(),
-            ) {
-                Ok(bitcode) => assert_eq!(module.bitcode().unwrap(), bitcode),
-                Err(metal2vulkan_devtools::AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED the bitcode comparison: {why}")
-                }
-                Err(metal2vulkan_devtools::AssembleError::Rejected(why)) => {
-                    panic!("llvm-as rejected {}: {why}", module.label)
-                }
-            }
+            );
+            assert_eq!(module.bitcode().unwrap(), bitcode);
         }
         assert_eq!(find_public_library_module(&"00".repeat(32)).unwrap(), None);
         // A retained module is never public, whatever it holds.

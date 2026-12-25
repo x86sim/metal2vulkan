@@ -23,17 +23,16 @@
 //! layout, and how a kernel reaches its buffers. The frame runs three times and the last two are counted, so nothing made at first use is
 //! in them. A present's counts are `present`'s.
 //!
-//! `examples/runtime_examples`' functions; `llvm-as` assembles them, and without it the tests skip
-//! visibly.
+//! `examples/runtime_examples`' functions; `llvm-as` assembles them.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::blit::on_device::settled;
+    use crate::tests::command::on_device::ran;
     use crate::tests::command::on_device::{each_device_in_both_forms, each_device_with};
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, read, readable, run, state, vertices, Buffers, SIDE,
+        descriptor, examples, floats, pass_of, read, readable, state, vertices, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::tests::managed::on_device::new_managed;
     use crate::tests::resolve::on_device::transient_options;
     use crate::texture::TextureObject;
@@ -61,7 +60,8 @@ mod on_device {
         rendering_interrupts, home_moves, bytes_copied, managed_bytes_captured, over_copies,
         over_copy_bytes, attachment_read_copies, attachment_read_copy_bytes, resolve_copies,
         texture_clears, ring_writes, pushes, buffer_sets_written, buffer_sets_held,
-        synchronizations, pipelines_created,
+        synchronizations, synchronizations_spared, pipelines_created, renderings_joined,
+        copies_ahead,
     }
 
     /// The frame's steps, in order.
@@ -118,16 +118,6 @@ mod on_device {
         let contents = buffer.contents().expect("the host's bytes");
         // SAFETY: the buffer is alive, at least `len` bytes long, and its work completed.
         unsafe { std::slice::from_raw_parts(contents.as_ptr(), len) }.to_vec()
-    }
-
-    /// A pass of `color` that loads it by `load` and stores it.
-    fn pass_of(color: &Texture, load: LoadAction) -> RenderPassDescriptor {
-        let mut d = RenderPassDescriptor::default();
-        let c = &mut d.color_attachments[0];
-        c.texture = Some(color.clone());
-        c.load_action = load;
-        c.store_action = StoreAction::Store;
-        d
     }
 
     /// Runs the frame three times on `device` and holds the last two's counts to [`expected`].
@@ -213,7 +203,7 @@ mod on_device {
         unrendered.storage_mode = StorageMode::Private;
         let stencil = buffers.of(device, &[0xee; (WIDE * WIDE) as usize]);
 
-        let looped = device.core().feedback_loop;
+        let looped = device.core().capabilities.feedback_loop;
         assert!(
             looped || color.takes_input(),
             "{name}: a pass reads its target through a copy"
@@ -221,8 +211,8 @@ mod on_device {
         let form = Form {
             copies: !device.has_unified_memory(),
             looped,
-            ordered: device.core().raster_order,
-            moves: !device.core().unified_layouts,
+            ordered: device.core().capabilities.raster_order,
+            moves: !device.core().capabilities.unified_layouts,
             bound: device.translator().profile().binds_kernel_buffers(),
         };
         let queue = device.new_command_queue(4).expect("a queue");
@@ -383,7 +373,7 @@ mod on_device {
                 let before = counters.metrics();
                 let command_buffer = queue.command_buffer().expect("a command buffer");
                 step(&command_buffer, at);
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 drop(command_buffer);
                 let got = growth(&before, &counters.metrics());
                 if !done(at) {
@@ -432,13 +422,15 @@ mod on_device {
         let moves = u64::from(form.moves);
         let mut counts = match at {
             // One capture for the three changed ranges, 48 bytes, 16 and 48, of a buffer no
-            // command has written: its 4096 bytes whole.
+            // command has written: its 4096 bytes whole. The second pass goes on in the first's
+            // rendering.
             0 => vec![
                 ("runtime_command_buffers", copies),
                 ("passes", 2),
-                ("barriers", 2 + copies + 3 * moves),
+                ("renderings_joined", 1),
+                ("barriers", 1 + copies + 2 * moves),
                 ("upload_barriers", copies),
-                ("home_moves", 3 * moves),
+                ("home_moves", 2 * moves),
                 ("managed_bytes_captured", 4096 * copies),
                 ("pushes", 1),
             ],
@@ -449,7 +441,7 @@ mod on_device {
                 };
                 vec![
                     ("passes", 2),
-                    ("barriers", 2 + 2 * copies),
+                    ("barriers", 2 + copies),
                     ("ring_writes", 2),
                     ("pushes", pushes),
                     ("buffer_sets_written", sets),
@@ -459,21 +451,32 @@ mod on_device {
             2 => vec![
                 ("passes", 2),
                 ("barriers", 2 + 3 * moves),
-                ("home_moves", 3 * moves),
+                ("home_moves", 4 * moves),
                 ("pushes", 2),
             ],
-            3 => vec![("passes", 1), ("barriers", 9), ("home_moves", 6 * moves)],
+            // One after each of the four and the end's, and one before each that moves an image:
+            // the first two, whose destinations they write whole, and, where a copy takes its
+            // source from home, the third.
+            3 => vec![
+                ("passes", 1),
+                ("barriers", 7 + moves),
+                ("home_moves", 6 * moves),
+            ],
+            // The second pass goes on in the first's rendering. Through the loop its first draw ends
+            // that one once, to move the target to the feedback layout.
             4 => {
                 let (barriers, home) = match (form.looped, form.moves) {
-                    (true, true) => (7, 1),
+                    (true, true) => (6, 1),
                     (true, false) => (5, 0),
-                    (false, true) => (7, 3),
+                    (false, true) => (6, 2),
                     (false, false) => (4, 0),
                 };
                 // Two of them between the three draws, where the pipeline does not order them.
                 let barriers = barriers - 2 * u64::from(form.ordered);
                 vec![
                     ("passes", 2),
+                    ("renderings_joined", 1),
+                    ("rendering_interrupts", u64::from(form.looped)),
                     ("barriers", barriers),
                     ("home_moves", home),
                     ("pushes", 2),
@@ -500,7 +503,7 @@ mod on_device {
             _ => vec![
                 ("runtime_command_buffers", 1),
                 ("passes", 1),
-                ("barriers", 6),
+                ("barriers", 5 + moves),
                 ("upload_barriers", 3),
                 ("submit_barriers", 2),
                 ("home_moves", 3 * moves),
@@ -514,10 +517,8 @@ mod on_device {
     /// The frame on each device as it is, and with a device copy of a Managed buffer.
     #[test]
     fn every_device_counts_a_frame_exactly() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device_in_both_forms(Label::FrameCounts, |name, _, device| {
+        let library = examples();
+        each_device_in_both_forms(|name, _, device| {
             frames(name, &device, &library);
         });
     }
@@ -525,15 +526,9 @@ mod on_device {
     /// The frame on each device as if it had no attachment feedback loop.
     #[test]
     fn every_device_without_the_loop_counts_a_frame_exactly() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device_with(
-            Label::FrameCountsWithoutTheLoop,
-            transient_options,
-            |name, _, device| {
-                frames(name, &device, &library);
-            },
-        );
+        let library = examples();
+        each_device_with(transient_options, |name, _, device| {
+            frames(name, &device, &library);
+        });
     }
 }

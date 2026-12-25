@@ -22,18 +22,23 @@
 //! the copies do not track by the bytes they land in.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
-    use crate::tests::command::on_device::{each_device, each_device_in_both_forms, finished};
+pub(crate) mod on_device {
+    use crate::tests::command::on_device::{
+        dispatched_on, each_device, each_device_in_both_forms, finished, ran,
+    };
+    use crate::tests::copy_over::on_device::descriptor;
+    use crate::tests::copy_over::on_device::pitch;
+    use crate::tests::copy_over::on_device::texels;
     use crate::tests::exported_overs::on_device::STORE_THROUGH;
-    use crate::tests::labels::Label;
+    use crate::tests::skips::skipped;
     use crate::texture::TextureObject;
     use crate::{
         Buffer, BufferLayout, ClearColor, CommandQueue, ComputePipelineDescriptor, Device,
-        DispatchType, FunctionDescriptor, HeapRange, IndexClass, Library, LoadAction, MemoryClass,
-        PixelFormat, Region, RenderPassDescriptor, StageSource, StorageMode, StoreAction, Texture,
+        FunctionDescriptor, HeapRange, IndexClass, Library, LoadAction, MemoryClass, PixelFormat,
+        Region, RenderPassDescriptor, StageSource, StorageMode, StoreAction, Texture,
         TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     const WIDTH: u32 = 16;
     const HEIGHT: u32 = 4;
@@ -48,22 +53,8 @@ mod on_device {
         bytes_per_image: 0,
     };
 
-    fn descriptor() -> TextureDescriptor {
-        let mut d =
-            TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
-        d.usage = TextureUsage::RENDER_TARGET;
-        d
-    }
-
-    /// One alignment past the device's own pitch for the texture's rows: no linear image takes it.
-    fn pitch(device: &Device) -> u64 {
-        let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
-            .expect("an alignment");
-        ROW.next_multiple_of(align) + align
-    }
-
     /// The texture's rows as they lie in `bytes`, `pitch` apart, packed.
-    fn rows(bytes: &[u8], pitch: u64) -> Vec<u8> {
+    pub(crate) fn rows(bytes: &[u8], pitch: u64) -> Vec<u8> {
         (0..u64::from(HEIGHT))
             .flat_map(|row| {
                 let at = (row * pitch) as usize;
@@ -79,13 +70,6 @@ mod on_device {
             let from = (row * ROW) as usize;
             bytes[at..at + ROW as usize].copy_from_slice(&texels[from..from + ROW as usize]);
         }
-    }
-
-    /// Texels of `seed`.
-    fn texels(seed: u8) -> Vec<u8> {
-        (0..TEXELS)
-            .map(|i| (i as u8).wrapping_mul(7) ^ seed)
-            .collect()
     }
 
     fn copies(device: &Device) -> u64 {
@@ -118,9 +102,7 @@ mod on_device {
             let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
             encode(&mut encoder);
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
         }
 
         /// A fill of `buffer` with `byte`, in a command buffer of its own.
@@ -207,30 +189,16 @@ mod on_device {
         // SAFETY: the buffer holds 8 bytes, and no command reaches them.
         unsafe { std::ptr::copy_nonoverlapping(address.as_ptr(), contents.as_ptr(), 8) };
         let words = (target.length() / 4) as u32;
-        let command_buffer = at.queue.command_buffer().expect("a command buffer");
-        let mut compute =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        (compute.set_compute_pipeline_state(&state)).expect("a state");
-        (compute.set_buffer(Some(&held), 0, 0)).expect("the argument buffer");
-        (compute.dispatch_threadgroups([words / 64, 1, 1], [64, 1, 1]))
-            .unwrap_or_else(|error| panic!("{name}: the write: {error}"));
-        compute.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        dispatched_on(name, at.queue, &state, |compute| {
+            compute.set_buffer(Some(&held), 0, 0)?;
+            compute.dispatch_threadgroups([words / 64, 1, 1], [64, 1, 1])
+        });
     }
 
     #[test]
     fn a_private_buffers_texture_is_copied_in_once_a_change() {
-        let library = match llvm_assemble_text(STORE_THROUGH) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: the write through an address: {why}");
-                None
-            }
-            Err(error) => panic!("store_through: {error:?}"),
-        };
-        each_device(Label::PrivateOvers, |name, _, device| {
+        let library = Library::from_air(&llvm_assemble_text(STORE_THROUGH)).expect("the library");
+        each_device(|name, _, device| {
             let pitch = pitch(&device);
             let block = (device.take_block(MemoryClass::Private, LEN))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -266,18 +234,16 @@ mod on_device {
             assert_eq!(zeroed, [1, 0], "{name}: a zero fill, two reads");
             assert_eq!(unchanged, [0, 0], "{name}: two reads, no event");
 
-            if let Some(library) = &library {
-                store_through(name, &at, library, &buffer);
-                for (word, bytes) in now.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    *bytes = (word as u32).to_le_bytes();
-                }
-                let addressed = at.reads(name, &texture, 2, &rows(&now, pitch));
-                println!(
-                    "private overs: {name}: copies in after a write through the buffer's \
-                     address: {addressed:?}"
-                );
-                assert_eq!(addressed, [1, 0], "{name}: a write through an address");
+            store_through(name, &at, &library, &buffer);
+            for (word, bytes) in now.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *bytes = (word as u32).to_le_bytes();
             }
+            let addressed = at.reads(name, &texture, 2, &rows(&now, pitch));
+            println!(
+                "private overs: {name}: copies in after a write through the buffer's \
+                 address: {addressed:?}"
+            );
+            assert_eq!(addressed, [1, 0], "{name}: a write through an address");
 
             // A second texture over the same bytes, written whole by a blit, which takes no copy
             // in: its image goes back to the buffer at its command buffer's end, which owes the
@@ -329,7 +295,7 @@ mod on_device {
 
     #[test]
     fn a_whole_clears_copy_back_settles_the_copy_in_owed_before_it() {
-        each_device(Label::PrivateOversSettled, |name, _, device| {
+        each_device(|name, _, device| {
             let pitch = pitch(&device);
             let block = (device.take_block(MemoryClass::Private, LEN))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -348,9 +314,7 @@ mod on_device {
             let cleared = |color, bytes: [u8; 4]| {
                 let before = copies(&device);
                 let command_buffer = clear(name, &at, &texture, color);
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}: the clear");
+                ran(&format!("{name}: the clear"), &command_buffer);
                 let clear = copies(&device) - before;
                 let texels = bytes.repeat(TEXELS / 4);
                 (clear, at.reads(name, &texture, 3, &texels))
@@ -391,7 +355,7 @@ mod on_device {
 
     #[test]
     fn a_texture_takes_the_shared_rules_where_every_write_is_not_seen() {
-        each_device_in_both_forms(Label::PrivateOversSharedRules, |name, _, device| {
+        each_device_in_both_forms(|name, _, device| {
             let pitch = pitch(&device);
             let first = IndexClass::Texture.range().start;
             let _grant = (device.grant_indices(IndexClass::Texture, first, 4)).expect("a grant");
@@ -441,6 +405,7 @@ mod on_device {
 
             // Over a Private buffer whose block then takes a Managed buffer's device copy.
             if device.has_unified_memory() {
+                skipped(name, "unified memory: no device copy of a Managed buffer");
                 return;
             }
             let block = (device.take_block(MemoryClass::Private, 2 * LEN))

@@ -18,10 +18,10 @@
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        examples, library, read, run, state, target, vertices, Buffers, SIDE,
+        examples, library, read, state, target, vertices, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{
         ColorAttachmentDescriptor, Device, DrawKind, Error, FunctionDescriptor, Gap, Library,
         LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor,
@@ -116,11 +116,7 @@ mod on_device {
 
     #[test]
     fn every_device_draws_an_unrasterized_state_in_a_pass_of_any_attachments() {
-        let (Some(engine), Some(examples)) =
-            (library(&engine_dir().join("rvc_draw_bases.ll")), examples())
-        else {
-            return;
-        };
+        let (engine, examples) = (library(&engine_dir().join("rvc_draw_bases.ll")), examples());
         let own = PASSES[0].1;
         let mut storing =
             RenderPipelineDescriptor::new(function(&engine, "draw_bases_in_a_vertex_function"));
@@ -128,7 +124,7 @@ mod on_device {
         storing.rasterization_enabled = false;
         storing.input_primitive_topology = PrimitiveTopologyClass::Point;
         let rasterized = colored(&examples, own, None, 1);
-        each_device(Label::UnrasterizedAnyPass, |name, _, device| {
+        each_device(|name, _, device| {
             let [storing, rasterized] = [&storing, &rasterized].map(|d| state(name, &device, d));
             let beside = PASSES.map(|(_, colors, depth, samples)| {
                 (!colors.is_empty())
@@ -180,7 +176,7 @@ mod on_device {
                     );
                 }
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let after = counters.metrics();
                 made.push((
                     after.translations_at_encode - before.translations_at_encode,

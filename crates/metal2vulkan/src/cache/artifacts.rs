@@ -95,11 +95,11 @@ impl ComputePipeline {
     ///
     /// **What it covers.** Every field but the cache identity: the stage's module (its SPIR-V
     /// words and everything else [`StageModule`] states), the layout, the runtime dependencies,
-    /// the interface, the Metal information, the requirements and the variant bits. It excludes
+    /// the interface, the Metal information, and the requirements. It excludes
     /// `key`, which every version bump of the crate moves, and `profile`, the device profile's
     /// fingerprint. So two builds whose pipelines for an input say the same thing give the same
     /// digest, whatever their versions, and a cache of driver objects keyed on it (a built
-    /// `VkPipeline`, a pipeline cache's blob) survives a release that changed nothing the
+    /// `VkPipeline`, a part of a pipeline cache) survives a release that changed nothing the
     /// pipeline says.
     ///
     /// **When it changes.** Whenever covered content changes: one SPIR-V word, one binding, one
@@ -124,7 +124,6 @@ impl ComputePipeline {
             interface,
             metal_info,
             requirements,
-            variant_bits,
         } = self;
         Node::fields(&mut [
             ("stage", stage.digest()),
@@ -133,7 +132,6 @@ impl ComputePipeline {
             ("interface", interface.digest()),
             ("metal_info", metal_info.digest()),
             ("requirements", requirements.digest()),
-            ("variant_bits", variant_bits.digest()),
         ])
         .root("compute pipeline")
     }
@@ -143,7 +141,7 @@ impl RenderPipeline {
     /// The pipeline's content digest: [`ComputePipeline::content_digest`]'s definition over a
     /// render pipeline. It covers every field but `key` and `profile`: each stage's module, the
     /// layout, the vertex input, the fixed-function state, the runtime dependencies, the interface,
-    /// the requirements and the variant bits. It is equal across builds whose pipelines for an
+    /// and the requirements. It is equal across builds whose pipelines for an
     /// input say the same thing, changes whenever covered content changes, and authenticates
     /// nothing, as the compute pipeline's.
     pub fn content_digest(&self) -> Hash256 {
@@ -157,7 +155,6 @@ impl RenderPipeline {
             dependencies,
             interface,
             requirements,
-            variant_bits,
         } = self;
         Node::fields(&mut [
             ("stages", stages.digest()),
@@ -167,7 +164,6 @@ impl RenderPipeline {
             ("dependencies", dependencies.digest()),
             ("interface", interface.digest()),
             ("requirements", requirements.digest()),
-            ("variant_bits", variant_bits.digest()),
         ])
         .root("render pipeline")
     }
@@ -240,72 +236,5 @@ impl PipelineArtifact for RenderPipeline {
             scan_words(&s.spirv)?;
         }
         Ok(p)
-    }
-}
-
-/// The frame of `value` under the render descriptor key `key` for `device`'s profile.
-fn seal_answer<T: Codec>(kind: Kind, value: &T, key: &PipelineKey, device: &Device) -> Vec<u8> {
-    seal(
-        kind,
-        key.digest(),
-        &device.profile_fingerprint(),
-        &encode(value),
-    )
-}
-
-/// The value `bytes` frame under the render descriptor key `key` for `device`'s profile: bytes
-/// of another key are `WrongDevice`, like bytes of another profile.
-fn open_answer<T: Codec>(
-    kind: Kind,
-    bytes: &[u8],
-    key: &PipelineKey,
-    device: &Device,
-) -> Result<T, ArtifactError> {
-    let frame = open(bytes, kind, device)?;
-    if &frame.key != key.digest() {
-        return Err(ArtifactError::WrongDevice);
-    }
-    Ok(decode(frame.body)?)
-}
-
-impl crate::reflection::LinkedUseAnswers {
-    /// The versioned, self-checking encoding of the answers of the render descriptor of `key`
-    /// ([`Device::queried_render_descriptor_key`]) on `device`: the frame of an artifact, its key
-    /// the descriptor's and its profile `device`'s.
-    pub fn to_bytes(&self, key: &PipelineKey, device: &Device) -> Vec<u8> {
-        seal_answer(Kind::LinkedUseAnswers, self, key, device)
-    }
-
-    /// Decode the answers [`LinkedUseAnswers::to_bytes`](Self::to_bytes) encoded under `key` for
-    /// `device`'s profile, or say why the bytes cannot be trusted (another key or profile:
-    /// `WrongDevice`); the caller treats every error as a miss.
-    pub fn from_bytes_for_key(
-        bytes: &[u8],
-        key: &PipelineKey,
-        device: &Device,
-    ) -> Result<crate::reflection::LinkedUseAnswers, ArtifactError> {
-        open_answer(Kind::LinkedUseAnswers, bytes, key, device)
-    }
-}
-
-impl crate::reflection::RenderPipelineReflection {
-    /// The versioned, self-checking encoding of the reflection of the render descriptor of `key`
-    /// ([`Device::queried_render_descriptor_key`]) on `device`, as
-    /// [`LinkedUseAnswers::to_bytes`](crate::reflection::LinkedUseAnswers::to_bytes) frames its
-    /// answers.
-    pub fn to_bytes(&self, key: &PipelineKey, device: &Device) -> Vec<u8> {
-        seal_answer(Kind::RenderReflection, self, key, device)
-    }
-
-    /// Decode the reflection [`RenderPipelineReflection::to_bytes`](Self::to_bytes) encoded under
-    /// `key` for `device`'s profile, as
-    /// [`LinkedUseAnswers::from_bytes_for_key`](crate::reflection::LinkedUseAnswers::from_bytes_for_key)
-    /// decodes its answers.
-    pub fn from_bytes_for_key(
-        bytes: &[u8],
-        key: &PipelineKey,
-        device: &Device,
-    ) -> Result<crate::reflection::RenderPipelineReflection, ArtifactError> {
-        open_answer(Kind::RenderReflection, bytes, key, device)
     }
 }

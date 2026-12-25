@@ -18,8 +18,7 @@
 mod on_device {
     use crate::counters::OverCause;
     use crate::tests::command::on_device::each_device_in_both_forms;
-    use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
-    use crate::tests::labels::Label;
+    use crate::tests::import::on_device::{free, host_memory, HostImport};
     use crate::{
         BlockId, Device, Error, PixelFormat, PlannedBuffer, PlannedMemory, Refusal,
         TextureDescriptor, TextureType, TextureUsage,
@@ -174,21 +173,10 @@ mod on_device {
     }
 
     /// Imports `len` bytes of host memory, runs `body` over the import and gives it back.
-    fn with_import(
-        name: &str,
-        device: &Device,
-        (len, alignment): (u64, u64),
-        body: impl FnOnce(BlockId),
-    ) {
-        let (pointer, mapping) = host_memory(len, alignment);
-        let (release, released) = releasing();
-        // SAFETY: the memory is the test's, allocated until it frees it after the import's release.
-        let (import, _) = unsafe { device.import_host_memory(pointer, len, release) }
-            .unwrap_or_else(|error| panic!("{name}: an import of {len} bytes: {error}"));
-        body(import.id);
-        drop(import);
-        wait_until(device, "the release", || released.load(Ordering::SeqCst));
-        free(mapping);
+    fn with_import(name: &str, device: &Device, len: u64, body: impl FnOnce(BlockId)) {
+        let host = HostImport::sized(name, device, len).expect("an import");
+        body(host.block.id);
+        host.end(device);
     }
 
     /// The answers of one shape at its places depend on what the call's doc comment says.
@@ -243,7 +231,7 @@ mod on_device {
             assert_eq!(ask(len, 0, 1024), format!("{refused:?}"), "{name}: {len}");
         }
         free(mapping);
-        with_import(name, device, (alignment, alignment), |block| {
+        with_import(name, device, alignment, |block| {
             for (offset, length) in [(0, 0), (0, alignment + 1), (alignment, 4), (u64::MAX, 4)] {
                 let refused = (device.new_buffer(block, offset, length, None)).map(|_| ());
                 let refused = refused.expect_err("a refusal");
@@ -279,7 +267,7 @@ mod on_device {
                     let place = places(&shape)[1];
                     let len = place.rest.next_multiple_of(alignment);
                     let d = shape.descriptor();
-                    let made = || device.core().fit_images.load(Ordering::Relaxed);
+                    let made = || device.core().stands.fit_images.load(Ordering::Relaxed);
                     let before = made();
                     let mut answer = None;
                     let mut times: Vec<u128> = (0..32)
@@ -317,7 +305,7 @@ mod on_device {
 
     #[test]
     fn every_device_answers_before_the_import_what_it_answers_over_it() {
-        each_device_in_both_forms(Label::PlannedCopyCause, |name, _, device| {
+        each_device_in_both_forms(|name, _, device| {
             let shapes = shapes();
             let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
                 let place = places(&shapes[0])[0];
@@ -361,7 +349,7 @@ mod on_device {
             );
             // Each over a real import of its length.
             for (len, rows) in by_len {
-                with_import(name, &device, (len, alignment), |block| {
+                with_import(name, &device, len, |block| {
                     for (shape, place, answer) in rows {
                         let [asked, made] = over_import(&device, block, &shape, &place);
                         assert_eq!(

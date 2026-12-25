@@ -1,9 +1,10 @@
-//! The reaper thread: it makes the device's `VkPipelineCache` from its blob first, then frees
+//! The reaper thread: it takes up the device's pipeline cache first, then frees
 //! what the runtime's other threads give up, one object at a time, looks at the release of a
 //! texture whose image an upload held past it (`crate::submit::Work::release`), runs a teardown
 //! that starts in a handler or a listener, writes the lowerings the pipeline states hand it to
-//! the store, and looks at the pipeline cache once creation is quiet, writing its blob or
-//! replacing it past its bound (`crate::cache`), and writes the blob once more as it ends. No
+//! the store, and looks at the pipeline cache once creation is quiet, writing its open
+//! part and removing parts past its bound (`crate::cache`), and writes the open part once more as
+//! it ends. No
 //! driver free runs on the completion thread, so no completion waits behind one. Device memory it
 //! does not free: a texture's allocation of its own, a surface plane's import and a copy's staging
 //! buffer go to the block-maker thread, whose form of every free a submission waits out at most
@@ -20,6 +21,7 @@ use crate::submit::Held;
 use crate::texture::{Backing, Image};
 use crate::times::host_time;
 use ash::vk;
+use metal2vulkan::vk::SamplerDesc;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Instant;
@@ -41,7 +43,7 @@ struct State {
     jobs: VecDeque<Job>,
     /// The reaper ends once the queue is empty.
     stop: bool,
-    /// The deadline the stop gives the reaper's last write of the pipeline cache's blob
+    /// The deadline the stop gives the reaper's last write of the pipeline cache's open part
     /// ([`Caches::last_write`](crate::cache::Caches::last_write)): a quiesce's; None for none.
     until: Option<Instant>,
     /// The reaper waits on [`Reaper::changed`] and no job given since has woken it. A job given
@@ -68,8 +70,6 @@ pub(crate) type Teardown = Box<dyn FnOnce(&Arc<Core>) + Send>;
 
 /// An object whose last user is gone.
 pub(crate) enum Free {
-    /// An event's timeline semaphore; the events gauge falls with it.
-    Semaphore(vk::Semaphore),
     /// A command pool past the idle ones the device keeps, or one whose reset failed.
     CommandPool(vk::CommandPool),
     /// A pipeline of a dropped pipeline state; the pipelines gauge falls with it.
@@ -102,11 +102,9 @@ pub(crate) enum Free {
         backing: Backing,
         bytes: u64,
     },
-    /// A dropped texture's view of its image's shadow, or of the stencil beside its depth.
-    ShadowView(vk::ImageView),
-    /// A dropped texture's view of its alpha plane over a surface, its element of set 2
-    /// (`crate::texture`'s `Planes`).
-    PlaneView(vk::ImageView),
+    /// A dropped texture's view beside its own: of its image's shadow, of the stencil beside its
+    /// depth, or of its alpha plane over a surface (`crate::texture`'s `Planes`).
+    SideView(vk::ImageView),
     /// A released texture's run of set 1's level elements, by its first element
     /// (`Arrays::vacate_levels`).
     LevelElements(u32),
@@ -121,7 +119,7 @@ pub(crate) enum Free {
     /// and its memory of `bytes`, freed as a texture's are; the resolve images gauges fall with
     /// it.
     Resolved {
-        views: Vec<(vk::Format, vk::ImageView)>,
+        views: Vec<vk::ImageView>,
         image: vk::Image,
         backing: Backing,
         bytes: u64,
@@ -148,8 +146,10 @@ pub(crate) enum Free {
     /// A dropped texture's view of its rows (`crate::texture::TexelRows`); the rows views gauge falls
     /// with it.
     RowsView(vk::BufferView),
-    /// A released sampler state's index and owner word (`Arrays::vacate_samplers`).
-    SamplerIndex(u32, Owner),
+    /// A released sampler state's index and owner word (`Arrays::vacate_samplers`), and the device
+    /// samplers it holds: one hold of each given up with the index, and each sampler whose last
+    /// it was destroyed (`crate::sampler::let_go`).
+    SamplerIndex(u32, Owner, Box<[Option<SamplerDesc>; 3]>),
 }
 
 impl Reaper {
@@ -214,7 +214,7 @@ impl Reaper {
     }
 
     /// Tells the reaper to end once its queue is empty, its last write of the pipeline cache's
-    /// blob waiting for a creation until `until` at the latest.
+    /// open part waiting for a creation until `until` at the latest.
     pub(crate) fn stop(&self, until: Option<Instant>) {
         let mut state = lock(&self.state);
         state.stop = true;
@@ -248,12 +248,8 @@ impl Reaper {
 /// The image bound to it is destroyed.
 pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
     match backing {
-        Backing::Own(memory, bytes, spilled) => {
-            let loose = Loose::Texture {
-                memory,
-                bytes,
-                spilled,
-            };
+        Backing::Own(memory, took) => {
+            let loose = Loose::Texture { memory, took };
             // SAFETY: the caller's contract: no work uses the memory, and its image is destroyed.
             unsafe { core.pool.give_back_loose(loose) };
         }
@@ -277,12 +273,6 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
 pub(crate) fn free(core: &Core, object: Free) {
     let device = &core.device;
     match object {
-        Free::Semaphore(semaphore) => {
-            // SAFETY: no pending work names it: its event's last user, which held it until its
-            // work retired, is gone.
-            unsafe { device.destroy_semaphore(semaphore, None) };
-            core.counters.fall(Gauge::Events);
-        }
         // SAFETY: no command buffer of the pool is pending: its work retired, or never ran.
         Free::CommandPool(pool) => unsafe { device.destroy_command_pool(pool, None) },
         Free::Pipeline(pipeline) => {
@@ -356,11 +346,8 @@ pub(crate) fn free(core: &Core, object: Free) {
             core.counters.fall_by(Gauge::ShadowBytes, bytes);
         }
         // SAFETY: no pending work uses it: every command buffer that read through it held its
-        // texture until it retired, and its element of set 1 is null or another texture's.
-        Free::ShadowView(view) => unsafe { device.destroy_image_view(view, None) },
-        // SAFETY: no pending work uses it: every command buffer that read through it held its
-        // texture until it retired, and its element of set 2 is null or another texture's.
-        Free::PlaneView(view) => unsafe { device.destroy_image_view(view, None) },
+        // texture until it retired, and its element of set 1 or 2 is null or another texture's.
+        Free::SideView(view) => unsafe { device.destroy_image_view(view, None) },
         // SAFETY: no pending work reads the run: every command buffer that bound the texture held
         // it until it retired, and no resource ID reaches the run.
         Free::LevelElements(first) => unsafe {
@@ -393,7 +380,7 @@ pub(crate) fn free(core: &Core, object: Free) {
             // SAFETY: no pending work uses them: every command buffer whose pass resolved into
             // the image held its texture until it retired.
             unsafe {
-                for (_, view) in views {
+                for view in views {
                     device.destroy_image_view(view, None);
                 }
                 device.destroy_image(image, None);
@@ -436,7 +423,7 @@ pub(crate) fn free(core: &Core, object: Free) {
             core.counters.fall(Gauge::DeviceSamplers);
         }
         // SAFETY: no pending work reads the elements: the work committed before the release
-        // retired (`crate::memory::Wait`), and each command buffer that used the object held it.
+        // retired (`crate::reaching`), and each command buffer that used the object held it.
         Free::TextureIndex(at, elements) => unsafe {
             (core.arrays).vacate_texture(device, &core.counters, at, elements)
         },
@@ -454,10 +441,16 @@ pub(crate) fn free(core: &Core, object: Free) {
             unsafe { device.destroy_buffer_view(view, None) };
             core.counters.fall(Gauge::RowsViews);
         }
-        // SAFETY: as above.
-        Free::SamplerIndex(index, owner) => unsafe {
-            (core.arrays).vacate_samplers(device, &core.counters, index, owner)
-        },
+        Free::SamplerIndex(index, owner, uses) => {
+            // SAFETY: as above.
+            unsafe { (core.arrays).vacate_samplers(device, &core.counters, index, owner) };
+            // At once, for the last free of a teardown is one of these. Every holder of a sampler
+            // gave its hold up once the work that could read an element of its own had retired,
+            // so none can read one whose last hold this was.
+            for sampler in crate::sampler::let_go(core, &*uses) {
+                free(core, Free::Sampler(sampler));
+            }
+        }
     }
 }
 
@@ -469,7 +462,7 @@ enum Next {
     Look,
     /// Change the cache directory.
     Change(crate::cache::Change),
-    /// End: the reaper was told to, and its queue is empty; the pipeline cache's blob is written
+    /// End: the reaper was told to, and its queue is empty; the pipeline cache's open part is written
     /// last, by the stop's deadline.
     End(Option<Instant>),
 }
@@ -488,6 +481,8 @@ fn do_job(core: &Arc<Core>, job: Job) {
                 let held = Held::Texture(image);
                 core.work.release(core, &held, bytes);
             }
+            // The textures released before it, which uploads submitted since hold.
+            core.done.give_back_reached(core);
             reaper.done();
         }
         Job::Teardown(teardown) => teardown(core),

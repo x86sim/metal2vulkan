@@ -13,7 +13,7 @@
 
 use super::codes::*;
 use super::stream::{signed_vbr, Stream};
-use super::types::{grow, BitcodeTypes};
+use super::types::BitcodeTypes;
 use crate::budget::Meter;
 use crate::error::{BitcodeError, InputError, InputErrorKind, Location};
 use crate::error::{ConstantRecord, Error, Feature};
@@ -107,14 +107,14 @@ pub(crate) fn decode(
         }
         let (bc, ty) = cur.ok_or_else(|| s.malformed(B, code))?;
         let entry = record(s, cx.consts, bc_types, types, code, (bc, ty), m)?;
-        grow(m, &mut raw)?;
+        m.grow(&mut raw, 1)?;
         raw.push((entry, bc));
         Ok(())
     })?;
     let at = s.location();
     let ids = resolve(&raw, cx.consts, base, prior, m, &at)?;
     let mut out = Vec::new();
-    m.reserve(&mut out, raw.len())?;
+    m.reserve_exact(&mut out, raw.len())?;
     for ((_, bc_type), id) in raw.iter().zip(ids) {
         out.push(DecodedConst {
             id,
@@ -186,7 +186,7 @@ fn record(
             let nul = if code == CST_CSTRING { Some(0) } else { None };
             let ops = s.ops();
             let mut elems = Vec::new();
-            m.reserve(&mut elems, ops.len() + usize::from(nul.is_some()))?;
+            m.reserve_exact(&mut elems, ops.len() + usize::from(nul.is_some()))?;
             for &v in ops.iter().chain(nul.iter()) {
                 m.tick(1)?;
                 let value = scalar(v).ok_or_else(bad)?;
@@ -196,26 +196,12 @@ fn record(
         }
         CST_CE_CAST => {
             let op = match s.op(B, code, 0)? {
-                0 => CastOp::Trunc,
-                1 => CastOp::ZExt,
-                2 => CastOp::SExt,
-                3 => CastOp::FPToUI,
-                4 => CastOp::FPToSI,
-                5 => CastOp::UIToFP,
-                6 => CastOp::SIToFP,
-                7 => CastOp::FPTrunc,
-                8 => CastOp::FPExt,
-                9 => CastOp::PtrToInt,
-                10 => CastOp::IntToPtr,
-                11 => CastOp::Bitcast,
-                12 => CastOp::AddrSpaceCast,
-                // CAST_PTRTOADDR: an LLVM cast the IR has no form for.
-                13 => {
+                CAST_PTRTOADDR => {
                     return Err(s.unsupported(Feature::Constant {
                         record: ConstantRecord::PtrToAddr,
                     }))
                 }
-                _ => return Err(bad()),
+                op => cast_op(op).ok_or_else(bad)?,
             };
             Ok(Raw::Cast {
                 ty,
@@ -263,7 +249,7 @@ fn record(
                 .ty(src_bc)
                 .ok_or_else(|| s.err(BitcodeError::BadType))?;
             let mut vals = Vec::new();
-            m.reserve(&mut vals, pairs.len() / 2)?;
+            m.reserve_exact(&mut vals, pairs.len() / 2)?;
             vals.extend(pairs.as_chunks::<2>().0.iter().map(|[_, v]| *v));
             Ok(Raw::Gep {
                 ty,
@@ -357,7 +343,7 @@ fn asm_bytes<'o>(
         .ok_or_else(bad)?;
     let (text, rest) = rest.split_at(len);
     let mut out = Vec::new();
-    m.reserve(&mut out, len)?;
+    m.reserve_exact(&mut out, len)?;
     for &b in text {
         out.push(u8::try_from(b).map_err(|_| bad())?);
     }
@@ -386,7 +372,7 @@ fn splat(
     m.tick(lanes)?;
     let lanes = usize::try_from(lanes).unwrap_or(usize::MAX);
     let mut elems = Vec::new();
-    m.reserve(&mut elems, lanes)?;
+    m.reserve_exact(&mut elems, lanes)?;
     elems.resize(lanes, lane);
     Ok(Raw::Ready(Constant {
         ty,
@@ -406,10 +392,10 @@ fn resolve(
     let n = raw.len();
     let bad = || bad_value(at.clone());
     let mut state: Vec<Option<ConstId>> = Vec::new();
-    m.reserve(&mut state, n)?;
+    m.reserve_exact(&mut state, n)?;
     state.resize(n, None);
     let mut open: Vec<bool> = Vec::new();
-    m.reserve(&mut open, n)?;
+    m.reserve_exact(&mut open, n)?;
     open.resize(n, false);
     let local = |id: u64| -> Option<usize> {
         id.checked_sub(base)
@@ -421,7 +407,7 @@ fn resolve(
         if state.get(root).copied().flatten().is_some() {
             continue;
         }
-        grow(m, &mut stack)?;
+        m.grow(&mut stack, 1)?;
         stack.push((root, false));
         while let Some((i, expanded)) = stack.pop() {
             m.tick(1)?;
@@ -450,12 +436,12 @@ fn resolve(
             if let Some(o) = open.get_mut(i) {
                 *o = true;
             }
-            grow(m, &mut stack)?;
+            m.grow(&mut stack, 1)?;
             stack.push((i, true));
             r.for_each_operand(|v| {
                 match local(v) {
                     Some(l) if state.get(l).copied().flatten().is_none() => {
-                        grow(m, &mut stack)?;
+                        m.grow(&mut stack, 1)?;
                         stack.push((l, false));
                     }
                     Some(_) => {}
@@ -467,7 +453,7 @@ fn resolve(
         }
     }
     let mut ids = Vec::new();
-    m.reserve(&mut ids, n)?;
+    m.reserve_exact(&mut ids, n)?;
     for c in state {
         ids.push(c.ok_or_else(bad)?);
     }
@@ -482,7 +468,7 @@ fn build(
 ) -> Result<Constant, Error> {
     let many = |ops: &[u64], m: &mut Meter| -> Result<Box<[ConstId]>, Error> {
         let mut out = Vec::new();
-        m.reserve(&mut out, ops.len())?;
+        m.reserve_exact(&mut out, ops.len())?;
         for &v in ops {
             out.push(get(v)?);
         }
@@ -528,6 +514,26 @@ fn build(
                 ops: many(ops, m)?,
             }),
         },
+    })
+}
+
+/// The cast an LLVM cast code names; `None` for no cast, and for [`CAST_PTRTOADDR`].
+pub(crate) fn cast_op(code: u64) -> Option<CastOp> {
+    Some(match code {
+        0 => CastOp::Trunc,
+        1 => CastOp::ZExt,
+        2 => CastOp::SExt,
+        3 => CastOp::FPToUI,
+        4 => CastOp::FPToSI,
+        5 => CastOp::UIToFP,
+        6 => CastOp::SIToFP,
+        7 => CastOp::FPTrunc,
+        8 => CastOp::FPExt,
+        9 => CastOp::PtrToInt,
+        10 => CastOp::IntToPtr,
+        11 => CastOp::Bitcast,
+        12 => CastOp::AddrSpaceCast,
+        _ => return None,
     })
 }
 
@@ -596,7 +602,7 @@ pub(crate) fn mask(bits: u32) -> u64 {
 
 fn copy(ops: &[u64], m: &mut Meter) -> Result<Box<[u64]>, Error> {
     let mut out = Vec::new();
-    m.reserve(&mut out, ops.len())?;
+    m.reserve_exact(&mut out, ops.len())?;
     out.extend_from_slice(ops);
     Ok(out.into_boxed_slice())
 }

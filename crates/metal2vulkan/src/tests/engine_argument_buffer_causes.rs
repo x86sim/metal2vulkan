@@ -5,8 +5,8 @@
 //! it, each compiled for moltenvk-m3 (for the device's lack, moltenvk-m3's device without one
 //! storage feature at a time):
 //!
-//! - the owned fixture `engine/gmm_gated_members_merged`'s `gmm_textures` with `has_scene` true (a
-//!   bound texture merged with an argument buffer's texture);
+//! - the owned fixture `engine/argument_buffer_or_bound`'s `aob_biased_sampler` (a sampler the
+//!   source states with a level bias merged with an argument buffer's sampler);
 //! - kernels of our own in LLVM text below, over the argument buffer `R` of a sampled texture
 //!   `t`, a written texture `w`, a sampler `s` and a read cube `c` (and, merged with it, `Q` of a
 //!   sampler or `D` of plain data at the same offset), one kernel per structure (two for
@@ -24,60 +24,23 @@
 //! through an argument buffer's sampler (`k_slot_heap_sampler`); a pointer loaded from such a buffer is
 //! still `NotArgumentBuffer` (`k_not_argument_buffer`).
 //!
-//! `llvm-as` assembles the inputs; without it the test skips visibly. No GPU is used.
+//! No GPU is used.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use crate::budget::SPIRV_WORDS;
 use crate::device::profile::DeviceProfile;
-use crate::device::{Device, DeviceDescription, VkFeature};
+use crate::device::{Device, VkFeature};
 use crate::error::{ArgumentBufferCause, Error, Feature, Needs};
-use crate::library::{FunctionConstantValue, FunctionConstantValues};
-use crate::metal::DataType;
-use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, meter, profile, AssembleError,
+    compile, description, engine_fixture, link_and_validate, llvm_assemble_text, profile,
+    DATALAYOUT,
 };
 
 use super::engine_layoutless_handles::image_accesses;
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn assemble_text(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble_text(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-abcauses-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    assembled(name, r)
-}
-
-fn assemble_fixture(stem: &str) -> Option<Vec<u8>> {
-    assembled(
-        stem,
-        llvm_assemble(&engine_dir().join(format!("{stem}.ll"))),
-    )
-}
-
-fn assembled(name: &str, r: Result<Vec<u8>, AssembleError>) -> Option<Vec<u8>> {
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 /// A read of texture `%t` at `(gid, 0)` into `out[0]`, then `ret`.
@@ -291,10 +254,7 @@ declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr a
 
 /// moltenvk-m3's device without `feature`, or its refusal where that device is below the floor.
 fn m3_without(feature: VkFeature) -> Result<DeviceProfile, Error> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let mut desc = description("moltenvk-m3").expect("description");
     desc.features.remove(&feature);
     Ok(Device::from_queries(desc)?.profile().clone())
 }
@@ -322,29 +282,19 @@ const UNREACHED: [(ArgumentBufferCause, &str); 1] = [(
 /// one does).
 #[test]
 fn each_argument_buffer_refusal_names_its_cause() {
-    let (Some(text), Some(no_layout), Some(gmm), Some(ubt)) = (
-        assemble_text("abc_causes", &kernels()),
-        assemble_text("abc_no_layout", &no_layout()),
-        assemble_fixture("gmm_gated_members_merged"),
-        assemble_fixture("ubt_untyped_buffer_texture"),
-    ) else {
-        return;
-    };
+    let (text, no_layout, aob, ubt) = (
+        assemble_text(&kernels()),
+        assemble_text(&no_layout()),
+        engine_fixture("argument_buffer_or_bound"),
+        engine_fixture("ubt_untyped_buffer_texture"),
+    );
     let m3: DeviceProfile = profile("moltenvk-m3").expect("profile");
-    let has_scene = FunctionConstantValues::defaults()
-        .with_index(0, FunctionConstantValue::new(DataType::Bool, [1u8]));
-    let gmm_textures = compile_bitcode(
-        &gmm,
-        EntryRef::Name("gmm_textures"),
-        &has_scene,
-        &m3,
-        &LoweringInputs::new(),
-        &mut meter(),
-        SPIRV_WORDS,
-    )
-    .map(|_| ());
     let mut outcomes: Vec<(&str, &str, Result<(), Error>)> = vec![
-        ("StaticAndHeap", "gmm_textures", gmm_textures),
+        (
+            "StaticAndHeap",
+            "aob_biased_sampler",
+            compile(&aob, "aob_biased_sampler", &m3).map(|_| ()),
+        ),
         (
             "NoLayout",
             "k_no_layout",
@@ -438,9 +388,7 @@ fn each_argument_buffer_refusal_names_its_cause() {
 /// groups follow the member's path through the `phi` as provenance resolves it.
 #[test]
 fn a_member_phi_of_one_heap_handle_lowers_as_its_load() {
-    let Some(text) = assemble_text("abc_member_phi", &kernels()) else {
-        return;
-    };
+    let text = assemble_text(&kernels());
     let m3: DeviceProfile = profile("moltenvk-m3").expect("profile");
     let accesses = |entry: &str| {
         let a = compile(&text, entry, &m3).unwrap_or_else(|e| panic!("{entry}: {e}"));

@@ -1,9 +1,9 @@
 # Reach marks of docs/REFUSALS.md: section<TAB>variant<TAB>mark<TAB>why. Marks: system (a guest's
 # CoreAnimation, CoreImage or VideoToolbox plausibly reaches it), app (a typical Metal app from
 # public API), rare (specialized public API), none (no public API path). A judgment, kept by hand;
-# refusal_surface.py lists every variant that has none (--missing-reach).
+# refusal_surface.py --check names every variant that has none.
 feature	LibraryKind	none	a metallib file type Apple's toolchain is not seen to write
-feature	Stage	none	a stage outside AIR's public stages
+feature	Stage	none	an intersection function, which no Metal pipeline takes as its stage, or a stage outside AIR's public stages
 feature	AddressSpace	none	Apple's AGX library address spaces
 feature	ModuleRecord	none	LLVM constructs AIR does not emit
 feature	Instruction	none	LLVM instructions AIR does not emit
@@ -11,9 +11,9 @@ feature	Type	none	LLVM types AIR does not emit
 feature	CallingConvention	none	LLVM calling conventions AIR does not use
 feature	UnknownIntrinsic	rare	AIR from a newer compiler (macOS 27 AIR 2.9), Metal 4.1 block reads of 1D, buffer, cube and depth array textures among it
 feature	AgxUnmodeled	rare	Apple's own libraries' AGX intrinsics
-feature	StaticInitializer	rare	a program-scope constant computed from function constants by float vector arithmetic, a maths function, a conversion from a float, a division by zero, or a subnormal or overflowing value
+feature	StaticInitializer	rare	a program-scope constant computed from function constants by float vector arithmetic, a maths function, a conversion from a float, `frem`, or a comparison of a subnormal float
 feature	Recursion	rare	recursion through visible functions
-feature	DynamicCall	rare	function pointers and function tables
+feature	DynamicCall	rare	a function pointer stored to a buffer or merged with a data pointer, a table or function pointer that changes between a recursion's activations
 feature	InlineAsm	none	inline assembly other than the empty asm("") decode drops, which MSL refuses to compile
 feature	Linking	rare	dynamic libraries and linked functions
 feature	SimdWidth	app	simdgroup functions on a device whose subgroups cannot run 32 wide for the use
@@ -47,7 +47,6 @@ feature	StorageImageMultisample	rare	writable multisampled textures
 feature	StorageTextureInVertexStage	rare	writable textures in vertex functions
 feature	CubeArray	rare	cube arrays on a device without imageCubeArray
 feature	SamplerAnisotropy	app	anisotropic samplers on a device without samplerAnisotropy
-feature	SamplerBorderColor	app	border colors a device cannot express
 feature	SamplerLodBias	app	constexpr samplers with an LOD bias
 feature	SamplerCompare	app	compare samplers a device cannot apply to the image
 feature	PixelSamplerCompare	none	Apple's compiler rejects it
@@ -79,7 +78,7 @@ feature	RasterizationRateMap	rare	rasterization rate maps
 feature	GpuEncodedIndirectCommands	rare	indirect command buffers encoded by a kernel
 feature	VulkanVersion	none	a device below Vulkan 1.2
 feature	PushWindow	none	a description whose maxPushConstantsSize is below 128 bytes, less than Vulkan lets a device report
-feature	IdentityDomains	none	the identity domains, which the runtime alone takes and which lower only kernels over buffer slots, textures in slots or argument buffers, and runtime samplers, so far
+feature	IdentityDomains	rare	a function that holds a form the runtime README's known gaps name, such as a program-scope constant table past 64 KiB or an argument buffer's cube read as an array
 feature	Constant	none	LLVM constant forms AIR does not emit
 feature	Attribute	none	LLVM ABI attributes AIR does not use
 feature	BitcodeRecord	none	bitcode records AIR does not emit
@@ -87,7 +86,7 @@ feature	SyncScope	none	synchronization scopes AIR does not use
 feature	SubgroupOperations	app	simdgroup functions in a stage a device's subgroups do not support
 feature	DirectCall	rare	variadic or byval calls the inliner cannot take
 feature	WideSwitchLiteral	rare	64-bit switch literals
-feature	Lowering	system	the catch-all of lowering families not landed: any shader can meet one
+feature	Lowering	system	the catch-all of the lowering families: an operation no other feature names
 feature	SamplerAddressMode	app	mirror-clamp-to-edge on a device without it
 feature	AlphaToOne	rare	alphaToOneEnabled on a device without alphaToOne
 feature	StageStoresAndAtomics	app	stores or atomics in vertex or fragment functions on a device without the feature
@@ -136,4 +135,3 @@ feature	ProgramScopeSharedSlot	rare	MSL 3.2 program-scope buffers aliasing anoth
 feature	ProgramScopeLinked	rare	MSL 3.2 program-scope bindings in a linked visible function or a dynamic library
 feature	ProgramScopeRead	none	a read of a program-scope buffer's global that Apple's compiler is not seen to write
 feature	GenericPointer	system	MSL 4.1 generic pointers held in memory or of two spaces (macOS 27 and later)
-feature	WideLines	none	a line under the Apple-private setLineWidth: at a width other than 1 drawn as the band, whose pipeline form the translator does not build (a selected slice or viewport, barycentric weights, multiview, synthesized geometry, too many stage outputs)

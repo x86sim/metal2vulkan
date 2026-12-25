@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::spirv_insts;
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::{natural_layout, ExecModel, LayoutRule, StorageClass, TypedModule};
 use crate::spirv::testing::assert_valid;
@@ -37,6 +38,7 @@ fn plan(form: LocalSizeForm, multi_region: bool) -> DispatchPlan {
         deep: false,
         private_arena: false,
         at_max: false,
+        threads: Some(1024),
     }
 }
 
@@ -47,7 +49,7 @@ fn plan(form: LocalSizeForm, multi_region: bool) -> DispatchPlan {
 /// invocation is live ([`KernelDecl::live`]).
 fn module(dp: &DispatchPlan) -> TypedModule {
     let mut mb = ModuleBuilder::new();
-    let decl = KernelDecl::declare(&mut mb, dp, &SpecDefaults::default()).expect("declare");
+    let decl = KernelDecl::declare(&mut mb, dp).expect("declare");
     let u32_ = mb
         .ty(Type::Int {
             width: 32,
@@ -81,12 +83,7 @@ fn module(dp: &DispatchPlan) -> TypedModule {
         .expect("resource");
     let push = if dp.multi_region {
         let v4 = mb.ty(Type::Vector { elem: u32_, len: 4 }).expect("uvec4");
-        let two = mb
-            .constant(Constant::Scalar {
-                ty: u32_,
-                bits: ConstBits(2),
-            })
-            .expect("2");
+        let two = mb.u32_const(2).expect("2");
         let arr = mb
             .ty(Type::Array {
                 elem: v4,
@@ -192,7 +189,7 @@ fn module(dp: &DispatchPlan) -> TypedModule {
     mb.finalize().expect("finalize")
 }
 
-/// What the planner writes for one Vulkan dispatch of a Metal dispatch.
+/// What the consumer writes for one Vulkan dispatch of a Metal dispatch.
 #[derive(Clone, Copy, Debug)]
 struct Region {
     /// The exact local size (`sx, sy, sz`).
@@ -431,14 +428,12 @@ fn a_pinned_subgroup_size_reads_no_subgroup_size_builtin() {
         let words = crate::spirv::serialize::serialize(m)
             .expect("serialize")
             .words;
-        let mut at = 5;
         let mut found = false;
-        while let Some(&first) = words.get(at) {
-            let (count, op) = ((first >> 16) as usize, first & 0xffff);
+        for inst in spirv_insts(&words) {
+            let op = inst[0] & 0xffff;
             found |= op == crate::spv::Op::Decorate as u32
-                && words.get(at + 2) == Some(&(crate::spv::Decoration::BuiltIn as u32))
-                && words.get(at + 3) == Some(&(crate::spv::BuiltIn::SubgroupSize as u32));
-            at += count.max(1);
+                && inst.get(2) == Some(&(crate::spv::Decoration::BuiltIn as u32))
+                && inst.get(3) == Some(&(crate::spv::BuiltIn::SubgroupSize as u32));
         }
         found
     };
@@ -820,35 +815,23 @@ fn builtin_facts_and_projections() {
     let int = |bits| ScalarTy::Int { bits };
     let pos = K::ThreadPositionInGrid;
     let idx = K::ThreadIndexInThreadgroup;
-    assert_eq!(
-        Projection::of(pos, &DemoteTy::Scalar(int(32))),
-        Some(Projection::Scalar { bits: 32 })
-    );
-    assert_eq!(
-        Projection::of(idx, &DemoteTy::Scalar(int(16))),
-        Some(Projection::Scalar { bits: 16 })
-    );
+    let one = DemoteTy::Scalar(int(32));
+    assert_eq!(Projection::of(pos, &one), Some(Projection::Scalar));
+    assert_eq!(Projection::of(idx, &one), Some(Projection::Scalar));
     let v = |len| DemoteTy::Vector { elem: int(32), len };
-    assert_eq!(
-        Projection::of(pos, &v(2)),
-        Some(Projection::Vector { bits: 32, len: 2 })
-    );
+    for len in [2, 3] {
+        let lanes = Some(Projection::Vector { len });
+        assert_eq!(Projection::of(pos, &v(len)), lanes);
+    }
     assert_eq!(Projection::of(idx, &v(2)), None, "a scalar builtin");
     assert_eq!(Projection::of(pos, &v(4)), None);
-    assert_eq!(Projection::of(pos, &DemoteTy::Scalar(int(8))), None);
-    assert_eq!(
-        Projection::of(pos, &DemoteTy::Scalar(ScalarTy::Float { bits: 32 })),
-        None
-    );
-    for p in [
-        Projection::Scalar { bits: 16 },
-        Projection::Vector { bits: 32, len: 3 },
-    ] {
-        assert_eq!(Projection::of(pos, &p.lowered()), Some(p));
+    let float = ScalarTy::Float { bits: 32 };
+    for other in [int(16), int(64), float] {
+        assert_eq!(Projection::of(pos, &DemoteTy::Scalar(other)), None);
     }
 }
 
-/// G-val: both local-size forms, with and without regions, pass L3 on the committed profiles
+/// Both local-size forms, with and without regions, pass `spirv-val` on the committed profiles
 /// whose kernel stage has subgroups (the flattened form reads subgroup builtins).
 #[test]
 fn derivation_modules_are_valid() {

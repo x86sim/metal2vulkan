@@ -32,12 +32,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AirIntrinsic, FunctionTable};
-use crate::ir::{Block, BlockId, Body, Call, Callee, Const, ConstExpr, Constant, FastMath, Idx};
+use crate::ir::{BlockId, Body, Call, Callee, Const, ConstExpr, Constant, FastMath, Idx};
 use crate::ir::{Inst, InstId, InstKind, ModuleParts, Type, TypeId, TypeTable, Value};
 
 use super::devirt::{self, TableParam};
 use super::fold::Folder;
-use super::rewrite::{filled, invariant, scoped};
+use super::rewrite::{filled, invariant, keep_read, scoped};
 
 #[cfg(test)]
 std::thread_local! {
@@ -369,12 +369,8 @@ fn plan(
         if is_struct(&parts.types, inst.ty) {
             continue;
         }
-        let ty = match *agg {
-            Value::Inst(a) => body.insts.get(a).map(|a| a.ty),
-            Value::Arg(a) => params.get(a.index()).copied(),
-            Value::Const(c) => parts.consts.ty(c),
-        }
-        .ok_or_else(|| invariant("a struct value out of range"))?;
+        let ty = (body.value_ty(&parts.consts, params, *agg))
+            .ok_or_else(|| invariant("a struct value out of range"))?;
         if holds_pointer(&parts.types, ty) {
             charge::<(InstId, Value, Box<[u32]>, TypeId)>(1, m, held)?;
             reads.push((i, *agg, indices.clone(), inst.ty));
@@ -455,8 +451,7 @@ fn plan(
 
 fn charge<T>(n: usize, m: &mut Meter, held: &mut usize) -> Result<(), Error> {
     let bytes = n.saturating_mul(std::mem::size_of::<T>() * 2);
-    m.charge(bytes)?;
-    *held = held.saturating_add(bytes);
+    m.hold::<u8>(held, bytes)?;
     Ok(())
 }
 
@@ -535,11 +530,8 @@ impl Plan {
             m.tick(1)?;
             let i = match v {
                 Value::Const(c) => {
-                    let mut folder = Folder {
-                        types: &parts.types,
-                        consts: &mut parts.consts,
-                        held: 0,
-                    };
+                    let mut folder =
+                        Folder::new((&parts.types, &parts.data_layout), &mut parts.consts);
                     let k = folder.extract_value(c, &path, m)?;
                     return Ok(k.map(|k| Source::Old(Value::Const(k))));
                 }
@@ -610,34 +602,18 @@ fn unread(
     held: &mut usize,
 ) -> Result<Vec<bool>, Error> {
     let mut dead = filled(m, held, body.insts.len(), false)?;
-    let mut live: Vec<InstId> = Vec::new();
-    for (i, inst) in body.insts.iter() {
+    for (slot, inst) in dead.iter_mut().zip(body.insts.values()) {
         m.tick(1)?;
-        let carrier = carries(&inst.kind) && is_struct(types, inst.ty);
-        if let (true, Some(d)) = (carrier, dead.get_mut(i.index())) {
-            *d = true;
-        }
-        if !carrier && !p.subst.contains_key(&i) {
-            charge::<InstId>(1, m, held)?;
-            live.push(i);
-        }
+        *slot = carries(&inst.kind) && is_struct(types, inst.ty);
     }
-    let mut keep = |v: Value, live: &mut Vec<InstId>| {
-        if let Value::Inst(i) = v {
-            if let Some(d) = dead.get_mut(i.index()).filter(|d| **d) {
-                *d = false;
-                live.push(i);
-            }
-        }
-    };
     // What an instruction made for a struct value reads is a value the old body holds, but for the
     // struct itself, which an `extractvalue` made beside it reads; that struct is no carrier.
-    while let Some(i) = live.pop() {
-        m.tick(1)?;
-        if let Some(inst) = body.insts.get(i) {
-            inst.kind.for_each_value(|v| keep(v, &mut live));
+    let reads = |i: InstId, kind: &InstKind, read: &mut dyn FnMut(Value)| {
+        if !p.subst.contains_key(&i) {
+            kind.for_each_value(read);
         }
-    }
+    };
+    keep_read(body, &mut dead, reads, m)?;
     Ok(dead)
 }
 
@@ -690,9 +666,8 @@ fn rebuild(
         }
     };
     let mut out = Body::with_capacity(n as usize, body.blocks.len(), m)?;
-    let at = |out: &Body| u32::try_from(out.insts.len()).map(InstId::new);
     for block in body.blocks.values() {
-        let start = at(&out).map_err(|_| invariant("ids"))?;
+        let start = out.next_inst()?;
         for i in block.inst_ids() {
             m.tick(1)?;
             let inst = body
@@ -701,16 +676,7 @@ fn rebuild(
                 .ok_or_else(|| invariant("instruction out of range"))?;
             if !gone(i) {
                 let mut kind = inst.kind.clone();
-                let mut failed = None;
-                kind.for_each_value_mut(|v| match read(Source::Old(*v), m) {
-                    Ok(n) => *v = n,
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                    }
-                });
-                if let Some(e) = failed {
-                    return Err(e);
-                }
+                kind.try_map_values(|v| read(Source::Old(v), m))?;
                 out.push_inst(Inst { ty: inst.ty, kind }, m)?;
             }
             for &k in beside.get(&i).into_iter().flatten() {
@@ -739,15 +705,7 @@ fn rebuild(
                 out.push_inst(Inst { ty: made.ty, kind }, m)?;
             }
         }
-        let end = at(&out).map_err(|_| invariant("ids"))?;
-        out.blocks.push(
-            Block {
-                start,
-                end,
-                name: block.name,
-            },
-            m,
-        )?;
+        out.push_block(start, block.name, m)?;
     }
     Ok(out)
 }

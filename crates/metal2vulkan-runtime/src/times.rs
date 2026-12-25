@@ -5,10 +5,10 @@
 //! as it records its first commands. Its first command buffer writes the first where its commands
 //! begin; its last segment writes the second as its last command, after the copies back of the
 //! images its commands wrote and its end barrier, so the pair spans all the GPU work done for it.
-//! One that finds no pair runs untimed. The runtime's own command buffers, which no Metal command
-//! buffer is (the uploads and the Managed buffers' copy-ins), take a pair each too, written first
-//! and last ([`begin_own`], [`end_own`]), and their spans are summed as they retire
-//! (`Metrics::runtime_command_buffer_gpu_nanos`).
+//! One that finds no pair, or was made to take none
+//! ([`CommandQueue::untimed_command_buffer`](crate::CommandQueue::untimed_command_buffer)), runs
+//! untimed. The runtime's own command buffers, which no Metal command
+//! buffer is (the uploads and the Managed buffers' copy-ins), take none.
 //! The GPU times are the two timestamps placed on the host clock by the device's last pairing of a
 //! GPU tick with a host time ([`Calibration`]), the pairing moved earlier where it would place a
 //! command buffer's end after the host time the completion thread saw it complete, and later where
@@ -179,9 +179,6 @@ impl Ticks {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamped {
-    /// Whether the pair is the runtime's own command buffer's (an upload or a Managed buffer's
-    /// copy-in) rather than a Metal command buffer's.
-    pub(crate) own: bool,
     pub(crate) start: u64,
     pub(crate) end: u64,
 }
@@ -280,7 +277,8 @@ impl Calibration {
         let host = host_nanos(values[1])?;
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let host = host.saturating_add_signed(
-            core.calibration_shift
+            core.stands
+                .calibration_shift
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         Some(Calibration {
@@ -364,23 +362,20 @@ impl Calibration {
         (start, (start + span).min(seen.max(start)))
     }
 
-    /// The host time of timestamp `tick` by this calibration as it stands, which moves nothing:
-    /// for the spans of the runtime's own command buffers ([`Spans`]). To the nearest whole
-    /// nanosecond.
+    /// The host time of timestamp `tick` by this calibration as it stands, which moves nothing. To
+    /// the nearest whole nanosecond.
     pub(crate) fn at(&self, ticks: &Ticks, tick: u64) -> u64 {
         (self.host as f64 + ticks.nanos(self.tick, tick)).round() as u64
     }
 }
 
 /// How many of the latest GPU spans the completion thread keeps ([`Spans`]): more than the
-/// command buffers, uploads and copy-ins of a queue's three submissions in flight at sixteen
-/// command buffers each.
+/// command buffers of a queue's three submissions in flight at sixteen each.
 pub(crate) const SPANS_KEPT: usize = 128;
 
 /// The completion thread's latest GPU spans on the host clock, of the command buffers it retired
-/// with both timestamps, the program's and the runtime's own, those that meet merged into one: in
-/// order, apart from each other, the latest [`SPANS_KEPT`] of them, in one allocation made with
-/// it.
+/// with both timestamps, those that meet merged into one: in order, apart from each other, the
+/// latest [`SPANS_KEPT`] of them, in one allocation made with it.
 pub(crate) struct Spans(VecDeque<(u64, u64)>);
 
 impl Spans {
@@ -431,20 +426,33 @@ impl Spans {
     }
 }
 
-/// The queries of one of the device's timestamp pools: the pairs of 2,048 command buffers. Neither
+/// The queries of one of the device's timestamp pools: those of 1,365 command buffers. Neither
 /// a pool's most queries nor the most pools a device makes is a Vulkan query; the smallest met is
 /// this many a pool (Mesa's Apple-GPU driver, whose pools are Metal counter heaps of at most 4,096
 /// entries, at most 32 of them live in a process).
 pub(crate) const POOL_QUERIES: u32 = 4096;
 
-/// A command buffer's two timestamp queries: its start at `first`, its end at the next.
+/// A command buffer's timestamp queries: its start at `first`, its end at the next, and, behind
+/// every pair of the pool ([`ahead_query`](Self::ahead_query)), the start of the copies that go
+/// ahead of its first segment, where it has any (`crate::joined`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pair {
     pub(crate) pool: vk::QueryPool,
     pub(crate) first: u32,
+    /// The command buffer's start is its third query's: its first segment's copies wrote it.
+    pub(crate) ahead: bool,
 }
 
+/// The command buffers a pool holds queries for: a pair each, side by side from the pool's first,
+/// then a third each.
+const POOL_PAIRS: u32 = POOL_QUERIES / 3;
+
 impl Pair {
+    /// The query of the start of the copies that go ahead of its command buffer's first segment.
+    pub(crate) fn ahead_query(self) -> u32 {
+        2 * POOL_PAIRS + self.first / 2
+    }
+
     /// Its two timestamps, read once its command buffer's submission signalled: none where they
     /// read as not available ([`readback::timestamps`]), each such read counted
     /// (`Metrics::stamps_not_available`).
@@ -458,7 +466,14 @@ impl Pair {
         counters: &Counters,
     ) -> Option<(u64, u64)> {
         // SAFETY: by the caller.
-        let read = unsafe { readback::timestamps(device, self.pool, self.first) };
+        let read = unsafe {
+            readback::timestamps(
+                device,
+                self.pool,
+                self.first,
+                self.ahead.then(|| self.ahead_query()),
+            )
+        };
         if read.is_none() {
             counters.count(Metric::StampsNotAvailable);
         }
@@ -468,13 +483,21 @@ impl Pair {
 
 /// The device's timestamp pools, which every queue's command buffers take their pairs from: made
 /// on demand, [`POOL_QUERIES`] queries each, kept until the device's teardown, so their count is
-/// the most command buffers ever timed at once over 2,048. A pair given back is taken again before
-/// any of a pool not yet taken, and a new pool is made only once every pair is taken. Once the
-/// device refuses a pool, none is asked for again: a command buffer that then finds no pair free
-/// runs untimed (`Metrics::untimed_command_buffers`).
+/// the most command buffers ever timed at once over 1,365. A pair given back is taken again before
+/// any of a pool not yet taken, and a new pool is made only once every pair is taken. A command
+/// buffer that finds no pair free where the device refuses a pool runs untimed
+/// (`Metrics::untimed_command_buffers`), and so does each after it for [`REFUSED_PERIOD`]; the
+/// next asks the device again.
 pub(crate) struct StampPools {
     state: Mutex<PoolsState>,
+    /// For the device tests: how many more makings of a pool the device refuses.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fail: std::sync::atomic::AtomicU32,
 }
+
+/// How long after the device refused a timestamp pool none is asked for: a driver at a limit of its
+/// own refuses each, so that its refusal costs a call a second, not one a command buffer.
+pub(crate) const REFUSED_PERIOD: u64 = 1_000_000_000;
 
 #[derive(Default)]
 struct PoolsState {
@@ -483,52 +506,71 @@ struct PoolsState {
     free: Vec<Pair>,
     /// The pairs of the newest pool below it have been taken.
     next: u32,
-    /// The device refused a pool.
-    refused: bool,
+    /// The host time ([`host_time`]) at which the device last refused a pool.
+    refused: Option<u64>,
 }
 
 impl StampPools {
     pub(crate) fn new() -> StampPools {
         StampPools {
             state: Mutex::new(PoolsState::default()),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            fail: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
     /// A free pair, both its queries reset: one given back, else the next of the newest pool, else
     /// the first of a new pool; `None` where every pair is taken and the device refuses a pool, or
-    /// refused one before. A new pool is counted ([`Gauge::TimestampPools`]).
+    /// refused one within [`REFUSED_PERIOD`]. A new pool is counted ([`Gauge::TimestampPools`]).
     pub(crate) fn take(&self, device: &ash::Device, counters: &Counters) -> Option<Pair> {
         let mut state = lock(&self.state);
         if let Some(pair) = state.free.pop() {
             return Some(pair);
         }
         if let Some(&pool) = state.pools.last() {
-            if state.next < POOL_QUERIES / 2 {
+            if state.next < POOL_PAIRS {
                 let first = state.next * 2;
                 state.next += 1;
-                return Some(Pair { pool, first });
+                return Some(Pair {
+                    pool,
+                    first,
+                    ahead: false,
+                });
             }
         }
-        if state.refused {
+        if (state.refused).is_some_and(|at| host_time().saturating_sub(at) < REFUSED_PERIOD) {
             return None;
         }
         let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(POOL_QUERIES);
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if crate::record::fails(&self.fail) {
+            state.refused = Some(host_time());
+            return None;
+        }
         // SAFETY: the info is complete.
         let Ok(pool) = (unsafe { device.create_query_pool(&info, None) }) else {
-            state.refused = true;
+            state.refused = Some(host_time());
             return None;
         };
         reset(device, pool, 0, POOL_QUERIES);
         counters.rise(Gauge::TimestampPools);
         state.pools.push(pool);
         state.next = 1;
-        Some(Pair { pool, first: 0 })
+        Some(Pair {
+            pool,
+            first: 0,
+            ahead: false,
+        })
     }
 
     /// Gives back `pair`, both its queries reset.
     pub(crate) fn give_back(&self, pair: Pair) {
+        let pair = Pair {
+            ahead: false,
+            ..pair
+        };
         lock(&self.state).free.push(pair);
     }
 
@@ -537,7 +579,7 @@ impl StampPools {
     pub(crate) fn carved(&self) -> u64 {
         let state = lock(&self.state);
         let full = state.pools.len().saturating_sub(1) as u64;
-        full * u64::from(POOL_QUERIES / 2) + u64::from(state.next)
+        full * u64::from(POOL_PAIRS) + u64::from(state.next)
     }
 
     /// At the device's teardown, once it is idle: destroys every pool.
@@ -607,75 +649,13 @@ pub(crate) fn write_end(
     };
 }
 
-/// Takes the pair of one of the runtime's own command buffers, which no Metal command buffer is
-/// (an upload or a Managed buffer's copy-in), and writes its start into `command`, which has just
-/// begun recording: None, counted (`Metrics::untimed_command_buffers`), where every pair is taken
-/// and the device makes no new pool.
-pub(crate) fn begin_own(core: &Core, command: vk::CommandBuffer) -> Option<Pair> {
-    let pair = core.stamps.take(&core.device, &core.counters);
-    match pair {
-        Some(pair) => write_start(&core.device, command, pair.pool, pair.first),
-        None => core.counters.count(Metric::UntimedCommandBuffers),
-    }
-    pair
-}
-
-/// Writes the end of `pair` ([`begin_own`]) into `command`: its last command, after its last
-/// barrier, so the pair spans every command of it.
-pub(crate) fn end_own(device: &ash::Device, command: vk::CommandBuffer, pair: Option<Pair>) {
-    if let Some(pair) = pair {
-        write_end(device, command, pair.pool, pair.first);
-    }
-}
-
-/// How one of the runtime's own command buffers retires.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OwnEnd {
-    /// It never went to `vkQueueSubmit2`: its queries are still reset.
-    Unsent,
-    /// Its submission completed.
-    Completed,
-    /// Its submission was in flight at a loss, the device now idle: nothing of it is read.
-    Lost,
-}
-
-/// A retired command buffer's pair ([`begin_own`]), with how many of its queries its recycling
-/// resets ([`recycle`]).
-pub(crate) type Spent = (Pair, u32);
-
-/// Reads `pair` ([`begin_own`]) as its command buffer retires (`end`). Where it completed, its
-/// span is added to `Metrics::runtime_command_buffer_gpu_nanos` where both timestamps read, and one
-/// that reads as not available is counted ([`Pair::times`]). Answers the two timestamps where it
-/// completed and both read, for the completion thread's spans ([`Spans`]), and the pair with how
-/// many of its queries its recycling resets ([`recycle`]): both where it was submitted, none where
-/// not.
-pub(crate) fn read_own(
-    core: &Core,
-    pair: Option<Pair>,
-    end: OwnEnd,
-) -> (Option<(u64, u64)>, Option<Spent>) {
-    let Some(pair) = pair else {
-        return (None, None);
-    };
-    let mut read = None;
-    if end == OwnEnd::Completed {
-        // SAFETY: the pair's pool is the device's, and only its recycling resets its two queries,
-        // after this read.
-        read = unsafe { pair.times(&core.device, &core.counters) };
-        if let Some((start, stop)) = read {
-            (core.counters).runtime_command_buffer_ran(core.ticks.span(start, stop));
-        }
-    }
-    let count = match end {
-        OwnEnd::Unsent => 0,
-        OwnEnd::Completed | OwnEnd::Lost => 2,
-    };
-    (read, Some((pair, count)))
-}
-
 /// Gives back `pair`, the first `count` of its queries reset first ([`reset`]): a retired command
 /// buffer's once its round's handlers returned (`complete::Recycle`), or an unsent one's.
 pub(crate) fn recycle(core: &Core, pair: Pair, count: u32) {
     reset(&core.device, pair.pool, pair.first, count);
+    // Written in the submission that wrote the first.
+    if pair.ahead && count > 0 {
+        reset(&core.device, pair.pool, pair.ahead_query(), 1);
+    }
     core.stamps.give_back(pair);
 }

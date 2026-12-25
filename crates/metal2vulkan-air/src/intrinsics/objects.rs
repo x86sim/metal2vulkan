@@ -5,30 +5,25 @@
 //! operands whose meaning lowering owns (or refuses). Ray intersection (`air.intersect`) is its
 //! own family (`intersect`).
 
-use super::sig::{HandleKind, Operand, Signature};
-use super::ty::{Elem, NumTy};
+use super::sig::{num, HandleKind, Operand, Signature};
+use super::ty::{self, Elem};
 use crate::ir::AddrSpace;
-
-fn num(elem: Elem, lanes: u32) -> Operand {
-    Operand::Num(NumTy { elem, lanes })
-}
 
 /// A byte-pointer overload token `p<space>i8`.
 fn byte_ptr(token: &str) -> Option<AddrSpace> {
-    let space = token.strip_prefix('p')?.strip_suffix("i8")?;
-    AddrSpace::from_raw(space.parse().ok()?).ok()
+    let (space, pointee) = ty::pointer(token)?;
+    (pointee == "i8").then_some(space)
 }
 
 /// An index-pointer overload token `p<space>i16` or `p<space>i32` in device or constant memory,
 /// as an indexed draw's index buffer takes: the space and whether the indices are 32-bit.
 fn index_ptr(token: &str) -> Option<(AddrSpace, bool)> {
-    let token = token.strip_prefix('p')?;
-    let (space, wide) = match (token.strip_suffix("i16"), token.strip_suffix("i32")) {
-        (Some(space), _) => (space, false),
-        (_, Some(space)) => (space, true),
+    let (space, pointee) = ty::pointer(token)?;
+    let wide = match pointee {
+        "i16" => false,
+        "i32" => true,
         _ => return None,
     };
-    let space = AddrSpace::from_raw(space.parse().ok()?).ok()?;
     matches!(space, AddrSpace::Device | AddrSpace::Constant).then_some((space, wide))
 }
 

@@ -13,17 +13,20 @@
 //!
 //! The restore runs on a second device of the same process, and in a new process.
 //!
-//! `llvm-as` assembles the kernel's library; without it the tests are skipped, visibly. So is each
-//! device it covers nothing on, by a `SKIPPED` line that says why: no capture and replay, no import
-//! of a dma-buf of host pages, or a host without `/dev/udmabuf`. Its last line counts the devices
-//! it covered, with what each covered: how the two textures over imports were made.
+//! So is each device it covers nothing on, by a `SKIPPED` line that says why: no capture and
+//! replay, no import of a dma-buf of host pages, or a host without `/dev/udmabuf`. Its last line
+//! counts the devices it covered, with what each covered: how the two textures over imports were
+//! made.
 
 #[cfg(all(target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
 mod on_device {
-    use crate::tests::argument_tier::on_device::{library, state};
+    use crate::tests::argument_tier::on_device::state;
+    use crate::tests::capture_replay::on_device::child;
+    use crate::tests::command::on_device::ran;
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::draw::on_device::run;
+    use crate::tests::draw::on_device::fixture;
     use crate::tests::import::on_device::{memfd, udmabuf};
+    use crate::tests::skips::skipped;
     use crate::{
         Block, BlockCaptureInfo, Buffer, BufferLayout, Device, DeviceOptions, DispatchType, Error,
         Gauges, IndexClass, Library, Limit, MemoryClass, OverCause, PhysicalDevice, PixelFormat,
@@ -223,7 +226,7 @@ mod on_device {
                 (blit.copy_from_buffer(&self.kept, rows(), size(), texture, start()))
                     .unwrap_or_else(|error| panic!("{name}: {}: {error}", NAMES[index]));
                 blit.end_encoding();
-                run(name, &commands);
+                ran(name, &commands);
             }
         }
 
@@ -237,7 +240,7 @@ mod on_device {
                 (blit.copy_from_texture_to_buffer(texture, start(), size(), &self.kept, rows()))
                     .unwrap_or_else(|error| panic!("{name}: {}: {error}", NAMES[index]));
                 blit.end_encoding();
-                run(name, &commands);
+                ran(name, &commands);
                 let got = get(&self.kept, ROWS, TEXELS);
                 assert!(
                     got == texels(index, round),
@@ -259,7 +262,7 @@ mod on_device {
             }
             done(encoder.dispatch_threads([3, 1, 1], [1, 1, 1]));
             encoder.end_encoding();
-            run(name, &commands);
+            ran(name, &commands);
             let got: Vec<u8> = (get(&self.kept, OUT, 48).as_chunks::<4>().0.iter())
                 .map(|&word| (f32::from_le_bytes(word) * 255.0).round() as u8)
                 .collect();
@@ -557,9 +560,7 @@ mod on_device {
         form: &str,
         mut restore: impl FnMut(usize, &str, &PhysicalDevice, &Library, &[Place; 2], &Saved) -> String,
     ) {
-        let Some(library) = library("ab_tier2") else {
-            return;
-        };
+        let library = fixture("ab_tier2");
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
@@ -569,7 +570,7 @@ mod on_device {
                 Ok((places, saved)) => {
                     covered.push(restore(place, name, physical, &library, &places, &saved));
                 }
-                Err(why) => eprintln!("SKIPPED: restore_over_imports {form}: {name}: {why}"),
+                Err(why) => skipped(name, format_args!("{form}: {why}")),
             }
         }
         println!(
@@ -606,7 +607,7 @@ mod on_device {
         };
         let (place, path) = text.split_once(',').expect("a place and a path");
         let (places, saved) = Saved::from_bytes(&std::fs::read(path).expect("the state"));
-        let library = library("ab_tier2").expect("the library the parent assembled");
+        let library = fixture("ab_tier2");
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         let (name, physical) = &devices[place.parse::<usize>().expect("a place")];
@@ -625,35 +626,23 @@ mod on_device {
     /// device is torn down, and the state crosses as bytes.
     #[test]
     fn every_device_restores_textures_at_their_ids_over_imports_in_a_new_process() {
-        let executable = std::env::current_exe().expect("the test executable");
         each_saved("in a new process", |place, name, _, _, places, saved| {
             // The state in memory, which the child opens through this process's fds.
             let bytes = saved.to_bytes(places);
             let file = File::from(memfd(bytes.len() as u64));
             file.write_all_at(&bytes, 0).expect("the state");
             let path = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
-            let output = std::process::Command::new(&executable)
-                .args([
-                    "--exact",
-                    "tests::restore_over_imports::on_device::restore_child",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, format!("{place},{path}"))
-                .output()
-                .expect("a child");
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+            let (text, status) = child(
+                "tests::restore_over_imports::on_device::restore_child",
+                CHILD,
+                &format!("{place},{path}"),
             );
-            println!("{text}");
             let line = text
                 .lines()
                 .find_map(|line| Some(line.split_once(RESTORED)?.1));
             match line {
-                Some(line) if output.status.success() => line.trim_start_matches(": ").to_string(),
-                _ => panic!("{name}: the new process: {:?}", output.status),
+                Some(line) if status.success() => line.trim_start_matches(": ").to_string(),
+                _ => panic!("{name}: the new process: {status:?}"),
             }
         });
     }

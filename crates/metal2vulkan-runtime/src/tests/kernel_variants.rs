@@ -13,10 +13,9 @@
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished, on_each_device, within, Arena};
+    use crate::tests::command::on_device::{each_device, on_each_device, ran, within, Arena};
     use crate::tests::compute::on_device::{step_with_length, words, WORDS};
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::labels::Label;
     use crate::tests::validation::{bare, validation_tool};
     use crate::{
         Buffer, CommandBuffer, CommandQueue, ComputeCommandEncoder, ComputePipelineState, Counters,
@@ -78,9 +77,7 @@ mod on_device {
     /// Commits `command_buffer`, which completes with no error, and waits for its retirement,
     /// past which it holds no variant (its queue's command buffer gauge falls after its holds go).
     fn retired(name: &str, counters: &Counters, command_buffer: CommandBuffer) {
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
         drop(command_buffer);
         within("the command buffer's retirement", || {
             counters.gauges().command_buffers == 0
@@ -112,7 +109,7 @@ mod on_device {
     /// and 513 run others.
     #[test]
     fn every_device_runs_lengths_of_one_step_as_one_variant() {
-        each_device(Label::KernelVariantLengths, |name, _, device| {
+        each_device(|name, _, device| {
             let state = step_with_length(&device);
             let groups = Dispatch::Threadgroups([1, 1, 1]);
             let variant = |length: u32| {
@@ -147,8 +144,7 @@ mod on_device {
     /// evicting the least recently dispatched one past the 8. The state's variants go with it.
     #[test]
     fn every_device_keeps_64_variants_of_a_kernel_dispatched_at_70_keys() {
-        let test = Label::KernelVariantsKept;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let state = step_with_length(&device);
             let mut arena = Arena::new(&device);
@@ -171,10 +167,6 @@ mod on_device {
             drop(state);
             assert_eq!(counters.gauges().kernel_variants, 0, "{name}");
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/kernel_variants@drop {}",
-                counters.gauges().kernel_variants
-            );
         });
     }
 
@@ -183,8 +175,7 @@ mod on_device {
     /// the idle variants past 64.
     #[test]
     fn every_device_runs_70_variants_of_a_kernel_in_one_command_buffer() {
-        let test = Label::KernelVariantsHeld;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let live = || counters.gauges().kernel_variants;
             let state = step_with_length(&device);
@@ -210,10 +201,6 @@ mod on_device {
             drop(state);
             assert_eq!(live(), 0, "{name}");
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/kernel_variants@drop {}",
-                counters.gauges().kernel_variants
-            );
         });
     }
 
@@ -223,8 +210,7 @@ mod on_device {
     /// iterations 100 and 200, 64, and zero once the device is gone.
     #[test]
     fn every_device_s_kernel_variants_hold_flat_across_a_dispatch_and_retire_loop() {
-        let test = Label::KernelVariantsLoop;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let state = step_with_length(&device);
             let mut arena = Arena::new(&device);
@@ -250,10 +236,6 @@ mod on_device {
             assert_eq!(read, [64, 64], "{name}");
             drop(state);
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/kernel_variants@drop {}",
-                counters.gauges().kernel_variants
-            );
         });
     }
 
@@ -268,7 +250,7 @@ mod on_device {
             let tool = validation_tool(&instance, &name, physical.raw());
             println!("kernel_variant_remade: {name}: validation tool {tool:?}");
         }
-        on_each_device(Label::KernelVariantRemade, &instance, |name, _, device| {
+        on_each_device(&instance, |name, _, device| {
             let counters = device.counters();
             let state = step_with_length(&device);
             let mut arena = Arena::new(&device);

@@ -10,15 +10,16 @@
 //! 24 of the 1,024 codes, as no product by one `f32` avoids, and writes `RoundEven(clamp(v, 0, 1) ·
 //! 1023)`. An `_sRGB` color channel goes through the MSL transfer by the device's `Pow`
 //! (`arith::pack`'s): a read decodes the magnitude of the linear value of its code, signed, and a
-//! write encodes the magnitude of the value, signed, before the code's rounding;
+//! write encodes the magnitude of the value, signed, before the code's rounding, an extended-range
+//! form with the power Metal's table has ([`XR_SRGB_POWER`]);
 //! `RG10Unorm_X12_sRGB` reads its codes linearly and writes the 8-bit sRGB code of its linear code
 //! `m` over 4092 (`RoundEven(255 · srgb(m / 4092))`), as Metal does. A `half` result is the
 //! device's narrowing of the `float` value (`narrow::round_texel`).
 //!
 //! Metal answers the correctly rounded quotient, rounds its `half` with ties away from zero,
 //! encodes by the exact product, and converts the `_sRGB` forms through its own tables, which
-//! the transfer meets: within half a `2^-13` step of each extended-range decode step, a code of
-//! each encode (32 of the 16,385 values on the `2^-13` grid up to 2 a code apart), within 1.64
+//! the transfer meets: within half a `2^-13` step of each extended-range decode step, each encode
+//! of the 16,385 values on the `2^-13` grid up to 2 where the device's `Pow` is exact, within 1.64
 //! steps of `R10Unorm_X6_sRGB`'s decode steps and a code of its encode (381 of 8,193), and a code
 //! of `RG10Unorm_X12_sRGB`'s write (36 of the 1,024 linear codes). Every function that converts
 //! such a texel records `PrecisionNote::DevicePackConversion` (`ArithPlan::converts`).
@@ -29,12 +30,12 @@
 use crate::lower::arith::legal::{FloatFmt, Form, Held};
 use crate::lower::arith::narrow;
 use crate::lower::arith::ops::{elem_ty, fsplat, splat};
-use crate::lower::arith::pack::{srgb_decode, srgb_encode};
+use crate::lower::arith::pack::{srgb_decode, srgb_encode, srgb_encode_by};
 use crate::metal::format::ExtendedRange;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value;
-use crate::spirv::ir::{BinOp, ConstBits, Constant, ConvOp, GlslOp, Type, UnOp};
+use crate::spirv::ir::{BinOp, Constant, ConvOp, GlslOp, Type, UnOp};
 
 /// An upper estimate of the SPIR-V words of one texel's [`decode`]: the codes, the conversion
 /// and product, an `_sRGB` form's transfer (its steps and constants) and sign, and the `half`
@@ -87,17 +88,14 @@ pub(crate) fn codes(
             let w = fb.composite_extract(raw, &[0])?;
             let mut lanes = Vec::with_capacity(4);
             for shift in [20u32, 10, 0] {
-                let s = fb.u32_const(shift)?;
-                let s = fb.module().const_value(s)?;
+                let s = fb.u32_value(shift)?;
                 let x = fb.binary(BinOp::ShiftRightLogical, w, s)?;
-                let m = fb.u32_const(0x3FF)?;
-                let m = fb.module().const_value(m)?;
+                let m = fb.u32_value(0x3FF)?;
                 lanes.push(fb.binary(BinOp::BitwiseAnd, x, m)?);
             }
             if let ExtendedRange::Planes { .. } = form {
                 let a = fb.composite_extract(raw, &[1])?;
-                let m = fb.u32_const(0xFF)?;
-                let m = fb.module().const_value(m)?;
+                let m = fb.u32_value(0xFF)?;
                 lanes.push(fb.binary(BinOp::BitwiseAnd, a, m)?);
             } else {
                 let one = fb.u32_const(894)?;
@@ -163,10 +161,7 @@ fn four_lanes(fb: &mut FunctionBuilder<'_>, f: Form, v: [u32; 4]) -> BResult<Val
     let e = elem_ty(fb, f.held)?;
     let mut parts = Vec::with_capacity(4);
     for x in v {
-        parts.push(fb.module().constant(Constant::Scalar {
-            ty: e,
-            bits: ConstBits(u64::from(x)),
-        })?);
+        parts.push(fb.module().scalar_const(e, u64::from(x))?);
     }
     let c = fb.module().constant(Constant::Composite {
         ty: t,
@@ -389,9 +384,10 @@ pub(crate) fn write_codes(
 
 /// [`encode`]'s raw texel where the texture's format is known only at run time, in the texture
 /// buffer routine every function that writes one as `float` holds (`lower::texture::words`): a
-/// `BGR10_XR_sRGB` write there takes the transfer alone, within one code of Metal's at 32 of the
-/// table's 16,385 steps ([`BGR10_SRGB_ENCODE_OVERRIDES`]), whose corrections every such function
-/// would hold (`PrecisionNote::DevicePackConversion`).
+/// `BGR10_XR_sRGB` write there takes the transfer alone, without the codes of
+/// [`BGR10_SRGB_NEAR_TIES`], which every such function would hold: at a step of Metal's table that
+/// near a tie, the device's `Pow` can store the code beside Metal's
+/// (`PrecisionNote::DevicePackConversion`).
 pub(crate) fn encode_by_transfer(
     fb: &mut FunctionBuilder<'_>,
     form: ExtendedRange,
@@ -480,48 +476,29 @@ pub(crate) fn bfloat_stored(
     fb.vector_shuffle(code, zero, bfloat_lanes(form))
 }
 
-/// The steps of Metal's `BGR10_XR_sRGB` encode table (the input's magnitude in `1 / 8192`s) where
-/// the transfer lands one code away, each with Metal's code less 384: 32 of the 16,385.
-const BGR10_SRGB_ENCODE_OVERRIDES: [(u32, u32); 32] = [
-    (123, 66),
-    (136, 70),
-    (254, 99),
-    (338, 115),
-    (477, 137),
-    (484, 138),
-    (596, 153),
-    (713, 167),
-    (953, 192),
-    (1321, 224),
-    (1372, 228),
-    (1746, 255),
-    (1867, 263),
-    (2276, 288),
-    (2453, 298),
-    (3072, 330),
-    (4083, 375),
-    (4535, 393),
-    (4613, 396),
-    (5640, 433),
-    (5878, 441),
+/// The power of the encode of an extended-range `_sRGB` form. Metal's table for them
+/// (`metal::format::extended_srgb::SRGB_ENCODE_FIRST`) is the transfer with this power at every one
+/// of its 16,385 steps, where the MSL's `1 / 2.4` misses 32 of them by a code.
+const XR_SRGB_POWER: f64 = 0.41666;
+
+/// The steps of Metal's `BGR10_XR_sRGB` encode table (the input's magnitude in `1 / 8192`s) that
+/// lie so near a tie between two codes that a device's `Pow` a few `f32` steps from the exact
+/// power can store the neighbour, each with Metal's code less 384. With `Pow` rounded exactly the
+/// `f32` arithmetic misses step 6659 alone. At every other step it stores Metal's code with `Pow`
+/// up to 6 `f32` steps away.
+const BGR10_SRGB_NEAR_TIES: [(u32, u32); 5] = [
+    (1945, 267),
     (6659, 466),
     (6921, 474),
     (8694, 523),
-    (10707, 573),
-    (11359, 588),
-    (11671, 595),
     (11716, 596),
-    (12496, 613),
-    (12731, 618),
-    (13257, 629),
-    (13354, 631),
 ];
 
 /// The codes a write of `value` (a `vec4` of `f32`, red first) to a `BGR10_XR_sRGB` attachment or
 /// texture slot stores: the magnitude quantized to `1 / 8192` as Metal's table quantizes it, its
-/// transfer times 510 rounded to nearest even, corrected at [`BGR10_SRGB_ENCODE_OVERRIDES`], the
-/// sign restored about code 384 and clamped to the codes. Alpha's lane is no code: [`pack`] writes
-/// the format's two top bits as ones.
+/// transfer ([`XR_SRGB_POWER`]) times 510 rounded to nearest even, Metal's code at each step of
+/// [`BGR10_SRGB_NEAR_TIES`], the sign restored about code 384 and clamped to the codes. Alpha's
+/// lane is no code: [`pack`] writes the format's two top bits as ones.
 fn bgr10_srgb_codes(fb: &mut FunctionBuilder<'_>, value: Value) -> BResult<Value> {
     let f = floats();
     let value = clean(fb, value)?;
@@ -538,12 +515,12 @@ fn bgr10_srgb_codes(fb: &mut FunctionBuilder<'_>, value: Value) -> BResult<Value
     let f_index = fb.convert(ConvOp::ConvertUToF, index, fty)?;
     let inverse = fsplat(fb, f, 1.0 / 8192.0)?;
     let quantized = fb.binary(BinOp::FMul, f_index, inverse)?;
-    let encoded = srgb_encode(fb, f, quantized)?;
+    let encoded = srgb_encode_by(fb, f, quantized, XR_SRGB_POWER)?;
     let codes_per_value = fsplat(fb, f, 510.0)?;
     let offset = fb.binary(BinOp::FMul, encoded, codes_per_value)?;
     let offset = fb.glsl(GlslOp::RoundEven, &[offset])?;
     let mut offset = fb.convert(ConvOp::ConvertFToU, offset, u)?;
-    for (step, exact) in BGR10_SRGB_ENCODE_OVERRIDES {
+    for (step, exact) in BGR10_SRGB_NEAR_TIES {
         let step = per_lane(fb, [step; 4])?;
         let is_step = fb.binary(BinOp::IEqual, index, step)?;
         let exact = per_lane(fb, [exact; 4])?;
@@ -572,7 +549,7 @@ fn linear_codes(fb: &mut FunctionBuilder<'_>, form: ExtendedRange, v: Value) -> 
     let v = match colour.contains(&true) {
         true => {
             let m = fb.glsl(GlslOp::FAbs, &[v])?;
-            let t = srgb_encode(fb, f, m)?;
+            let t = srgb_encode_by(fb, f, m, XR_SRGB_POWER)?;
             let minus = fb.unary(UnOp::FNegate, t)?;
             let zero = fsplat(fb, f, 0.0)?;
             let neg = fb.binary(BinOp::FOrdLessThan, v, zero)?;
@@ -618,13 +595,11 @@ pub(crate) fn pack(
             let mut w = fb.module().const_value(top)?;
             for (lane, shift) in [(0u32, 20u32), (1, 10), (2, 0)] {
                 let c = fb.composite_extract(code, &[lane])?;
-                let s = fb.u32_const(shift)?;
-                let s = fb.module().const_value(s)?;
+                let s = fb.u32_value(shift)?;
                 let c = fb.binary(BinOp::ShiftLeftLogical, c, s)?;
                 w = fb.binary(BinOp::BitwiseOr, w, c)?;
             }
-            let z = fb.u32_const(0)?;
-            let z = fb.module().const_value(z)?;
+            let z = fb.u32_value(0)?;
             let alpha = match planes {
                 true => fb.composite_extract(code, &[3])?,
                 false => z,
@@ -646,8 +621,7 @@ pub(crate) fn pack(
                 let x = fb.composite_extract(k, &[lane])?;
                 w = fb.binary(BinOp::BitwiseOr, w, x)?;
             }
-            let z = fb.u32_const(0)?;
-            let z = fb.module().const_value(z)?;
+            let z = fb.u32_value(0)?;
             fb.composite_construct(ut, &[w, z, z, z])
         }
         // Another padded form's words: each code in its word's top 10 bits, the low 6 bits zero.

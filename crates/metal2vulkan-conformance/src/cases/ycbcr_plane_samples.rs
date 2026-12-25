@@ -44,7 +44,7 @@
 //!   that a 4:2:0 texture's chroma taps, on a plane of half the luma's texels, reach past its edge
 //!   too, so a mirrored tap and a clamped one read different texels on both planes, and that a
 //!   nearest sample two texels past an edge reads a texel a mirror and a clamp tell apart. Metal's
-//!   answer (Apple M3 Max, macOS 27.0.1, record jobs m3-max-99681 linear and m3-max-99704
+//!   answer (Apple M3 Max, macOS 27.0.1, record jobs 99681 linear and 99704
 //!   nearest): every 4:2:0 texture, `RGB8_420_2P`, `YCBCR8_420_2P` and `YCBCR10_420_2P` over each
 //!   of their surfaces, under both mirror modes and both filters, answers at every position past
 //!   an edge texel's centre, on either axis, exactly the sample at that edge texel's centre: it
@@ -71,7 +71,7 @@ use crate::case::{
 use crate::degradation::Degradation;
 use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
 use crate::recording::ShaderRef;
-use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value};
+use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::format::{ycbcr_format, ChromaSubsampling, YCbCrMatrix, YCbCrRange};
 use metal2vulkan::metal::{
     PixelFormat, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter,
@@ -728,19 +728,14 @@ fn positions_within(margin: u64) -> Vec<u8> {
 /// so a diff names the texel or the position and the channel.
 pub(super) fn layout(columns: u64, rows: u64) -> ByteLayout {
     let row_pitch = (columns * 16) as u32;
-    let length = u64::from(row_pitch) * rows;
-    ByteLayout {
-        region: Region::Buffer { offset: 0, length },
-        element: Element::F32,
-        row_offset: 0,
-        row_elements: (columns * 4) as u32,
+    // A row's `float4`s fill it, so there is nothing between them.
+    ByteLayout::rows(
+        rows as u32,
+        Element::F32,
+        (columns * 4) as u32,
         row_pitch,
-        rows: rows as u32,
-        image_pitch: length as u32,
-        images: 1,
-        // A row's `float4`s fill it, so there is nothing between them.
-        gaps: Gaps::Ignored,
-    }
+        Gaps::Ignored,
+    )
 }
 
 impl YCbCrPlaneSamples {
@@ -793,15 +788,7 @@ impl Case for YCbCrPlaneSamples {
             name: FIXTURE,
             entry,
         };
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{FIXTURE}{extension}"),
-                entry: entry.to_owned(),
-                source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        fixture.shaders(&[entry])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -853,11 +840,7 @@ impl Case for YCbCrPlaneSamples {
             name: FIXTURE,
             entry,
         };
-        let source = fixture.loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&source.source()))?;
+        let library = fixture.library(side, sites, "library")?;
         let pipeline = made(sites, "pipeline", side.compute_pipeline(library, entry))?;
         let sampler = match &self.sampler {
             None => None,
@@ -996,15 +979,7 @@ impl Case for PlaneHandleGather {
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = Self::fixture();
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{HANDLE_FIXTURE}{extension}"),
-                entry: HANDLE_ENTRY.to_owned(),
-                source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        fixture.shaders(&[HANDLE_ENTRY])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -1035,11 +1010,7 @@ impl Case for PlaneHandleGather {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let source = Self::fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&source.source()))?;
+        let library = Self::fixture().library(side, sites, "library")?;
         let pipeline = made(
             sites,
             "pipeline",

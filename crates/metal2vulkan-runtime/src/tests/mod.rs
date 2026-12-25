@@ -1,10 +1,11 @@
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod agreed;
 mod ahead;
 mod alias;
 mod aliased_encoders;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod allocation_retries;
 mod alpha_test;
-mod alpha_to_one;
 mod announced_overs;
 mod argument_sampling;
 mod argument_tier;
@@ -12,7 +13,6 @@ mod arrays;
 mod astc;
 mod attached_depth_reads;
 mod attachment_views;
-mod away_layout;
 mod away_ranges;
 mod barycentrics;
 mod bicubic;
@@ -22,6 +22,7 @@ mod bind_order;
 mod bind_without_index;
 mod blit;
 mod blit_options;
+mod block_moves;
 mod border;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod budget;
@@ -29,6 +30,7 @@ mod buffer_accesses;
 mod cache;
 mod capture_replay;
 mod choice;
+mod chosen_handles;
 mod chroma_makes;
 mod chroma_pairs;
 mod chroma_time;
@@ -38,9 +40,13 @@ pub(crate) mod command;
 mod command_states;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod completion_orders;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod completion_threads;
 mod compute;
+mod constant_data;
 mod constant_views;
 mod content_memo;
+mod copies_of_two_bytes;
 mod copy_cause;
 mod copy_out;
 mod copy_over;
@@ -55,7 +61,10 @@ mod depth_planes;
 mod depth_stencil_copy;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_stencil_route;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod depth_zeros;
 mod device;
+mod disjoint_overs;
 mod dispatch_tiles;
 mod dma_buf_modifier;
 mod dma_bufs;
@@ -63,6 +72,9 @@ pub(crate) mod draw;
 mod driver_bugs;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod dynamic;
+mod early_stages;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod encoded_ahead;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod event_values;
 mod execution_width;
@@ -70,6 +82,7 @@ mod export;
 pub(crate) mod exported_overs;
 mod extended_contents;
 mod extended_range;
+mod failed_draws;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod failed_records;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -82,11 +95,13 @@ mod fence;
 mod fetch;
 mod fetch_order;
 mod filter_nest;
+mod first_compile;
 mod first_use_sites;
 mod flat_center;
 mod float_depth;
 mod floor;
 mod formed_makes;
+mod fragment_atomics;
 mod frame_counts;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod free_windows;
@@ -109,14 +124,15 @@ mod imageblock;
 mod import;
 mod import_overs;
 mod import_replay;
-mod import_time;
 mod imported_aliases;
 mod in_place_reads;
 mod in_place_views;
 mod indirect;
 mod indirect_placed;
 mod inline_barriers;
+mod instance_calls;
 mod instances;
+mod interleave;
 mod interpolation;
 mod interpolation_exact;
 mod kept;
@@ -125,8 +141,10 @@ mod kernel_map;
 mod kernel_variants;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod kernels;
-pub(crate) mod labels;
 mod large;
+mod last_used;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod late_ends;
 mod later_attachment_reads;
 mod later_cells;
 mod layer_reads;
@@ -139,12 +157,14 @@ mod line_first_draw;
 mod line_first_draw_cost;
 mod linear_planes;
 mod linear_view_atomics;
+mod loaded_pointer_ends;
 mod lock_spread;
 #[cfg(m2v_gpu)]
 mod locks;
 mod lost_progress;
 mod lost_writes;
 mod lowered;
+mod made;
 mod main_cells;
 mod make_parts;
 mod maker_yield;
@@ -162,15 +182,23 @@ mod moltenvk_semaphores;
 mod moves_within_a_buffer;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod multisample_bytes;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod multisample_colour_bytes;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod multisample_copies;
 mod narrow;
 mod nil_slots;
 mod no_attachment;
 mod null_descriptor;
 mod one_path;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod opencl_arguments;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod opencl_barriers;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod opencl_data;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod opencl_functions;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod opencl_kernels;
 mod opencl_lines;
@@ -187,11 +215,17 @@ mod over_aliases;
 mod over_attachment_backs;
 mod over_causes;
 mod over_reads;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod own_buffers;
 mod padded_handles;
+mod page_places;
 mod partial_copies;
 mod pass;
+mod pass_barriers;
 mod pass_counts;
 mod pass_cut;
+mod pass_join;
+mod past;
 mod patch;
 mod payload_flags;
 mod pipeline_creations;
@@ -206,10 +240,14 @@ mod point_size_note;
 mod pointers_before_an_address;
 mod pool_reach;
 mod present;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod primitive_restart;
 mod private_arena;
 mod private_overs;
 mod private_sinks;
+mod provoking_vertex;
 mod push_window;
+mod pushed_texture_sizes;
 mod quad_control;
 mod query_only_textures;
 mod queue_stage_barriers;
@@ -247,10 +285,13 @@ mod set_reuse;
 mod settle;
 mod shadow;
 mod shadow_clear_twin;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod shared_functions;
 mod signed_zeros;
 mod simd_nan;
 mod sites;
 mod size_query_reads;
+pub(crate) mod skips;
 mod slot_argument_samplers;
 mod slot_usage;
 mod small_draws;
@@ -261,6 +302,8 @@ mod stage;
 mod staging;
 #[cfg(m2v_gpu)]
 mod stamps;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) mod stands;
 mod state_answers;
 mod stencil_export;
 mod storage_alias;
@@ -269,12 +312,10 @@ mod storage_levels;
 mod stored_slot_pointers;
 mod subgroup_sizes;
 mod submit_infos;
-mod surface;
+pub(crate) mod surface;
 mod surface_chroma;
 #[cfg(unix)]
 mod surface_modifiers;
-#[cfg(target_os = "linux")]
-mod surface_release;
 mod suspend;
 mod swizzle;
 mod take_split;
@@ -295,9 +336,12 @@ mod times;
 mod transient_resolve;
 mod translate;
 mod translator_fields;
+mod turns;
 mod two_plane_targets;
 mod unattached_colors;
 mod unfreed;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod unit_waits;
 mod unrasterized_any_pass;
 mod unsubmitted;
 mod upload;
@@ -313,6 +357,9 @@ mod visibility;
 mod wg_lattice;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod whole_copy_in;
+mod whole_surfaces;
+mod wide_lines;
+mod word_sums;
 mod word_targets;
 mod write_after_read;
 mod xr_source_color;
@@ -321,14 +368,9 @@ mod ycbcr_converted;
 mod ycbcr_planes;
 mod ycbcr_render;
 
-/// This crate's directory: the test process's `CARGO_MANIFEST_DIR` where it holds the crate's
-/// sources (cargo and nextest set it for each test, and an archive run elsewhere remaps it to the
-/// workspace it runs in), else the directory the tests were built in.
+/// This crate's directory in the checkout ([`metal2vulkan_devtools::workspace_dir`]).
 pub(crate) fn crate_dir() -> std::path::PathBuf {
-    std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.join("src").join("lib.rs").is_file())
-        .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
+    metal2vulkan_devtools::workspace_dir().join("crates/metal2vulkan-runtime")
 }
 
 /// Every product source file under `src/`, the tests excepted, with its path under `src/`, in
@@ -406,16 +448,16 @@ pub(crate) fn no_constexpr_samplers(
     }
 }
 
-/// Whether `device`'s pipeline cache keeps a blob, once the reaper has seeded it: none where its
+/// Whether `device` keeps the parts of its pipeline cache in files, once the reaper has seeded it: none where its
 /// driver's data of an empty cache begins with no header (`cache::usable_header`), as lavapipe's
 /// does, which is printed.
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-pub(crate) fn keeps_a_blob(name: &str, device: &crate::Device) -> bool {
+pub(crate) fn keeps_parts(name: &str, device: &crate::Device) -> bool {
     let caches = &device.core().caches;
     crate::tests::command::on_device::within("the seed", || caches.is_seeded());
-    let kept = caches.blob().is_some();
+    let kept = caches.open_file().is_some();
     if !kept {
-        println!("{name}: its pipeline cache data begins with no header, so it keeps no blob");
+        println!("{name}: its pipeline cache data begins with no header, so it keeps no part");
     }
     kept
 }
@@ -423,7 +465,7 @@ pub(crate) fn keeps_a_blob(name: &str, device: &crate::Device) -> bool {
 /// Whether the driver of `physical` keeps what a pipeline creation compiles in its pipeline
 /// cache: on a device on no cache directory, `make` makes a pipeline, and the cache's data grew.
 /// A driver may keep nothing there, its data staying the header alone, as lavapipe of Mesa 26.0
-/// does: then the runtime has nothing to write to a blob, a stage fill's cache data makes no
+/// does: then the runtime has nothing to write to a file, a stage fill's cache data makes no
 /// pipeline, and this is printed.
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) fn keeps_creations(
@@ -445,7 +487,7 @@ pub(crate) fn keeps_creations(
     if after <= before {
         println!(
             "{name}: its pipeline cache keeps nothing of a creation ({before} bytes of data before \
-             it, {after} after), so it writes no blob"
+             it, {after} after), so it writes no part"
         );
     }
     after > before

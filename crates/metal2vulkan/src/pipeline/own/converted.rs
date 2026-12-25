@@ -15,9 +15,12 @@
 //! full-range luma row's sum can reach `(2^b - 1) 2^26`, so the kernel works it as its luma
 //! weights' sum `S` and splits the product by `2^b - 1` ([`Luma::Full`]).
 
-use super::samples::{block_address, f32_value, types, word};
+use super::samples::{block_address, f32_value, types};
+use super::word;
 use crate::bind::ycbcr_store::{mean_bits, store_rows, StoreRow};
-use crate::metal::format::{ycbcr_format, ChromaSubsampling, YCbCrMatrix, YCbCrRange, YCbCrReads};
+use crate::metal::format::{
+    ycbcr_format, ChromaSubsampling, YCbCrFormat, YCbCrMatrix, YCbCrRange, YCbCrReads,
+};
 use crate::metal::PixelFormat;
 use crate::pipeline::sym::{
     HandleClass, ImageAccess, ImageDim, ImageHandleClass, PushField, ResourceKind, ResourceSlot,
@@ -28,8 +31,8 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{TypeId, Value};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, Dim, ExecMode, ExecModel, GlslOp, ImageOperands, ImageType,
-    ImageUsage, IoDir, MemAccess, StorageClass, TexelMemory, Type, TypedModule,
+    BinOp, ConvOp, Dim, ExecMode, ExecModel, GlslOp, ImageOperands, ImageType, ImageUsage, IoDir,
+    MemAccess, StorageClass, TexelMemory, Type, TypedModule,
 };
 
 /// The layout of a converted two-plane YCbCr format whose passes the runtime stores as Metal
@@ -67,6 +70,19 @@ impl ConvertedLayout {
         match self {
             ConvertedLayout::Ycbcr10420 => 10,
             ConvertedLayout::Ycbcr8420 | ConvertedLayout::Ycbcr8444 => 8,
+        }
+    }
+
+    /// The format of the layout.
+    pub(super) fn format(self) -> YCbCrFormat {
+        YCbCrFormat {
+            bits: self.bits(),
+            subsampling: match self.halved() {
+                true => ChromaSubsampling::Chroma420,
+                false => ChromaSubsampling::Chroma444,
+            },
+            packed: false,
+            reads: YCbCrReads::Converted,
         }
     }
 
@@ -132,11 +148,7 @@ fn image_class(access: ImageAccess) -> ImageHandleClass {
 
 /// The `i32` constant `v`.
 fn k32s(fb: &mut FunctionBuilder<'_>, i32_: TypeId, v: i32) -> BResult<Value> {
-    let c = fb.module().constant(Constant::Scalar {
-        ty: i32_,
-        bits: ConstBits(u64::from(v as u32)),
-    })?;
-    fb.module().const_value(c)
+    fb.scalar_value(i32_, u64::from(v as u32))
 }
 
 /// The largest step of a channel (`bind::ycbcr_store`): `RoundEven(2048 h)` of `h` in `[0, 1]`.
@@ -374,14 +386,14 @@ pub(super) fn ycbcr_store(planes: ConvertedPlanes) -> BResult<TypedModule> {
     let mut fb = mb.function(void)?;
     let push = fb.module().global_value(push)?;
     let block = block_address(&mut fb, push, field.index)?;
-    let floats_at = word(&mut fb, &t, block, YCbCrStoreBlock::FLOATS_AT)?;
-    let planes_at = word(&mut fb, &t, block, YCbCrStoreBlock::PLANES_AT)?;
+    let floats_at = word(&mut fb, block, YCbCrStoreBlock::FLOATS_AT)?;
+    let planes_at = word(&mut fb, block, YCbCrStoreBlock::PLANES_AT)?;
     let mut corners = [block; 4];
     for (k, corner) in corners.iter_mut().enumerate() {
-        *corner = word(&mut fb, &t, block, YCbCrStoreBlock::BOX_AT + 4 * k as u32)?;
+        *corner = word(&mut fb, block, YCbCrStoreBlock::BOX_AT + 4 * k as u32)?;
     }
     let [x0, y0, x1, y1] = corners;
-    let one = super::k32(&mut fb, 1)?;
+    let one = fb.u32_value(1)?;
     // The box's chroma pairs: the box rounded out to whole groups where a pair is a group's.
     let (c0, c1) = match halved {
         true => {
@@ -431,7 +443,7 @@ pub(super) fn ycbcr_store(planes: ConvertedPlanes) -> BResult<TypedModule> {
         let chroma_at = fb.binary(BinOp::IAdd, planes_at, one)?;
         let element = fb.access_chain(planes_heap, &[chroma_at])?;
         let chroma = fb.load(element, MemAccess::default())?;
-        let zero = super::k32(fb, 0)?;
+        let zero = fb.u32_value(0)?;
         let zero = fb.convert(ConvOp::Bitcast, zero, a.i32_)?;
         let lod = ImageOperands {
             lod: Some(zero),

@@ -11,7 +11,7 @@
 //!
 //! Device tests, under a device cfg on every device of the cfg's kind. The functions are those of
 //! the owned fixture `validation/fixtures/public/examples/icb_linked_arguments.ll`; `llvm-as`
-//! assembles them, and without it the tests skip visibly.
+//! assembles them.
 //!
 //! Not ported from the earlier runtime's tests of this state, for want of the part each tested:
 //! - `only_a_draw_of_points_announces_the_device_s_point_size`: the runtime announces no notice
@@ -30,13 +30,12 @@
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{library, read, run, state, target, Buffers, SIDE};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{library, put, read, stage, state, target, Buffers, SIDE};
     use crate::{
-        Buffer, ClearColor, ColorAttachmentDescriptor, Device, Error, FunctionDescriptor,
-        IndexClass, Library, LoadAction, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
-        RenderPipelineDescriptor, RenderPipelineState, StageSource, StorageMode, Texture,
-        TextureDescriptor, TextureType, TextureUsage,
+        Buffer, ClearColor, ColorAttachmentDescriptor, Device, Error, IndexClass, Library,
+        LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor,
+        RenderPipelineState, StorageMode, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::error::DescriptorError;
     use metal2vulkan_devtools::fixtures_dir;
@@ -48,15 +47,9 @@ mod on_device {
     /// The index `tint` takes.
     const TINT: u32 = 4096;
 
-    /// The fixture's library, or None where `llvm-as` is missing.
-    fn examples() -> Option<Library> {
+    /// The fixture's library.
+    fn examples() -> Library {
         library(&fixtures_dir().join("examples/icb_linked_arguments.ll"))
-    }
-
-    fn stage(library: &Library, name: &str) -> StageSource {
-        StageSource::Function(FunctionDescriptor::new(
-            library.function(name).expect("the function"),
-        ))
     }
 
     /// A descriptor of `vertex` and `fragment` drawing into `RGBA8Unorm`, in OpenGL mode where
@@ -87,12 +80,7 @@ mod on_device {
             .chain(&TEXEL)
             .flat_map(|v: &f32| v.to_le_bytes())
             .collect();
-        let region = Region {
-            origin: [0; 3],
-            size: [2, 1, 1],
-        };
-        (texture.replace_region(region, 0, 0, crate::HostBytes::from(&bytes[..]), 32, 0))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        put(&texture, 0, 0, &bytes);
         texture
     }
 
@@ -128,7 +116,7 @@ mod on_device {
         ok(encoder.set_vertex_buffer(Some(out), 0, 0));
         ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         read(&target, 4)
     }
 
@@ -136,14 +124,12 @@ mod on_device {
     /// state, and its colors are those it draws with a depth attachment.
     #[test]
     fn opengl_mode_makes_a_depth_output_without_a_depth_attachment() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let functions = ("plain_vertex", Some("depth_writing_fragment"));
         let gl = descriptor(&library, functions, true);
         let mut attached = descriptor(&library, functions, false);
         attached.depth_format = Some(PixelFormat::Depth32Float);
-        each_device(Label::OpenglModeDepth, |name, _, device| {
+        each_device(|name, _, device| {
             let unattached = state(name, &device, &gl);
             let attached = state(name, &device, &attached);
             let mut d =
@@ -206,10 +192,8 @@ mod on_device {
     /// with Metal's error, with or without a fragment function.
     #[test]
     fn without_opengl_mode_a_rasterizing_void_vertex_function_is_refused() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device(Label::OpenglModeVoidRefused, |name, _, device| {
+        let library = examples();
+        each_device(|name, _, device| {
             refuses_the_void_vertex_function(name, &device, &library);
             println!("{name}: a rasterizing void vertex function refused without OpenGL mode");
         });
@@ -221,10 +205,8 @@ mod on_device {
     /// rasterizes, the target left as cleared.
     #[test]
     fn opengl_mode_runs_a_rasterizing_void_vertex_function_and_draws_nothing() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device(Label::OpenglModeVoid, |name, _, device| {
+        let library = examples();
+        each_device(|name, _, device| {
             let vertex_stores = device
                 .core()
                 .translator

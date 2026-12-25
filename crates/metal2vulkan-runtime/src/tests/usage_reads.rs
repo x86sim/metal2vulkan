@@ -32,35 +32,38 @@
 //!   slot and declared read, it is moved once, and no other move is recorded.
 //! - Two command buffers that sample and render into one target, encoded in one order and
 //!   committed in the other, read it as the commits order it.
+//! - A draw that samples one while its pass's visibility result cannot be split around the move
+//!   fails, and the pass's next draw samples it where that move left it: the encoder moves it there
+//!   and back once, as one whose result was split does. On the device's view without unified image
+//!   layouts.
 //! - A pass into a depth texture, a multisample texture and a 3D texture made without
 //!   `RenderTarget` usage is refused, naming which.
 //!
-//! The validation layer's messages, where it runs, fail the tests. `llvm-as` assembles the
-//! functions; without it the tests skip visibly.
+//! The validation layer's messages, where it runs, fail the tests.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::counters::Gauge;
     use crate::tests::blit::on_device::settled;
-    use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::{each_device, each_device_with, private_heap, ran};
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, run, state, Buffers, SIDE,
+        descriptor, examples, floats, library, pass, read, state, Buffers, SIDE,
     };
     use crate::tests::extended_range::on_device::Readers;
-    use crate::tests::labels::Label;
     use crate::tests::no_constexpr_samplers;
     use crate::tests::slot_usage::on_device::kernel;
     use crate::texture::TextureObject;
     use crate::{
-        AttachmentUsageCause, Block, Buffer, ClearColor, ColorAttachmentDescriptor, CommandBuffer,
-        ComputePipelineState, Device, DispatchType, Error, FunctionDescriptor, HeapRange,
-        IndexClass, LoadAction, MemoryClass, PixelFormat, PrimitiveType, Refusal, Region,
+        AttachmentUsageCause, Buffer, ClearColor, ColorAttachmentDescriptor, CommandBuffer,
+        ComputePipelineState, Device, DeviceOptions, DispatchType, Error, FunctionDescriptor,
+        HeapRange, IndexClass, LoadAction, PixelFormat, PrimitiveType, Refusal, Region,
         RenderCommandEncoder, RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState,
         Resource, ResourceUsage, SamplerDescriptor, StageSource, StorageMode, Texture,
-        TextureDescriptor, TextureType, TextureUsage,
+        TextureDescriptor, TextureType, TextureUsage, VisibilityResultMode,
     };
     use metal2vulkan_devtools::{engine_dir, fixtures_dir};
     use std::cell::Cell;
+    use std::sync::atomic::Ordering::Relaxed;
 
     const FORMAT: PixelFormat = PixelFormat::BGRA8Unorm;
     const TARGET: TextureUsage = TextureUsage::RENDER_TARGET;
@@ -89,14 +92,14 @@ mod on_device {
         next: Cell<u32>,
     }
 
-    /// The functions' libraries, `None` without `llvm-as`.
-    fn libraries() -> Option<[crate::Library; 4]> {
-        Some([
-            examples()?,
-            library(&engine_dir().join("resident_draws.ll"))?,
-            library(&engine_dir().join("a4_heap_textures.ll"))?,
-            library(&fixtures_dir().join("harness/workloads.ll"))?,
-        ])
+    /// The functions' libraries.
+    fn libraries() -> [crate::Library; 4] {
+        [
+            examples(),
+            library(&engine_dir().join("resident_draws.ll")),
+            library(&engine_dir().join("a4_heap_textures.ll")),
+            library(&fixtures_dir().join("harness/workloads.ll")),
+        ]
     }
 
     fn ok<T>(result: Result<T, Error>) -> T {
@@ -241,10 +244,8 @@ mod on_device {
 
     #[test]
     fn every_device_samples_a_render_target_made_without_shader_reads() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::UsageReads, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let mut tools = Tools::new(name, &device, &libraries);
             let source = tools.made(&device, FORMAT, TARGET, false);
             let [slot, middle, again] =
@@ -283,7 +284,7 @@ mod on_device {
             let queue = ok(device.new_command_queue(4));
             let moves = source.sampled_away().is_some();
             assert!(
-                !(moves && device.core().unified_layouts),
+                !(moves && device.core().capabilities.unified_layouts),
                 "{name}: under unified layouts the target stays at home"
             );
             let counts = || {
@@ -296,12 +297,12 @@ mod on_device {
             let blank = tools.made(&device, FORMAT, READ, true);
             let command_buffer = ok(queue.command_buffer());
             cleared(&command_buffer, &source, 1);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let before = counts();
             let command_buffer = ok(queue.command_buffer());
             cleared(&command_buffer, &source, 1);
             cleared(&command_buffer, &source, 0);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             assert_eq!(counts(), before, "{name}: a target nothing samples");
 
             let command_buffer = ok(queue.command_buffer());
@@ -354,7 +355,7 @@ mod on_device {
             let mut encoder = ok(command_buffer.render_command_encoder(&clears(&again, 0)));
             tools.draw(&mut encoder, &source, true);
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             // Before the host's reads, which move images of their own.
             let after = counts();
 
@@ -403,27 +404,18 @@ mod on_device {
                 "{name}: no declaration finds a null element"
             );
             // Six encoders sample it, each there and back once. The passes into `slot`, `middle`
-            // and `again`, whose clears leave nothing of the layout before, bring each of them
-            // home once.
+            // and `again` take each of them from its home and back once.
             let sampled = if moves { 2 * 6 } else { 0 };
-            let passes = if device.core().unified_layouts { 0 } else { 3 };
+            let passes = if device.core().capabilities.unified_layouts {
+                0
+            } else {
+                6
+            };
             assert_eq!(after.0 - before.0, sampled + passes, "{name}: the moves");
             println!(
                 "{name}: a target of RenderTarget usage read as it was rendered, moves {moves}"
             );
         });
-    }
-
-    /// A Private block, and a heap over all of it.
-    fn heap(device: &Device) -> (Block, HeapRange) {
-        let len = MemoryClass::Private.block_len();
-        let block = ok(device.take_block(MemoryClass::Private, len));
-        let heap = HeapRange {
-            block: block.id,
-            offset: 0,
-            len,
-        };
-        (block, heap)
     }
 
     /// A drawable's descriptor: `SIDE` a side, of `RenderTarget` usage alone.
@@ -440,13 +432,11 @@ mod on_device {
 
     #[test]
     fn every_device_saves_a_layers_picture_as_metals_gpu_capture_does() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::UsageReadsDrawable, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let mut tools = Tools::new(name, &device, &libraries);
             let under = tools.zeros(&device, 16384);
-            let (_block, heap) = heap(&device);
+            let (_block, heap) = private_heap(name, &device);
             let index = || tools.index();
             let shapes = shapes(name, &device, &drawable(), (&under, heap), &index);
             let blank = tools.made(&device, FORMAT, READ, true);
@@ -460,7 +450,7 @@ mod on_device {
                 let mut encoder = ok(command_buffer.render_command_encoder(&clears(&saved, 1)));
                 tools.draw(&mut encoder, layer, false);
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let command_buffer = ok(queue.command_buffer());
                 let mut load = clears(layer, 1);
                 load.color_attachments[0].load_action = LoadAction::Load;
@@ -476,7 +466,7 @@ mod on_device {
                 let mut encoder = ok(command_buffer.render_command_encoder(&clears(&after, 1)));
                 tools.draw(&mut encoder, layer, true);
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 holds(&format!("{name}: {what}"), &saved, 0);
                 let mut want = CLEARS[0].1.repeat((SIDE * SIDE) as usize);
                 want[..4].copy_from_slice(&[0; 4]);
@@ -526,19 +516,15 @@ mod on_device {
 
     #[test]
     fn every_device_reads_an_extended_range_target_as_one_made_for_shader_reads() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        let Some(readers) = Readers::libraries() else {
-            return;
-        };
-        each_device(Label::UsageReadsExtended, |name, _, device| {
+        let libraries = libraries();
+        let readers = Readers::libraries();
+        each_device(|name, _, device| {
             let mut tools = Tools::new(name, &device, &libraries);
             ok(device.grant_indices(IndexClass::Sampler, 1, 2));
             let readers = Readers::new(name, &device, &readers, false);
             // One heap's textures are placed over each other's bytes one after the other: each
             // goes before the next is made.
-            let (_block, heap) = heap(&device);
+            let (_block, heap) = private_heap(name, &device);
             let under = tools.zeros(&device, 16384);
             // A colour a row, its three vertices' alike.
             let colors: Vec<f32> = (0..SIDE)
@@ -597,7 +583,7 @@ mod on_device {
                         panic!("{name}: {format:?}: no function reads it");
                     }
                     tools.dispatch(&command_buffer, texture, out);
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                 };
                 let index = || {
                     // Two of each shape's live at once, of four shapes.
@@ -653,12 +639,10 @@ mod on_device {
 
     #[test]
     fn every_device_brings_a_heaps_target_home_as_another_is_placed_over_it() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::UsageReadsHeap, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let mut tools = Tools::new(name, &device, &libraries);
-            let (_block, heap) = heap(&device);
+            let (_block, heap) = private_heap(name, &device);
             let target = ok(device.new_heap_texture(&drawable(), Some(tools.index()), heap, 0));
             let blank = tools.made(&device, FORMAT, READ, true);
             let bytes = (SIDE * SIDE * 16) as usize;
@@ -667,7 +651,7 @@ mod on_device {
             let command_buffer = ok(queue.command_buffer());
             cleared(&command_buffer, &target, 0);
             tools.dispatch(&command_buffer, &blank, &outs[1]);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let moves = target.sampled_away().is_some();
             let before = device.counters().metrics().home_moves;
             let command_buffer = ok(queue.command_buffer());
@@ -690,7 +674,7 @@ mod on_device {
             ok(encoder.set_texture(Some(&blank), 0));
             ok(dispatch(&mut encoder));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = device.counters().metrics().home_moves;
             assert_eq!(
                 after - before,
@@ -703,10 +687,8 @@ mod on_device {
 
     #[test]
     fn every_device_samples_its_own_attachment_made_without_shader_reads_once_moved() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::UsageReadsOwn, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let tools = Tools::new(name, &device, &libraries);
             let target = tools.made(&device, FORMAT, TARGET, true);
             let queue = ok(device.new_command_queue(1));
@@ -714,7 +696,7 @@ mod on_device {
             // The target's first moves go in the first command buffer's upload.
             let command_buffer = ok(queue.command_buffer());
             cleared(&command_buffer, &target, 1);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let before = device.counters().metrics();
             let command_buffer = ok(queue.command_buffer());
             let mut encoder = ok(command_buffer.render_command_encoder(&clears(&target, 0)));
@@ -724,11 +706,11 @@ mod on_device {
                 ok(encoder.memory_barrier());
             }
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             // Before the host's read, which moves the image of its own.
             let after = device.counters().metrics();
             holds("its own pixels", &target, 0);
-            if device.core().feedback_loop {
+            if device.core().capabilities.feedback_loop {
                 assert_eq!(
                     after.home_moves, before.home_moves,
                     "{name}: the loop's moves alone"
@@ -738,17 +720,72 @@ mod on_device {
     }
 
     #[test]
-    fn every_device_reads_a_target_as_its_command_buffers_commit() {
-        let Some(libraries) = libraries() else {
-            return;
+    fn every_device_moves_a_sampled_target_once_past_a_count_that_cannot_split() {
+        let libraries = libraries();
+        let options = || DeviceOptions {
+            without: crate::floor::UNIFIED_LAYOUT_EXTENSIONS,
+            ..DeviceOptions::default()
         };
-        each_device(Label::UsageReadsOrder, |name, _, device| {
+        each_device_with(options, |name, _, device| {
+            let mut tools = Tools::new(name, &device, &libraries);
+            let source = tools.made(&device, FORMAT, TARGET, false);
+            let color = tools.made(&device, FORMAT, READ | TARGET, true);
+            let blank = tools.made(&device, FORMAT, READ, true);
+            let visibility = tools.zeros(&device, 16);
+            let queue = ok(device.new_command_queue(2));
+            settled(&device);
+            // Every texture's first moves go in the first command buffer's upload.
+            let command_buffer = ok(queue.command_buffer());
+            cleared(&command_buffer, &source, 0);
+            cleared(&command_buffer, &color, 1);
+            ran(name, &command_buffer);
+            let moves = source.sampled_away().is_some();
+            let ring = &device.core().ring;
+            // The encoder's moves where the count is split, then where the draw that would split
+            // it finds no memory.
+            let counts = [false, true].map(|fails| {
+                let before = device.counters().metrics().home_moves;
+                let command_buffer = ok(queue.command_buffer());
+                let mut d = clears(&color, 1);
+                d.visibility_result_buffer = Some(visibility.clone());
+                let mut encoder = ok(command_buffer.render_command_encoder(&d));
+                ok(encoder.set_visibility_result_mode(VisibilityResultMode::Counting, 0));
+                tools.draw(&mut encoder, &blank, false);
+                // Without a move nothing ends the rendering, and nothing splits.
+                if fails && moves {
+                    ok(encoder.set_fragment_texture(Some(&source), 0));
+                    ring.fail.store(1, Relaxed);
+                    let failed = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
+                    assert_eq!(ring.fail.load(Relaxed), 0, "{name}: the ring was asked");
+                    assert!(
+                        matches!(failed, Err(Error::Vulkan { .. })),
+                        "{name}: the draw whose split has no memory: {failed:?}"
+                    );
+                }
+                tools.draw(&mut encoder, &source, false);
+                encoder.end_encoding();
+                ran(name, &command_buffer);
+                // Before the host's read, which moves the image of its own.
+                let after = device.counters().metrics().home_moves;
+                holds(name, &color, 0);
+                after - before
+            });
+            assert!(!moves || counts[0] >= 2, "{name}: {counts:?}");
+            assert_eq!(counts[1], counts[0], "{name}: there and back once");
+            println!("{name}: the target moves {moves}, the encoder's moves {counts:?}");
+        });
+    }
+
+    #[test]
+    fn every_device_reads_a_target_as_its_command_buffers_commit() {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let mut tools = Tools::new(name, &device, &libraries);
             let target = tools.made(&device, FORMAT, TARGET, false);
             let queue = ok(device.new_command_queue(4));
             let command_buffer = ok(queue.command_buffer());
             cleared(&command_buffer, &target, 0);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let bytes = (SIDE * SIDE * 16) as usize;
             let outs = [0, 1].map(|_| tools.zeros(&device, bytes));
             let drawn = tools.made(&device, FORMAT, READ, true);
@@ -763,7 +800,7 @@ mod on_device {
             tools.draw(&mut encoder, &target, false);
             encoder.end_encoding();
             ok(first.commit());
-            run(name, &last);
+            ran(name, &last);
             floats_hold("the first commit's kernel", &outs[0], 0);
             holds("the first commit's draw", &drawn, 0);
             floats_hold("the last commit's kernel", &outs[1], 1);
@@ -772,7 +809,7 @@ mod on_device {
 
     #[test]
     fn every_device_refuses_the_textures_no_pass_renders_into_by_cause() {
-        each_device(Label::UsageReadsRefused, |name, _, device| {
+        each_device(|name, _, device| {
             let first = IndexClass::Texture.range().start;
             ok(device.grant_indices(IndexClass::Texture, first, 4));
             let queue = ok(device.new_command_queue(1));

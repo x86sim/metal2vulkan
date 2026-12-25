@@ -4,12 +4,10 @@
 //! A texture atomic goes through the `R32ui` (or, for an `int` texture, `R32i`) class of its
 //! group's shape, an element of the same set-1 storage array as the formatless class, because a
 //! Vulkan image atomic needs the declared format (VUID-StandaloneSpirv-OpImageTexelPointer-04658)
-//! and Metal's atomics take an `R32Uint` or `R32Sint` texture. The group's reads and writes stay
-//! on its formatless class, as the descriptor holds the member's own view; a device without the
-//! formatless storage features it needs refuses the group. No GPU is used; `llvm-as` assembles
-//! the kernels, and without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! and Metal's atomics take an `R32Uint` or `R32Sint` texture. The group's reads and writes stay on
+//! its formatless class, as the descriptor holds the member's own view; a device without the
+//! formatless storage features it needs refuses the group. No GPU is used; `llvm-as` assembles the
+//! kernels.
 
 use super::engine_word_phases::identity_profiles;
 use crate::device::profile::DeviceProfile;
@@ -20,11 +18,11 @@ use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::sym::{
     HandleClass, ImageAccess, ImageDim, ResourceKind, SampledType, StorageFormatClass,
 };
-use crate::pipeline::testing::{compile_kept, link_and_validate, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{
+    compile_kept, description, link_and_validate, llvm_assemble_text, spirv_insts, HEADER,
+};
 use crate::spv::Op;
 use crate::vk;
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// A shape of heap texture a kernel updates: the kernel names' suffix, the Metal type of the
 /// argument buffer's member, the AIR texture name, the class dimension and arrayedness it is, and
@@ -302,32 +300,14 @@ declare <4 x i32> @air.atomic_fetch_add_explicit_texture_buffer_1d.u.v4i32(ptr a
     )
 }
 
-/// The kernels of `sign` over `shape`, assembled; `None` where `llvm-as` is missing.
-fn kernels(sign: char, shape: &Shape) -> Option<Vec<u8>> {
+/// The kernels of `sign` over `shape`, assembled.
+fn kernels(sign: char, shape: &Shape) -> Vec<u8> {
     assemble(&kernels_text(sign, shape))
 }
 
-/// `text` after the header, assembled; `None` where `llvm-as` is missing.
-fn assemble(text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-heap-atomics-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{text}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the kernels: {why}"),
-    }
+/// `text` after the header, assembled.
+fn assemble(text: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{text}"))
 }
 
 /// What `entry` of `bc` compiles to on profile `p` (named `stem`): the heap classes it declares,
@@ -357,16 +337,12 @@ fn compiled_on(
         .collect();
     got.sort();
     let mut counts = vec![0; ops.len()];
-    let mut at = 5;
-    while at < words.len() {
-        let n = (words[at] >> 16) as usize;
-        assert!(n > 0, "{stem}: a zero-length instruction");
+    for inst in spirv_insts(&words) {
         for (count, op) in counts.iter_mut().zip(ops) {
-            if words[at] & 0xffff == *op as u32 {
+            if inst[0] & 0xffff == *op as u32 {
                 *count += 1;
             }
         }
-        at += n;
     }
     (got, counts)
 }
@@ -416,9 +392,7 @@ fn a_heap_texture_atomic_is_the_r32_class_of_its_shape_and_its_signs_op() {
                 Op::AtomicUMax,
             ),
         ] {
-            let Some(bc) = kernels(sign, shape) else {
-                return;
-            };
+            let bc = kernels(sign, shape);
             let class = |format| {
                 (
                     ImageAccess::Storage,
@@ -480,9 +454,7 @@ fn uint_array_classes(got: &Classes) -> (bool, bool) {
 /// class alone: the descriptor holds the member's own view). At least one profile takes each.
 #[test]
 fn a_heap_group_that_reads_writes_and_updates_reads_through_its_formatless_class() {
-    let Some(bc) = assemble(READ_WRITE) else {
-        return;
-    };
+    let bc = assemble(READ_WRITE);
     let (mut both, mut refused) = (0, 0);
     for (stem, p) in identity_profiles() {
         match compile_kept(&bc, "heap_rw", &p) {
@@ -509,9 +481,7 @@ fn a_heap_group_that_reads_writes_and_updates_reads_through_its_formatless_class
 /// formatless one, compiles, links and validates, with one `OpAtomicUMin`.
 #[test]
 fn an_atomic_heap_group_and_a_plain_one_of_its_shape_share_a_function() {
-    let Some(bc) = assemble(TWO_GROUPS) else {
-        return;
-    };
+    let bc = assemble(TWO_GROUPS);
     for (stem, got, counts) in compiled(&bc, "heap_two_groups", &[Op::AtomicUMin]) {
         assert_eq!(uint_array_classes(&got), (true, true), "{stem}: {got:?}");
         assert_eq!(counts[0], 1, "{stem}");
@@ -527,9 +497,7 @@ fn an_atomic_heap_group_and_a_plain_one_of_its_shape_share_a_function() {
 /// and never an `R32` class read in another format than its member's.
 #[test]
 fn a_heap_group_that_reads_writes_and_updates_is_refused_without_formatless_storage() {
-    let Some(bc) = assemble(READ_WRITE) else {
-        return;
-    };
+    let bc = assemble(READ_WRITE);
     let stems = crate::spirv::testing::committed_profiles().expect("profiles");
     let mut refused = 0;
     for (stem, _) in &stems {
@@ -582,7 +550,7 @@ fn a_heap_texture_atomic_is_refused_where_the_device_lacks_the_r32_atomic_usage(
     let stems = crate::spirv::testing::committed_profiles().expect("profiles");
     let mut refused = 0;
     for (stem, _) in &stems {
-        let mut desc = crate::pipeline::testing::description(stem).expect("description");
+        let mut desc = description(stem).expect("description");
         desc.features.remove(&VkFeature::PipelineRobustness);
         for format in [vk::Format::R32_UINT, vk::Format::R32_SINT] {
             if let Some(f) = desc.formats.formats.get_mut(&format) {
@@ -594,9 +562,7 @@ fn a_heap_texture_atomic_is_refused_where_the_device_lacks_the_r32_atomic_usage(
         let p = device.profile();
         for shape in &SHAPES {
             for (sign, format) in [('u', vk::Format::R32_UINT), ('s', vk::Format::R32_SINT)] {
-                let Some(bc) = kernels(sign, shape) else {
-                    return;
-                };
+                let bc = kernels(sign, shape);
                 let usage = match shape.dim {
                     ImageDim::Buffer => FormatUsage::StorageTexelBufferAtomic,
                     _ => FormatUsage::StorageImageAtomic,
@@ -627,15 +593,11 @@ fn at_binding(
 ) -> (Vec<u32>, Vec<u32>) {
     use crate::spv::Decoration;
     let mut decorations = std::collections::BTreeSet::new();
-    let mut at = 5;
-    while at < words.len() {
-        let n = (words[at] >> 16) as usize;
-        assert!(n > 0, "a zero-length instruction");
-        if words[at] & 0xffff == Op::Decorate as u32 {
-            let value = if n > 3 { words[at + 3] } else { 0 };
-            decorations.insert((words[at + 1], words[at + 2], value));
+    for inst in spirv_insts(words) {
+        if inst[0] & 0xffff == Op::Decorate as u32 {
+            let value = if inst.len() > 3 { inst[3] } else { 0 };
+            decorations.insert((inst[1], inst[2], value));
         }
-        at += n;
     }
     let has = |id: u32, d: Decoration, value: u32| decorations.contains(&(id, d as u32, value));
     let variables: Vec<u32> = (decorations.iter())
@@ -656,8 +618,9 @@ fn at_binding(
 /// (the `R32ui` class of a texture atomic, and the formatless class its group is read through) are
 /// both `Aliased` where the module writes one: without it a consumer may take the read after the
 /// atomic for the read before it (SPIR-V 2.18.2). An array of another numeric type never meets them
-/// at an element and stays undecorated. No array of a binding the module writes is `NonWritable`,
-/// which a graphics stage's unwritten resources otherwise are. For a kernel and a fragment
+/// at an element and stays undecorated, and so do both in a module without a texture atomic, whose
+/// `R32ui` array the texture buffers held as words have to themselves. No array of a binding the module writes is
+/// `NonWritable`, which a graphics stage's unwritten resources otherwise are. For a kernel and a fragment
 /// function, on every profile the identity domains derive that takes them.
 #[test]
 fn the_arrays_of_one_written_storage_binding_say_they_alias() {
@@ -666,9 +629,7 @@ fn the_arrays_of_one_written_storage_binding_say_they_alias() {
     const TEXEL_BUFFERS: (u32, u32) = (1, 6);
     for stage in ["kernel", "fragment"] {
         for (atomic, write) in [(true, false), (false, true), (true, true)] {
-            let Some(bc) = assemble(&views_text(stage, atomic, write)) else {
-                return;
-            };
+            let bc = assemble(&views_text(stage, atomic, write));
             let mut taken = 0;
             for (stem, p) in identity_profiles() {
                 let label = format!("{stem}: {stage}, atomic {atomic}, write {write}");
@@ -693,10 +654,12 @@ fn the_arrays_of_one_written_storage_binding_say_they_alias() {
                 let (variables, aliased) = at_binding(&words, TEXEL_BUFFERS, Decoration::Aliased);
                 assert_eq!(variables.len(), arrays, "{label}");
                 // The formatless array and the `R32ui` one: the atomic's, or that of the texture
-                // buffers a device holds as words, which is an array of `uint` too.
+                // buffers a device holds as words, which is an array of `uint` too. A texture is
+                // held as words or it is not, so without an atomic no texture is in both.
                 assert_eq!(uint, 2, "{label}: `uint` arrays");
                 assert!(!write || arrays > uint, "{label}: no `float` array");
-                assert_eq!(aliased.len(), uint, "{label}: `Aliased` of {arrays} arrays");
+                let want = if atomic { uint } else { 0 };
+                assert_eq!(aliased.len(), want, "{label}: `Aliased` of {arrays} arrays");
                 let (_, unwritten) = at_binding(&words, TEXEL_BUFFERS, Decoration::NonWritable);
                 assert!(unwritten.is_empty(), "{label}: `NonWritable` {unwritten:?}");
                 taken += 1;

@@ -42,8 +42,10 @@
 //!
 //! Inside a command buffer, encode order is the order its commands run in: [`Marks`] keeps what
 //! the command buffer did to the placements it touched, and a write of one that a link was
-//! written over since moves it in place. A write of one that nothing in the command buffer wrote,
-//! nor any of its links, depends on the placement as the command buffer starts: a check at the
+//! written over since moves it in place. An event wait ends the marks, as another queue's command
+//! buffer or a host write may run before it is over: the commands behind it start with none, as
+//! a command buffer's first do. A write of one that nothing in the command buffer wrote
+//! since, nor any of its links, depends on the placement as the segment starts: a check at the
 //! head of its segment ([`Aliased`]), which the submit thread resolves as it stages the segment,
 //! in the order the device's one queue runs segments, a move it finds owed going in a command
 //! buffer of its own ahead of the segment's, in its submit info ([`stage`]). The first use in the
@@ -71,15 +73,16 @@
 use crate::command::DeviceLoss;
 use crate::counters::Metric;
 use crate::device::{lock, Core};
-use crate::error::Error;
 use crate::hazard::{Access, HeapId};
 use crate::memory::BlockId;
-use crate::record::{end_own, memory_barrier, next_own, Reach, Recorder};
+use crate::pass::layout_barrier;
+use crate::record::{end_own, memory_barrier, staged, Reach, Recorder};
+use crate::texture::{whole, Image};
 use ash::vk;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, DefaultHasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 /// One image of a heap texture, which its move from undefined names: the image, the home layout
 /// it moves to and every aspect of its format, each the image's own.
@@ -94,23 +97,8 @@ impl Homed {
     /// The move of the whole image from undefined to its home layout, after every earlier
     /// command's writes and before every later command's reads and writes.
     fn barrier(self) -> vk::ImageMemoryBarrier2<'static> {
-        vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(self.home)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.image)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: self.aspects,
-                base_mip_level: 0,
-                level_count: vk::REMAINING_MIP_LEVELS,
-                base_array_layer: 0,
-                layer_count: vk::REMAINING_ARRAY_LAYERS,
-            })
+        let undefined = vk::ImageLayout::UNDEFINED;
+        layout_barrier(self.image, whole(self.aspects), undefined, self.home)
     }
 }
 
@@ -234,6 +222,9 @@ pub(crate) struct Placement {
     heap: Arc<HeapId>,
     /// A texture's image; `None` for a buffer.
     moved: Option<Moved>,
+    /// Of a texture, the owner of `moved`'s images, held weakly: set as it is made, after the
+    /// placement is ([`imaged`](Self::imaged)).
+    image: OnceLock<Weak<Image>>,
     /// The placements of its heap whose bytes meet its, a buffer's textures alone, changed under
     /// its heap's lock.
     links: Mutex<Links>,
@@ -247,7 +238,14 @@ pub(crate) struct Placement {
     /// write recorded its upload): its first use moves it. Clear for every other placement, and
     /// never set again once clear. An unmoved texture is stale.
     unmoved: AtomicBool,
+    /// Its bytes `[start, end)` in its heap's block, out to whole [`GRAIN`]s.
+    bytes: [u64; 2],
 }
+
+/// The bytes a placement's range is taken out to at both ends for the hazard sets
+/// ([`Placement::bytes`]): the alignment heap buffers are placed at, so an access of a whole
+/// word at a resource's end stays in its own grains.
+const GRAIN: u64 = 256;
 
 impl Placement {
     /// A resource placed at bytes `[start, end)` of `heap`'s block, an image where `moved`,
@@ -263,10 +261,15 @@ impl Placement {
         let place = Arc::new(Placement {
             heap: Arc::clone(heap),
             moved,
+            image: OnceLock::new(),
             links: Mutex::new(Links::default()),
             linked: AtomicBool::new(false),
             shared: Arc::default(),
             unmoved: AtomicBool::new(false),
+            bytes: [
+                start / GRAIN * GRAIN,
+                end.div_ceil(GRAIN).saturating_mul(GRAIN),
+            ],
         });
         let texture = moved.is_some();
         let mut places = lock(heap.places());
@@ -321,6 +324,19 @@ impl Placement {
         place
     }
 
+    /// The texture placed here is made, its image `image`.
+    pub(crate) fn imaged(&self, image: &Arc<Image>) {
+        // Set once: a placement is of one texture.
+        let _ = self.image.set(Arc::downgrade(image));
+    }
+
+    /// Its bytes `[start, end)` in its heap's block, out to whole [`GRAIN`]s: two resources of the
+    /// heap whose bytes do not meet conflict nowhere in the hazard sets
+    /// ([`Hazards::meets`](crate::hazard::Hazards::meets)).
+    pub(crate) fn bytes(&self) -> [u64; 2] {
+        self.bytes
+    }
+
     /// Whether it takes part: a texture whose bytes another placement of its heap meets, or
     /// whose next write owes a move ([`owes_move`](Self::owes_move)), or a buffer whose bytes a
     /// texture's meet.
@@ -356,6 +372,24 @@ impl Placement {
             keep(&self.shared.written);
         }
         texture
+    }
+
+    /// For an unoptimised build's checks: whether it takes no part, or began to since the device
+    /// counted `joins` such times (`HeapIds::joins`), which another thread may do at any time. The
+    /// flag is raised and counted under the links' lock.
+    #[cfg(debug_assertions)]
+    pub(crate) fn apart(&self, joins: u64) -> bool {
+        let _links = lock(&self.links);
+        !self.linked() || self.heap.joins() != joins
+    }
+
+    /// For an unoptimised build's checks: whether it keeps a use by a command of the segment that
+    /// began with number `segment`, and, a texture written where `writes`, a write by one of number
+    /// `number` or later.
+    #[cfg(debug_assertions)]
+    pub(crate) fn kept(&self, [segment, number]: [u64; 2], writes: bool) -> bool {
+        self.shared.used.load(Relaxed) >= segment
+            && (!writes || self.moved.is_none() || self.shared.written.load(Relaxed) >= number)
     }
 
     pub(crate) fn key(&self) -> usize {
@@ -539,7 +573,7 @@ impl Marks {
     /// of one that nothing in the command buffer wrote, nor any of its links; a read of one
     /// unmoved as it is encoded that no command of the command buffer named before; or the first
     /// declaration of the heap of one unmoved that no link was written over in the command buffer.
-    fn checks(&self, place: &Placement, how: Use) -> bool {
+    pub(crate) fn checks(&self, place: &Placement, how: Use) -> bool {
         let used = || self.marks.get(&place.key()).and_then(|mark| mark.used);
         match how {
             Use::Write => self.state(place) == State::Untouched,
@@ -640,6 +674,12 @@ impl Placement {
         lock(self.heap.places()).examined
     }
 
+    /// For the device tests: a texture's image, held weakly.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn image(&self) -> Weak<Image> {
+        self.image.get().cloned().unwrap_or_default()
+    }
+
     /// For the device tests: each image a texture's move from undefined names, with the layout
     /// it moves that image to and the aspects it names; empty for a buffer.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -666,7 +706,7 @@ impl Aliased {
 /// a read of it through the heap finds what Metal leaves undefined.
 fn owed(place: &Placement, how: Use) -> bool {
     match how {
-        Use::Write => place.unmoved() || place.shared.stale.load(Relaxed),
+        Use::Write => place.shared.stale.load(Relaxed),
         Use::Read => place.unmoved(),
         Use::Heap => place.unmoved() && !place.shared.over.load(Relaxed),
     }
@@ -675,9 +715,9 @@ fn owed(place: &Placement, how: Use) -> bool {
 /// As the submit thread stages a segment whose part is `part`: the moves its checks find owed
 /// ([`owed`]), recorded into a command buffer of `recorder` that goes ahead of the segment's, each counted (`Metrics::heap_moves`);
 /// then its writes, applied in order. `None` where nothing is owed. It records under the work lock
-/// (`WorkState::step`), which the block-maker thread's pass takes to answer a free of idle memory
-/// (`Pool::free_idle_now`), so a call of the recording that fails for want of memory is not made
-/// again ([`retried`](crate::record::retried)): it is a loss, as any other failed call.
+/// (`WorkState::step`), which the free of idle memory ahead of a retry takes
+/// (`crate::memory::free_ahead_of_retry`), so a call of the recording that fails for want of memory
+/// is not made again ([`retried`](crate::record::retried)): it is a loss, as any other failed call.
 ///
 /// Err: the Vulkan call that failed, which loses the device.
 pub(crate) fn stage(
@@ -702,29 +742,20 @@ pub(crate) fn stage(
     if moves.is_empty() {
         return Ok(None);
     }
-    let device = &core.device;
-    let lost = |error: Error| match error {
-        Error::Vulkan { call, result } => DeviceLoss::of(call)(result),
-        error => unreachable!("a recorder fails only in a Vulkan call: {error}"),
+    let command = staged(core, recorder)?;
+    // SAFETY: the command buffer is recording outside a rendering, and only the submit thread has
+    // it; the command buffer it leads keeps, until it retires, each texture its commands name and
+    // the image of each a `useHeap:` found (`Building::reads_unmoved`).
+    unsafe {
+        record(
+            &core.device,
+            command,
+            &moves,
+            Metric::OtherBarriers,
+            &mut |m| core.counters.count(m),
+        )
     };
-    let recorder = match recorder {
-        Some(recorder) => recorder,
-        None => recorder.insert(core.recorders.take(device).map_err(lost)?),
-    };
-    let command = next_own(core, recorder).map_err(lost)?;
-    let earlier = [memory_barrier(Reach::Commands)];
-    let dependency = vk::DependencyInfo::default()
-        .memory_barriers(&earlier)
-        .image_memory_barriers(&moves);
-    // SAFETY: the command buffer is recording, and only the submit thread has it; the command
-    // buffer it leads keeps each texture until it retires; a move from undefined names no layout
-    // the image must be in.
-    unsafe { device.cmd_pipeline_barrier2(command, &dependency) };
     end_own(core, command).map_err(DeviceLoss::of("vkEndCommandBuffer"))?;
-    core.counters.count(Metric::OtherBarriers);
-    for _ in &moves {
-        core.counters.count(Metric::HeapMoves);
-    }
     Ok(Some(command))
 }
 
@@ -743,17 +774,8 @@ pub(crate) unsafe fn host_write(core: &Core, command: vk::CommandBuffer, place: 
         return;
     }
     if let Some(moved) = place.moved.filter(|_| place.owes_move()) {
-        let counters = &core.counters;
         // SAFETY: the caller's contract.
-        unsafe {
-            record(
-                &core.device,
-                command,
-                &moved.barriers().collect::<Vec<_>>(),
-                Metric::UploadBarriers,
-                &mut |m| counters.count(m),
-            )
-        };
+        unsafe { host_move(core, command, moved) };
     }
     place.written();
 }
@@ -772,23 +794,28 @@ pub(crate) unsafe fn host_read(core: &Core, command: vk::CommandBuffer, place: &
     let Some(moved) = place.moved.filter(|_| place.unmoved()) else {
         return;
     };
-    let counters = &core.counters;
     // SAFETY: the caller's contract.
-    unsafe {
-        record(
-            &core.device,
-            command,
-            &moved.barriers().collect::<Vec<_>>(),
-            Metric::UploadBarriers,
-            &mut |m| counters.count(m),
-        )
-    };
+    unsafe { host_move(core, command, moved) };
     place.left_undefined();
 }
 
-/// The unmoved textures of the heaps in `block` (a `useHeap:`'s), each of which a command may read next through the heap with no declaration: nothing, with no lock taken, where the device
-/// has none.
-pub(crate) fn unmoved(core: &Core, block: BlockId) -> Vec<Arc<Placement>> {
+/// Records `moved`'s move from undefined into `command`, an upload's, as [`record`] records it.
+///
+/// # Safety
+///
+/// As [`host_write`].
+unsafe fn host_move(core: &Core, command: vk::CommandBuffer, moved: Moved) {
+    let moves: Vec<_> = moved.barriers().collect();
+    let count = &mut |m| core.counters.count(m);
+    // SAFETY: the caller's contract.
+    unsafe { record(&core.device, command, &moves, Metric::UploadBarriers, count) };
+}
+
+/// The unmoved textures of the heaps in `block` (a `useHeap:`'s), each of which a command may read
+/// next through the heap with no declaration, each with its image: a placement outlives its
+/// texture's image, and a move may name only one that lives. Nothing, with no lock taken, where
+/// the device has none.
+pub(crate) fn unmoved(core: &Core, block: BlockId) -> Vec<(Arc<Placement>, Arc<Image>)> {
     if !core.heap_ids.any_unmoved() {
         return Vec::new();
     }
@@ -797,7 +824,13 @@ pub(crate) fn unmoved(core: &Core, block: BlockId) -> Vec<Arc<Placement>> {
         let places = lock(heap.places());
         unmoved.extend(places.unmoved.iter().filter_map(Weak::upgrade));
     }
-    unmoved
+    // Past the heaps' locks, which the last handle of a placement dropped here takes.
+    (unmoved.into_iter())
+        .filter_map(|place| {
+            let image = place.image.get()?.upgrade()?;
+            Some((place, image))
+        })
+        .collect()
 }
 
 /// Records `moves`, heap textures' moves from undefined ([`Marks::used`]), into `command`, in one

@@ -11,22 +11,19 @@
 //! linear mip filter. A lane agrees within [`BOUND`] of it, and at a texel's centre to the bit. A function of more samples than a driver is
 //! given that filter for is made and drawn with the device's filter, never refused. Covered: 2D and 2D array textures; clamp to edge, repeat, mirrored repeat and clamp to zero; pixel coordinates; nearest
 //! and linear mip filters, and unlike minification and magnification filters.
-//!
-//! `llvm-as` assembles the functions; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
+    use crate::tests::command::on_device::{each_device, ran};
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, run, state, target, Buffers, SIDE,
+        descriptor, examples, floats, library, pass, put, read, state, target, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{
         ColorAttachmentDescriptor, ComputePipelineDescriptor, ComputePipelineState, Device,
-        DispatchType, FunctionDescriptor, HostBytes, IndexClass, Library, PixelFormat,
-        PrimitiveType, Region, RenderPipelineDescriptor, SamplerAddressMode, SamplerDescriptor,
-        SamplerMinMagFilter, SamplerMipFilter, SamplerState, ScissorRect, StageSource, StorageMode,
-        Texture, TextureDescriptor, TextureType, TextureUsage,
+        DispatchType, FunctionDescriptor, IndexClass, Library, PixelFormat, PrimitiveType,
+        RenderPipelineDescriptor, SamplerAddressMode, SamplerDescriptor, SamplerMinMagFilter,
+        SamplerMipFilter, SamplerState, ScissorRect, StageSource, StorageMode, Texture,
+        TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::metal::format::ExtendedRange;
     use metal2vulkan_devtools::engine_dir;
@@ -190,21 +187,7 @@ mod on_device {
         for (s, levels) in slices.iter().enumerate() {
             for (l, level) in levels.iter().enumerate() {
                 let bytes = level.bytes();
-                let [w, h, d] = level.size.map(|n| n as u32);
-                let region = Region {
-                    origin: [0; 3],
-                    size: [w, h, d],
-                };
-                let (row, image) = (4 * u64::from(w), 4 * u64::from(w * h));
-                (texture.replace_region(
-                    region,
-                    l as u32,
-                    s as u32,
-                    HostBytes::from(&bytes[..]),
-                    row,
-                    image,
-                ))
-                .unwrap_or_else(|error| panic!("{name}: {ty:?}: level {l}: {error}"));
+                put(&texture, l as u32, s as u32, &bytes);
             }
         }
         texture
@@ -243,9 +226,7 @@ mod on_device {
         step(encoder.set_buffer(Some(&out), 0, 1));
         step(encoder.dispatch_threads([LANES as u32, 1, 1], [LANES as u32, 1, 1]));
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
         let contents = out.contents().expect("a Shared buffer");
         // SAFETY: the dispatch that wrote the buffer finished and its writes reach the host; the
         // buffer holds `each` float4s a lane.
@@ -267,9 +248,7 @@ mod on_device {
     #[test]
     fn a_linear_sample_of_bgr10_xr_srgb_filters_the_decoded_texels() {
         use Address::{Edge, Mirror, Repeat, Zero};
-        let Some(library) = library(&engine_dir().join("msf_runtime_samplers.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("msf_runtime_samplers.ll"));
         // Each kernel, its sampler's address mode, and whether it takes pixel coordinates.
         let size = [7u32, 5, 1];
         let cases = [
@@ -280,7 +259,7 @@ mod on_device {
             ("msf_slot2d_linear_edge_pixel", Edge, true),
             ("msf_slot2d_linear_zero_pixel", Zero, true),
         ];
-        each_device(Label::ExtendedRangeSrgbFilter, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
             let mut seed = 0x55_5555;
@@ -363,10 +342,8 @@ mod on_device {
     /// the texels of one code, 384 or 894, it is 0 or 1 to the bit.
     #[test]
     fn a_sample_at_a_texels_centre_reads_metals_value_of_every_code() {
-        let Some(library) = library(&engine_dir().join("msf_runtime_samplers.ll")) else {
-            return;
-        };
-        each_device(Label::ExtendedRangeSrgbCentre, |name, _, device| {
+        let library = library(&engine_dir().join("msf_runtime_samplers.ll"));
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 3).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
             let mut d = SamplerDescriptor::new();
@@ -419,10 +396,8 @@ mod on_device {
     /// blue varies above white. Both the constexpr sampler and the bound one weigh the texels.
     #[test]
     fn a_white_channel_stays_white_between_extended_range_texels() {
-        let Some(library) = library(&engine_dir().join("msf_runtime_samplers.ll")) else {
-            return;
-        };
-        each_device(Label::ExtendedRangeSrgbWhite, |name, _, device| {
+        let library = library(&engine_dir().join("msf_runtime_samplers.ll"));
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
             let mut d = SamplerDescriptor::new();
@@ -461,10 +436,8 @@ mod on_device {
     /// through each pair of a nearest or linear filter and mip filter.
     #[test]
     fn a_mipped_sample_of_bgr10_xr_srgb_filters_the_decoded_texels() {
-        let Some(library) = library(&engine_dir().join("msf_mip_levels.ll")) else {
-            return;
-        };
-        each_device(Label::ExtendedRangeSrgbLevels, |name, _, device| {
+        let library = library(&engine_dir().join("msf_mip_levels.ll"));
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 2, 8).unwrap();
             let mut seed = 0x1e_7e15;
@@ -519,10 +492,8 @@ mod on_device {
     /// level is above 0 and the nearest texel elsewhere.
     #[test]
     fn a_level_picks_the_filter_of_bgr10_xr_srgbs_decoded_texels() {
-        let Some(library) = library(&engine_dir().join("a2_kernel_lod_filter.ll")) else {
-            return;
-        };
-        each_device(Label::ExtendedRangeSrgbLevel, |name, _, device| {
+        let library = library(&engine_dir().join("a2_kernel_lod_filter.ll"));
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 2, 8).unwrap();
             let mut seed = 0xa2_10d5;
@@ -569,9 +540,7 @@ mod on_device {
     #[test]
     fn a_function_of_many_samples_of_bgr10_xr_srgb_slots_is_made() {
         use crate::kernel_map::{Aliases, Chroma};
-        let Some(many) = library(&engine_dir().join("grd_half_many_samples.ll")) else {
-            return;
-        };
+        let many = library(&engine_dir().join("grd_half_many_samples.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 many.function(name).expect("the function"),
@@ -582,7 +551,7 @@ mod on_device {
         for color in &mut d.color_attachments[..2] {
             *color = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
         }
-        each_device(Label::ExtendedRangeSrgbMany, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let chroma = Chroma {
                 slots: [0, 0xff],
@@ -601,17 +570,13 @@ mod on_device {
     /// under a nearest mip filter).
     #[test]
     fn a_fragments_implicit_sample_of_bgr10_xr_srgb_filters_the_decoded_texels() {
-        let (Some(examples), Some(levels)) =
-            (examples(), library(&engine_dir().join("device_level.ll")))
-        else {
-            return;
-        };
+        let (examples, levels) = (examples(), library(&engine_dir().join("device_level.ll")));
         const FLOAT: PixelFormat = PixelFormat::RGBA32Float;
         let mut d = descriptor(&examples, "colored_fragment", FLOAT);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             levels.function("dl_runtime").expect("the function"),
         )));
-        each_device(Label::ExtendedRangeSrgbImplicit, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 1).unwrap();
             let state = state(name, &device, &d);
@@ -647,7 +612,7 @@ mod on_device {
                 step(encoder.set_fragment_sampler_state(Some(&sampler), 0));
                 step(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
-                run(&what, &command_buffer);
+                ran(&what, &command_buffer);
                 let texels = read(&color, 16);
                 let level = &slices[0][read_level];
                 for (i, texel) in texels.chunks(16).enumerate() {
@@ -695,17 +660,13 @@ mod on_device {
     /// translates one content for each sampler, however often it comes back.
     #[test]
     fn a_draws_sampler_picks_the_filter_of_bgr10_xr_srgb() {
-        let (Some(examples), Some(levels)) =
-            (examples(), library(&engine_dir().join("device_level.ll")))
-        else {
-            return;
-        };
+        let (examples, levels) = (examples(), library(&engine_dir().join("device_level.ll")));
         const FLOAT: PixelFormat = PixelFormat::RGBA32Float;
         let mut d = descriptor(&examples, "colored_fragment", FLOAT);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             levels.function("dl_runtime").expect("the function"),
         )));
-        each_device(Label::ExtendedRangeSrgbDraws, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 3).unwrap();
             let samplers = changing(name, &device);
@@ -745,7 +706,7 @@ mod on_device {
             encoder.end_encoding();
             let made = device.counters().metrics().translations_at_encode - before;
             assert_eq!(made, CHANGING.len() as u64, "{name}: contents translated");
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let texels = read(&color, 16);
             for (i, texel) in texels.chunks(16).enumerate().take(rows * SIDE as usize) {
                 let (px, py) = (i % SIDE as usize, i / SIDE as usize);
@@ -770,10 +731,8 @@ mod on_device {
     /// device translates one content for each sampler.
     #[test]
     fn a_dispatchs_sampler_picks_the_filter_of_bgr10_xr_srgb() {
-        let Some(library) = library(&engine_dir().join("msf_runtime_samplers.ll")) else {
-            return;
-        };
-        each_device(Label::ExtendedRangeSrgbDispatches, |name, _, device| {
+        let library = library(&engine_dir().join("msf_runtime_samplers.ll"));
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 4).unwrap();
             let samplers = changing(name, &device);
@@ -823,9 +782,7 @@ mod on_device {
             encoder.end_encoding();
             let made = device.counters().metrics().translations_at_encode - before;
             assert_eq!(made, CHANGING.len() as u64, "{name}: contents translated");
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the dispatches that wrote the buffer finished and their writes reach the
             // host; the buffer holds `rounds` runs of two float4s a lane.

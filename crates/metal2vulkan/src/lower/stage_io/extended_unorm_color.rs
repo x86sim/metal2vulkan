@@ -1,4 +1,4 @@
-//! Fragment output to XR attachments (`LoweringInputs::extended_unorm_colors`). Both
+//! Fragment output to XR attachments (`ColorForm::Unorm`). Both
 //! `BGR10_XR` formats use `A2B10G10R10_UNORM_PACK32`. `BGRA10_XR` uses `R16G16B16A16_UNORM`,
 //! each code in the top ten bits of its field. Both layouts put blue in Vulkan's red lane.
 //!
@@ -7,7 +7,7 @@
 //! (`ExtendedUnormColor::exchanged`). Its two alpha
 //! bits are zero. Its alpha lane holds the clamped source alpha where Vulkan
 //! blends there, read by the blend's `SRC_ALPHA` factors (`pipeline::extended_blend`) with the
-//! bits blended to zeros. Under Vulkan's multiply ([`plane_multiply`]) the function writes the clamped
+//! bits blended to zeros. Under the multiply ([`plane_multiply`]) the function writes the clamped
 //! mask's complement in red, green and blue and XR black's code over the field's maximum in that
 //! lane, which the blend's `SRC_ALPHA` reads.
 //! Its alpha plane, a color attachment of its own
@@ -31,13 +31,12 @@
 //! (`lower::texture::extended_unorm::fetched`), each below code 947 after the sRGB encode, but
 //! the blend's result can reach code 1023 at the signed sRGB store.
 //!
-//! A linear XR blend that needs a second output on a device without `dualSrcBlend`, and one the
-//! device cannot express on the codes, also blend in the function. On `BGRA10_XR` this covers both
-//! equations. The function writes the result as whole codes, clamping the alpha code to
-//! `384..=894`. Where it needs a destination it reads the attachment, and `RGB10A8_2P_XR10`'s alpha
-//! plane for a factor of the destination's alpha, through the feedback loop or an input attachment
-//! ([`blend_read`]). It needs no extra image. The multiply blends in the function too where it
-//! reads the color plane through an ordered input attachment ([`ordered_multiply`]).
+//! A linear XR blend that needs a second output on a device without `dualSrcBlend` also
+//! blends in the function. Both linear formats also blend here for equations the
+//! device cannot express on the codes. The function writes the
+//! result as whole codes, clamping the alpha code to `384..=894`. Where it needs a
+//! destination it reads the attachment through the feedback loop or an ordered input
+//! attachment ([`blend_read`]). It needs no extra image.
 //!
 //! Where the pipeline blends there, the output is first clamped as Metal's blend clamps its source
 //! (measured, an Apple M3 Max under macOS 27.0.1): each color channel to the values of codes 0 and
@@ -67,7 +66,7 @@ use crate::pipeline::extended_blend::{
     covered, lane_alpha, notes, plane_multiply, reads_destination_alpha, takes_shader_blend,
     ShaderBlend,
 };
-use crate::pipeline::lower_inputs::{ExtendedUnormBlend, ExtendedUnormColor};
+use crate::pipeline::lower_inputs::{ColorForm, ExtendedUnormColor};
 use crate::pipeline::stage_io::{IoNumeric, IoType};
 use crate::pipeline::sym::{SampledType, Stage};
 use crate::spirv::builder::FunctionBuilder;
@@ -79,11 +78,11 @@ use crate::spirv::ir::{BinOp, ConvOp, GlslOp, Type};
 const PLANE_CODES: ExtendedRange = ExtendedRange::Bgr10 { srgb: false };
 
 /// Plan output `f` (dual-source `index`) of a fragment function to color attachment `color`: where
-/// `LoweringInputs::extended_unorm_colors` lists the attachment and the output is a first output
-/// of `float` or `half`, record the attachment on the interface
-/// (`StageIo::extended_unorm_colors`) and the encode each return stores, and give the type the
-/// output variable is declared with, four `float`s. `None` where the output is stored as it is:
-/// another attachment's, a second output, or an integer output (link refuses its pipeline).
+/// the attachment holds UNORM codes (`ColorForm::Unorm`) and the output is a first output of
+/// `float` or `half`, record the attachment on the interface (`StageIo::held_colors`) and the
+/// encode each return stores, and give the type the output variable is declared with, four
+/// `float`s. `None` where the output is stored as it is: another attachment's, a second output, or
+/// an integer output (link refuses its pipeline).
 pub(super) fn plan(
     cx: &mut SelectCx<'_>,
     color: u32,
@@ -93,7 +92,7 @@ pub(super) fn plan(
     if cx.stage != Stage::Fragment || index != 0 {
         return Ok(None);
     }
-    let Some(e) = cx.inputs.extended_unorm_colors.get(&color).copied() else {
+    let Some(e) = cx.inputs.held(color).unorm() else {
         return Ok(None);
     };
     let Some(fmt) = f.float_fmt() else {
@@ -104,10 +103,9 @@ pub(super) fn plan(
     }
     // The codes the function stores are the device's arithmetic (`write_codes` in [`encode`]). It
     // stores none where Vulkan blends the image's codes, whose note is `ExtendedRangeBlend`.
-    let shader = e.blend.and_then(|b| {
-        takes_shader_blend(e.pixel_format, &b, cx.profile)
-            .or_else(|| ordered_multiply(cx, color, e, &b).then_some(ShaderBlend::Fetch))
-    });
+    let shader = e
+        .blend
+        .and_then(|b| takes_shader_blend(e.pixel_format, &b, cx.profile));
     let vulkan_blends =
         shader.is_none() && e.blend.is_some_and(|b| !b.stores_source(e.pixel_format));
     if !vulkan_blends {
@@ -115,9 +113,7 @@ pub(super) fn plan(
     }
     if let Some(b) = e.blend {
         if let Some(blend) = shader {
-            let sp = &mut cx.families.stage_io;
-            sp.shader_blends.insert(color, blend);
-            sp.interface.shader_blends.insert(color);
+            cx.families.stage_io.shader_blends.insert(color, blend);
             if blend == ShaderBlend::Fetch {
                 if e.plane.is_some() && cx.inputs.multisampled {
                     return Err(Unsupported::format_use(FormatCause::TwoPlaneSamples).into());
@@ -138,15 +134,15 @@ pub(super) fn plan(
         } else if covered(e.pixel_format, &b) {
             cx.precision.extend(notes(e.pixel_format, &b));
         } else {
-            return Err(match e.plane {
-                Some(_) => Unsupported::format_use(FormatCause::TwoPlaneBlend),
-                None => Unsupported::not_implemented(Feature::Format),
-            }
-            .into());
+            let cause = match e.plane {
+                Some(_) => FormatCause::TwoPlaneBlend,
+                None => FormatCause::ExtendedRangeBlend,
+            };
+            return Err(Unsupported::format_use(cause).into());
         }
     }
     let sp = &mut cx.families.stage_io;
-    sp.interface.extended_unorm_colors.insert(color, e);
+    sp.interface.hold(color).form = ColorForm::Unorm(e);
     sp.extended_unorm.insert(color, e);
     Ok(Some(IoType {
         numeric: IoNumeric::Float,
@@ -154,22 +150,6 @@ pub(super) fn plan(
         source_bits: 32,
         bfloat: false,
     }))
-}
-
-/// Whether the function computes `RGB10A8_2P_XR10`'s multiply ([`plane_multiply`]), whose mask
-/// Vulkan's own clamps: where it reads color `color` through an input attachment the device orders
-/// within a draw.
-fn ordered_multiply(
-    cx: &SelectCx<'_>,
-    color: u32,
-    e: ExtendedUnormColor,
-    b: &ExtendedUnormBlend,
-) -> bool {
-    plane_multiply(e.pixel_format, b)
-        && !cx.inputs.multisampled
-        && (cx.profile.fields().enabled.features)
-            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess)
-        && takes_input(cx, color)
 }
 
 /// Whether the inputs give color `color` an input attachment of floats to read in place, which an
@@ -230,15 +210,15 @@ pub(super) fn encode(
         Some(_) => clamped(cx, fb, v)?,
         None => v,
     };
-    // The blend the function computes, where the plan took it (`StageIoPlan::shader_blends`).
-    let shader = cx.plan.families.stage_io.shader_blends.get(&color).copied();
-    if shader.is_none() && e.blend.is_some_and(|b| plane_multiply(e.pixel_format, &b)) {
+    if e.blend.is_some_and(|b| plane_multiply(e.pixel_format, &b)) {
         let one = per_lane_f(fb, [1.0; 4])?;
         let inv = fb.binary(BinOp::FSub, one, v)?;
         let inv = image_order(fb, e, inv)?;
         let black = per_lane_f(fb, [(384.0 / m) as f32; 4])?;
         return fb.vector_shuffle(inv, black, &[0, 1, 2, 7]);
     }
+    // The blend the function computes, where the plan took it (`StageIoPlan::shader_blends`).
+    let shader = cx.plan.families.stage_io.shader_blends.get(&color).copied();
     let v = match (e.blend, shader) {
         (Some(b), Some(blend)) => {
             let dst = match blend {
@@ -393,7 +373,7 @@ fn clamped(
 
 /// The `vec4` of `f32` type.
 fn vec4(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
-    let f32_ = fb.module().ty(Type::Float { width: 32 })?;
+    let f32_ = fb.f32_ty()?;
     fb.module().ty(Type::Vector { elem: f32_, len: 4 })
 }
 

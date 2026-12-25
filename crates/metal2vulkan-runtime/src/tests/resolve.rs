@@ -1,7 +1,5 @@
 //! Multisample resolves in the pass.
 //!
-//! - A store action that resolves needs a resolve texture (`Refusal::ResolveTexture`), and
-//!   `Unknown` resolves only where the attachment names one; no other action resolves.
 //! - Under a device cfg, on every device of the cfg's kind: a 4-sample `RGBA8Unorm` attachment
 //!   resolves into level 1 and slice 1 of a 2D array, each pixel the average of its samples (a
 //!   pixel half covered within one code of the half's, the device's rounding, which the pass's
@@ -14,7 +12,15 @@
 //!   `Max` where the device's depth resolve modes have them (else `ResolveFilter`): a pixel half
 //!   covered keeps sample 0's depth, the least or the greatest. A stencil resolve by
 //!   `DepthResolvedSample` is `ResolveFilter`. A pass that resolves nothing walks no resolve as
-//!   its encoder begins and ends; one that resolves walks its resolves.
+//!   its encoder begins and ends, nor at a draw past a read declaration of a texture made for no
+//!   shader reads, which moves from home first (not under unified image layouts, where it is at
+//!   home already and the draw asks nothing); one that resolves walks its resolves.
+//! - Under a device cfg, on every device of the cfg's kind and through render pass objects where it
+//!   renders otherwise: a pass that attaches the depth alone, or the stencil alone, of a 4-sample
+//!   `Depth32Float_Stencil8` and resolves it into a texture of the format writes that aspect, and
+//!   the texture's other aspect keeps what an earlier pass resolved into it. A render pass object
+//!   loads that aspect and stores nothing, and is `ResolveFilter` where the device's
+//!   `independentResolveNone` is false.
 //! - Under a device cfg, on every device of the cfg's kind, as Metal resolves into a texture of
 //!   any usage (probe `resolve_texture_usage.m`): a 4-sample `BGRA8Unorm_sRGB` attachment
 //!   cleared to (0.25, 0.5, 0.75, 1) resolves into a one-sample Shared texture of `ShaderRead`
@@ -51,10 +57,6 @@
 //! - With transient memory available and the attachment feedback loop hidden, only an uninterrupted
 //!   `MultisampleResolve` of a transient colour discards the source. Check both store operations
 //!   and the resolved pixels, including after a late change of the store action.
-//! - Under a device cfg, on every device of the cfg's kind, as Metal keeps a memoryless
-//!   attachment's contents for its whole render encoder: a 4-sample `RGBA8Unorm` attachment of
-//!   `Memoryless` storage keeps what a draw rendered into it across a rendering its encoder ends
-//!   and begins again (a draw that stores, then a memory barrier), and resolves both draws.
 
 use crate::error::{Error, Refusal};
 use crate::pass::resolving;
@@ -98,20 +100,22 @@ fn a_resolving_action_needs_a_resolve_texture_and_unknown_resolves_where_one_is_
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::floor::DriverBug;
+    use crate::tests::command::on_device::ran;
     use crate::tests::command::on_device::{
-        each_device, each_device_in_both_forms, each_device_in_both_forms_with, each_device_with,
+        each_device, each_device_and_without, each_device_in_both_forms,
+        each_device_in_both_forms_with, each_device_with, Without,
     };
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, pass, run, state, target, Buffers, SIDE,
+        descriptor, examples, floats, pass, state, target, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
+    use crate::tests::layouts::{global_barriers, Recording};
     use crate::texture::TextureObject;
     use crate::{
-        ClearColor, CullMode, DepthStencilDescriptor, Device, Error, Gap, IndexClass, Instance,
-        LoadAction, MemoryClass, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter,
-        PixelFormat, PrecisionNote, PrimitiveType, Refusal, Region, RenderPassKind, Resource,
-        StorageMode, StoreAction, Texture, TextureDescriptor, TextureType, TextureUsage,
-        VisibilityResultMode,
+        BlitOption, Buffer, BufferLayout, ClearColor, CullMode, DepthStencilDescriptor, Device,
+        Error, Gap, IndexClass, Instance, LoadAction, MemoryClass, MultisampleDepthResolveFilter,
+        MultisampleStencilResolveFilter, PixelFormat, PrecisionNote, PrimitiveType, Refusal,
+        Region, RenderPassKind, Resource, ResourceUsage, StorageMode, StoreAction, Texture,
+        TextureDescriptor, TexturePlace, TextureType, TextureUsage, VisibilityResultMode,
     };
     use ash::vk;
 
@@ -214,7 +218,7 @@ pub(crate) mod on_device {
         draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
         draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
     }
 
     /// The pass's encoder's error, where making it fails.
@@ -233,10 +237,13 @@ pub(crate) mod on_device {
         crate::pass::RESOLVE_WALKS.with(std::cell::Cell::get)
     }
 
-    /// The module's walks: none for a pass that resolves nothing, as its encoder begins and ends.
+    /// The module's walks: none for a pass that resolves nothing, as its encoder begins and ends
+    /// and at its draws.
     #[test]
     fn every_device_walks_no_resolve_for_a_pass_that_resolves_nothing() {
-        each_device(Label::ResolveWalks, |name, _, device| {
+        let library = examples();
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device(|name, _, device| {
             let queue = device.new_command_queue(1).expect("a queue");
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let encode = |d: &crate::RenderPassDescriptor| {
@@ -270,19 +277,43 @@ pub(crate) mod on_device {
                 encode(&p) > 0,
                 "{name}: a pass that resolves walks its resolve"
             );
-            run(name, &command_buffer);
+
+            let state = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let zeros = buffers.of(&device, &[0; 48]);
+            let index = 4096;
+            (device.grant_indices(IndexClass::Texture, index, 1)).expect("a grant");
+            let mut unread =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+            unread.usage = TextureUsage::RENDER_TARGET;
+            let unread = (device.new_texture(&unread, Some(index)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let before = walks();
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&single, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            ok(encoder.set_render_pipeline_state(&state));
+            ok(encoder.set_vertex_buffer(Some(&zeros), 0, 0));
+            ok(encoder.set_vertex_buffer(Some(&zeros), 0, 1));
+            ok(encoder.use_resource(Resource::Texture(&unread), ResourceUsage::READ));
+            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            encoder.end_encoding();
+            assert_eq!(
+                walks() - before,
+                0,
+                "{name}: a draw past a declaration of a texture made for no shader reads"
+            );
+            ran(name, &command_buffer);
         });
     }
 
     /// The module's color resolve and its refusals.
     #[test]
     fn every_device_resolves_four_samples_into_a_level_and_slice() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         d.raster_sample_count = 4;
-        each_device(Label::ResolveColor, |name, _, device| {
+        each_device(|name, _, device| {
             let four_state = state(name, &device, &d);
             let samples = four(name, &device, PixelFormat::RGBA8Unorm)
                 .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
@@ -435,7 +466,7 @@ pub(crate) mod on_device {
             (encoder.set_color_store_action(StoreAction::MultisampleResolve, 0))
                 .unwrap_or_else(|error| panic!("{name}: a late resolve: {error}"));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let cleared = read_at(&late, SIDE, 4, 0, 0);
             assert!(
                 cleared.chunks(4).all(|t| t == [0, 0, 0, 255]),
@@ -449,12 +480,10 @@ pub(crate) mod on_device {
     /// The module's multisampled texture made for shader writes.
     #[test]
     fn every_device_makes_a_written_multisample_target_with_no_storage_usage() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         d.raster_sample_count = 4;
-        each_device(Label::ResolveWritten, |name, _, device| {
+        each_device(|name, _, device| {
             let four_state = state(name, &device, &d);
             let mut td = TextureDescriptor::new(
                 TextureType::Type2DMultisample,
@@ -502,13 +531,11 @@ pub(crate) mod on_device {
     /// The module's depth resolves, and the stencil filter no Vulkan mode is.
     #[test]
     fn every_device_resolves_four_depth_samples_by_its_filters() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         d.raster_sample_count = 4;
         d.depth_format = Some(PixelFormat::Depth32Float);
-        each_device(Label::ResolveDepth, |name, _, device| {
+        each_device(|name, _, device| {
             let four_state = state(name, &device, &d);
             let mut writes = DepthStencilDescriptor::default();
             writes.depth_write_enabled = true;
@@ -586,6 +613,120 @@ pub(crate) mod on_device {
         });
     }
 
+    /// The depths and stencils of `texture`, a `Depth32Float_Stencil8` one `SIDE` a side.
+    fn both_aspects(name: &str, device: &Device, texture: &Texture) -> (Vec<f32>, Vec<u8>) {
+        let texels = (SIDE * SIDE) as usize;
+        let mut buffers = Buffers::new(device);
+        let depths = buffers.of(device, &vec![0xee; 4 * texels]);
+        let stencils = buffers.of(device, &vec![0xee; texels]);
+        let queue = device.new_command_queue(1).expect("a queue");
+        let command_buffer = queue.command_buffer().expect("a command buffer");
+        let mut blit = (command_buffer.blit_command_encoder())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        for (into, option, unit) in [
+            (&depths, BlitOption::DepthFromDepthStencil, 4),
+            (&stencils, BlitOption::StencilFromDepthStencil, 1),
+        ] {
+            let at = TexturePlace {
+                slice: 0,
+                level: 0,
+                origin: [0; 3],
+            };
+            let layout = BufferLayout {
+                offset: 0,
+                bytes_per_row: u64::from(SIDE) * unit,
+                bytes_per_image: u64::from(SIDE * SIDE) * unit,
+            };
+            let size = [SIDE, SIDE, 1];
+            (blit
+                .copy_from_texture_to_buffer_with_options(texture, at, size, into, layout, option))
+            .unwrap_or_else(|error| panic!("{name}: {option:?}: {error}"));
+        }
+        blit.end_encoding();
+        ran(name, &command_buffer);
+        let bytes = |buffer: &Buffer| {
+            let contents = buffer.contents().expect("a Shared buffer");
+            // SAFETY: the buffer is alive, `length` bytes long, and no GPU work uses it.
+            unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }
+                .to_vec()
+        };
+        let depths = (bytes(&depths).as_chunks::<4>().0.iter())
+            .map(|depth| f32::from_le_bytes(*depth))
+            .collect();
+        (depths, bytes(&stencils))
+    }
+
+    /// In Metal an attachment's resolve texture is written where that attachment's store action
+    /// resolves, so a pass that attaches one aspect and resolves it into a texture of both leaves
+    /// the other as it was (conformance recording `resolve-one-aspect-of-both`). One pass resolves
+    /// both aspects of cleared samples, and a second clears and resolves one. A render pass object
+    /// of a device that pairs no such resolves is refused.
+    #[test]
+    fn every_device_keeps_the_aspect_of_a_resolve_texture_its_pass_does_not_resolve() {
+        const FORMAT: PixelFormat = PixelFormat::Depth32FloatStencil8;
+        each_device_and_without(Without::FeedbackLoop, |name, _, device| {
+            let samples = four(name, &device, FORMAT)
+                .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
+            let objects = !device.core().capabilities.feedback_loop;
+            // A pass that clears each aspect it attaches and resolves it into `into`.
+            let resolving = |[depth, stencil]: [bool; 2], to: (f64, u32), into: &Texture| {
+                let mut p = crate::RenderPassDescriptor::default();
+                let z = &mut p.depth_attachment;
+                z.texture = depth.then(|| samples.clone());
+                (z.load_action, z.clear_depth) = (LoadAction::Clear, to.0);
+                z.store_action = StoreAction::MultisampleResolve;
+                z.resolve_texture = Some(into.clone());
+                let s = &mut p.stencil_attachment;
+                s.texture = stencil.then(|| samples.clone());
+                (s.load_action, s.clear_stencil) = (LoadAction::Clear, to.1);
+                s.store_action = StoreAction::MultisampleResolve;
+                s.resolve_texture = Some(into.clone());
+                p
+            };
+            for (case, attached, (depth, stencil), ops) in [
+                (
+                    "the depth alone",
+                    [true, false],
+                    (0.75, 5),
+                    " any/store stencil load/none",
+                ),
+                (
+                    "the stencil alone",
+                    [false, true],
+                    (0.25, 9),
+                    " load/none stencil any/store",
+                ),
+            ] {
+                let into = target(&device, FORMAT, TextureUsage::RENDER_TARGET);
+                let both = resolving([true; 2], (0.25, 5), &into);
+                passes(name, &device, &[&both]);
+                let one = resolving(attached, (0.75, 9), &into);
+                let paired = device.core().resolve_modes.independent_none;
+                let error = refused(&device, &one).map(|error| error.to_string());
+                let unpaired = gap(RenderPassKind::ResolveFilter).to_string();
+                let refusal = (objects && !paired).then_some(unpaired);
+                assert_eq!(error, refusal, "{name}: {case}");
+                if refusal.is_some() {
+                    println!("{name}: {case}: refused, as the device pairs no such resolves");
+                    continue;
+                }
+                crate::render_pass::log_begins();
+                passes(name, &device, &[&one]);
+                let begins = device.core().render_passes.begins();
+                let (depths, stencils) = both_aspects(name, &device, &into);
+                let differ = (depths.iter().filter(|&&got| got != depth)).count()
+                    + (stencils.iter().filter(|&&got| got != stencil)).count();
+                println!("{name}: {case}: {differ} texels differ; begins {begins:?}");
+                assert_eq!(differ, 0, "{name}: {case}: {depths:?} {stencils:?}");
+                assert_eq!(begins.len(), usize::from(objects), "{name}: {case}");
+                assert!(
+                    begins.iter().all(|begin| begin.ends_with(ops)),
+                    "{name}: {case}: {begins:?} do not end with{ops}"
+                );
+            }
+        });
+    }
+
     /// The clear colour of probe `resolve_texture_usage.m`.
     const CLEAR: ClearColor = ClearColor {
         red: 0.25,
@@ -639,13 +780,13 @@ pub(crate) mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
         }
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
     }
 
     /// The options of a device that takes the driver-bug row `DriverBug::DrawlessResolve`.
     fn drawless_row() -> crate::DeviceOptions {
         crate::DeviceOptions {
-            drawless_resolve: true,
+            driver_bugs: &[crate::floor::DriverBug::DrawlessResolve],
             ..Default::default()
         }
     }
@@ -659,141 +800,134 @@ pub(crate) mod on_device {
     /// there and not checked.
     #[test]
     fn the_drawless_row_leaves_what_an_image_resolve_cannot_do_to_the_rendering() {
-        each_device_with(
-            Label::ResolveDrawlessStays,
-            drawless_row,
-            |name, instance, device| {
-                const SIZE: u32 = 600;
-                let affected = (crate::tests::devices_of_the_cfgs_kind(instance).iter())
-                    .filter(|(n, _)| n == name)
-                    .any(|(_, physical)| {
-                        let capabilities = physical.check().expect("a device of the floor");
-                        (capabilities.driver_bugs).contains(&DriverBug::DrawlessResolve)
-                    });
-                let format = PixelFormat::BGRA8UnormSRGB;
-                let usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
-                let four = |format| four_of(name, &device, format, SIZE).expect("four samples");
-                let plain = |format| one(name, &device, format, usage, StorageMode::Shared, SIZE);
-                let (color, other, depth) =
-                    (four(format), four(format), four(PixelFormat::Depth32Float));
-                let unorm = plain(PixelFormat::BGRA8Unorm);
-                let index = IndexClass::Texture.range().start;
-                (device.grant_indices(IndexClass::Texture, index, 1)).expect("a grant");
-                let srgb =
-                    (unorm.new_texture_view(format, TextureType::Type2D, 0..1, 0..1, Some(index)))
-                        .expect("an sRGB view");
-                let deep = one(
-                    name,
-                    &device,
-                    PixelFormat::Depth32Float,
-                    usage,
-                    StorageMode::Private,
-                    SIZE,
-                );
-                let block = device
-                    .take_block(MemoryClass::Shared, 256)
-                    .expect("a block");
-                let count = device.new_buffer(block.id, 0, 8, None).expect("a buffer");
-                let counted = count.contents().expect("host bytes");
-                // SAFETY: the buffer's bytes, which no command uses yet.
-                unsafe { counted.as_ptr().write_bytes(0xee, 8) };
+        each_device_with(drawless_row, |name, instance, device| {
+            const SIZE: u32 = 600;
+            let affected = (crate::tests::devices_of_the_cfgs_kind(instance).iter())
+                .filter(|(n, _)| n == name)
+                .any(|(_, physical)| {
+                    let capabilities = physical.check().expect("a device of the floor");
+                    (capabilities.driver_bugs).contains(&DriverBug::DrawlessResolve)
+                });
+            let format = PixelFormat::BGRA8UnormSRGB;
+            let usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            let four = |format| four_of(name, &device, format, SIZE).expect("four samples");
+            let plain = |format| one(name, &device, format, usage, StorageMode::Shared, SIZE);
+            let (color, other, depth) =
+                (four(format), four(format), four(PixelFormat::Depth32Float));
+            let unorm = plain(PixelFormat::BGRA8Unorm);
+            let index = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, index, 1)).expect("a grant");
+            let srgb =
+                (unorm.new_texture_view(format, TextureType::Type2D, 0..1, 0..1, Some(index)))
+                    .expect("an sRGB view");
+            let deep = one(
+                name,
+                &device,
+                PixelFormat::Depth32Float,
+                usage,
+                StorageMode::Private,
+                SIZE,
+            );
+            let block = device
+                .take_block(MemoryClass::Shared, 256)
+                .expect("a block");
+            let count = device.new_buffer(block.id, 0, 8, None).expect("a buffer");
+            let counted = count.contents().expect("host bytes");
+            // SAFETY: the buffer's bytes, which no command uses yet.
+            unsafe { counted.as_ptr().write_bytes(0xee, 8) };
 
-                let mut first = pass(&color, None);
-                first.color_attachments[0].clear_color = CLEAR;
-                first.color_attachments[0].store_action = StoreAction::Store;
-                first.color_attachments[1] = first.color_attachments[0].clone();
-                first.color_attachments[1].texture = Some(other.clone());
-                first.depth_attachment.texture = Some(depth.clone());
-                first.depth_attachment.store_action = StoreAction::Store;
-                let queue = device.new_command_queue(1).expect("a queue");
-                // The renderings a pass that loads the colour and resolves it into `into`, changed by
-                // `edit`, omits.
-                let omits =
-                    |into: &Texture,
-                     query: bool,
-                     edit: &dyn Fn(&mut crate::RenderPassDescriptor)| {
-                        let mut p = pass(&color, None);
-                        let c = &mut p.color_attachments[0];
-                        c.load_action = LoadAction::Load;
-                        c.store_action = StoreAction::StoreAndMultisampleResolve;
-                        c.resolve_texture = Some(into.clone());
-                        edit(&mut p);
-                        let before = device.counters().metrics();
-                        let command_buffer = queue.command_buffer().expect("a command buffer");
-                        for p in [&first, &p] {
-                            let mut encoder = (command_buffer.render_command_encoder(p))
+            let mut first = pass(&color, None);
+            first.color_attachments[0].clear_color = CLEAR;
+            first.color_attachments[0].store_action = StoreAction::Store;
+            first.color_attachments[1] = first.color_attachments[0].clone();
+            first.color_attachments[1].texture = Some(other.clone());
+            first.depth_attachment.texture = Some(depth.clone());
+            first.depth_attachment.store_action = StoreAction::Store;
+            let queue = device.new_command_queue(1).expect("a queue");
+            // The renderings a pass that loads the colour and resolves it into `into`, changed by
+            // `edit`, omits.
+            let omits =
+                |into: &Texture, query: bool, edit: &dyn Fn(&mut crate::RenderPassDescriptor)| {
+                    let mut p = pass(&color, None);
+                    let c = &mut p.color_attachments[0];
+                    c.load_action = LoadAction::Load;
+                    c.store_action = StoreAction::StoreAndMultisampleResolve;
+                    c.resolve_texture = Some(into.clone());
+                    edit(&mut p);
+                    let before = device.counters().metrics();
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    for p in [&first, &p] {
+                        let mut encoder = (command_buffer.render_command_encoder(p))
+                            .unwrap_or_else(|error| panic!("{name}: {error}"));
+                        if query && p.visibility_result_buffer.is_some() {
+                            (encoder.set_visibility_result_mode(VisibilityResultMode::Counting, 0))
                                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-                            if query && p.visibility_result_buffer.is_some() {
-                                (encoder
-                                    .set_visibility_result_mode(VisibilityResultMode::Counting, 0))
-                                .unwrap_or_else(|error| panic!("{name}: {error}"));
-                            }
-                            encoder.end_encoding();
                         }
-                        run(name, &command_buffer);
-                        let after = device.counters().metrics();
-                        after.renderings_not_begun - before.renderings_not_begun
-                    };
-                let check = |case: &str, texture: &Texture| {
-                    let bytes = read_at(texture, SIZE, 4, 0, 0);
-                    match affected {
-                        true => println!("{name}: {case}: the first texel {:?}", &bytes[..4]),
-                        false => cleared(&format!("{name}: {case}"), &bytes),
+                        encoder.end_encoding();
                     }
+                    ran(name, &command_buffer);
+                    let after = device.counters().metrics();
+                    after.renderings_not_begun - before.renderings_not_begun
                 };
+            let check = |case: &str, texture: &Texture| {
+                let bytes = read_at(texture, SIZE, 4, 0, 0);
+                match affected {
+                    true => println!("{name}: {case}: the first texel {:?}", &bytes[..4]),
+                    false => cleared(&format!("{name}: {case}"), &bytes),
+                }
+            };
 
-                let (into, both) = (plain(format), plain(format));
-                let direct = omits(&into, false, &|p| {
-                    p.color_attachments[1] = p.color_attachments[0].clone();
-                    p.color_attachments[1].texture = Some(other.clone());
-                    p.color_attachments[1].resolve_texture = Some(both.clone());
-                });
-                assert_eq!(
-                    direct, 1,
-                    "{name}: two loaded colours, both resolved by the row"
-                );
-                cleared(name, &read_at(&into, SIZE, 4, 0, 0));
-                cleared(name, &read_at(&both, SIZE, 4, 0, 0));
+            let (into, both) = (plain(format), plain(format));
+            let direct = omits(&into, false, &|p| {
+                p.color_attachments[1] = p.color_attachments[0].clone();
+                p.color_attachments[1].texture = Some(other.clone());
+                p.color_attachments[1].resolve_texture = Some(both.clone());
+            });
+            assert_eq!(
+                direct, 1,
+                "{name}: two loaded colours, both resolved by the row"
+            );
+            cleared(name, &read_at(&into, SIZE, 4, 0, 0));
+            cleared(name, &read_at(&both, SIZE, 4, 0, 0));
 
-                let into = plain(format);
-                let clears = omits(&into, false, &|p| {
-                    p.color_attachments[1].texture = Some(other.clone());
-                    p.color_attachments[1].load_action = LoadAction::Clear;
-                    p.color_attachments[1].store_action = StoreAction::Store;
-                });
-                assert_eq!(clears, 0, "{name}: another attachment clears");
-                check("another attachment clears", &into);
+            let into = plain(format);
+            let clears = omits(&into, false, &|p| {
+                p.color_attachments[1].texture = Some(other.clone());
+                p.color_attachments[1].load_action = LoadAction::Clear;
+                p.color_attachments[1].store_action = StoreAction::Store;
+            });
+            assert_eq!(clears, 0, "{name}: another attachment clears");
+            check("another attachment clears", &into);
 
-                let into = plain(format);
-                let resolves_depth = omits(&into, false, &|p| {
-                    p.depth_attachment.texture = Some(depth.clone());
-                    p.depth_attachment.load_action = LoadAction::Load;
-                    p.depth_attachment.store_action = StoreAction::StoreAndMultisampleResolve;
-                    p.depth_attachment.resolve_texture = Some(deep.clone());
-                });
-                assert_eq!(resolves_depth, 0, "{name}: the depth resolves too");
-                check("the depth resolves too", &into);
+            let into = plain(format);
+            let resolves_depth = omits(&into, false, &|p| {
+                p.depth_attachment.texture = Some(depth.clone());
+                p.depth_attachment.load_action = LoadAction::Load;
+                p.depth_attachment.store_action = StoreAction::StoreAndMultisampleResolve;
+                p.depth_attachment.resolve_texture = Some(deep.clone());
+            });
+            assert_eq!(resolves_depth, 0, "{name}: the depth resolves too");
+            check("the depth resolves too", &into);
 
-                let into = plain(format);
-                let queried = omits(&into, true, &|p| {
-                    p.visibility_result_buffer = Some(count.clone());
-                });
-                assert_eq!(queried, 0, "{name}: a query is open");
-                check("a query is open", &into);
-                // SAFETY: the buffer's bytes, which no command uses now.
-                let samples = unsafe { counted.as_ptr().cast::<u64>().read_unaligned() };
-                assert_eq!(samples, 0, "{name}: samples counted");
+            let into = plain(format);
+            let queried = omits(&into, true, &|p| {
+                p.visibility_result_buffer = Some(count.clone());
+            });
+            assert_eq!(queried, 0, "{name}: a query is open");
+            check("a query is open", &into);
+            // SAFETY: the buffer's bytes, which no command uses now.
+            let samples = unsafe { counted.as_ptr().cast::<u64>().read_unaligned() };
+            assert_eq!(samples, 0, "{name}: samples counted");
 
-                let viewed = omits(&srgb, false, &|_| {});
-                assert_eq!(viewed, 0, "{name}: an sRGB view of a UNORM image");
-                check("an sRGB view of a UNORM image", &unorm);
-                println!(
-                    "{name}: explicit resolves: two colours {direct}, beside a clear {clears}, a \
+            let viewed = omits(&srgb, false, &|_| {});
+            assert_eq!(viewed, 0, "{name}: an sRGB view of a UNORM image");
+            check("an sRGB view of a UNORM image", &unorm);
+            println!(
+                "{name}: explicit resolves: two colours {direct}, beside a clear {clears}, a \
                  depth resolve {resolves_depth}, a query {queried}, into another format's view \
                  {viewed}"
-                );
-            },
-        );
+            );
+        });
     }
 
     /// Exercise the drawless resolve row on every driver. Resolve part of a level
@@ -801,7 +935,7 @@ pub(crate) mod on_device {
     /// resolve must preserve both the source and the destination outside the reach.
     #[test]
     fn a_loaded_colour_resolves_only_its_reach_and_keeps_the_samples_for_a_second_resolve() {
-        each_device_with(Label::ResolveDrawless, drawless_row, |name, _, device| {
+        each_device_with(drawless_row, |name, _, device| {
             const HALF: u32 = crate::pass::REACH;
             const SIZE: u32 = 2 * HALF;
             let format = PixelFormat::RGBA8Unorm;
@@ -869,7 +1003,7 @@ pub(crate) mod on_device {
     /// `RenderTarget` usage: a depth one.
     #[test]
     fn every_device_resolves_into_a_texture_of_shader_read_usage() {
-        each_device(Label::ResolveUsage, |name, _, device| {
+        each_device(|name, _, device| {
             let samples = four(name, &device, PixelFormat::BGRA8UnormSRGB)
                 .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
             for usage in [
@@ -942,10 +1076,8 @@ pub(crate) mod on_device {
         let body = |name: &str, _: &Instance, device: Device| {
             let color = four_of(name, &device, PixelFormat::BGRA8UnormSRGB, WALK)
                 .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
-            let Ok(depth) = four_of(name, &device, PixelFormat::Depth32FloatStencil8, WALK) else {
-                println!("{name}: no 4-sample Depth32Float_Stencil8");
-                return;
-            };
+            let depth = four_of(name, &device, PixelFormat::Depth32FloatStencil8, WALK)
+                .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
             let into = one(
                 name,
                 &device,
@@ -979,7 +1111,11 @@ pub(crate) mod on_device {
             let direct = after.renderings_not_begun - before.renderings_not_begun;
             assert_eq!(
                 direct,
-                u64::from(device.core().drawless_resolve),
+                u64::from(
+                    device
+                        .core()
+                        .has_bug(crate::floor::DriverBug::DrawlessResolve)
+                ),
                 "{name}: the walk begins a rendering but on the row's driver"
             );
             cleared(name, &read_at(&into, WALK, 4, 0, 0));
@@ -989,8 +1125,8 @@ pub(crate) mod on_device {
                  explicit resolves"
             );
         };
-        each_device(Label::ResolveUsageWalk, body);
-        each_device_with(Label::ResolveUsageWalkRow, drawless_row, body);
+        each_device(body);
+        each_device_with(drawless_row, body);
     }
 
     /// The pass of a guest's walk into a texture over a buffer, which Metal resolves (probe
@@ -1020,17 +1156,15 @@ pub(crate) mod on_device {
         const ROW: u64 = WALK as u64 * 4;
         const TEXELS: u64 = WALK as u64 * WALK as u64 * 4;
         const AREA: u32 = 300;
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
+        let _recording = Recording::start();
         let body = |name: &str, _: &Instance, device: Device| {
+            let handle = device.core().device.handle();
             let format = PixelFormat::BGRA8UnormSRGB;
             let color = four_of(name, &device, format, WALK)
                 .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
-            let Ok(depth) = four_of(name, &device, PixelFormat::Depth32FloatStencil8, WALK) else {
-                println!("{name}: no 4-sample Depth32Float_Stencil8");
-                return;
-            };
+            let depth = four_of(name, &device, PixelFormat::Depth32FloatStencil8, WALK)
+                .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
             let attached = |load: LoadAction| {
                 let mut p = pass(&color, None);
                 p.color_attachments[0].load_action = load;
@@ -1154,9 +1288,24 @@ pub(crate) mod on_device {
                     walk.color_attachments[0].store_action = StoreAction::MultisampleResolve;
                     walk.color_attachments[0].resolve_texture = Some(over.clone());
                     let resolve = |command_buffer: &crate::CommandBuffer| {
+                        // No write of memory waits for the pass's first barrier, so that one names
+                        // images alone.
+                        assert!(
+                            !command_buffer.orders_memory(),
+                            "{name}: {kind} at {pitch}: memory written before the pass"
+                        );
                         let encoder = (command_buffer.render_command_encoder(&walk))
                             .unwrap_or_else(|e| panic!("{name}: {kind} at {pitch}: {e}"));
+                        let before = global_barriers(handle);
                         encoder.end_encoding();
+                        // The write of the buffer's bytes waits for the next barrier; or, where the
+                        // pass's end moved an image home behind it, that barrier was of every write
+                        // of memory. The copy out of a resolve image comes after that move.
+                        let ordered = !through && global_barriers(handle) > before;
+                        assert!(
+                            command_buffer.orders_memory() || ordered || !in_place,
+                            "{name}: {kind} at {pitch}: {form}, a resolve into a buffer's bytes"
+                        );
                         read(command_buffer, &over);
                         if managed {
                             let mut blit = command_buffer.blit_command_encoder().expect("a blit");
@@ -1164,19 +1313,23 @@ pub(crate) mod on_device {
                                 .unwrap_or_else(|error| panic!("{name}: {error}"));
                             blit.end_encoding();
                         }
-                        run(name, command_buffer);
+                        ran(name, command_buffer);
                     };
                     let command_buffer = queue.command_buffer().expect("a command buffer");
                     let encoder = (command_buffer.render_command_encoder(&first))
                         .unwrap_or_else(|error| panic!("{name}: {error}"));
                     encoder.end_encoding();
-                    let before = device.counters().metrics();
+                    let before = command_buffer.metrics_for_test();
                     resolve(&command_buffer);
                     let after = device.counters().metrics();
                     assert_eq!(after.resolves - before.resolves, 1, "{name}: one resolve");
                     assert_eq!(
                         after.renderings_not_begun - before.renderings_not_begun,
-                        u64::from(device.core().drawless_resolve),
+                        u64::from(
+                            device
+                                .core()
+                                .has_bug(crate::floor::DriverBug::DrawlessResolve)
+                        ),
                         "{name}: {kind} at {pitch}: the resolve begins a rendering but on the \
                          row's driver"
                     );
@@ -1282,7 +1435,7 @@ pub(crate) mod on_device {
                             .unwrap_or_else(|error| panic!("{name}: {error}"));
                         blit.end_encoding();
                     }
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                     let after = device.counters().metrics();
                     let copy_bytes = after.resolve_copy_bytes - before.resolve_copy_bytes;
                     let area_bytes = u64::from(reach) * u64::from(reach) * 4;
@@ -1347,7 +1500,7 @@ pub(crate) mod on_device {
                                 .unwrap_or_else(|error| panic!("{name}: {error}"));
                             blit.end_encoding();
                         }
-                        run(name, &command_buffer);
+                        ran(name, &command_buffer);
                         let copies =
                             device.counters().metrics().resolve_copies - before.resolve_copies;
                         assert_eq!(
@@ -1388,15 +1541,15 @@ pub(crate) mod on_device {
             }
             drop((color, depth, seen));
         };
-        each_device_in_both_forms(Label::ResolveOver, body);
-        each_device_in_both_forms_with(Label::ResolveOverRow, drawless_row, body);
+        each_device_in_both_forms(body);
+        each_device_in_both_forms_with(drawless_row, body);
     }
 
     /// The attachment can require padding past the buffer rows even when the sampled
     /// image fits. A separate resolve must use the view's format as a direct one does.
     #[test]
     fn every_device_resolves_into_an_srgb_view_over_a_linear_buffer() {
-        each_device(Label::ResolveOverView, |name, _, device| {
+        each_device(|name, _, device| {
             const SIZE: u32 = 600;
             let format = PixelFormat::BGRA8Unorm;
             let srgb = PixelFormat::BGRA8UnormSRGB;
@@ -1490,6 +1643,61 @@ pub(crate) mod on_device {
         });
     }
 
+    /// Eight passes that each clear a 4-sample target and resolve it into a texture over a buffer
+    /// whose linear image takes no colour attachment (`Stands::linear_attachments_dropped`), so
+    /// into its resolve image: without the attachment feedback loop they make one framebuffer,
+    /// which the device keeps for the seven after it, and with the loop none. The texture reads
+    /// each pass's clear.
+    #[test]
+    fn every_device_without_the_loop_keeps_the_framebuffer_of_a_pass_into_a_resolve_image() {
+        each_device_and_without(Without::FeedbackLoop, |name, _, device| {
+            let format = PixelFormat::RGBA8Unorm;
+            let samples = four(name, &device, format).expect("four samples");
+            let alignment = (device.minimum_linear_texture_alignment(format)).expect("alignment");
+            let pitch = (u64::from(SIDE) * 4).next_multiple_of(alignment);
+            let len = u64::from(SIDE) * pitch;
+            let block = (device.take_block(MemoryClass::Shared, len)).expect("a block");
+            let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
+            let mut td = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
+            td.usage = TextureUsage::SHADER_READ;
+            let index = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, index, 1)).expect("a grant");
+            let dropped = &device.core().stands.linear_attachments_dropped;
+            dropped.store(true, std::sync::atomic::Ordering::Relaxed);
+            let over = (buffer.new_texture(&td, Some(index), 0, pitch)).expect("a texture");
+            dropped.store(false, std::sync::atomic::Ordering::Relaxed);
+            let framed = || crate::render_pass::FRAMEBUFFERS_MADE.with(std::cell::Cell::get);
+            let framebuffers = framed();
+            for n in 0..8 {
+                let clear = [[255, 0, 0, 255], [0, 255, 0, 255]][n % 2];
+                let mut p = pass(&samples, None);
+                let c = &mut p.color_attachments[0];
+                let [red, green, blue, alpha] = clear.map(|c| f64::from(c) / 255.0);
+                c.clear_color = ClearColor::new(red, green, blue, alpha);
+                c.store_action = StoreAction::MultisampleResolve;
+                c.resolve_texture = Some(over.clone());
+                passes(name, &device, &[&p]);
+                let got = read_at(&over, SIDE, 4, 0, 0);
+                assert!(
+                    got.chunks(4).all(|texel| texel == clear),
+                    "{name}: pass {n}: not {clear:?} everywhere"
+                );
+            }
+            let (looped, made) = (
+                device.core().capabilities.feedback_loop,
+                framed() - framebuffers,
+            );
+            let images = device.counters().gauges().resolve_images;
+            println!(
+                "resolve_image_framebuffer: {name}: loop {looped}: {images} resolve images, \
+                 {made} framebuffers in eight passes"
+            );
+            // A texture in an image of its own over the buffer resolves into that image.
+            assert_eq!(images, u64::from(over.copied_over().is_none()), "{name}");
+            assert_eq!(made, u64::from(!looped), "{name}: framebuffers made");
+        });
+    }
+
     /// The module's resolve depth plane, read of a 3D resolve texture alone, as Metal with its
     /// validation layer off reads it (probe `resolve_depth_planes.m` in the conformance crate):
     /// a 4-sample `RGBA8Unorm` colour cleared to [`CLEAR`] beside a 4-sample `Depth32Float` depth
@@ -1500,7 +1708,7 @@ pub(crate) mod on_device {
     /// A 3D resolve texture is `TextureType` at plane 0 and at 3.
     #[test]
     fn every_device_resolves_into_a_2d_texture_at_a_depth_plane_as_at_plane_0() {
-        each_device(Label::ResolvePlane, |name, _, device| {
+        each_device(|name, _, device| {
             let color = four(name, &device, PixelFormat::RGBA8Unorm)
                 .unwrap_or_else(|error| panic!("{name}: Vulkan requires 4 samples: {error}"));
             let depth = four(name, &device, PixelFormat::Depth32Float)
@@ -1621,72 +1829,68 @@ pub(crate) mod on_device {
         use crate::render_pass::log_begins;
         use crate::tests::draw::on_device::{read, texels, vertices, BLACK, GREEN};
         use std::sync::atomic::Ordering;
-        let Some(lib) = examples() else { return };
+        let lib = examples();
         let format = PixelFormat::RGBA8Unorm;
         let mut pipeline = descriptor(&lib, "colored_fragment", format);
         pipeline.raster_sample_count = 4;
-        each_device_with(
-            Label::MemorylessResolveStores,
-            transient_options,
-            |name, _, device| {
-                let core = device.core();
-                core.simulate_lazily_allocated
-                    .store(true, Ordering::Relaxed);
-                let mut td =
-                    TextureDescriptor::new(TextureType::Type2DMultisample, format, SIDE, SIDE);
-                td.sample_count = 4;
-                td.usage = TextureUsage::RENDER_TARGET;
-                td.storage_mode = StorageMode::Memoryless;
-                let source = device.new_texture_for_views(&td).unwrap();
-                let transient = vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
-                assert!(source.object().image_usage().contains(transient), "{name}");
-                let output = target(&device, format, TextureUsage::RENDER_TARGET);
-                let pso = state(name, &device, &pipeline);
-                let mut buffers = Buffers::new(&device);
-                let (positions, colors) = vertices(&device, &mut buffers);
-                let queue = device.new_command_queue(4).unwrap();
-                let inline = "inline clear/store any/store";
-                let store = "secondary clear/store any/store";
-                let skip = "secondary clear/discard any/store";
-                let resolve = StoreAction::MultisampleResolve;
-                let both = StoreAction::StoreAndMultisampleResolve;
-                let expected = texels(|_, y| if y < SIDE / 2 { GREEN } else { BLACK });
-                let private = four(name, &device, format).unwrap();
-                for (texture, action, late, wanted) in [
-                    (&private, resolve, false, inline),
-                    (&source, both, false, inline),
-                    (&source, StoreAction::Unknown, true, inline),
-                    (&source, resolve, true, store),
-                    (&source, resolve, false, skip),
-                    (&source, resolve, true, store),
-                    (&source, resolve, false, skip),
-                ] {
-                    let mut p = pass(texture, None);
-                    p.color_attachments[0].resolve_texture = Some(output.clone());
-                    p.color_attachments[0].store_action = action;
-                    let cmd = queue.command_buffer().unwrap();
-                    log_begins();
-                    let mut enc = cmd.render_command_encoder(&p).unwrap();
-                    enc.set_render_pipeline_state(&pso).unwrap();
-                    enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
-                    enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
-                    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
-                        .unwrap();
-                    if late {
-                        enc.set_color_store_action(both, 0).unwrap();
-                    }
-                    enc.end_encoding();
-                    let begins = core.render_passes.begins();
-                    run(name, &cmd);
-                    assert_eq!(begins, [wanted], "{name}: {action:?}, late={late}");
-                    assert_eq!(
-                        read(&output, 4),
-                        expected,
-                        "{name}: {action:?}, late={late}"
-                    );
+        each_device_with(transient_options, |name, _, device| {
+            let core = device.core();
+            core.stands
+                .simulate_lazily_allocated
+                .store(true, Ordering::Relaxed);
+            let mut td = TextureDescriptor::new(TextureType::Type2DMultisample, format, SIDE, SIDE);
+            td.sample_count = 4;
+            td.usage = TextureUsage::RENDER_TARGET;
+            td.storage_mode = StorageMode::Memoryless;
+            let source = device.new_texture_for_views(&td).unwrap();
+            let transient = vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+            assert!(source.object().image_usage().contains(transient), "{name}");
+            let output = target(&device, format, TextureUsage::RENDER_TARGET);
+            let pso = state(name, &device, &pipeline);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(4).unwrap();
+            let inline = "inline clear/store any/store";
+            let store = "secondary clear/store any/store";
+            let skip = "secondary clear/discard any/store";
+            let resolve = StoreAction::MultisampleResolve;
+            let both = StoreAction::StoreAndMultisampleResolve;
+            let expected = texels(|_, y| if y < SIDE / 2 { GREEN } else { BLACK });
+            let private = four(name, &device, format).unwrap();
+            for (texture, action, late, wanted) in [
+                (&private, resolve, false, inline),
+                (&source, both, false, inline),
+                (&source, StoreAction::Unknown, true, inline),
+                (&source, resolve, true, store),
+                (&source, resolve, false, skip),
+                (&source, resolve, true, store),
+                (&source, resolve, false, skip),
+            ] {
+                let mut p = pass(texture, None);
+                p.color_attachments[0].resolve_texture = Some(output.clone());
+                p.color_attachments[0].store_action = action;
+                let cmd = queue.command_buffer().unwrap();
+                log_begins();
+                let mut enc = cmd.render_command_encoder(&p).unwrap();
+                enc.set_render_pipeline_state(&pso).unwrap();
+                enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .unwrap();
+                if late {
+                    enc.set_color_store_action(both, 0).unwrap();
                 }
-            },
-        );
+                enc.end_encoding();
+                let begins = core.render_passes.begins();
+                ran(name, &cmd);
+                assert_eq!(begins, [wanted], "{name}: {action:?}, late={late}");
+                assert_eq!(
+                    read(&output, 4),
+                    expected,
+                    "{name}: {action:?}, late={late}"
+                );
+            }
+        });
     }
 
     /// A `Memoryless` 4-sample attachment keeps what its encoder rendered across a rendering the
@@ -1707,13 +1911,8 @@ pub(crate) mod on_device {
             ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, ScissorRect,
             StageSource,
         };
-        let Some(examples) = examples() else {
-            return;
-        };
-        let Some(engine) = library(&metal2vulkan_devtools::engine_dir().join("rvc_draw_bases.ll"))
-        else {
-            return;
-        };
+        let examples = examples();
+        let engine = library(&metal2vulkan_devtools::engine_dir().join("rvc_draw_bases.ll"));
         let mut plain = descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
         plain.raster_sample_count = 4;
         let mut storing =
@@ -1804,7 +2003,7 @@ pub(crate) mod on_device {
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
             encoder.end_encoding();
             let begins = device.core().render_passes.begins();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             if deferred {
                 // Both keep the samples: the second loads what the first stored.
                 let want = [
@@ -1847,20 +2046,15 @@ pub(crate) mod on_device {
             );
             drop((memoryless, resolved));
         };
-        each_device(Label::Memoryless, |name, _, device| {
-            check(name, device, false)
-        });
+        each_device(|name, _, device| check(name, device, false));
         // Force the deferred first rendering even on a device with no lazy memory type.
-        each_device_with(
-            Label::MemorylessResolveResume,
-            transient_options,
-            |name, _, device| {
-                device
-                    .core()
-                    .simulate_lazily_allocated
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                check(name, device, true);
-            },
-        );
+        each_device_with(transient_options, |name, _, device| {
+            device
+                .core()
+                .stands
+                .simulate_lazily_allocated
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            check(name, device, true);
+        });
     }
 }

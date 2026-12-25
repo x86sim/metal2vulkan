@@ -14,8 +14,8 @@
 //!   makes the pipeline itself, and its wait is counted at its own site, as the draws of a
 //!   content's other pipelines (`Cells::later` in `crate::render`) count theirs.
 
-use crate::counters::{Counters, FirstUse};
-use crate::render::{combine_companion, Main, WAITING};
+use crate::counters::{Counters, FirstUse, OWN};
+use crate::render::{Main, WAITING};
 use crate::Error;
 use ash::vk;
 use ash::vk::Handle;
@@ -50,14 +50,14 @@ fn a_failed_finish_keeps_nothing_and_the_first_draw_makes_the_pipeline_again() {
     let waits = || counters.metrics().first_use_unfinished_waits;
     assert!(is_failed(&main.make_ahead(failed)), "the finish's error");
     assert!(
-        is_failed(&main.pipeline(&counters, FirstUse::Unfinished, failed)),
+        is_failed(&main.pipeline((&counters, &OWN), FirstUse::Unfinished, failed)),
         "a draw whose make fails too answers the driver's error"
     );
     assert_eq!(waits(), 0, "a draw that made nothing counts no wait");
-    let made = main.pipeline(&counters, FirstUse::Unfinished, || Ok(pipeline));
+    let made = main.pipeline((&counters, &OWN), FirstUse::Unfinished, || Ok(pipeline));
     assert_eq!(made.ok(), Some(pipeline), "the next draw makes it");
     assert_eq!(waits(), 1, "a first-use wait on an unfinished pipeline");
-    let read = main.pipeline(&counters, FirstUse::Unfinished, || {
+    let read = main.pipeline((&counters, &OWN), FirstUse::Unfinished, || {
         panic!("a made pipeline is not made again")
     });
     assert_eq!(read.ok(), Some(pipeline), "a draw reads it");
@@ -84,7 +84,7 @@ fn a_draw_during_a_finish_waits_for_its_make() {
         });
         start.recv().expect("the finish's make began");
         let draw = scope.spawn(move || {
-            main.pipeline(counters, FirstUse::Unfinished, || {
+            main.pipeline((counters, &OWN), FirstUse::Unfinished, || {
                 panic!("a draw makes nothing while a finish makes it")
             })
         });
@@ -116,7 +116,7 @@ fn a_draw_that_waited_for_a_make_that_failed_makes_the_pipeline_itself() {
     let (main, counters) = (&main, &counters);
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(move || {
-            main.pipeline(counters, FirstUse::Lines, || {
+            main.pipeline((counters, &OWN), FirstUse::Lines, || {
                 started.send(()).expect("the test's channel");
                 (waiting.recv_timeout(Duration::from_secs(10))).expect("the second draw waits");
                 failed()
@@ -125,7 +125,7 @@ fn a_draw_that_waited_for_a_make_that_failed_makes_the_pipeline_itself() {
         start.recv().expect("the first draw's make began");
         let second = scope.spawn(move || {
             WAITING.set(Some(waits));
-            let made = main.pipeline(counters, FirstUse::Lines, || Ok(pipeline));
+            let made = main.pipeline((counters, &OWN), FirstUse::Lines, || Ok(pipeline));
             WAITING.set(None);
             made
         });
@@ -175,8 +175,8 @@ fn a_slot_in_both_masks_is_of_bgr10_xr_srgb_alone() {
     }
 }
 
-/// `Kinds` answers each kind of handle and each function's state as it was made of, and its handles
-/// alone are those of one of no slot.
+/// `Kinds` answers each kind of handle and each function's state as it was made of, its handles
+/// alone are those of one of no slot, and another state changes nothing else of it.
 #[test]
 fn kinds_hold_their_handles_beside_each_functions_state() {
     use crate::kernel_map::Kinds;
@@ -207,294 +207,13 @@ fn kinds_hold_their_handles_beside_each_functions_state() {
                 assert!(sampled.samples() && sampled.handles() == kinds);
                 assert_eq!(handles(sampled), handles(kinds));
                 assert_eq!([sampled.state(0), sampled.state(1)], [vertex, fragment]);
+                // A content that holds the map holds it under another state too, and one sampled
+                // under the state it holds is itself: a draw asks no more than that.
+                let mapping = kinds.extended(true).sampled([vertex, fragment]);
+                assert_eq!(mapping, sampled.extended(true));
+                assert_eq!(mapping.sampled([vertex, fragment]), mapping);
+                assert_eq!(mapping.sampled([fragment, vertex]).state(0), fragment);
             }
         }
     }
-}
-
-#[test]
-fn bare_vertex_reuses_untouched_lowering_only() {
-    use crate::kernel_map::{Aliases, Chroma, Kinds};
-    use crate::render::bare_vertex_untouched;
-    use crate::texture::AliasForm;
-    use metal2vulkan::metal::format::ExtendedRange;
-
-    let clean_aliases = Aliases::default();
-    let clean_chroma = Chroma::default();
-    assert!(bare_vertex_untouched(0, &clean_aliases, clean_chroma));
-
-    // Fragment-only encode-time overrides (`words` bits 32..63, `slots[1]`, `planes[1]`) leave
-    // the vertex lowering untouched and still allow vertex module reuse in `bare`.
-    let frag_aliases = Aliases {
-        slots: [
-            Vec::new(),
-            vec![(2, AliasForm::Codes(ExtendedRange::Rg10X12))],
-        ],
-    };
-    let frag_chroma = Chroma {
-        slots: [0, 0b10],
-        planes: [0, 0b100],
-        kinds: Kinds::default().extended(true),
-    };
-    assert!(bare_vertex_untouched(
-        1u64 << 32,
-        &frag_aliases,
-        frag_chroma
-    ));
-
-    // Any vertex word bit, vertex storage alias, vertex 4:2:2, two-plane or `BGR10_XR_sRGB` slot, or
-    // stage-spanning handle of one forces `bare` to re-lower the vertex stage cleanly.
-    assert!(!bare_vertex_untouched(1, &clean_aliases, clean_chroma));
-    let vertex_aliases = Aliases {
-        slots: [
-            vec![(0, AliasForm::Codes(ExtendedRange::Rg10X12))],
-            Vec::new(),
-        ],
-    };
-    assert!(!bare_vertex_untouched(0, &vertex_aliases, clean_chroma));
-    assert!(!bare_vertex_untouched(
-        0,
-        &clean_aliases,
-        Chroma {
-            slots: [1, 0],
-            ..clean_chroma
-        }
-    ));
-    assert!(!bare_vertex_untouched(
-        0,
-        &clean_aliases,
-        Chroma {
-            kinds: Kinds::of(true, false, false, false),
-            ..clean_chroma
-        }
-    ));
-    assert!(!bare_vertex_untouched(
-        0,
-        &clean_aliases,
-        Chroma {
-            planes: [1, 0],
-            ..clean_chroma
-        }
-    ));
-    assert!(!bare_vertex_untouched(
-        0,
-        &clean_aliases,
-        Chroma {
-            kinds: Kinds::of(false, true, false, false),
-            ..clean_chroma
-        }
-    ));
-    assert!(!bare_vertex_untouched(
-        0,
-        &clean_aliases,
-        Chroma {
-            slots: [1, 0],
-            planes: [1, 0],
-            ..clean_chroma
-        }
-    ));
-    assert!(!bare_vertex_untouched(
-        0,
-        &clean_aliases,
-        Chroma {
-            kinds: Kinds::of(false, false, true, false),
-            ..clean_chroma
-        }
-    ));
-    assert!(!bare_vertex_untouched(
-        0,
-        &clean_aliases,
-        Chroma {
-            kinds: Kinds::of(false, false, false, true),
-            ..clean_chroma
-        }
-    ));
-}
-
-fn refused() -> Result<vk::Pipeline, Error> {
-    Err(Error::Vulkan {
-        call: "vkCreateGraphicsPipelines",
-        result: vk::Result::ERROR_UNKNOWN,
-    })
-}
-
-fn is_refused<T>(made: &Result<T, Error>) -> bool {
-    matches!(
-        made,
-        Err(Error::Vulkan {
-            call: "vkCreateGraphicsPipelines",
-            result: vk::Result::ERROR_UNKNOWN,
-        })
-    )
-}
-
-#[test]
-fn a_permanent_driver_refusal_is_cached_and_not_retried() {
-    let counters = Counters::new();
-    let main = Main::default();
-    assert!(is_refused(&main.pipeline(
-        &counters,
-        FirstUse::Unfinished,
-        refused
-    )));
-    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
-    let again = main.pipeline(&counters, FirstUse::Unfinished, || {
-        panic!("a permanently refused pipeline is not made again")
-    });
-    assert!(is_refused(&again));
-    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
-    let finish = main.make_ahead(|| panic!("a permanently refused pipeline is not made again"));
-    assert!(is_refused(&finish));
-}
-
-#[test]
-fn a_draw_waiting_on_a_permanent_refusal_receives_the_error_without_retrying() {
-    let counters = Counters::new();
-    let main = Main::default();
-    let (started, start) = mpsc::channel();
-    let (waits, waiting) = mpsc::channel();
-    let (main, counters) = (&main, &counters);
-    let (first, second) = std::thread::scope(|scope| {
-        let first = scope.spawn(move || {
-            main.pipeline(counters, FirstUse::Unfinished, || {
-                started.send(()).expect("the test's channel");
-                (waiting.recv_timeout(Duration::from_secs(10))).expect("the second draw waits");
-                refused()
-            })
-        });
-        start.recv().expect("the first draw's make began");
-        let second = scope.spawn(move || {
-            WAITING.set(Some(waits));
-            let res = main.pipeline(counters, FirstUse::Unfinished, || {
-                panic!("a waiter must not retry a permanent refusal")
-            });
-            WAITING.set(None);
-            res
-        });
-        (
-            first.join().expect("the first draw"),
-            second.join().expect("the second draw"),
-        )
-    });
-    assert!(is_refused(&first));
-    assert!(is_refused(&second));
-    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
-}
-
-#[test]
-fn a_companions_permanent_refusal_does_not_poison_a_working_variant() {
-    let counters = Counters::new();
-    let primary = Main::default();
-    let companion = Main::default();
-    let pipeline = vk::Pipeline::from_raw(21);
-    let mut discarded = false;
-
-    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
-        let other = companion.make_ahead(refused).map(drop);
-        combine_companion(Ok(pipeline), other, |_| discarded = true)
-    });
-    assert_eq!(first.ok(), Some(pipeline));
-    assert!(!discarded, "working primary must not be discarded");
-
-    let again = primary.pipeline(&counters, FirstUse::Unfinished, || {
-        panic!("working primary must stay cached")
-    });
-    assert_eq!(again.ok(), Some(pipeline));
-
-    let comp = companion.pipeline(&counters, FirstUse::Unfinished, || {
-        panic!("refused companion must stay cached")
-    });
-    assert!(is_refused(&comp));
-}
-
-#[test]
-fn a_primary_permanent_refusal_keeps_a_working_companion_usable() {
-    let counters = Counters::new();
-    let primary = Main::default();
-    let companion = Main::default();
-    let comp_pipeline = vk::Pipeline::from_raw(22);
-
-    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
-        let other = companion.make_ahead(|| Ok(comp_pipeline)).map(drop);
-        combine_companion(refused(), other, |_| panic!("nothing to discard"))
-    });
-    assert!(is_refused(&first));
-
-    let again = primary.pipeline(&counters, FirstUse::Unfinished, || {
-        panic!("refused primary must stay cached")
-    });
-    assert!(is_refused(&again));
-
-    let comp = companion.pipeline(&counters, FirstUse::Unfinished, || {
-        panic!("working companion must stay cached")
-    });
-    assert_eq!(comp.ok(), Some(comp_pipeline));
-}
-
-#[test]
-fn a_companions_transient_failure_discards_primary_and_allows_retry() {
-    let counters = Counters::new();
-    let primary = Main::default();
-    let companion = Main::default();
-    let p1 = vk::Pipeline::from_raw(31);
-    let p2 = vk::Pipeline::from_raw(32);
-    let c2 = vk::Pipeline::from_raw(33);
-    let mut discarded = false;
-
-    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
-        let other = companion.make_ahead(failed).map(drop);
-        combine_companion(Ok(p1), other, |p| {
-            assert_eq!(p, p1);
-            discarded = true;
-        })
-    });
-    assert!(is_failed(&first));
-    assert!(discarded, "transient companion failure discards primary");
-
-    let second = primary.pipeline(&counters, FirstUse::Unfinished, || {
-        let other = companion.make_ahead(|| Ok(c2)).map(drop);
-        combine_companion(Ok(p2), other, |_| panic!("retry succeeded"))
-    });
-    assert_eq!(second.ok(), Some(p2));
-    assert_eq!(
-        companion
-            .pipeline(&counters, FirstUse::Unfinished, || panic!("cached"))
-            .ok(),
-        Some(c2)
-    );
-}
-
-#[test]
-fn a_words_twins_permanent_refusal_is_reported_without_poisoning_plain() {
-    let counters = Counters::new();
-    let plain = Main::default();
-    let words_twin = Main::default();
-    let plain_pipeline = vk::Pipeline::from_raw(41);
-
-    let finish_res = plain.make_ahead(|| {
-        let twin = words_twin.make_ahead(refused).map(drop);
-        combine_companion(Ok(plain_pipeline), twin, |_| {
-            panic!("working plain pipeline must not be discarded")
-        })
-    });
-    assert!(matches!(finish_res, Ok(Some(_))));
-
-    // Mirrors RenderCompiled::finish checking companion cells (bare, words, bare words).
-    let companion_err = words_twin
-        .pipeline(&counters, FirstUse::Unfinished, || {
-            panic!("refused words twin must stay cached")
-        })
-        .err();
-    assert!(matches!(
-        companion_err,
-        Some(Error::Vulkan {
-            call: "vkCreateGraphicsPipelines",
-            result: vk::Result::ERROR_UNKNOWN,
-        })
-    ));
-
-    let draw = plain.pipeline(&counters, FirstUse::Unfinished, || {
-        panic!("working plain pipeline must stay cached")
-    });
-    assert_eq!(draw.ok(), Some(plain_pipeline));
 }

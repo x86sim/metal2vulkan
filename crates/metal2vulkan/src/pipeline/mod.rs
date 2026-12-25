@@ -23,12 +23,8 @@
 //!   per-pipeline queries ([`ComputePipelineMetalInfo`]);
 //! - the [`PipelineInterface`]: every statically used Metal argument slot ([`SlotRef`]), how the
 //!   shader accesses it, and each buffer's proven byte window;
-//! - its [`RuntimeDependency`]s: each piece of bind-time state it depends on ([`RuntimeFact`])
-//!   and how this profile honors it ([`Mechanism`]);
+//! - its [`RuntimeDependency`]s: each piece of bind-time state it depends on ([`RuntimeFact`]);
 //! - its [`Requirements`](crate::device::Requirements): what its modules need of the device.
-//!
-//! A pipeline's `plan` turns what the consumer binds into descriptor writes and push bytes (see
-//! [`bind`](crate::bind)).
 //!
 //! **Keys and variants.** `Device::compute_pipeline_key` computes a pipeline's key without
 //! decoding; `Device::render_pipeline_key` decodes (but does not lower) the vertex function to
@@ -36,7 +32,8 @@
 //! stage's function key, and the [`LoweringInputs`] each function stage compiles under (see
 //! [`cache`](crate::cache)). Another variant of the pipeline is named by a
 //! [`VariantKey`](crate::cache::VariantKey). A render pipeline's keys under a variant are
-//! `Device::render_variant_key`'s; a compute pipeline compiles its kernel with
+//! `Device::render_variant_key`'s, and its stages' inputs alone, with no key and no plan of the
+//! vertex function, `Device::render_stage_inputs`'; a compute pipeline compiles its kernel with
 //! `Device::compile_function` under `VariantKey::lowering_inputs(Stage::Kernel)` and links it as
 //! `StageSource::Compiled`.
 //!
@@ -54,22 +51,16 @@
 //! **Tile pipelines.** `Device::compile_tile_pipeline` compiles a [`TileRenderPipelineDescriptor`]
 //! into a [`ComputePipeline`]: its tile function compiled under the descriptor's color attachment
 //! formats (`LoweringInputs::tile_attachments`), which the consumer dispatches over the render
-//! area's tiles in place of `dispatchThreadsPerTile:`, with the pass's tile size and render area,
-//! and the pass's attachments bound as storage images in the interface's formats
-//! (`WriteSource::TileAttachment`: a
-//! float attachment through the unsigned-integer format of its channels, so its bits move).
+//! area's tiles in place of `dispatchThreadsPerTile:`, with the pass's tile size and render area.
+//! A tile function that reaches its tile's memory (a color attachment, an imageblock's cell or a
+//! `[[threadgroup(n)]]` argument) is `Unsupported{TileShading, NotImplemented}`.
 //!
 //! **Mesh pipelines.** `Device::compile_mesh_pipeline` compiles a [`MeshPipelineDescriptor`]
 //! into a [`RenderPipeline`] whose stages are its object (`TASK_EXT`), mesh (`MESH_EXT`) and
 //! fragment stages, with no vertex input, a pipeline without an object function drawing through a
 //! task stage link adds (`link::mesh::Launcher`); its fragment function reads the mesh function's primitive
-//! outputs per primitive (`LoweringInputs::primitive_varyings`). It draws mesh draws
-//! (`DrawCall::MeshThreadgroups` and its siblings), each with the specialization of its mesh
-//! threadgroup's size.
-//!
-//! **Not implemented yet.** The plan of a mesh pipeline with an object function, an object
-//! function's payload, and a patch draw with a patch index buffer are refused, each as
-//! `Unsupported` with `Needs::NotImplemented`. Additions are expected.
+//! outputs per primitive (`LoweringInputs::primitive_varyings`). It draws mesh draws, each with the
+//! specialization of its mesh threadgroup's size.
 //!
 //! The rest of this module is the vocabulary those types share: slots and stages ([`SlotRef`],
 //! [`Stage`], [`SlotClass`]), specialization constants ([`SpecKey`], [`SpecConstant`]), push
@@ -106,9 +97,9 @@ pub(crate) mod testing;
 pub(crate) mod vertex;
 
 pub use artifact::{
-    ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, Reconvergence,
-    RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
-    StrategyCensus, StrategyUse,
+    ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, RenderPipeline,
+    RuntimeDependency, SpecConstant, SpecializationLayout, StageModule, StrategyCensus,
+    StrategyUse,
 };
 pub use descriptor::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor,
@@ -117,15 +108,12 @@ pub use descriptor::{
     StageInputLayoutDescriptor, StageSource, TessellationDescriptor, TileRenderPipelineDescriptor,
     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
-pub use graphics::{
-    BandPrimitive, BlendState, ColorAttachmentState, GraphicsState, LineBandState,
-    TessellationState,
-};
+pub use graphics::{BlendState, ColorAttachmentState, GraphicsState, TessellationState};
 pub use indirect_draws::IndirectDrawLayout;
 pub use interface::{
-    AccessSet, AttributeFetch, BufferForm, BufferKind, BufferSlot, CommandWrites, NumberedSampler,
-    PatchDomain, PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot,
-    SlotInterface, TextureAccess, TextureSlot, ThreadgroupArgument, Window,
+    AccessSet, AttributeFetch, BufferForm, BufferKind, BufferSlot, NumberedSampler, PatchDomain,
+    PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot, SlotInterface,
+    TextureAccess, TextureSlot, Window,
 };
 pub use layout::{
     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
@@ -138,32 +126,33 @@ pub use link::{
     SECOND_PLANE_SET,
 };
 pub use lower_inputs::{
-    AliasView, AmplificationDraws, ChannelWrite, ExtendedRangeColor, ExtendedUnormBlend,
-    ExtendedUnormColor, FactorLane, KernelVariant, LoweringInputs, StorageImageChoice,
-    StorageImageClass, VertexFetch, VertexFetchProjection, XrSrgbSamplers, XrSrgbState,
+    AliasView, ChannelWrite, ColorForm, ExtendedRangeColor, ExtendedUnormBlend, ExtendedUnormColor,
+    FactorLane, HeldColor, KernelVariant, LoweringInputs, StorageImageChoice, StorageImageClass,
+    VertexFetch, VertexFetchProjection, XrSrgbSamplers, XrSrgbState,
 };
 pub use own::{
-    own_draw, own_kernel, own_ycbcr_draw, AstcDecodeBlock, ConvertedLayout, ConvertedPlanes,
-    ExecutionCounts, OwnDrawModules, OwnKernel, SampleAspect, SampleBytes, SampleWrite, TexelBytes,
-    TexelOrder, VisibilityResults, YCbCrDraw, YCbCrStoreBlock,
+    own_draw, own_kernel, own_level_draw, own_ycbcr_draw, AstcDecodeBlock, ConvertedLayout,
+    ConvertedPlanes, ExecutionCounts, LevelBlock, OwnDrawModules, OwnKernel, SampleAspect,
+    SampleBytes, SampleWrite, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw,
+    YCbCrStoreBlock,
 };
 pub use table::FunctionHandle;
-// The vocabulary the pipeline surface reaches: render-pipeline keys, runtime facts and their
-// mechanisms, and the link symbols artifacts, layouts, and plans name.
-pub use compile::api::{CompileReport, RenderPipelineKeys};
+// The vocabulary the pipeline surface reaches: render-pipeline keys, runtime facts, and
+// the link symbols artifacts, layouts, and plans name.
+pub use compile::api::{CompileReport, RenderPipelineKeys, RenderStageInputs};
 // Translating one entry of a bare module.
 pub use compile::{
     EntryDescriptor, EntryPlan, EntryRef, LinkedSource, StageEntries, StandaloneModule,
     COMPILED_STAGE_WEIGHT,
 };
-pub use facts::{Mechanism, RuntimeFact};
+pub use facts::RuntimeFact;
 // The `DispatchRegion` push field's bytes, which a consumer of the identity domains pushes with
 // each dispatch, the tile a kernel's grid tiles cover a grid with (`RuntimeFact::GridTiles`), the
-// depth past which a threadgroup runs as one row (`SpecKey::DeepThreadgroup`), and every
-// specialization constant a kernel's threadgroup size decides.
+// depth past which a threadgroup runs as one row (`SpecKey::DeepThreadgroup`), every
+// specialization constant a kernel's threadgroup size decides, and the count a size is checked by.
 pub use crate::lower::dispatch::{
-    grid_tile, nonuniform_region_bytes, region_bytes, threadgroup_constants, DEEP_THREADGROUP,
-    GRID_TILE_THREADS, NONUNIFORM,
+    grid_tile, nonuniform_region_bytes, region_bytes, threadgroup_constants, total_count,
+    DEEP_THREADGROUP, GRID_TILE_THREADS, NONUNIFORM,
 };
 // A module's specialization constants made the fixed constants of their values, which a consumer
 // hands the driver in place of a `VkSpecializationInfo`.
@@ -174,8 +163,7 @@ pub use crate::lower::simd::workgroup::arena_bytes;
 pub use sym::{
     AccelerationStructureLevel, AirUserKey, Axis, CombinedSampler, HandleClass, ImageAccess,
     ImageDim, ImageHandleClass, PushField, ResourceKind, ResourceSlot, SampledType, SamplerRef,
-    SlotClass, SlotRef, SpecKey, Stage, StorageFormatClass, Symbol, SyntheticBinding, VaryingKey,
-    SEQ_CST_FENCE_WORD,
+    SlotClass, SlotRef, SpecKey, Stage, StorageFormatClass, Symbol, VaryingKey, SEQ_CST_FENCE_WORD,
 };
 pub use vertex::{PulledAttribute, VertexAttribute, VertexBinding, VertexInputState, VertexStride};
 

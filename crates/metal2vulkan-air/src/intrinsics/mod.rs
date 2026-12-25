@@ -33,13 +33,13 @@
 //! unknown, as does every other `llvm.*` name. [`UNDECODED`] lists the families and names
 //! among them this crate tells apart (`llvm.trap` the one `llvm.*` name), not every one Metal's
 //! headers declare, and the intrinsic census of the
-//! `bitcode-reader` audit reports every unknown name with row counts. [`UNDECODED_FEATURES`] names
-//! the undecoded families that belong to a typed feature not implemented yet (intersection function
-//! tables), so their calls are refused as that feature.
+//! `bitcode-reader` audit reports every unknown name with row counts. A listed family
+//! of a typed feature not implemented yet names it, so its calls are refused as that feature.
 
 mod atomic;
 mod convert;
 mod generic;
+mod group_copy;
 mod intersect;
 mod layout;
 mod llvm;
@@ -47,6 +47,8 @@ mod math;
 mod matrix;
 mod mesh;
 mod objects;
+mod opencl_math;
+mod shuffle;
 mod sig;
 mod simd;
 mod stage;
@@ -62,12 +64,13 @@ mod intersect_tests;
 #[cfg(test)]
 mod tests;
 
-pub use atomic::{AccessKind, Atomic, AtomicOp, AtomicSpace, Coherent, MemoryOrder, ThreadScope};
-pub use convert::{Convert, Fp8, NumKind, Pack, PackDir, PackFormat, Rounding};
+pub use atomic::{AccessKind, Atomic, AtomicOp, Coherent, MemoryOrder, ThreadScope};
+pub use convert::{Convert, Fp8, Interleave, NumKind, Pack, PackDir, PackFormat, Rounding};
 pub use generic::PointerSpace;
+pub use group_copy::GroupCopy;
 pub use intersect::{Instancing, Intersect, IntersectTags, ResultField, Role as IntersectRole};
 pub use layout::Layout;
-pub use llvm::{dropped_family, AgxSpace};
+pub use llvm::dropped_family;
 pub use llvm::{AgxOp, Dropped, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic};
 pub use math::{Math, MathFn, Precision};
 pub use matrix::{MatElem, SimdMatrix};
@@ -76,21 +79,23 @@ pub use objects::{
     AccelerationStructure, AsyncCopy, CommandStage, FunctionTable, IndirectCommand, RenderState,
     Tensor,
 };
+pub use opencl_math::{OpenClMath, OpenClMathFn};
+pub use shuffle::Shuffle;
 #[cfg(test)]
 pub use sig::ImmKind;
 pub use sig::{HandleKind, ImageDim, ImageShape, Immediates, Operand, Signature};
 pub use simd::{Group, GroupOp, GroupScope, IsUniform, MaskVote, SimdgroupSize};
 pub use stage::Imageblock;
-pub use stage::{AbsentAccess, BoolReduce, Derivative, DerivativeOp, Fragment, FunctionConstant};
+pub use stage::{BoolReduce, Derivative, DerivativeOp, Fragment, FunctionConstant};
 pub use stage::{GlobalBuiltin, GlobalVar, WorkItem};
 pub use stage::{Interpolate, InterpolateAt};
-pub use sync::{BarrierName, MemFlags, Sync};
+pub use sync::{MemFlags, Sync};
 #[cfg(test)]
 pub use texture::Form;
 pub use texture::{Access, Component, LodMode, Query, SamplerOp, TexOp, TexRole, Texture};
 pub use ty::NumTy;
 pub use ty::{Elem, Sign};
-pub use vector_data::{HalfRounding, VectorData, VectorDataOp};
+pub use vector_data::{VectorData, VectorDataOp};
 
 use crate::error::Feature;
 use crate::error::IntrinsicError;
@@ -106,6 +111,9 @@ pub enum AirIntrinsic {
     Convert(Convert),
     /// `air.{pack,unpack}.<format>.<type>`: floats to or from a packed integer.
     Pack(Pack),
+    /// `air.{interleave,deinterleave}.<type>` (MSL 4.1): the bits of a pair and of a word twice as
+    /// wide.
+    Interleave(Interleave),
     /// `air.atomic.{global,local,private}.<op>.*`: an atomic on memory.
     Atomic(Atomic),
     /// `air.{load,store}.{device,system}_coherent.*`: a plain access with coherent semantics.
@@ -163,6 +171,13 @@ pub enum AirIntrinsic {
     /// OpenCL C's vector data loads and stores: `air.vload[a][_half].<space>.<type>` and
     /// `air.vstore[a][_half].<space>[.<rounding>].<type>`.
     VectorData(VectorData),
+    /// OpenCL C's `shuffle` and `shuffle2`: `air.shuffle[2].<result>.<vector>.<mask>`.
+    Shuffle(Shuffle),
+    /// OpenCL C's work-group copies and their events: `air.async_wg_copy.p<d>T.p<s>T`,
+    /// `air.async_wg_strided_copy.p<d>T.p<s>T`, `air.get_null_wg_event` and `air.wait_wg_events`.
+    GroupCopy(GroupCopy),
+    /// OpenCL C's maths functions that MSL has not: `air.<stem>.<T>`.
+    OpenClMath(OpenClMath),
     /// `air.is_{device,thread,threadgroup}_pointer`: which address space a generic pointer points
     /// into (MSL 4.1).
     PointerSpace(PointerSpace),
@@ -224,7 +239,11 @@ impl AirIntrinsic {
             .or_else(|| IndirectCommand::parse(rest).map(A::IndirectCommand))
             .or_else(|| Mesh::parse(rest).map(A::Mesh))
             .or_else(|| VectorData::parse(rest).map(A::VectorData))
+            .or_else(|| Shuffle::parse(rest).map(A::Shuffle))
+            .or_else(|| OpenClMath::parse(rest).map(A::OpenClMath))
+            .or_else(|| GroupCopy::parse(rest).map(A::GroupCopy))
             .or_else(|| PointerSpace::parse(rest).map(A::PointerSpace))
+            .or_else(|| Interleave::parse(rest).map(A::Interleave))
             .or_else(|| Math::parse(rest).map(A::Math))
     }
 
@@ -255,6 +274,7 @@ impl AirIntrinsic {
             AirIntrinsic::Math(m) => m.signature(),
             AirIntrinsic::Convert(c) => c.signature(),
             AirIntrinsic::Pack(p) => p.signature(),
+            AirIntrinsic::Interleave(i) => i.signature(),
             AirIntrinsic::Atomic(a) => a.signature(),
             AirIntrinsic::Coherent(c) => c.signature(),
             AirIntrinsic::Derivative(d) => d.signature(),
@@ -281,6 +301,9 @@ impl AirIntrinsic {
             AirIntrinsic::IndirectCommand(c) => c.signature(),
             AirIntrinsic::Mesh(m) => m.signature(),
             AirIntrinsic::VectorData(v) => v.signature(),
+            AirIntrinsic::Shuffle(s) => s.signature(),
+            AirIntrinsic::OpenClMath(math) => math.signature(),
+            AirIntrinsic::GroupCopy(copy) => copy.signature(),
             AirIntrinsic::PointerSpace(p) => p.signature(),
         }
     }
@@ -310,17 +333,23 @@ impl AirIntrinsic {
 }
 
 /// The `air.*` families, and the `llvm.*` names, the decoder knows of but does not decode, each
-/// with the reason: their calls stay `Callee::UnknownIntrinsic`. This is the "listed" half of the
-/// census contract: every corpus name decodes or matches an entry here. Each entry is a name
-/// prefix.
-pub const UNDECODED: &[(&str, &str)] = &[
+/// a name prefix of the stable AIR ABI with the reason: their calls stay
+/// `Callee::UnknownIntrinsic`. This is the "listed" half of the census contract: every corpus name
+/// decodes or matches an entry here. An entry with a feature belongs to one not implemented yet: a
+/// call that survives canonicalization is refused as that feature ([`undecoded_feature`]) rather
+/// than as an unknown intrinsic.
+pub const UNDECODED: &[(&str, &str, Option<Feature>)] = &[
     (
         "air.function_constant_predicate",
         "no declaration observed in the corpus or the fixtures",
+        None,
     ),
+    // Binding an intersection function table, as its decoded sibling
+    // `air.set_buffer_intersection_function_table` is.
     (
         "air.set_intersection_function_table.",
         "no declaration observed in the corpus or the fixtures",
+        Some(Feature::IntersectionFunctionTable),
     ),
     // A conversion to an 8-bit float. On Apple M3 (AGXMetalG15X, macOS 26.7), Metal does not
     // compile one from a float (its compiler service is interrupted); one from an integer compiles
@@ -330,22 +359,55 @@ pub const UNDECODED: &[(&str, &str)] = &[
     // The prefixes cover the scalar destinations, the only ones observed; a vector destination
     // (`air.convert.f.v<N>f8<format>.`) matches none of them, so such a name would stay an unlisted
     // unknown intrinsic.
-    ("air.convert.f.f8e4m3.", FP8_NARROWING),
-    ("air.convert.f.f8e4m3fn.", FP8_NARROWING),
-    ("air.convert.f.f8e5m2.", FP8_NARROWING),
+    ("air.convert.f.f8e4m3.", FP8_NARROWING, None),
+    ("air.convert.f.f8e4m3fn.", FP8_NARROWING, None),
+    ("air.convert.f.f8e5m2.", FP8_NARROWING, None),
     // A multisample imageblock's operations: its sample count (`get_num_samples`), the colors its
     // pixel holds and each one's coverage mask (`get_num_colors`, `get_color_coverage_mask`), and
-    // a store to the samples a coverage mask names. Typed as [`UNDECODED_FEATURES`].
-    ("air.get_imageblock_samples", MULTISAMPLE_IMAGEBLOCK),
-    ("air.get_imageblock_num_colors", MULTISAMPLE_IMAGEBLOCK),
-    ("air.get_color_coverage_mask", MULTISAMPLE_IMAGEBLOCK),
+    // a store to the samples a coverage mask names.
+    (
+        "air.get_imageblock_samples",
+        MULTISAMPLE_IMAGEBLOCK,
+        Some(Feature::Imageblocks),
+    ),
+    (
+        "air.get_imageblock_num_colors",
+        MULTISAMPLE_IMAGEBLOCK,
+        Some(Feature::Imageblocks),
+    ),
+    (
+        "air.get_color_coverage_mask",
+        MULTISAMPLE_IMAGEBLOCK,
+        Some(Feature::Imageblocks),
+    ),
     (
         "air.store.implicit_imageblock.mask.",
         MULTISAMPLE_IMAGEBLOCK,
+        Some(Feature::Imageblocks),
     ),
+    // An element's address and a stride of a tensor made in the function. [`undecoded_feature`]
+    // types them, as it types every other operation of a tensor outside `matmul2d`'s.
+    (
+        "air.get_data_pointer_private_tensor.",
+        TENSOR_ELEMENTS,
+        None,
+    ),
+    ("air.get_stride_private_tensor.", TENSOR_ELEMENTS, None),
+    // `patch_control_point<T>::size()` in a post-tessellation function that states no count.
+    ("air.get_num_patch_control_points", OPEN_PATCH, None),
     // MSL's `__builtin_trap`: a call, then `unreachable`.
-    ("llvm.trap", TRAP),
+    ("llvm.trap", TRAP, None),
 ];
+
+/// The reason the reads of a tensor's elements and strides are [`UNDECODED`].
+const TENSOR_ELEMENTS: &str = "a tensor is built for MetalPerformancePrimitives' matmul2d alone, \
+                               whose lowering reads its elements itself";
+
+/// The reason the count of a patch's control points is [`UNDECODED`].
+const OPEN_PATCH: &str = "the control points of a patch whose function states no count \
+                          (`[[patch(quad)]]`): which count Metal answers, the draw's or the \
+                          descriptor's, is not measured; where the function states one, Metal's \
+                          compiler folds it";
 
 /// The reason `llvm.trap` is [`UNDECODED`].
 const TRAP: &str = "MSL and Metal's headers do not define a reached trap; a trap that survives \
@@ -363,43 +425,25 @@ const FP8_NARROWING: &str = "Metal on M3 (AGXMetalG15X, macOS 26.7) does not com
                              that are not fp8 encodings and ignore the format; MSL defines no \
                              air.convert narrowing rule; no device here can pin it";
 
-/// The [`UNDECODED`] entry `name` belongs to, if any.
-pub fn undecoded_family(name: &str) -> Option<&'static (&'static str, &'static str)> {
+/// Whether `name` belongs to an [`UNDECODED`] family.
+pub fn is_undecoded(name: &str) -> bool {
     UNDECODED
         .iter()
-        .find(|(prefix, _)| name.starts_with(prefix))
+        .any(|(prefix, ..)| name.starts_with(prefix))
 }
 
-/// The undecoded `air.*` families that belong to a typed feature not implemented yet, by the name
-/// prefix of the stable AIR ABI, with that feature. A call to one of them that survives
-/// canonicalization is refused as that feature (`NotImplemented`) rather than as an unknown
-/// intrinsic; so is a name of the ray tracing families that does not decode
-/// ([`undecoded_feature`]); every other undecoded name stays `Feature::UnknownIntrinsic`. Every
-/// prefix here is also an [`UNDECODED`] prefix, so no such name ever decodes.
-pub const UNDECODED_FEATURES: &[(&str, Feature)] = &[
-    // Binding an intersection function table, as its decoded sibling
-    // `air.set_buffer_intersection_function_table` is.
-    (
-        "air.set_intersection_function_table.",
-        Feature::IntersectionFunctionTable,
-    ),
-    // A multisample imageblock's operations: imageblocks, on a single-sample pass only.
-    ("air.get_imageblock_samples", Feature::Imageblocks),
-    ("air.get_imageblock_num_colors", Feature::Imageblocks),
-    ("air.get_color_coverage_mask", Feature::Imageblocks),
-    ("air.store.implicit_imageblock.mask.", Feature::Imageblocks),
-];
-
-/// The typed feature of the undecoded intrinsic `name` ([`UNDECODED_FEATURES`]), if it belongs
-/// to such a family, or `RayTracing` for an undecoded name of the ray tracing families (an
-/// intersector name the grammar rejects, or an `intersection_query` operation). `name` is a
-/// declaration's symbol bytes.
+/// The typed feature of the undecoded intrinsic `name`, if it belongs to an [`UNDECODED`] family that
+/// has one; `RayTracing` for an undecoded name of the ray tracing families (an
+/// intersector name the grammar rejects, or an `intersection_query` operation); `Tensors` for one
+/// of a tensor's operations outside `matmul2d`'s (`air.<op>_tensor[.<form>]*`: an element's
+/// address, a stride, a bound tensor's extent). `name` is a declaration's symbol bytes.
 pub fn undecoded_feature(name: &[u8]) -> Option<Feature> {
-    UNDECODED_FEATURES
+    UNDECODED
         .iter()
-        .find(|(prefix, _)| name.starts_with(prefix.as_bytes()))
-        .map(|(_, feature)| feature.clone())
+        .filter(|(prefix, ..)| name.starts_with(prefix.as_bytes()))
+        .find_map(|(_, _, feature)| feature.clone())
         .or_else(|| undecoded_ray_tracing(name).then_some(Feature::RayTracing))
+        .or_else(|| undecoded_tensor(name).then_some(Feature::Tensors))
 }
 
 /// Whether `name` is a ray tracing intrinsic that does not decode, by the first component of its
@@ -408,14 +452,28 @@ pub fn undecoded_feature(name: &[u8]) -> Option<Feature> {
 /// `air.<op>_intersection_query[.<tag>]*` (`next`, `reset`, `commit_triangle_intersection`, the
 /// candidate and committed getters), which is not decoded yet.
 fn undecoded_ray_tracing(name: &[u8]) -> bool {
-    let Some(rest) = name.strip_prefix(b"air.") else {
+    let Some((head, rest)) = air_head(name) else {
         return false;
     };
-    let head = rest.split(|&b| b == b'.').next().unwrap_or_default();
     if head == b"intersect" {
         return std::str::from_utf8(rest).map_or(true, |r| Intersect::parse(r).is_none());
     }
     head.ends_with(b"_intersection_query")
+}
+
+/// Whether `name` is an operation of a tensor that does not decode, by the first component of its
+/// stable AIR name.
+fn undecoded_tensor(name: &[u8]) -> bool {
+    air_head(name).is_some_and(|(head, rest)| {
+        head.ends_with(b"_tensor")
+            && std::str::from_utf8(rest).map_or(true, |r| Tensor::parse(r).is_none())
+    })
+}
+
+/// The first component of an `air.*` name, and all of it past `air.`.
+fn air_head(name: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = name.strip_prefix(b"air.")?;
+    Some((rest.split(|&b| b == b'.').next().unwrap_or_default(), rest))
 }
 
 /// What a declaration named `air.*` / `llvm.*` decodes to. The `Air` / `Llvm` variants hold the

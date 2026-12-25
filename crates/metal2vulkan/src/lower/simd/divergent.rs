@@ -166,6 +166,23 @@ pub fn is_sync(s: &Strategy) -> bool {
     ) || texture::shared_slice(s)
 }
 
+/// Whether some synchronization of `set` stands outside workgroup-uniform control flow; a shared
+/// slice write does not count.
+pub(super) fn separated(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    u: &Uniformity,
+    set: SyncSet,
+) -> bool {
+    cx.body.blocks.iter().any(|(b, block)| {
+        !u.is_uniform(b)
+            && block.inst_ids().any(|id| {
+                super::strategy_at(cx, strategy, id)
+                    .is_some_and(|s| set.holds(s) && !texture::shared_slice(s))
+            })
+    })
+}
+
 /// Plan the predicated walk of the kernel of `cx` with synchronizations `set`: the uniform and sync
 /// blocks, the uniform conditions, and the values the guards demote, which the caller adds to the
 /// block-crossing values once it takes the plan ([`demote`]). The vote word is left to the caller.
@@ -179,12 +196,6 @@ pub fn plan(
     let body = cx.body;
     let values = cx.values;
     let nb = body.blocks.len();
-    let strategy_of = |id| {
-        values
-            .inst(id)
-            .and_then(|v| strategy.get(v.index()))
-            .and_then(Option::as_ref)
-    };
     // The per-block flags, and each instruction's block and position in it.
     let n = body.insts.len();
     let bytes = nb.saturating_mul(2).saturating_add(n.saturating_mul(8));
@@ -209,7 +220,9 @@ pub fn plan(
                 if let Some(h) = home.get_mut(id.index()) {
                     *h = (b.raw(), u32::try_from(i).unwrap_or(u32::MAX));
                 }
-                let Some(s) = strategy_of(id) else { continue };
+                let Some(s) = super::strategy_at(cx, strategy, id) else {
+                    continue;
+                };
                 if !set.holds(s) {
                     continue;
                 }
@@ -252,13 +265,10 @@ pub const VOTE_BYTES: u32 = 4;
 
 /// Plan the predicated walk of a kernel, object or mesh function outside the emulated tier: when
 /// some control barrier emitted at `Workgroup` scope stands in a block `Uniformity` does not prove
-/// workgroup uniform, every invocation must walk to it. `given` is the body's uniformity when the
-/// caller already holds it (`simd::partly_live`, which keeps its ledger bytes); otherwise it is
-/// computed here, only for a function with such a barrier, and released. A function whose
-/// workgroup barriers are all in uniform blocks keeps `predication: None` and is emitted as before,
-/// but for an object or mesh function, or a kernel of partial threadgroups
-/// (`MeshPlan::partial_groups`): one
-/// with any workgroup barrier is walked predicated from its threadgroup's threads
+/// workgroup uniform, every invocation must walk to it. A function whose workgroup barriers are
+/// all in uniform blocks keeps `predication: None` and is emitted as before, but for an object or
+/// mesh function, or a kernel of partial threadgroups (`MeshPlan::partial_groups`): one with any
+/// workgroup barrier is walked predicated from its threadgroup's threads
 /// ([`Predication::partial_groups`]).
 ///
 /// A synchronization in a loop makes the walk vote (`structurize::emit::CodeEmitter::vote`),
@@ -276,7 +286,6 @@ pub fn barriers(
     strategy: &[Option<Strategy>],
     cross: &mut Vec<(ValueId, DemoteTy)>,
     tier: Tier,
-    given: Option<&Uniformity>,
     m: &mut Meter,
 ) -> Result<(), Error> {
     if !matches!(cx.stage, Stage::Kernel | Stage::Object | Stage::Mesh) || tier == Tier::Emulated {
@@ -293,40 +302,15 @@ pub fn barriers(
     // mesh function's (its threadgroups at the stated maximum, `lower::dispatch`), and a kernel's
     // under `LoweringInputs::partial_threadgroups`.
     let partial = cx.families.mesh.partial_groups;
-    let computed;
-    let u = match given {
-        Some(u) => u,
-        None => {
-            computed = workgroup_uniformity(cx, m)?;
-            &computed
-        }
-    };
-    let r = (|| -> Result<Option<(Predication, bool)>, Error> {
-        let divergent = cx.body.blocks.iter().any(|(b, block)| {
-            !u.is_uniform(b)
-                && block.inst_ids().any(|id| {
-                    cx.values
-                        .inst(id)
-                        .and_then(|v| strategy.get(v.index()))
-                        .and_then(Option::as_ref)
-                        .is_some_and(|s| set.holds(s) && !texture::shared_slice(s))
-                })
-        });
-        if !divergent && !partial {
-            return Ok(None);
-        }
-        let (mut p, extra) = plan(cx, strategy, u, set, m)?;
-        demote(cross, extra);
-        p.vote_word = sync_in_loop(cx, &p, m)?;
-        p.partial_groups = partial;
-        Ok(Some((p, divergent)))
-    })();
-    if given.is_none() {
-        m.release(u.ledger_bytes());
-    }
-    let Some((p, divergent)) = r? else {
+    let u = cx.uniformity(m)?;
+    let divergent = separated(cx, strategy, u, set);
+    if !divergent && !partial {
         return Ok(());
-    };
+    }
+    let (mut p, extra) = plan(cx, strategy, u, set, m)?;
+    demote(cross, extra);
+    p.vote_word = sync_in_loop(cx, &p, m)?;
+    p.partial_groups = partial;
     if p.vote_word {
         // The arena the module declares (`access::local::use_arena` checked its static part) and
         // its typed threadgroup objects.
@@ -359,13 +343,8 @@ pub fn barriers(
     Ok(())
 }
 
-/// The workgroup uniformity of `cx`'s entry.
-pub fn workgroup_uniformity(cx: &SelectCx<'_>, m: &mut Meter) -> Result<Uniformity, Error> {
-    Uniformity::of(cx.entry, cx.body, m)
-}
-
-/// An object function's arena fact with the vote word in its static part, which the binder checks
-/// beside the encoder's lengths (`RuntimeFact::ObjectThreadgroupArena`).
+/// An object function's arena fact with the vote word in its static part, which the consumer is to
+/// check beside the encoder's lengths (`RuntimeFact::ObjectThreadgroupArena`).
 fn vote_in_object_arena(cx: &mut SelectCx<'_>) {
     let arena = cx.facts.iter().find_map(|f| match *f {
         RuntimeFact::ObjectThreadgroupArena {
@@ -423,13 +402,7 @@ fn demotions(
     let body = cx.body;
     let values = cx.values;
     let families = &cx.families;
-    let sync_at = |id| {
-        values
-            .inst(id)
-            .and_then(|v| strategy.get(v.index()))
-            .and_then(Option::as_ref)
-            .is_some_and(|s| set.holds(s))
-    };
+    let sync_at = |id| super::strategy_at(cx, strategy, id).is_some_and(|s| set.holds(s));
     let mut out = BTreeMap::new();
     for (b, block) in body.blocks.iter() {
         // The position of each synchronization of the block, in order.

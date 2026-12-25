@@ -5,6 +5,7 @@ use super::keys::{Key, BUFFER_ACCESS, TEXTURE_ACCESS};
 use super::md::Site;
 use super::*;
 use crate::bitcode::PointeeTable;
+use crate::budget::tests::meter;
 use crate::budget::{Budget, Meter};
 use crate::container::{ContainerConstant, FunctionPublicMetadata, FunctionStage, LibraryFunction};
 use crate::error::{AbiError, DiagName, InputErrorKind, Location};
@@ -15,10 +16,6 @@ use crate::ir::{
     TypeId, TypeLayouts,
 };
 use crate::metal::DataType;
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
 
 // ---- A small metadata builder ----
 
@@ -180,16 +177,10 @@ fn expect_abi<T: std::fmt::Debug>(r: Result<T, Error>, want: AbiError) {
 
 #[test]
 fn key_spellings_round_trip_and_are_unique() {
-    // `Key::parse` and `Key::name` are matches, not scans of the table: this is what holds the
-    // three in step. Every entry of the table must parse to its key and every key must name its
-    // entry, so a key added to the table without its `parse` arm fails here, and one added to the
-    // enum without its spelling is a compile error in `name`'s exhaustive match. `parse` also
-    // debug-asserts that `name` is its inverse, so a mistyped arm fails wherever it is reached.
-    let mut seen = std::collections::HashSet::new();
-    for (name, k) in Key::all() {
-        assert!(seen.insert(name), "{name} listed twice");
-        assert_eq!(Key::parse(name.as_bytes()), Some(k));
-        assert_eq!(k.name(), name);
+    // A spelling two keys share parses to the first, so the second fails its round trip.
+    for &k in Key::ALL {
+        let name = k.name();
+        assert_eq!(Key::parse(name.as_bytes()), Some(k), "{name}");
         assert!(name.starts_with("air."), "{name}");
     }
     assert_eq!(Key::parse(b"air.not_a_key"), None);
@@ -1040,6 +1031,90 @@ fn a_kernel_s_required_work_group_size_decodes() {
     expect_abi(
         decode(&m, &PointeeTable::default(), &mut meter()),
         AbiError::UnknownStageAttribute(DiagName::new("air.work_group_size")),
+    );
+}
+
+/// OpenCL C's `work_group_size_hint(64, 1, 1)` and `vec_type_hint(float4)`, as Apple's OpenCL
+/// compiler writes them after the kernel's argument list, alone, together and beside a required
+/// size, leave the kernel what it is without them. A hint of another shape, one stated twice, and
+/// one of another stage are refused.
+#[test]
+fn a_kernel_s_opencl_hints_decode_and_change_nothing() {
+    type Attribute = fn(&mut ModuleBuilder) -> O<'static>;
+    let with = |attributes: &[Attribute]| {
+        let mut b = ModuleBuilder::new();
+        let params = kernel_params(&mut b);
+        let void = b.void();
+        let f = entry_fn(&mut b, "k", void, &params);
+        let args = [buffer_arg(0), texture_arg(1), sampler_arg(2), gid_arg(3)];
+        let arg_nodes: Vec<_> = args.iter().map(|a| N(node(&mut b, a))).collect();
+        let inputs = node(&mut b, &arg_nodes);
+        let outputs = node(&mut b, &[]);
+        let mut entry = vec![F(f), N(outputs), N(inputs)];
+        entry.extend(attributes.iter().map(|attribute| attribute(&mut b)));
+        let e = node(&mut b, &entry);
+        b.named_md("air.kernel", &[e]);
+        decode(&b.finish().unwrap(), &PointeeTable::default(), &mut meter())
+    };
+    let size: Attribute = |b| N(node(b, &[S("air.work_group_size_hint"), I(64), I(1), I(1)]));
+    let vector: Attribute = |b| N(node(b, &[S("air.vec_type_hint"), S("float4")]));
+    let required: Attribute = |b| N(node(b, &[S("air.work_group_size"), I(64), I(1), I(1)]));
+    let decoded = |attributes: &[Attribute]| {
+        with(attributes)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .entries
+    };
+    let plain = decoded(&[]);
+    for hinted in [&[size][..], &[vector], &[vector, size], &[size, vector]] {
+        assert_eq!(decoded(hinted), plain);
+    }
+    let sized = decoded(&[required]);
+    assert_eq!(sized[0].stage.work_group_size(), Some([64, 1, 1]));
+    assert_eq!(decoded(&[required, size]), sized);
+    assert_eq!(decoded(&[vector, required]), sized);
+    let malformed: [Attribute; 7] = [
+        |b| N(node(b, &[S("air.work_group_size_hint"), I(64), I(1)])),
+        |b| {
+            N(node(
+                b,
+                &[S("air.work_group_size_hint"), I(64), I(1), I(1), I(1)],
+            ))
+        },
+        |b| {
+            N(node(
+                b,
+                &[S("air.work_group_size_hint"), S("64"), I(1), I(1)],
+            ))
+        },
+        |b| N(node(b, &[S("air.vec_type_hint")])),
+        |b| N(node(b, &[S("air.vec_type_hint"), I(4)])),
+        |b| N(node(b, &[S("air.vec_type_hint"), S("")])),
+        |b| N(node(b, &[S("air.vec_type_hint"), S("int"), S("int")])),
+    ];
+    for (at, attribute) in malformed.into_iter().enumerate() {
+        assert!(with(&[attribute]).is_err(), "malformed hint {at}");
+    }
+    expect_abi(with(&[size, size]), AbiError::BadValue);
+    expect_abi(with(&[vector, size, vector]), AbiError::BadValue);
+    // The key as a bare string is no hint, and a vertex function states none.
+    expect_abi(
+        with(&[|_| S("air.vec_type_hint")]),
+        AbiError::UnknownStageAttribute(DiagName::new("air.vec_type_hint")),
+    );
+    let mut b = ModuleBuilder::new();
+    let i32t = b.int(32);
+    let ret = b.float();
+    let f = entry_fn(&mut b, "v", ret, &[i32t]);
+    let out = node(&mut b, &[S("air.position")]);
+    let outs = node(&mut b, &[N(out)]);
+    let id = node(&mut b, &[I(0), S("air.vertex_id")]);
+    let ins = node(&mut b, &[N(id)]);
+    let attr = size(&mut b);
+    let e = node(&mut b, &[F(f), N(outs), N(ins), attr]);
+    b.named_md("air.vertex", &[e]);
+    expect_abi(
+        decode(&b.finish().unwrap(), &PointeeTable::default(), &mut meter()),
+        AbiError::UnknownStageAttribute(DiagName::new("air.work_group_size_hint")),
     );
 }
 
@@ -2900,6 +2975,7 @@ fn pointee_size_and_layout_checks() {
         global_bindings: vec![],
         visible_function_refs: vec![],
         visible_functions: vec![],
+        intersection_functions: vec![],
         core_image_kernels: vec![],
         linkage_signature: None,
         structs: vec![StructInfo { members }],
@@ -4196,6 +4272,256 @@ fn stitching_info_grammar_is_strict() {
 }
 
 // ---- Core Image kernels (`!air.ci`) ----
+
+/// A module whose `!air.intersection` entry names `f`, a function of parameter types `params`
+/// returning `fields` (one is a bare value, more are a struct), with the nodes `outputs` and
+/// `inputs` and the operands `tags`; an operand `O::Z` of `tags` stands for a user annotation.
+fn intersection(
+    fields: &[Ty],
+    params: &[Ty],
+    (outputs, inputs): (&[&[O<'_>]], &[&[O<'_>]]),
+    tags: &[O<'_>],
+) -> Result<AirAbi, Error> {
+    module_with(|b| {
+        let ty = |b: &mut ModuleBuilder, t: &Ty| {
+            let float = b.float();
+            match t {
+                Ty::Bool => b.int(1),
+                Ty::Uint => b.int(32),
+                Ty::Float => float,
+                Ty::Vector(n) => b.vector(float, *n),
+                Ty::Device => b.ptr(AddrSpace::Device),
+            }
+        };
+        let rets: Vec<_> = fields.iter().map(|t| ty(b, t)).collect();
+        let ret = match rets.as_slice() {
+            [] => b.void(),
+            [one] => *one,
+            many => b.struct_ty(many),
+        };
+        let params: Vec<_> = params.iter().map(|t| ty(b, t)).collect();
+        let f = entry_fn(b, "f", ret, &params);
+        let list = |b: &mut ModuleBuilder, nodes: &[&[O<'_>]]| {
+            let nodes: Vec<_> = nodes.iter().map(|n| N(node(b, n))).collect();
+            node(b, &nodes)
+        };
+        let (outputs, inputs) = (list(b, outputs), list(b, inputs));
+        let mut ops = vec![F(f), N(outputs), N(inputs)];
+        for t in tags {
+            ops.push(match *t {
+                S(s) => S(s),
+                I(v) => I(v),
+                _ => N(node(b, &[S("air.user_annotation"), S("note")])),
+            });
+        }
+        let e = node(b, &ops);
+        b.named_md("air.intersection", &[e]);
+    })
+}
+
+/// A type of [`intersection`]'s function.
+enum Ty {
+    Bool,
+    Uint,
+    Float,
+    Vector(u32),
+    Device,
+}
+
+const ACCEPT: &[O<'_>] = &[
+    S("air.accept_intersection"),
+    S("air.arg_type_name"),
+    S("bool"),
+];
+const CONTINUE: &[O<'_>] = &[
+    S("air.continue_search"),
+    S("air.arg_type_name"),
+    S("bool"),
+    S("air.arg_name"),
+    S("go_on"),
+];
+const DISTANCE: &[O<'_>] = &[S("air.distance"), S("air.arg_type_name"), S("float")];
+const BARYCENTRICS: &[O<'_>] = &[
+    I(0),
+    S("air.barycentric_coord"),
+    S("air.arg_type_name"),
+    S("float2"),
+    S("air.arg_name"),
+    S("barycentrics"),
+];
+const ORIGIN: &[O<'_>] = &[
+    I(0),
+    S("air.origin"),
+    S("air.arg_type_name"),
+    S("float3"),
+    S("air.arg_name"),
+    S("origin"),
+];
+const PRIMITIVE: &[O<'_>] = &[
+    I(1),
+    S("air.primitive_id"),
+    S("air.arg_type_name"),
+    S("uint"),
+    S("air.arg_name"),
+    S("id"),
+    S("air.arg_unused"),
+];
+
+/// An `!air.intersection` entry decodes as Apple's compiler writes it: a triangle function (a
+/// `bool` returned bare, the tags of `[[intersection(triangle, instancing, triangle_data)]]`), a
+/// bounding-box function (its results a struct, `max_levels` after its tag, an unused input, a
+/// user annotation) and a curve function without tags. Transcribed from `xcrun metal -S`
+/// (metalfe-32023.928).
+#[test]
+fn intersection_functions_decode() {
+    let named = |r: Result<AirAbi, Error>| {
+        let abi = r.unwrap();
+        assert!(abi.entries.is_empty() && abi.visible_functions.is_empty());
+        let names = abi.intersection_functions.iter();
+        names.map(|f| f.name.to_string()).collect::<Vec<_>>()
+    };
+    let triangle = [
+        S("air.triangle"),
+        S("air.instancing"),
+        S("air.triangle_data"),
+    ];
+    assert_eq!(
+        named(intersection(
+            &[Ty::Bool],
+            &[Ty::Vector(2)],
+            (&[ACCEPT], &[BARYCENTRICS]),
+            &triangle,
+        )),
+        ["f"]
+    );
+    let bounding_box = [
+        S("air.bounding_box"),
+        S("air.multi_level_instancing"),
+        I(3),
+        S("air.world_space_data"),
+        O::Z,
+    ];
+    assert_eq!(
+        named(intersection(
+            &[Ty::Bool, Ty::Bool, Ty::Float],
+            &[Ty::Vector(3), Ty::Uint],
+            (&[ACCEPT, CONTINUE, DISTANCE], &[ORIGIN, PRIMITIVE]),
+            &bounding_box,
+        )),
+        ["f"]
+    );
+    assert_eq!(
+        named(intersection(
+            &[Ty::Bool],
+            &[],
+            (&[ACCEPT], &[]),
+            &[S("air.curve")],
+        )),
+        ["f"]
+    );
+}
+
+/// The entry's grammar is closed, and it agrees with its function: an unknown primitive, tag,
+/// output, input or attribute, a tag or an annotation stated twice, a level count that is missing,
+/// an unbound or twice-bound parameter, an output the function does not return and a returned value
+/// without its output are errors.
+#[test]
+fn intersection_function_grammar_is_strict() {
+    let triangle = |outputs: &[&[O<'_>]], inputs: &[&[O<'_>]], tags: &[O<'_>]| {
+        intersection(&[Ty::Bool], &[Ty::Vector(2)], (outputs, inputs), tags)
+    };
+    let tagged = |tags: &[O<'_>]| triangle(&[ACCEPT], &[BARYCENTRICS], tags);
+    let kept = [S("air.triangle"), S("air.instancing")];
+    assert!(tagged(&kept).is_ok());
+    for (tags, want) in [
+        (&[][..], AbiError::MissingKey),
+        (&[S("air.quad")], AbiError::UnknownKey),
+        (&[S("air.instancing")], AbiError::UnknownKey),
+        (
+            &[S("air.triangle"), S("air.half_space_data")],
+            AbiError::UnknownKey,
+        ),
+        (
+            &[S("air.triangle"), S("air.instancing"), S("air.instancing")],
+            AbiError::BadValue,
+        ),
+        (&[S("air.triangle"), O::Z, O::Z], AbiError::BadValue),
+        (&[S("air.triangle"), I(1)], AbiError::BadValue),
+        (
+            &[S("air.triangle"), S("air.multi_level_instancing")],
+            AbiError::MissingKey,
+        ),
+    ] {
+        expect_abi(tagged(tags), want);
+    }
+    for output in [
+        &[S("air.position")][..],
+        &[S("air.accept_intersection"), S("air.flat")],
+    ] {
+        expect_abi(
+            triangle(&[output], &[BARYCENTRICS], &kept),
+            AbiError::UnknownKey,
+        );
+    }
+    for input in [
+        &[I(0), S("air.vertex_id")][..],
+        &[I(0), S("air.barycentric_coord"), S("air.center")],
+    ] {
+        expect_abi(triangle(&[ACCEPT], &[input], &kept), AbiError::UnknownKey);
+    }
+    for (outputs, inputs) in [
+        (&[ACCEPT][..], &[][..]),
+        (&[ACCEPT], &[BARYCENTRICS, BARYCENTRICS]),
+        (&[], &[BARYCENTRICS]),
+        (&[ACCEPT, CONTINUE], &[BARYCENTRICS]),
+    ] {
+        expect_abi(
+            triangle(outputs, inputs, &kept),
+            AbiError::SignatureMismatch,
+        );
+    }
+    // A function that returns nothing decides nothing.
+    expect_abi(
+        intersection(&[], &[], (&[], &[]), &kept),
+        AbiError::SignatureMismatch,
+    );
+}
+
+/// An intersection function's resource, payload or gated argument is not read: the module is
+/// `Unsupported` as an intersection function (stage 6), at that argument, not invalid input.
+#[test]
+fn an_intersection_functions_resource_is_unsupported() {
+    for role in [
+        "air.buffer",
+        "air.indirect_buffer",
+        "air.visible_function_table",
+        "air.user_data_buffer",
+        "air.payload",
+        "air.function_constant",
+    ] {
+        let input = [I(0), S(role), S("air.location_index"), I(0), I(1)];
+        let r = intersection(
+            &[Ty::Bool],
+            &[Ty::Device],
+            (&[ACCEPT], &[&input]),
+            &[S("air.triangle")],
+        );
+        let Err(Error::Unsupported(u)) = r else {
+            panic!("{role}: not a refusal: {r:?}")
+        };
+        assert_eq!(u.feature, Feature::Stage(6), "{role}");
+        assert_eq!(
+            u.location,
+            Some(Location::metadata(
+                Some(DiagName::new("f")),
+                Some(0),
+                Some("air.intersection")
+            )),
+            "{role}"
+        );
+        assert_eq!(u.symbol, Some(DiagName::new(role)));
+    }
+}
 
 /// The functions of [`core_image_module`]: `k` returns a `float4` from a texture wrapped in a
 /// struct, a sampler wrapped in a struct, a constant pointer, a `float2`, a bare and a wrapped

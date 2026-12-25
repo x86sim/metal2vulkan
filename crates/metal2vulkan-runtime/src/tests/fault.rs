@@ -22,8 +22,7 @@ fn instruction_pointers_stay_apart_from_accesses_as_reported() {
         address,
         precision,
     };
-    // An RTX 3090's report of a read through a freed buffer's address (job m3-max-62203), and a
-    // write after it.
+    // An RTX 3090's report of a read through a freed buffer's address, and a write after it.
     let reported = [
         at(Kind::INSTRUCTION_POINTER_FAULT, 0xdefdfeb950, 0x10),
         at(Kind::READ_INVALID, 0xdef63a3000, 0x1000),
@@ -361,7 +360,7 @@ fn a_loss_timing_names_the_last_completion_the_failing_call_and_the_frees_before
          1 s before the loss, oldest first: import [0x40000000, +0x10000) made 1.000 s before, \
          freed 0.500 s before with 2 command buffers in flight; export block 4 [0x50000000, \
          +0x10000) made 6.000 s before, freed 0.120 s before with 2 command buffers \
-         in flight, after progress 17"
+         in flight, after command buffer 17 retired"
     );
     let waited = LossTiming {
         call_nanos: Some(2_000_100_000),
@@ -418,19 +417,21 @@ fn the_ranges_freed_since_a_time_are_the_newest_freed() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::fault::{recent, RangeKind, BINDS_KEPT, RECENT};
+    use crate::memory::GateAt;
     use crate::tests::allocation_retries::HeldFrees;
     use crate::tests::command::on_device::{
-        each_device, fill, finished, shared_event, Arena, Busy, PATIENCE,
+        each_device, fill, finished, ran, shared_event, Arena, Busy, PATIENCE,
     };
     use crate::tests::compute::on_device::step;
-    use crate::tests::draw::on_device::{descriptor, examples, pass, run, state, target};
+    use crate::tests::draw::on_device::{descriptor, examples, pass, state, target};
     use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
-    use crate::tests::labels::Label;
+    use crate::tests::skips::skipped;
     use crate::{host_time, BoundState, CommandBufferError, DeviceLoss, DispatchType};
     use crate::{CommandBuffer, PixelFormat, RecentCommandBuffer};
     use crate::{Device, TextureUsage};
     use ash::vk;
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -478,7 +479,7 @@ mod on_device {
     /// wait is met. A commit after a loss, which ends at once, is not recorded.
     #[test]
     fn each_queue_names_its_last_command_buffers_and_the_states_they_set() {
-        each_device(Label::FaultRecent, |name, _, device| {
+        each_device(|name, _, device| {
             let mut arena = Arena::new(&device);
             let x = arena.buffer();
             let states = [step(&device), step(&device), step(&device)];
@@ -505,13 +506,13 @@ mod on_device {
                     set.push(BoundState::Compute(0xa + at as u64));
                 }
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 expected.push((0x100 + i, set));
             }
-            // A render state and a compute state on the other queue, where `llvm-as` assembles
-            // the render fixture.
+            // A render state and a compute state on the other queue.
             let mut want = Vec::new();
-            let drawn = examples().map(|library| {
+            let drawn = {
+                let library = examples();
                 let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
                 let drawn = state(name, &device, &d);
                 drawn.set_tag(0xd);
@@ -530,11 +531,11 @@ mod on_device {
                     .expect("an encoder");
                 (encoder.set_compute_pipeline_state(&states[0])).expect("a state");
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let first = vec![BoundState::Render(0xd), BoundState::Compute(0xa)];
                 want.push((0x200, 2, first, Vec::new(), true));
                 (drawn, color)
-            });
+            };
             // Held at a wait for a value not yet set.
             let event = shared_event(&device);
             let held = other.command_buffer().expect("a command buffer");
@@ -627,7 +628,7 @@ mod on_device {
     /// names those committed up to the loss, and none after it.
     #[test]
     fn a_device_names_its_last_command_buffers_after_a_loss_without_a_fault_report() {
-        each_device(Label::FaultRecentRead, |name, _, device| {
+        each_device(|name, _, device| {
             let mut arena = Arena::new(&device);
             let x = arena.buffer();
             let compute = step(&device);
@@ -659,10 +660,11 @@ mod on_device {
             (encoder.set_compute_pipeline_state(&compute)).expect("a state");
             (encoder.dispatch_threadgroups([1, 1, 1], [16, 1, 1])).expect("a dispatch");
             encoder.end_encoding();
-            run(name, &first);
+            ran(name, &first);
             let mut want = vec![(0x400, 1, vec![BoundState::Compute(0xc0)], Vec::new(), true)];
-            // A render state, where `llvm-as` assembles the render fixture.
-            let drawn = examples().map(|library| {
+            // A render state.
+            let drawn = {
+                let library = examples();
                 let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
                 let drawn = state(name, &device, &d);
                 assert_eq!(drawn.tag(), 0, "{name}: a render state's tag until given");
@@ -683,11 +685,11 @@ mod on_device {
                     .expect("an encoder");
                 (encoder.set_compute_pipeline_state(&compute)).expect("a state");
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let set = vec![BoundState::Render(0xd0), BoundState::Compute(0xc0)];
                 want.push((0x401, 2, set, Vec::new(), true));
                 (drawn, color)
-            });
+            };
             let named: Vec<_> = device.recent_command_buffers().iter().map(seen).collect();
             assert_eq!(named, want, "{name}: before the loss");
 
@@ -718,6 +720,59 @@ mod on_device {
         });
     }
 
+    /// A command buffer with no GPU work is no completion of the device's. It retires behind its
+    /// queue's last work, at that work's progress value. Here the submit thread is held as it hands
+    /// it over, until that work has completed and retired: the last completion the loss's timing
+    /// names is that work's, not the later end of the one with no work.
+    #[test]
+    fn a_command_buffer_that_ends_without_work_is_no_last_completion() {
+        each_device(|name, _, device| {
+            let core = device.core();
+            let mut arena = Arena::new(&device);
+            let x = arena.buffer();
+            let queue = device.new_command_queue(4).expect("a queue");
+            let busy = Busy::new(&device);
+            let works = queue.command_buffer().expect("a command buffer");
+            fill(&works, &x, 1);
+            works.commit().expect("a commit");
+            waited(
+                name,
+                &device,
+                "the submission of the one that works",
+                || core.done.command_buffers_in_flight() == 1,
+            );
+            let ((arrived, arrives), (go, goes)) = (mpsc::channel(), mpsc::channel::<()>());
+            core.pool.gate(GateAt::Ended, (arrived, goes));
+            let empty = queue.command_buffer().expect("a command buffer");
+            empty.commit().expect("a commit");
+            (arrives.recv_timeout(PATIENCE))
+                .unwrap_or_else(|_| panic!("{name}: the submit thread at its gate"));
+            busy.open();
+            finished(name, &works);
+            let completed = host_time();
+            go.send(()).expect("the submit thread at its gate");
+            finished(name, &empty);
+            assert_eq!((works.error(), empty.error()), (None, None), "{name}");
+            device.report_loss(DeviceLoss {
+                call: "vkQueuePresentKHR",
+                result: vk::Result::ERROR_DEVICE_LOST,
+                fault: None,
+            });
+            let timing = device.loss_timing().expect("the loss's timing");
+            println!("{name}: {timing}");
+            let last = timing
+                .last_completion
+                .expect("a completion before the loss");
+            assert!(
+                last <= completed,
+                "{name}: the last completion at {last}, {} ns after the one that worked had retired",
+                last - completed
+            );
+            assert_eq!(timing.in_flight, 0, "{name}: none in flight then");
+            drop((busy, works, empty, x, arena, queue, device));
+        });
+    }
+
     /// At a loss, the record says how each command buffer retired: the one that completed
     /// before it says so, the one in flight at it ended `DeviceLost` in flight, and the one held at
     /// an event wait ended `DeviceLost` not in flight, each with its error. The device's loss
@@ -730,7 +785,7 @@ mod on_device {
     /// until the second gate opens.
     #[test]
     fn a_lost_device_names_how_its_command_buffers_ended_and_its_last_completion() {
-        each_device(Label::FaultLossTiming, |name, _, device| {
+        each_device(|name, _, device| {
             let mut arena = Arena::new(&device);
             let (x, y) = (arena.buffer(), arena.buffer());
             let queue = device.new_command_queue(4).expect("a queue");
@@ -879,20 +934,20 @@ mod on_device {
         after.split_once(" s in the driver")?.0.parse().ok()
     }
 
-    /// A loss at the submit thread's `vkQueueSubmit2` with no fault report: the call answers out
-    /// of device memory three times (the tests' stand-in, `Core::fail_submits`), so its retry and
-    /// the runtime's own call after the withdraw fail too, while the block-maker thread is held
-    /// inside the `vkFreeMemory` of a host import given back just before
+    /// A loss at the submit thread's `vkQueueSubmit2` with no fault report: the call answers an
+    /// unknown error (the tests' stand-in, `Stands::fail_submits` and `Stands::submit_result`),
+    /// which is tried once, as a call short of memory would wait for the free first, while the
+    /// block-maker thread is held inside the `vkFreeMemory` of a host import given back just before
     /// (`SubmitCalls::hold_frees`). The device's loss timing line names the completion thread's
     /// last completion before the loss, how long the failing call was in the driver, that it met
     /// that free, the frees in flight at the loss, and the import's range, by its address and
     /// length, among those freed in the second before the loss.
     #[test]
     fn a_lost_device_s_line_names_its_failing_submit_the_frees_and_the_ranges_freed_before_it() {
-        each_device(Label::FaultLossTrail, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let Some(alignment) = (core.imports.host.as_ref()).map(|(_, at)| *at) else {
-                println!("loss trail: {name}: imports no host memory; not run");
+                skipped(name, "imports no host memory");
                 return;
             };
             let mut arena = Arena::new(&device);
@@ -900,9 +955,7 @@ mod on_device {
             let queue = device.new_command_queue(4).expect("a queue");
             let completed = queue.command_buffer().expect("a command buffer");
             fill(&completed, &x, 1);
-            completed.commit().expect("a commit");
-            finished(name, &completed);
-            assert_eq!(completed.error(), None, "{name}: completed");
+            ran(&format!("{name}: completed"), &completed);
 
             let held = HeldFrees::new(&core.submit_calls);
             let len = (64u64 << 10).next_multiple_of(alignment);
@@ -920,24 +973,26 @@ mod on_device {
                     && (core.spans.freed_kept().iter()).any(|range| range.address == address)
             });
 
-            core.fail_submits.store(3, Relaxed);
+            let unknown = vk::Result::ERROR_UNKNOWN;
+            core.stands.submit_result.store(unknown.as_raw(), Relaxed);
+            core.stands.fail_submits.store(1, Relaxed);
             let failed = queue.command_buffer().expect("a command buffer");
             fill(&failed, &x, 2);
             failed.commit().expect("a commit");
             finished(name, &failed);
             assert_eq!(
-                core.fail_submits.load(Relaxed),
+                core.stands.fail_submits.load(Relaxed),
                 0,
-                "{name}: three calls failed"
+                "{name}: one call failed"
             );
             assert_eq!(
                 device.loss(),
                 Some(DeviceLoss {
                     call: "vkQueueSubmit2",
-                    result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                    result: unknown,
                     fault: None,
                 }),
-                "{name}: lost at the third call, with no fault report"
+                "{name}: lost at the call, with no fault report"
             );
             assert!(
                 matches!(failed.error(), Some(CommandBufferError::DeviceLost { .. })),
@@ -1000,13 +1055,13 @@ mod on_device {
 
     /// A loss at the completion thread's GPU wait: a command buffer held on the GPU behind a gate,
     /// the completion thread waiting on the GPU for it, and the wait made to fail as out of host
-    /// memory once it returns (the tests' stand-in, `Core::fail_gpu_waits`), when the gate opens
+    /// memory once it returns (the tests' stand-in, `Stands::fail_gpu_waits`), when the gate opens
     /// some 100 ms after. The device's loss timing line says how long the failing wait was in the
     /// driver: at least half of the time between the stand-in's arming and the gate's opening, and
     /// no longer than from the command buffer's commit to the loss.
     #[test]
     fn a_lost_device_s_line_names_how_long_its_failing_gpu_wait_blocked() {
-        each_device(Label::FaultLossWait, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let mut arena = Arena::new(&device);
             let x = arena.buffer();
@@ -1020,21 +1075,20 @@ mod on_device {
             waited(name, &device, "its submission", || {
                 device.counters().metrics().submissions > before
             });
-            // Its wait holds the progress semaphore's value, then the wake semaphore's.
             waited(
                 name,
                 &device,
                 "the completion thread's GPU wait for it",
-                || core.done.gpu_wait().is_some_and(|values| values.len() == 2),
+                || core.done.gpu_wait().is_some(),
             );
-            core.fail_gpu_waits.store(1, Relaxed);
+            core.stands.fail_gpu_waits.store(1, Relaxed);
             let armed = host_time();
             thread::sleep(Duration::from_millis(100));
             let opened = host_time();
             gate.open();
             finished(name, &held);
             assert_eq!(
-                core.fail_gpu_waits.load(Relaxed),
+                core.stands.fail_gpu_waits.load(Relaxed),
                 0,
                 "{name}: the wait failed"
             );

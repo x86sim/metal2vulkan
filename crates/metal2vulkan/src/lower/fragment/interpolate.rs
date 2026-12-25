@@ -11,9 +11,8 @@
 //!   step of a 1/512-pixel sweep is a step; 0.999 reads at 0.999); a NaN or infinite offset reads
 //!   NaN. Vulkan's `InterpolateAtOffset` reads from the pixel's center, within the device's
 //!   `[minInterpolationOffset, maxInterpolationOffset]` and on its `subPixelInterpolationOffsetBits`
-//!   grid: the offset is moved by the device's origin (a half; 7/16 on MoltenVK, whose SPIRV-Cross
-//!   adds 7/16 before Metal reads it) and clamped to that range, which Vulkan requires, and the
-//!   rest is the device's (`PrecisionNote::DeviceInterpolationOffset`).
+//!   grid: the offset is moved by the device's origin, a half, and clamped to that range, which
+//!   Vulkan requires, and the rest is the device's (`PrecisionNote::DeviceInterpolationOffset`).
 //! - `interpolate_at_sample(i)` reads sample `i mod n` of a pipeline of `n` samples, every index
 //!   (`stage_io::InterpolantAt::Sample`); the positions are Vulkan's standard ones.
 //! - A perspective interpolant's read at a sample or an offset is the device's own interpolation,
@@ -57,17 +56,9 @@ use crate::error::{Capability, Error, Feature, Unsupported};
 use crate::lower::select::SelectCx;
 use crate::lower::stage_io::{InterpolantAt, InterpolantRead, Place, Source};
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::Stage;
 
 use super::FragmentStrategy;
-
-/// Metal's offset origin in the coordinates of `InterpolateAtOffset` on a device that reads from
-/// the pixel center: `(0.5, 0.5)` from the corner.
-const CENTER_ORIGIN: f32 = 0.5;
-/// The same on a device that hands the offset to Metal plus 7/16
-/// (`VkProperty::InterpolateAtOffsetFromSevenSixteenths`).
-const SEVEN_SIXTEENTHS_ORIGIN: f32 = 0.4375;
 
 /// Select interpolation function `i`, a call with operands `args`: its interpolant must be an
 /// interpolant parameter itself, which `lower::stage_io` planned, and its result is of the
@@ -128,32 +119,17 @@ pub(super) fn select(
     let at = match i.at {
         InterpolateAt::Center => InterpolantAt::Center,
         InterpolateAt::Centroid => InterpolantAt::Centroid,
-        InterpolateAt::Sample => {
-            cx.facts.insert(RuntimeFact::SampleCount);
-            InterpolantAt::Sample(operand(cx)?)
-        }
+        InterpolateAt::Sample => InterpolantAt::Sample(operand(cx)?),
         InterpolateAt::Offset => {
             let offset = operand(cx)?;
             let properties = &cx.profile.fields().enabled.properties;
-            let origin = if properties.contains(&VkProperty::InterpolateAtOffsetCentered) {
-                CENTER_ORIGIN
-            } else if properties.contains(&VkProperty::InterpolateAtOffsetFromSevenSixteenths) {
-                cx.families.stage_io.offsets_from_seven_sixteenths = true;
-                SEVEN_SIXTEENTHS_ORIGIN
-            } else {
-                return Err(Unsupported::needs_any_of(
+            if !properties.contains(&VkProperty::InterpolateAtOffsetCentered) {
+                return Err(Unsupported::needs(
                     Feature::PullModelInterpolation,
-                    vec![
-                        vec![Capability::Property(
-                            VkProperty::InterpolateAtOffsetCentered,
-                        )],
-                        vec![Capability::Property(
-                            VkProperty::InterpolateAtOffsetFromSevenSixteenths,
-                        )],
-                    ],
+                    Capability::Property(VkProperty::InterpolateAtOffsetCentered),
                 )
                 .into());
-            };
+            }
             let limits = &cx.profile.fields().limits;
             let (min, max) = (
                 limits.min_interpolation_offset_bits,
@@ -161,12 +137,7 @@ pub(super) fn select(
             );
             cx.precision
                 .insert(PrecisionNote::DeviceInterpolationOffset);
-            InterpolantAt::Offset {
-                offset,
-                origin: origin.to_bits(),
-                min,
-                max,
-            }
+            InterpolantAt::Offset { offset, min, max }
         }
     };
     let read = InterpolantRead { param, at };

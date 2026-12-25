@@ -1,6 +1,7 @@
 //! MSL 4.1's generic pointers become pointers of the one space every pointer they may hold comes
-//! from, their space queries answered; a generic pointer of two spaces, or of one only the run
-//! knows, is refused as `GenericPointer`, naming how and at which instruction.
+//! from, their space queries answered, and one of two spaces as the run decides a pointer of each;
+//! one of a space only the run knows, or of two and stored, is refused as `GenericPointer`, naming
+//! how and at which instruction.
 
 use super::*;
 use crate::error::{DiagName, GenericPointer};
@@ -21,6 +22,8 @@ enum Held {
     NullOrLocal,
     /// `in` or the thread's own array as word 0 of `in` decides.
     Mixed,
+    /// As `Mixed`, stored to a second array of the thread's and loaded back.
+    MixedStored,
     /// `in`, made generic, stored to the thread's array and loaded back.
     Loaded,
     /// As `Loaded`, stored twice: no one store decides the load (`canon::forward`).
@@ -101,22 +104,9 @@ fn queried(held: Held) -> Result<Entry, Error> {
     });
     let fty = m.fn_ty(void, &[dev, dev]);
     let mut f = m.define("k", fty);
-    let local = f.push(
-        thread,
-        InstKind::Alloca {
-            ty: words,
-            count: one,
-            align: None,
-        },
-    );
+    let local = f.push(thread, InstKind::alloca(words, one, None));
     let cast = |f: &mut FunctionBuilder<'_>, v: Value| {
-        f.push(
-            generic,
-            InstKind::Cast {
-                op: CastOp::AddrSpaceCast,
-                v,
-            },
-        )
+        f.push(generic, InstKind::cast(CastOp::AddrSpaceCast, v))
     };
     let at = |f: &mut FunctionBuilder<'_>, base: Value, k: Value| {
         f.push(
@@ -131,23 +121,8 @@ fn queried(held: Held) -> Result<Entry, Error> {
     };
     let pick = |f: &mut FunctionBuilder<'_>, t: Value, e: Value| {
         let word = load(f, i32t, arg(1));
-        let c = f.push(
-            i1,
-            InstKind::ICmp {
-                pred: IntPredicate::Ne,
-                a: word,
-                b: zero,
-            },
-        );
-        f.push(
-            generic,
-            InstKind::Select {
-                c,
-                t,
-                f: e,
-                fmf: FastMath::NONE,
-            },
-        )
+        let c = f.push(i1, InstKind::icmp(IntPredicate::Ne, word, zero));
+        f.push(generic, InstKind::select(c, t, e))
     };
     let input = cast(&mut f, arg(1));
     let p = match held {
@@ -169,6 +144,14 @@ fn queried(held: Held) -> Result<Entry, Error> {
             let mine = cast(&mut f, local);
             pick(&mut f, input, mine)
         }
+        Held::MixedStored => {
+            let mine = cast(&mut f, local);
+            let either = pick(&mut f, input, mine);
+            let other = f.push(thread, InstKind::alloca(words, one, None));
+            store(&mut f, either, other);
+            store(&mut f, either, other);
+            load(&mut f, generic, other)
+        }
         Held::Loaded => {
             store(&mut f, input, local);
             load(&mut f, generic, local)
@@ -185,14 +168,7 @@ fn queried(held: Held) -> Result<Entry, Error> {
         }
         Held::TwoSlots | Held::AnySlot => {
             store(&mut f, input, local);
-            let other = f.push(
-                thread,
-                InstKind::Alloca {
-                    ty: words,
-                    count: one,
-                    align: None,
-                },
-            );
+            let other = f.push(thread, InstKind::alloca(words, one, None));
             let theirs = cast(&mut f, other);
             let second = f.push(
                 thread,
@@ -228,13 +204,7 @@ fn queried(held: Held) -> Result<Entry, Error> {
         Held::Escaped => {
             store(&mut f, input, local);
             let i64t = f.module().int(64);
-            let bits = f.push(
-                i64t,
-                InstKind::Cast {
-                    op: CastOp::PtrToInt,
-                    v: local,
-                },
-            );
+            let bits = f.push(i64t, InstKind::cast(CastOp::PtrToInt, local));
             let three = f.module().const_int(i32t, 3);
             let o = f.push(
                 dev,
@@ -259,17 +229,10 @@ fn queried(held: Held) -> Result<Entry, Error> {
                 src: AddrSpace::Thread,
                 len: Elem::I64,
                 volatile: false,
+                overlaps: false,
             };
-            let object = |f: &mut FunctionBuilder<'_>| {
-                f.push(
-                    thread,
-                    InstKind::Alloca {
-                        ty: fields,
-                        count: one,
-                        align: None,
-                    },
-                )
-            };
+            let object =
+                |f: &mut FunctionBuilder<'_>| f.push(thread, InstKind::alloca(fields, one, None));
             // Byte `k` of `base`.
             let byte = |f: &mut FunctionBuilder<'_>, base: Value, k: u64| {
                 let k = f.module().const_int(i64t, k);
@@ -367,23 +330,8 @@ fn queried(held: Held) -> Result<Entry, Error> {
                     let a = insert(&mut f, pair, None, input, 0);
                     let b = insert(&mut f, pair, None, other, 0);
                     let word = load(&mut f, i32t, arg(1));
-                    let c = f.push(
-                        i1,
-                        InstKind::ICmp {
-                            pred: IntPredicate::Ne,
-                            a: word,
-                            b: zero,
-                        },
-                    );
-                    f.push(
-                        pair,
-                        InstKind::Select {
-                            c,
-                            t: a,
-                            f: b,
-                            fmf: FastMath::NONE,
-                        },
-                    )
+                    let c = f.push(i1, InstKind::icmp(IntPredicate::Ne, word, zero));
+                    f.push(pair, InstKind::select(c, a, b))
                 }
                 Held::FieldNullable => {
                     let either = pick(&mut f, input, null);
@@ -412,15 +360,7 @@ fn queried(held: Held) -> Result<Entry, Error> {
     store(&mut f, x, arg(0));
     for (k, callee) in queries.into_iter().enumerate() {
         let b = call(&mut f, i1, callee, &[p]);
-        let v = f.push(
-            f32t,
-            InstKind::Select {
-                c: b,
-                t: yes,
-                f: no,
-                fmf: FastMath::NONE,
-            },
-        );
+        let v = f.push(f32t, InstKind::select(b, yes, no));
         let k = f.module().const_int(i32t, k as u64 + 1);
         let o = f.push(
             dev,
@@ -547,9 +487,52 @@ fn a_query_of_a_variable_or_null_is_the_condition_that_picks() {
     }
 }
 
+/// A device or a thread pointer, as word 0 of `in` picks, is read by one load a space, each in an
+/// arm of a branch on which it is, never both; the queries are the run's.
 #[test]
-fn a_generic_pointer_of_two_spaces_or_of_memory_is_refused() {
-    assert!(refused(queried(Held::Mixed), GenericPointer::TwoSpaces));
+fn a_generic_pointer_of_two_spaces_is_read_in_the_arm_of_its_space() {
+    let e = queried(Held::Mixed).unwrap_or_else(|e| panic!("{e}"));
+    let text = body_text(&e);
+    assert!(!names_generic(&e), "{text}");
+    let body = e.module.func(e.func).unwrap().body.as_ref().unwrap();
+    let reads = |at: BlockId| {
+        let block = body.blocks.get(at).unwrap();
+        let load = |i: InstId| match body.insts.get(i).map(|i| &i.kind) {
+            Some(InstKind::Load { ptr, .. }) => body.value_ty(e.module.consts(), &[], *ptr),
+            _ => None,
+        };
+        block.inst_ids().filter_map(load).collect::<Vec<_>>()
+    };
+    let arms: Vec<Vec<TypeId>> = body
+        .blocks
+        .ids()
+        .filter_map(|b| match body.terminator(b).map(|t| &t.kind) {
+            Some(InstKind::CondBr { t, f, .. }) => Some([reads(*t), reads(*f)]),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let [device, thread] = &arms[..] else {
+        panic!("one branch: {text}");
+    };
+    let space = |t: &TypeId| match e.module.types().get(*t) {
+        Some(Type::Ptr { space }) => *space,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        matches!(&device[..], [t] if space(t) == AddrSpace::Device)
+            && matches!(&thread[..], [t] if space(t) == AddrSpace::Thread),
+        "{text}"
+    );
+    assert_eq!(stored(&e), [None, None, None], "{text}");
+}
+
+#[test]
+fn a_generic_pointer_of_two_spaces_in_memory_or_of_memory_is_refused() {
+    assert!(refused(
+        queried(Held::MixedStored),
+        GenericPointer::TwoSpaces
+    ));
     assert!(refused(queried(Held::AnySlot), GenericPointer::TwoSpaces));
     assert!(refused(queried(Held::Overwritten), GenericPointer::Memory));
     assert!(refused(queried(Held::Escaped), GenericPointer::Memory));

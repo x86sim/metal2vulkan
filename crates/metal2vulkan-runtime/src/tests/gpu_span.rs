@@ -3,58 +3,93 @@
 //! `gpu_start_time..gpu_end_time`, as a Mac reports it (an upload sits between a command buffer's
 //! scheduling and its GPU start there).
 
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+use std::time::Duration;
+
 use crate::times::{Stamped, Ticks};
 
-/// Whether the pair of `later`, a command buffer, starts at or after that of `earlier`, a copy-in
-/// or another command buffer, ends, on the GPU's counter and across its wrap ([`Ticks::nanos`]):
-/// equal stamps count as after.
+/// Whether the pair of `later`, a command buffer, starts at or after that of `earlier`, another
+/// one, ends, on the GPU's counter and across its wrap ([`Ticks::nanos`]): equal stamps count as
+/// after.
 pub(crate) fn starts_after(ticks: &Ticks, earlier: Stamped, later: Stamped) -> bool {
     ticks.nanos(earlier.end, later.start) >= 0.0
 }
 
-/// [`starts_after`] holds for a start after the copy-in's end, at it, and past the counter's wrap,
-/// and fails for a start before it, the case the device test exists to catch.
+/// [`starts_after`] holds for a start after the earlier one's end, at it, and past the counter's
+/// wrap, and fails for a start before it, the case the device test exists to catch.
 #[test]
-fn a_start_before_the_copy_in_s_end_fails_the_ordering() {
+fn a_start_before_the_earlier_end_fails_the_ordering() {
     let ticks = Ticks::new(52.083_332, 36);
     let top = (1u64 << 36) - 1;
-    let pair = |own, start, end| Stamped { own, start, end };
-    let copy_in = pair(true, 900, 1000);
-    assert!(starts_after(&ticks, copy_in, pair(false, 1053, 1100)));
-    assert!(starts_after(&ticks, copy_in, pair(false, 1000, 1100)));
-    assert!(!starts_after(&ticks, copy_in, pair(false, 999, 1100)));
-    assert!(starts_after(
-        &ticks,
-        pair(true, top - 20, top - 10),
-        pair(false, 5, 9)
-    ));
-    assert!(!starts_after(
-        &ticks,
-        pair(true, 0, 5),
-        pair(false, top - 10, top - 5)
-    ));
+    let pair = |start, end| Stamped { start, end };
+    let earlier = pair(900, 1000);
+    assert!(starts_after(&ticks, earlier, pair(1053, 1100)));
+    assert!(starts_after(&ticks, earlier, pair(1000, 1100)));
+    assert!(!starts_after(&ticks, earlier, pair(999, 1100)));
+    assert!(starts_after(&ticks, pair(top - 20, top - 10), pair(5, 9)));
+    assert!(!starts_after(&ticks, pair(0, 5), pair(top - 10, top - 5)));
+}
+
+/// The most times [`settled`] measures.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+const MEASURES: usize = 8;
+
+/// The shortest of the times `once` answers, asked again until the two shortest lie within a quarter
+/// of each other, at most [`MEASURES`] times. Other work on the host or the GPU makes a time longer
+/// and never shorter, so one stalled answer does not stand for the work.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) fn settled(mut once: impl FnMut() -> Duration) -> Duration {
+    let (mut least, mut next) = (once(), Duration::MAX);
+    for _ in 1..MEASURES {
+        if next <= least + least / 4 {
+            break;
+        }
+        let took = once();
+        (least, next) = (least.min(took), next.min(least.max(took)));
+    }
+    least
+}
+
+/// A stall in one answer, or in most of them, is not what [`settled`] answers, and it asks no more
+/// than its bound.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+#[test]
+fn a_stalled_time_does_not_stand_for_the_work() {
+    let of = |millis: &[u64]| {
+        let mut asked = 0;
+        let least = settled(|| {
+            asked += 1;
+            Duration::from_millis(millis[asked - 1])
+        });
+        (least.as_millis(), asked)
+    };
+    assert_eq!(of(&[10, 11]), (10, 2));
+    assert_eq!(of(&[3000, 10, 11]), (10, 3));
+    assert_eq!(of(&[10, 3000, 11]), (10, 3));
+    assert_eq!(of(&[3000, 900, 400, 10, 200, 11]), (10, 6));
+    assert_eq!(of(&[1280, 640, 320, 160, 80, 40, 20, 10]), (10, MEASURES));
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::device::lock;
     use crate::tests::command::on_device::{
-        each_device, each_device_in_both_forms, finished, Arena,
+        each_device, each_device_in_both_forms, finished, ran, Arena,
     };
     use crate::tests::compute::on_device::step;
-    use crate::tests::labels::Label;
     use crate::tests::managed::on_device::new_managed;
+    use crate::tests::skips::other_form;
     use crate::{
         Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState, Device,
         DispatchType, MemoryClass,
     };
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     /// The words of a long command buffer's buffer, each dispatch's grid: 64 MiB.
     pub(crate) const WORDS: u32 = 1 << 24;
 
     /// The most dispatches a long command buffer holds, on the fastest device.
-    const MOST: u64 = 20_000;
+    pub(crate) const MOST: u64 = 20_000;
 
     /// The dispatches whose time from commit to completion sizes a long command buffer: enough
     /// that the commit's and the completion's own latency are a small part of it.
@@ -63,6 +98,10 @@ pub(crate) mod on_device {
     /// The bytes of the Managed range named ahead of the short command buffer: 256 MiB, which a
     /// Thunderbolt link copies in about 130 ms.
     const NAMED: u64 = 256 << 20;
+
+    /// Nanoseconds a copy of [`NAMED`] bytes takes at least: 268 GB each second, more than a
+    /// device's link or a unified device's memory copies.
+    const LEAST_COPY: u64 = 1_000_000;
 
     /// A Private buffer of [`WORDS`] words.
     pub(crate) fn words(device: &Device) -> Buffer {
@@ -93,11 +132,45 @@ pub(crate) mod on_device {
         command_buffer
     }
 
-    /// The dispatches of [`long`] over [`WORDS`] that take about `nanos` on `queue`'s device, from
-    /// the host time [`PROBE`] take from their commit to their completion (a command buffer's GPU
-    /// times cannot size it: Vulkan lets a timestamp be written at any stage logically later than
-    /// the one named). A first command buffer of one dispatch runs before it, so nothing a first
-    /// use waits for is timed.
+    /// The host time [`PROBE`] dispatches of [`long`] over [`WORDS`] take on `queue`'s device from
+    /// their commit to their completion, [`settled`](super::settled) (a command buffer's GPU times
+    /// cannot tell it: Vulkan lets a timestamp be written at any stage logically later than the one
+    /// named, so a command buffer's start and end may read as one instant, as KosmicKrisp's do for
+    /// one compute encoder's work). A first command buffer of one dispatch runs before it, so
+    /// nothing a first use waits for is timed.
+    pub(crate) fn probed(
+        name: &str,
+        queue: &CommandQueue,
+        state: &ComputePipelineState,
+        buffer: &Buffer,
+    ) -> Duration {
+        let first = long(queue, state, buffer, 1, WORDS);
+        first.commit().expect("a commit");
+        finished(name, &first);
+        super::settled(|| {
+            let probe = long(queue, state, buffer, PROBE, WORDS);
+            let began = Instant::now();
+            probe.commit().expect("a commit");
+            finished(name, &probe);
+            let took = began.elapsed();
+            assert_eq!(
+                probe.status(),
+                CommandBufferStatus::Completed,
+                "{name}: the probe's status, its error {:?}",
+                probe.error()
+            );
+            took
+        })
+    }
+
+    /// The dispatches that take about `nanos`, where [`PROBE`] of them take `took`.
+    pub(crate) fn dispatches_in(nanos: u64, took: Duration) -> u64 {
+        let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        (nanos * PROBE).div_ceil(took.max(1)).clamp(8, MOST)
+    }
+
+    /// The dispatches of [`long`] over [`WORDS`] that take about `nanos` on `queue`'s device
+    /// ([`probed`]).
     pub(crate) fn dispatches_for(
         name: &str,
         queue: &CommandQueue,
@@ -105,40 +178,24 @@ pub(crate) mod on_device {
         buffer: &Buffer,
         nanos: u64,
     ) -> u64 {
-        let first = long(queue, state, buffer, 1, WORDS);
-        first.commit().expect("a commit");
-        finished(name, &first);
-        let probe = long(queue, state, buffer, PROBE, WORDS);
-        let began = Instant::now();
-        probe.commit().expect("a commit");
-        finished(name, &probe);
-        let took = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        assert_eq!(
-            probe.status(),
-            CommandBufferStatus::Completed,
-            "{name}: the probe's status, its error {:?}",
-            probe.error()
-        );
-        (nanos * PROBE).div_ceil(took.max(1)).clamp(8, MOST)
+        dispatches_in(nanos, probed(name, queue, state, buffer))
     }
 
     /// A Managed buffer's copy-in is outside the GPU span of the command buffer it goes ahead of:
     /// a command buffer of one small dispatch over a Managed buffer whose [`NAMED`] bytes were
-    /// named before its commit starts, on the GPU's own counter, at or after its copy-in ends
-    /// ([`starts_after`](super::starts_after), over the pairs the completion thread read,
-    /// `Core::stamped`). A start written before the copy-in ends puts the upload inside it. The
-    /// spans' lengths are not compared: beside other work on the GPU a short command buffer's span
-    /// stretches past its copy-in's while its start stays after the copy-in's end. Equal stamps
-    /// pass, as a driver that samples at encoder boundaries gives them (the runtime README's known
-    /// gaps, "Mesa's Apple-GPU driver"). Only where the Managed buffer has a device copy.
+    /// named before its commit starts at least [`LEAST_COPY`] after the host time its submission
+    /// was made (its kernel end), the copy lying between the two. A start written before the
+    /// copy-in puts the copy inside the span and lies next to the kernel end. The span's length is
+    /// printed and not compared: beside other work on the GPU a short command buffer's span
+    /// stretches past its copy-in's while its start stays after the copy-in's end. Only where the
+    /// Managed buffer has a device copy.
     #[test]
     fn every_device_leaves_a_copy_in_out_of_the_gpu_span_it_goes_ahead_of() {
-        each_device_in_both_forms(Label::CopyInOutsideTheSpan, |name, _, device| {
+        each_device_in_both_forms(|name, _, device| {
             if device.has_unified_memory() {
-                println!("copy-in outside the span: {name}: unified, no copy-in");
+                other_form(name, "unified memory: no copy of a Managed buffer");
                 return;
             }
-            let core = device.core();
             let cpu = (device.take_block(MemoryClass::Shared, NAMED))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let managed = (new_managed(&device, cpu.id, 0, NAMED, 0))
@@ -149,30 +206,20 @@ pub(crate) mod on_device {
             let warm = long(&queue, &state, &managed, 1, 64);
             warm.commit().expect("a commit");
             finished(name, &warm);
-            lock(&core.stamped).clear();
             (managed.did_modify_range(0, NAMED)).unwrap_or_else(|error| panic!("{name}: {error}"));
             let short = long(&queue, &state, &managed, 1, 64);
-            short.commit().expect("a commit");
-            finished(name, &short);
-            assert_eq!(short.error(), None, "{name}");
-            let pairs = lock(&core.stamped).clone();
-            assert_eq!(
-                pairs.iter().map(|pair| pair.own).collect::<Vec<_>>(),
-                [true, false],
-                "{name}: the copy-in's pair, then the command buffer's, both read: {pairs:?}"
-            );
-            let (copy_in, command_buffer) = (pairs[0], pairs[1]);
-            let after = core.ticks.nanos(copy_in.end, command_buffer.start);
+            ran(name, &short);
+            let after = (short.gpu_start_time()).saturating_sub(short.kernel_end_time());
             println!(
-                "copy-in outside the span: {name}: copy-in {} us, command buffer {} us, its start \
-                 {after} ns after the copy-in's end ({pairs:?})",
-                core.ticks.span(copy_in.start, copy_in.end) / 1000,
-                core.ticks.span(command_buffer.start, command_buffer.end) / 1000,
+                "copy-in outside the span: {name}: command buffer {} us, its start {} us after \
+                 its kernel end, the copy-in between them",
+                (short.gpu_end_time() - short.gpu_start_time()) / 1000,
+                after / 1000,
             );
             assert!(
-                super::starts_after(&core.ticks, copy_in, command_buffer),
-                "{name}: the command buffer starts {} ns before its copy-in ends",
-                -after
+                after >= LEAST_COPY,
+                "{name}: the command buffer starts {after} ns after its kernel end, less than its \
+                 copy-in of {NAMED} bytes takes"
             );
             drop((warm, short, managed, queue));
             (device.release_block(cpu)).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -185,7 +232,7 @@ pub(crate) mod on_device {
     /// times may overlap where a placement moves the pairing of the clocks (`Calibration::place`).
     #[test]
     fn every_device_starts_a_command_buffer_after_the_one_before_it_ends() {
-        each_device(Label::StartAfterTheOneBefore, |name, _, device| {
+        each_device(|name, _, device| {
             let state = step(&device);
             let buffer = words(&device);
             let queue = device.new_command_queue(4).expect("a queue");
@@ -199,8 +246,7 @@ pub(crate) mod on_device {
             finished(name, &first);
             finished(name, &second);
             let core = device.core();
-            let stamped = lock(&core.stamped).clone();
-            let pairs: Vec<_> = stamped.into_iter().filter(|pair| !pair.own).collect();
+            let pairs = lock(&core.stands.stamped).clone();
             let &[.., earlier, later] = pairs.as_slice() else {
                 panic!("{name}: two command buffers' timestamps: {pairs:?}");
             };

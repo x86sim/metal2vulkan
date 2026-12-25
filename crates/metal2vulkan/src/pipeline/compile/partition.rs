@@ -25,12 +25,10 @@
 //! `air.all` and `air.any` of a boolean vector (a thread's own vector), and `quad_is_helper_thread`
 //! and `simd_is_helper_thread`, which no kernel thread is.
 
-use std::collections::BTreeSet;
-
 use crate::air;
 use crate::air::abi::{Builtin, ParamRole, Stage as AbiStage};
 use crate::air::intrinsics::{AirIntrinsic, Fragment, Sync, ThreadScope};
-use crate::air::ir::{AddrSpace, Callee, InstKind, Type, Value};
+use crate::air::ir::{AddrSpace, Callee, InstKind, Type};
 
 /// Whether kernel `e` observes its threadgroup partition (see the module). Any other stage, and an
 /// entry without a body, observes it.
@@ -50,7 +48,6 @@ pub(crate) fn observes(e: &air::Entry) -> bool {
         return true;
     }
     let types = e.module.types();
-    let mut read = BTreeSet::new();
     for inst in body.insts.values() {
         if matches!(types.get(inst.ty), Some(Type::Ptr { space }) if partitioned(*space)) {
             return true;
@@ -60,12 +57,8 @@ pub(crate) fn observes(e: &air::Entry) -> bool {
                 return true;
             }
         }
-        inst.kind.for_each_value(|v| {
-            if let Value::Arg(a) = v {
-                read.insert(a.raw());
-            }
-        });
     }
+    let read = crate::lower::users::params_used(body);
     let mut params = e.ep.params.iter().filter(|b| read.contains(&b.param));
     params.any(|b| role_observes(&b.role))
 }
@@ -154,6 +147,7 @@ fn call_observes(callee: &Callee) -> bool {
         | AirIntrinsic::SimdMatrix(_)
         | AirIntrinsic::Imageblock(_)
         | AirIntrinsic::AsyncCopy(_)
+        | AirIntrinsic::GroupCopy(_)
         | AirIntrinsic::Derivative(_)
         | AirIntrinsic::Fragment(
             Fragment::Discard
@@ -173,8 +167,11 @@ fn call_observes(callee: &Callee) -> bool {
         | AirIntrinsic::Math(_)
         | AirIntrinsic::Convert(_)
         | AirIntrinsic::Pack(_)
+        | AirIntrinsic::Interleave(_)
         | AirIntrinsic::Coherent(_)
         | AirIntrinsic::VectorData(_)
+        | AirIntrinsic::Shuffle(_)
+        | AirIntrinsic::OpenClMath(_)
         | AirIntrinsic::PointerSpace(_)
         | AirIntrinsic::Texture(_)
         | AirIntrinsic::Sampler(_)
@@ -193,9 +190,7 @@ fn call_observes(callee: &Callee) -> bool {
 mod tests {
     use crate::budget::{Budget, Meter};
     use crate::library::FunctionConstantValues;
-    use crate::pipeline::testing::{
-        compile, llvm_assemble_text, profile, specialized_entry, AssembleError,
-    };
+    use crate::pipeline::testing::{compile, llvm_assemble_text, profile, specialized_entry};
 
     /// A kernel `k` of `device uint *out [[buffer(0)]]` and the builtin `air.<builtin>` as a
     /// `uint`, with `extra` parameters and their metadata, `globals`, a `body` that defines `%v`
@@ -256,22 +251,10 @@ entry:
         }
 
         /// The kernel's bitcode, assembled straight out of memory: the text goes down a pipe
-        /// into `llvm-as` and the bitcode comes back, so this helper writes no file and has
-        /// nothing to clean up. It used to assemble through `k.ll` in a directory under the OS
-        /// temp directory and remove only the inner of the two directories it made, leaving
-        /// `<temp>/m2v-partition-<pid>-<name>-<thread>` behind for every kernel of every test here
-        /// (`the_bitcode_helper_leaves_nothing_under_the_temp_directory`).
-        fn bitcode(&self, name: &str) -> Option<Vec<u8>> {
-            match llvm_assemble_text(&self.text()) {
-                Ok(b) => Some(b),
-                Err(AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED: {why}");
-                    None
-                }
-                Err(AssembleError::Rejected(why)) => {
-                    panic!("llvm-as rejected {name}: {why}\n{}", self.text())
-                }
-            }
+        /// into `llvm-as` and the bitcode comes back, so this helper writes no file and has nothing
+        /// to clean up (`the_bitcode_helper_leaves_nothing_under_the_temp_directory`).
+        fn bitcode(&self) -> Vec<u8> {
+            llvm_assemble_text(&self.text())
         }
     }
 
@@ -279,13 +262,9 @@ entry:
         profile("lavapipe").expect("profile")
     }
 
-    /// **Making a kernel's bitcode leaves nothing under the OS temp directory.** The helper used
-    /// to write `k.ll` into `<temp>/m2v-partition-<pid>-<name>-<thread>/<name>` and remove only
-    /// the inner directory, so every kernel of every test in this module left the outer one
-    /// behind -- on a machine whose disk writes the owner has asked twice to cut, and against
-    /// AGENTS.md's rule that scratch goes as soon as the tool is done with it. The fix is that
-    /// there is no file: restore the file-and-`remove_dir_all` body and this test fails naming the
-    /// directory it finds.
+    /// **Making a kernel's bitcode leaves nothing under the OS temp directory.** AGENTS.md: scratch
+    /// goes as soon as the tool is done with it. A helper that assembled through a file in a
+    /// directory of its own there, named by this prefix, would leave it to be found.
     ///
     /// The prefix carries this process's id, so the check sees this process's leftovers and never
     /// another run's.
@@ -303,7 +282,7 @@ entry:
                 .collect()
         };
 
-        let _ = PLAIN.bitcode("leaves-nothing-behind");
+        let _ = PLAIN.bitcode();
 
         let left = ours();
         assert!(
@@ -314,7 +293,7 @@ entry:
 
     /// Whether kernel `k`'s specialized entry observes its partition.
     fn observes(name: &str, k: &Kernel<'_>) -> Option<bool> {
-        let bc = k.bitcode(name)?;
+        let bc = k.bitcode();
         let mut m = Meter::new(&Budget::default());
         let none = FunctionConstantValues::defaults();
         let e = specialized_entry(&bc, "k", &none, &[], &mut m)
@@ -562,9 +541,7 @@ entry:
                 false,
             ),
         ] {
-            let Some(bc) = k.bitcode(name) else {
-                return;
-            };
+            let bc = k.bitcode();
             let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(a.kernel.partition_oblivious, want, "{name}");
         }

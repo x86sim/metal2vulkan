@@ -30,13 +30,11 @@
 //!
 //! A draw calls through its vertex and its fragment function's tables the same way, through the
 //! owned fixtures `vft_vertex_caller` and `vft_fragment_caller`.
-//!
-//! `llvm-as` assembles the fixtures; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished, Arena};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{dispatched, each_device, ran, Arena};
+    use crate::tests::draw::on_device::fixture;
     use crate::{
         Buffer, ColorAttachmentDescriptor, ComputeCommandEncoder, ComputePipelineDescriptor,
         DispatchType, DrawInputCause, Error, FunctionDescriptor, FunctionHandle, Gap, Library,
@@ -46,25 +44,12 @@ mod on_device {
         VisibleFunctionTable, VisibleFunctionTableDescriptor,
     };
     use metal2vulkan::pipeline::{LinkedFunctions, Stage};
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
 
     /// The threads of each dispatch, and the words each writes.
     const THREADS: u32 = 12;
 
     /// A function a table entry calls, as the CPU computes it.
     type Op = fn(u32, u32) -> u32;
-
-    /// The library of the engine fixture `fixture.ll`, or None where `llvm-as` is missing.
-    fn library(fixture: &str) -> Option<Library> {
-        match llvm_assemble(&engine_dir().join(format!("{fixture}.ll"))) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{fixture}: {error:?}"),
-        }
-    }
 
     /// The words of `buffer`, read once its writer completed.
     fn words(buffer: &Buffer) -> Vec<u32> {
@@ -105,12 +90,10 @@ mod on_device {
 
     #[test]
     fn every_device_calls_the_function_each_entry_of_a_table_holds() {
-        let (Some(caller), Some(functions)) = (
-            library("visible_table_caller"),
-            library("visible_table_functions"),
-        ) else {
-            return;
-        };
+        let (caller, functions) = (
+            fixture("visible_table_caller"),
+            fixture("visible_table_functions"),
+        );
         let function = |name: &str| functions.function(name).expect(name);
         let linked = LinkedFunctions::new()
             .with_function(function("table_add"))
@@ -124,7 +107,7 @@ mod on_device {
         ));
         let add: Op = |a, b| a + b;
         let mul: Op = |a, b| a * b;
-        each_device(Label::FunctionTables, |name, _, device| {
+        each_device(|name, _, device| {
             assert!(device.supports_function_pointers(), "{name}");
             let state = (device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers))
@@ -196,9 +179,7 @@ mod on_device {
             encoder.end_encoding();
             // Set after the encoding, before the commit: the entry the dispatch calls.
             late.set_function(h_mul, 1).expect("entry 1");
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let expect = [
                 expected(&[Some(add), Some(mul)]),
                 expected(&[Some(mul), Some(add)]),
@@ -223,13 +204,11 @@ mod on_device {
     /// answers none.
     #[test]
     fn every_device_calls_through_the_tables_of_a_draw() {
-        let (Some(vertices), Some(fragments), Some(functions)) = (
-            library("vft_vertex_caller"),
-            library("vft_fragment_caller"),
-            library("visible_table_functions"),
-        ) else {
-            return;
-        };
+        let (vertices, fragments, functions) = (
+            fixture("vft_vertex_caller"),
+            fixture("vft_fragment_caller"),
+            fixture("visible_table_functions"),
+        );
         let function = |name: &str| functions.function(name).expect(name);
         let linked = LinkedFunctions::new()
             .with_function(function("table_add"))
@@ -255,7 +234,7 @@ mod on_device {
         commands.support_indirect_command_buffers = true;
         let add: Op = |a, b| a + b;
         let mul: Op = |a, b| a * b;
-        each_device(Label::FunctionTablesDrawn, |name, _, device| {
+        each_device(|name, _, device| {
             assert!(device.supports_function_pointers_from_render(), "{name}");
             // No command of an indirect command buffer binds a table.
             let refused =
@@ -345,9 +324,7 @@ mod on_device {
                 encoder.end_encoding();
                 // Set after the encoding, before the commit: the entry the draw calls.
                 late.set_function(h_add, 0).expect("entry 0");
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{case}");
+                ran(&case, &command_buffer);
                 let expect = [
                     expected(&[Some(add), Some(mul)]),
                     expected(&[Some(mul), Some(add)]),
@@ -367,12 +344,10 @@ mod on_device {
     fn every_device_calls_through_a_table_placed_in_a_block() {
         /// The words' offset in their block.
         const AT: u64 = 256;
-        let (Some(caller), Some(functions)) = (
-            library("visible_table_caller"),
-            library("visible_table_functions"),
-        ) else {
-            return;
-        };
+        let (caller, functions) = (
+            fixture("visible_table_caller"),
+            fixture("visible_table_functions"),
+        );
         let function = |name: &str| functions.function(name).expect(name);
         let linked = LinkedFunctions::new()
             .with_function(function("table_add"))
@@ -383,7 +358,7 @@ mod on_device {
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(kernel).with_linked(linked),
         ));
-        each_device(Label::FunctionTablesPlaced, |name, _, device| {
+        each_device(|name, _, device| {
             let state = (device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -410,18 +385,10 @@ mod on_device {
             let called = |table: &VisibleFunctionTable| {
                 let mut arena = Arena::new(&device);
                 let out = arena.buffer();
-                let queue = device.new_command_queue(1).expect("a queue");
-                let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
-                    .expect("an encoder");
-                encoder
-                    .set_compute_pipeline_state(&state)
-                    .expect("the state");
-                dispatch(&mut encoder, &out, Some(table));
-                encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}");
+                dispatched(name, &device, &state, |encoder| {
+                    dispatch(encoder, &out, Some(table));
+                    Ok(())
+                });
                 words(&out)
             };
             assert_eq!(
@@ -530,14 +497,12 @@ mod on_device {
 
     #[test]
     fn every_device_calls_through_the_table_an_argument_buffer_holds() {
-        let (Some(caller), Some(functions)) = (
-            library("uni_argument_tables"),
-            library("visible_table_functions"),
-        ) else {
-            return;
-        };
+        let (caller, functions) = (
+            fixture("uni_argument_tables"),
+            fixture("visible_table_functions"),
+        );
         let function = |name: &str| functions.function(name).expect(name);
-        each_device(Label::FunctionTablesById, |name, _, device| {
+        each_device(|name, _, device| {
             let mut arena = Arena::new(&device);
             // Each case's state, the state's own tables, the argument buffer, and what it writes.
             let made = BY_ID.map(|(kernel, first, _, at)| {
@@ -588,9 +553,7 @@ mod on_device {
                 (encoder.dispatch_threads([THREADS, 1, 1], [THREADS, 1, 1])).expect("a dispatch");
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             for ((kernel, _, k, at), (.., out)) in BY_ID.into_iter().zip(&made) {
                 let expect: Vec<u32> = (0..THREADS).map(|t| by_id(kernel, k, at, t)).collect();
                 assert_eq!(words(out), expect, "{name}: {kernel} through {at:?}");
@@ -613,12 +576,10 @@ mod on_device {
 
     #[test]
     fn every_device_calls_what_a_visible_function_returns_inside_a_struct() {
-        let (Some(caller), Some(functions)) = (
-            library("struct_call_caller"),
-            library("struct_call_functions"),
-        ) else {
-            return;
-        };
+        let (caller, functions) = (
+            fixture("struct_call_caller"),
+            fixture("struct_call_functions"),
+        );
         let function = |name: &str| functions.function(name).expect(name);
         let names = [
             "struct_add",
@@ -627,7 +588,7 @@ mod on_device {
             "held_table",
             "no_table",
         ];
-        each_device(Label::FunctionTablesReturned, |name, _, device| {
+        each_device(|name, _, device| {
             let mut arena = Arena::new(&device);
             let kernels = [
                 "held_call_dispatch",
@@ -669,9 +630,7 @@ mod on_device {
                 (encoder.dispatch_threads([THREADS, 1, 1], [THREADS, 1, 1])).expect("a dispatch");
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             for (at, (_, _, out)) in made.iter().enumerate() {
                 let expect: Vec<u32> = (0..THREADS).map(|tid| returned(tid)[at]).collect();
                 assert_eq!(words(out), expect, "{name}: {}", kernels[at]);

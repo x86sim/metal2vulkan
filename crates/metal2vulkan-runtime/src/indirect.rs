@@ -22,8 +22,11 @@
 //! `maxDrawIndirectCount` takes ([`RecordDraws`]). A multi-draw changes no push constant and no
 //! index buffer between its draws, so the state's functions, lowered under
 //! `VariantKey::indirect_records`, read their command's buffers from its record, and an indexed
-//! command's indices from the buffer its record names. A direct draw with such a state reads a
-//! record of zeros, or for patches one that holds its own addresses ([`direct_record`]).
+//! command's indices from the buffer its record names. Commands of indexed strips have one index
+//! buffer in common ([`CommandDraw::Strips`]), which the execution binds, and are drawn through it
+//! by `vkCmdDrawIndexedIndirect` or `vkCmdDrawIndexedIndirectCount`, so that they restart. A direct
+//! draw with such a state reads a record of zeros, or for patches one that holds its own addresses
+//! ([`direct_record`]).
 //!
 //! A new buffer's commands, and the commands a reset names
 //! ([`BlitCommandEncoder::reset_commands_in_buffer`](crate::BlitCommandEncoder::reset_commands_in_buffer)),
@@ -40,11 +43,11 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
-use metal2vulkan::metal::{IndexType, TessellationControlPointIndexType};
-use metal2vulkan::pipeline::IndirectDrawLayout;
+use metal2vulkan::metal::TessellationControlPointIndexType;
+use metal2vulkan::pipeline::{ExecutionCounts, IndirectDrawLayout};
 
 use crate::blit::{buffer_to_buffer, BufferChunks, Span};
 use crate::buffer::heap_buffer_size_and_align;
@@ -55,16 +58,69 @@ use crate::device::{lock, Core};
 use crate::dgc::{self, Dgc};
 use crate::encoded::Encoded;
 use crate::error::{Error, Gap, IndirectCommandsKind, Refusal, ZerosRefused};
-use crate::fault::RangeKind;
 use crate::floor::IndirectCommandLimits;
 use crate::kernel_map::Lru;
 use crate::memory::{self, Block, BlockCaptureInfo, BlockId};
+use crate::own_buffer::{OwnBuffer, OwnKind};
 use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
 use crate::record::{self, Reach};
 use crate::render::{DrawPlace, Draws, RenderCompiled, VERTEX};
 use crate::ring::Placed;
 use crate::submit::Held;
 use crate::{Device, MemoryClass, SizeAndAlign};
+
+/// Where the count kernel (`metal2vulkan::pipeline::OwnKernel::ExecutionCounts`) wrote the counts
+/// of an execution's parts: in parameter blocks one after another in the command buffer's ring,
+/// each of [`block`](Self::block) parts but the last, each with a dispatch of its own.
+#[derive(Clone, Copy)]
+pub(crate) struct PartCounts {
+    /// The first block.
+    blocks: Placed,
+    /// The parts of a block.
+    each: u32,
+    /// The part these counts begin at.
+    first: u32,
+}
+
+impl PartCounts {
+    /// The counts that the kernel writes from `blocks` on, of `each` parts a block.
+    pub(crate) fn new(blocks: Placed, each: u32) -> PartCounts {
+        PartCounts {
+            blocks,
+            each,
+            first: 0,
+        }
+    }
+
+    /// The most parts of a block on a device whose `maxComputeWorkGroupCount` is `groups`, a
+    /// workgroup a part: an odd number, so that the next block starts at a multiple of 8, as the
+    /// kernel reads it.
+    pub(crate) const fn block(groups: u32) -> u32 {
+        const _: () = assert!(ExecutionCounts::COUNTS_AT % 8 == 4);
+        (groups - 1) | 1
+    }
+
+    /// The device address of the block that holds part `part`.
+    pub(crate) fn block_of(&self, part: u32) -> u64 {
+        let bytes = u64::from(ExecutionCounts::COUNTS_AT) + 4 * u64::from(self.each);
+        self.blocks.address + u64::from((self.first + part) / self.each) * bytes
+    }
+
+    /// Where part `part`'s count lies.
+    pub(crate) fn of(&self, part: u32) -> Placed {
+        let at = self.block_of(part) - self.blocks.address;
+        let within = 4 * u64::from((self.first + part) % self.each);
+        (self.blocks).past(at + u64::from(ExecutionCounts::COUNTS_AT) + within)
+    }
+
+    /// The counts from part `part` on.
+    pub(crate) fn past(&self, part: u32) -> PartCounts {
+        PartCounts {
+            first: self.first + part,
+            ..*self
+        }
+    }
+}
 
 /// The most templates of reset commands a device keeps, one per record layout.
 pub(crate) const TEMPLATES: usize = 16;
@@ -252,6 +308,25 @@ pub(crate) enum CommandDraw {
     /// `MTLIndirectCommandTypeDrawIndexedPatches`: as [`CommandDraw::Patches`], the control-point
     /// indices' address pushed too.
     IndexedPatches,
+    /// [`CommandDraw::Indexed`] of strips the CPU encoded: no index buffer token, as the
+    /// execution binds the commands' one index buffer
+    /// ([`StripIndices`](crate::command_states::StripIndices)). None of Metal's types: what an
+    /// execution of indexed strips runs in the indexed draws' stead ([`of_strips`]).
+    Strips,
+}
+
+/// The kinds an execution of indexed strips runs over each command in the stead of `kinds`: none
+/// of the strips where their index buffer is gone (`bound` false).
+pub(crate) fn of_strips(kinds: &'static [CommandDraw], bound: bool) -> &'static [CommandDraw] {
+    match (kinds, bound) {
+        ([CommandDraw::Plain, CommandDraw::Indexed], true) => {
+            &[CommandDraw::Plain, CommandDraw::Strips]
+        }
+        ([CommandDraw::Indexed], true) => &[CommandDraw::Strips],
+        ([CommandDraw::Plain, CommandDraw::Indexed], false) => &[CommandDraw::Plain],
+        ([CommandDraw::Indexed], false) => &[],
+        _ => kinds,
+    }
 }
 
 impl CommandDraw {
@@ -274,9 +349,10 @@ impl CommandDraw {
     pub(crate) fn place(self, records: IndirectDrawLayout) -> u32 {
         match self {
             CommandDraw::Plain => records.plain_draw(),
-            CommandDraw::Indexed | CommandDraw::Patches | CommandDraw::IndexedPatches => {
-                records.draw()
-            }
+            CommandDraw::Indexed
+            | CommandDraw::Patches
+            | CommandDraw::IndexedPatches
+            | CommandDraw::Strips => records.draw(),
         }
     }
 }
@@ -383,6 +459,17 @@ impl CommandDraws {
     }
 }
 
+/// A buffer as [`Encoded`] names one whose commands the CPU set: it keeps nothing.
+pub(crate) struct WeakCommands(Weak<IcbInner>);
+
+impl WeakCommands {
+    /// The buffer, while a handle, or a command buffer that uses it and has not committed, keeps it.
+    pub(crate) fn upgrade(&self) -> Option<IndirectCommandBuffer> {
+        let inner = self.0.upgrade()?;
+        Some(IndirectCommandBuffer { inner })
+    }
+}
+
 impl Drop for IcbInner {
     fn drop(&mut self) {
         self.core.counters.fall(Gauge::IndirectCommandBuffers);
@@ -416,9 +503,32 @@ impl IndirectCommandBuffer {
         Arc::ptr_eq(&self.inner.core, core)
     }
 
+    /// Checks that it is of `core` and holds the commands `range`.
+    ///
+    /// Err: [`Refusal::OtherDevice`]; [`Refusal::CommandRange`].
+    pub(crate) fn check_range(&self, core: &Arc<Core>, range: &Range<u32>) -> Result<(), Error> {
+        if !self.is_of(core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        if range.start > range.end || range.end > self.size() {
+            return Err(Error::Refused(Refusal::CommandRange));
+        }
+        Ok(())
+    }
+
     /// The device it was made on.
     pub(crate) fn core(&self) -> &Arc<Core> {
         &self.inner.core
+    }
+
+    /// Whether `other` is the same buffer.
+    pub(crate) fn is(&self, other: &IndirectCommandBuffer) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// The buffer, kept by nothing.
+    pub(crate) fn downgrade(&self) -> WeakCommands {
+        WeakCommands(Arc::downgrade(&self.inner))
     }
 
     /// What the CPU set of the device's buffers' commands since the last commit.
@@ -444,11 +554,6 @@ impl IndirectCommandBuffer {
         if let (true, Some(indirect)) = (first, &self.inner.core.indirect) {
             indirect.kept_states.fetch_add(1, Ordering::Relaxed);
         }
-    }
-
-    /// Whether the device runs its commands as multi-draws over their records.
-    pub(crate) fn draws_over_records(&self) -> bool {
-        (self.inner.core.indirect.as_ref()).is_some_and(Indirect::reads_records)
     }
 
     /// The nil buffer's address (`IndirectDrawLayout::NIL_AT`).
@@ -527,7 +632,7 @@ pub(crate) struct Indirect {
 /// The tokens of an execution of a content's commands of one record layout and kind of draw: each
 /// slot word the content pushes, and for patch draws the factors' and patch indices' addresses
 /// (and an indexed patch draw's control-point indices'), a token of its own (its offset in a command and its push
-/// offset), then, for indexed draws, the index buffer, then the sequence index at its push offset,
+/// offset), then, for indexed draws but those of strips, the index buffer, then the sequence index at its push offset,
 /// and the draw at the layout's offsets; and the push offset of the part's first command, which an
 /// execution pushes before each part.
 ///
@@ -548,8 +653,8 @@ impl Tokens {
     /// The tokens a command takes.
     pub(crate) fn count(&self) -> u32 {
         let index = match self.draw {
-            CommandDraw::Plain | CommandDraw::Patches | CommandDraw::IndexedPatches => 0,
             CommandDraw::Indexed => 1,
+            _ => 0,
         };
         self.pushes.len() as u32 + index + 2
     }
@@ -645,58 +750,37 @@ fn idle_region<'a>(
         if !region.holds(need) {
             continue;
         }
-        if region.size == made {
+        if region.own.len == made {
             return Some(at);
         }
-        if region.size <= most && best.is_none_or(|(_, size)| region.size <= size) {
-            best = Some((at, region.size));
+        if region.own.len <= most && best.is_none_or(|(_, size)| region.own.len <= size) {
+            best = Some((at, region.own.len));
         }
     }
     best.map(|(at, _)| at)
 }
 
-/// A preprocess region: a buffer of its own, with
-/// `VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT`, on its own allocation.
+/// A preprocess region: a buffer with `VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT` on memory of its
+/// own.
 pub(crate) struct Region {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    memory_type: u32,
-    address: u64,
-    size: u64,
+    own: OwnBuffer,
     /// When it last became idle ([`memory::Pool::stamp`]).
     idle_since: memory::Stamp,
 }
 
 impl Region {
-    /// It, for the block-maker thread to free ([`memory::Loose`]).
-    pub(crate) fn into_loose(self) -> memory::Loose {
-        memory::Loose::Preprocess {
-            buffer: self.buffer,
-            memory: self.memory,
-            bytes: self.size,
-        }
+    /// It, idle, to free ([`memory::Loose`]).
+    fn into_loose(self) -> memory::Loose {
+        let idle = (Gauge::PreprocessIdleBytes, self.own.len);
+        memory::Loose::Buffer(self.own, Some(idle))
     }
 
     /// Whether the region holds `need`, from its first byte at `need`'s alignment.
     fn holds(&self, need: &vk::MemoryRequirements) -> bool {
-        let start = self.address.next_multiple_of(need.alignment.max(1)) - self.address;
-        need.memory_type_bits & (1 << self.memory_type) != 0
-            && start.saturating_add(need.size) <= self.size
-    }
-
-    /// Frees it.
-    ///
-    /// # Safety
-    ///
-    /// No pending work uses it.
-    unsafe fn destroy(self, core: &Core) {
-        (core.spans).freed(self.buffer, core.pool.in_flight(), None);
-        // SAFETY: by the caller.
-        unsafe {
-            core.device.destroy_buffer(self.buffer, None);
-            memory::free(&core.device, self.memory);
-        }
-        core.counters.fall(Gauge::Blocks);
+        let own = &self.own;
+        let start = own.address.next_multiple_of(need.alignment.max(1)) - own.address;
+        need.memory_type_bits & (1 << own.memory_type) != 0
+            && start.saturating_add(need.size) <= own.len
     }
 }
 
@@ -768,9 +852,9 @@ impl Indirect {
         }
     }
 
-    /// How an execution of `buffer`'s commands that runs `kinds` over each with `compiled`'s
-    /// `pipeline` draws them: the generated form's shapes ([`shapes`](Self::shapes)), or the
-    /// multi-draws over the records ([`record_draws`]).
+    /// How an execution of `buffer`'s commands, at most `most` of them a part, that runs `kinds`
+    /// over each with `compiled`'s `pipeline` draws them: the generated form's shapes
+    /// ([`shapes`](Self::shapes)), or the multi-draws over the records ([`record_draws`]).
     ///
     /// Err: as [`shapes`](Self::shapes); [`Gap::IndirectCommandBuffers`] of what [`record_draws`]
     /// answers.
@@ -778,18 +862,20 @@ impl Indirect {
         &self,
         core: &Core,
         (compiled, pipeline): (&RenderCompiled, vk::Pipeline),
-        buffer: &IndirectCommandBuffer,
+        (buffer, most): (&IndirectCommandBuffer, u32),
         kinds: &'static [CommandDraw],
     ) -> Result<Drawn, Error> {
         let commands = buffer.commands();
         match self.form {
             Form::Generated(_) => {
                 let of = (compiled, pipeline);
-                (self.shapes(core, of, commands, kinds, buffer.size())).map(Drawn::Generated)
+                (self.shapes(core, of, commands, kinds, most)).map(Drawn::Generated)
             }
-            Form::Draws { most } => (record_draws(&compiled.draws, kinds, most.min(buffer.size())))
-                .map(Drawn::Records)
-                .map_err(|kind| Error::Unsupported(Gap::IndirectCommandBuffers { kind })),
+            Form::Draws { most: device } => {
+                (record_draws(&compiled.draws, kinds, device.min(most)))
+                    .map(Drawn::Records)
+                    .map_err(|kind| Error::Unsupported(Gap::IndirectCommandBuffers { kind }))
+            }
         }
     }
 
@@ -993,11 +1079,13 @@ impl Indirect {
             })
             .collect();
         // A layout whose draw is not indexed holds no index buffer token
-        // (`VUID-VkIndirectCommandsLayoutCreateInfoEXT-pTokens-11095`).
+        // (`VUID-VkIndirectCommandsLayoutCreateInfoEXT-pTokens-11095`), and one of strips none, as
+        // theirs is bound.
         let draw = match tokens.draw {
             CommandDraw::Plain | CommandDraw::Patches | CommandDraw::IndexedPatches => {
                 dgc::TOKEN_DRAW
             }
+            CommandDraw::Strips => dgc::TOKEN_DRAW_INDEXED,
             CommandDraw::Indexed => {
                 list.push(dgc::LayoutToken::new(
                     dgc::TOKEN_INDEX_BUFFER,
@@ -1063,7 +1151,7 @@ impl Indirect {
             _ => Some(self.take(core, &need)?),
         };
         let address = (region.as_ref()).map_or(0, |region| {
-            region.address.next_multiple_of(need.alignment.max(1))
+            region.own.address.next_multiple_of(need.alignment.max(1))
         });
         let layout = |shape: &Option<(CommandDraw, Shape, u64)>| {
             (shape.as_ref()).map(|(_, shape, _)| Arc::clone(&shape.layout))
@@ -1086,7 +1174,7 @@ impl Indirect {
         let region = match found {
             Some(region) => {
                 core.counters
-                    .fall_by(Gauge::PreprocessIdleBytes, region.size);
+                    .fall_by(Gauge::PreprocessIdleBytes, region.own.len);
                 region
             }
             None => {
@@ -1094,12 +1182,15 @@ impl Indirect {
                 if evicted != 0 && memory::remade(evicted, core.pool.clock()) {
                     core.counters.count(Metric::PreprocessRegionsRemade);
                 }
-                // SAFETY: the device is live.
-                unsafe { make_region(core, made, need.memory_type_bits) }?
+                let bits = need.memory_type_bits;
+                Region {
+                    own: OwnBuffer::make(core, OwnKind::Preprocess { bits }, made)?,
+                    idle_since: memory::Stamp::default(),
+                }
             }
         };
         core.counters
-            .rise_by(Gauge::PreprocessUsedBytes, region.size);
+            .rise_by(Gauge::PreprocessUsedBytes, region.own.len);
         Ok(region)
     }
 
@@ -1109,18 +1200,18 @@ impl Indirect {
     /// free runs here, on the completion thread.
     fn give_back(&self, core: &Core, mut region: Region) {
         core.counters
-            .fall_by(Gauge::PreprocessUsedBytes, region.size);
+            .fall_by(Gauge::PreprocessUsedBytes, region.own.len);
         core.counters
-            .rise_by(Gauge::PreprocessIdleBytes, region.size);
+            .rise_by(Gauge::PreprocessIdleBytes, region.own.len);
         region.idle_since = core.pool.stamp();
         let mut freed = Vec::new();
         {
             let mut idle = lock(&self.regions);
             idle.push(region);
-            let mut bytes: u64 = idle.iter().map(|region| region.size).sum();
+            let mut bytes: u64 = idle.iter().map(|region| region.own.len).sum();
             while bytes > IDLE_BYTES && !idle.is_empty() {
                 let oldest = idle.remove(0);
-                bytes -= oldest.size;
+                bytes -= oldest.own.len;
                 freed.push(oldest);
             }
         }
@@ -1137,7 +1228,7 @@ impl Indirect {
     /// On the idle rule's pass `pass`: the oldest idle region, taken out, where the pass finds it
     /// due ([`memory::idle_due`]), as it finds every idle region for a call short of memory and
     /// once the device is quiet; else when it will be (`Err`). `None` where no region is idle.
-    pub(crate) fn due(&self, pass: memory::Pass) -> Option<Result<Region, memory::Wake>> {
+    pub(crate) fn due(&self, pass: memory::Pass) -> Option<Result<memory::Loose, memory::Wake>> {
         let mut idle = lock(&self.regions);
         let since = idle.first()?.idle_since;
         let due = match pass {
@@ -1145,7 +1236,7 @@ impl Indirect {
             memory::Pass::Short | memory::Pass::Quiet => memory::Due::Now,
         };
         Some(match due {
-            memory::Due::Now => Ok(idle.remove(0)),
+            memory::Due::Now => Ok(idle.remove(0).into_loose()),
             due => Err(memory::Wake::of(due)),
         })
     }
@@ -1223,10 +1314,8 @@ impl Indirect {
         drop((templates, shapes, layouts, zeros));
         let idle: Vec<Region> = lock(&self.regions).drain(..).collect();
         for region in idle {
-            core.counters
-                .fall_by(Gauge::PreprocessIdleBytes, region.size);
             // SAFETY: the device's threads are joined and its command buffers retired.
-            unsafe { region.destroy(core) };
+            unsafe { memory::free_loose(core, region.into_loose()) };
         }
     }
 
@@ -1247,12 +1336,33 @@ impl Indirect {
     }
 }
 
+/// The push offset of a field a command gives its value.
+///
+/// Err: [`IndirectCommandsKind::DrawInput`] for a field outside the push constants.
+fn pushed(place: DrawPlace) -> Result<u32, IndirectCommandsKind> {
+    match place {
+        DrawPlace::Push(at) => Ok(at),
+        DrawPlace::Block(..) => Err(IndirectCommandsKind::DrawInput),
+    }
+}
+
+/// Checks that a command can give a draw of `draws`' content its inputs.
+///
+/// Err: [`IndirectCommandsKind::DrawInput`] for a fixed-function vertex binding, or a content that
+/// must draw at base instance 0.
+fn check_inputs(draws: &Draws) -> Result<(), IndirectCommandsKind> {
+    match draws.bindings.is_empty() && !draws.first_instance_zero {
+        true => Ok(()),
+        false => Err(IndirectCommandsKind::DrawInput),
+    }
+}
+
 /// The tokens of an execution of `draws`' content's commands of `commands` drawing `draw`
 /// ([`Tokens`]): a push constant token for each slot word the content pushes of a slot the
 /// command binds itself, and for each of a patch draw's addresses the content pushes (its factors',
-/// its patch indices' and an indexed patch draw's control-point indices'), then, for indexed draws, the index buffer, then the sequence index at the
-/// content's `IndirectSequence` field and the draw; the part's first command goes at its
-/// `IndirectBase` field.
+/// its patch indices' and an indexed patch draw's control-point indices'), then, for indexed
+/// draws but those of strips, the index buffer, then the sequence index at the content's `IndirectSequence` field and
+/// the draw; the part's first command goes at its `IndirectBase` field.
 ///
 /// Err: [`IndirectCommandsKind::UnflaggedState`] for a content whose vertex function reads no
 /// execution range; [`IndirectCommandsKind::DrawInput`] for one that reads a slot the command
@@ -1265,56 +1375,33 @@ pub(crate) fn tokens(
 ) -> Result<Tokens, IndirectCommandsKind> {
     let layout = commands.layout;
     let mut words = Vec::new();
-    let (mut sequence, mut base, mut range) = (None, None, false);
+    let (mut sequence, mut base) = (None, None);
     for &(place, table, value) in &draws.fields {
         match value {
-            FieldValue::BufferAddress { slot, .. } => {
-                if slot >= commands.own_slots(table) {
-                    continue;
-                }
+            FieldValue::BufferAddress { slot, .. } if slot < commands.own_slots(table) => {
                 let at = match table {
                     VERTEX => layout.vertex_slot(slot),
                     _ => layout.fragment_slot(slot),
                 };
-                match place {
-                    DrawPlace::Push(push) => words.push((at, push)),
-                    DrawPlace::Block(..) => return Err(IndirectCommandsKind::DrawInput),
-                }
+                words.push((at, pushed(place)?));
             }
             // A patch draw's addresses, which only a patch draw's content reads.
-            FieldValue::TessellationFactors
-            | FieldValue::PatchIndices
-            | FieldValue::ControlPointIndices => {
-                let at = match value {
-                    FieldValue::TessellationFactors => layout.factors(),
-                    FieldValue::PatchIndices => layout.patch_indices(),
-                    _ => layout.control_point_indices(),
-                };
-                match place {
-                    DrawPlace::Push(push) => words.push((at, push)),
-                    DrawPlace::Block(..) => return Err(IndirectCommandsKind::DrawInput),
-                }
+            FieldValue::TessellationFactors => words.push((layout.factors(), pushed(place)?)),
+            FieldValue::PatchIndices => words.push((layout.patch_indices(), pushed(place)?)),
+            FieldValue::ControlPointIndices => {
+                words.push((layout.control_point_indices(), pushed(place)?));
             }
-            FieldValue::IndirectSequence => match place {
-                DrawPlace::Push(push) => sequence = Some(push),
-                DrawPlace::Block(..) => return Err(IndirectCommandsKind::DrawInput),
-            },
-            FieldValue::IndirectBase => match place {
-                DrawPlace::Push(push) => base = Some(push),
-                DrawPlace::Block(..) => return Err(IndirectCommandsKind::DrawInput),
-            },
-            FieldValue::IndirectRange => range = true,
+            FieldValue::IndirectSequence => sequence = Some(pushed(place)?),
+            FieldValue::IndirectBase => base = Some(pushed(place)?),
             // A bind's stride among them: the encoder's buffers keep theirs, and a run's commands
             // share one.
             _ => {}
         }
     }
-    let (Some(sequence), Some(base), true) = (sequence, base, range) else {
+    let (Some(sequence), Some(base), true) = (sequence, base, draws.addresses.whole) else {
         return Err(IndirectCommandsKind::UnflaggedState);
     };
-    if !draws.bindings.is_empty() || draws.first_instance_zero {
-        return Err(IndirectCommandsKind::DrawInput);
-    }
+    check_inputs(draws)?;
     words.sort_unstable();
     Ok(Tokens {
         layout,
@@ -1352,31 +1439,21 @@ pub(crate) fn record_draws(
     kinds: &'static [CommandDraw],
     most: u32,
 ) -> Result<RecordDraws, IndirectCommandsKind> {
-    let (mut base, mut layout, mut range) = (None, None, false);
+    let (mut base, mut layout) = (None, None);
     for &(place, table, value) in &draws.fields {
-        let field = match value {
-            FieldValue::IndirectBase => &mut base,
+        match value {
+            FieldValue::IndirectBase => base = Some(pushed(place)? as usize),
             // An execution of one kind, or of patches, states the layout once.
             FieldValue::IndirectLayout if table == VERTEX && kinds.len() > 1 && !draws.patches => {
-                &mut layout
+                layout = Some(pushed(place)? as usize);
             }
-            FieldValue::IndirectRange => {
-                range = true;
-                continue;
-            }
-            _ => continue,
-        };
-        match place {
-            DrawPlace::Push(push) => *field = Some(push as usize),
-            DrawPlace::Block(..) => return Err(IndirectCommandsKind::DrawInput),
+            _ => {}
         }
     }
-    let (Some(base), true, true) = (base, draws.records, range) else {
+    let (Some(base), true, true) = (base, draws.records, draws.addresses.whole) else {
         return Err(IndirectCommandsKind::UnflaggedState);
     };
-    if !draws.bindings.is_empty() || draws.first_instance_zero {
-        return Err(IndirectCommandsKind::DrawInput);
-    }
+    check_inputs(draws)?;
     let part = match kinds.len() {
         1 => most.max(1),
         _ => 1,
@@ -1431,14 +1508,15 @@ impl Drawn {
 pub(crate) enum Execution {
     /// By `vkCmdExecuteGeneratedCommandsEXT`: its shapes, what it holds until the command buffer
     /// retires, and its preprocess region's address.
-    Generated(Shapes, Executed, u64),
+    Generated(Box<(Shapes, Executed, u64)>),
     /// As multi-draws over the commands' records.
     Draws(RecordDraws),
 }
 
 impl Execution {
-    /// The execution of `sequences` of `buffer`'s commands on `core` that runs `kinds` over each,
-    /// with `compiled`'s `pipeline`: a generated one takes its preprocess region.
+    /// The execution of `sequences` of `buffer`'s commands on `core`, at most `most` of them a
+    /// part, that runs `kinds` over each, with `compiled`'s `pipeline`: a generated one takes its
+    /// preprocess region.
     ///
     /// Err: [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::Extension`] on a device with
     /// neither form; what [`Indirect::drawn`] and [`Indirect::executed`] return.
@@ -1446,46 +1524,47 @@ impl Execution {
     pub(crate) fn of(
         core: &Arc<Core>,
         of: (&RenderCompiled, vk::Pipeline),
-        (buffer, sequences): (&IndirectCommandBuffer, u32),
+        (buffer, sequences, most): (&IndirectCommandBuffer, u32, u32),
         kinds: &'static [CommandDraw],
-    ) -> Result<Box<Execution>, Error> {
+    ) -> Result<Execution, Error> {
         let indirect = indirect(core)?;
-        Ok(Box::new(match indirect.drawn(core, of, buffer, kinds)? {
+        Ok(match indirect.drawn(core, of, (buffer, most), kinds)? {
             Drawn::Generated(shapes) => {
                 let parts = sequences.div_ceil(shapes.part);
                 let (executed, preprocess) = indirect.executed(core, &shapes, parts)?;
-                Execution::Generated(shapes, executed, preprocess)
+                Execution::Generated(Box::new((shapes, executed, preprocess)))
             }
             Drawn::Records(draws) => Execution::Draws(draws),
-        }))
+        })
     }
 
     /// `building`'s command buffer, which recorded the execution, holds what it does until it
     /// retires.
     #[inline(never)]
-    pub(crate) fn kept(self: Box<Self>, building: &mut Building) {
-        if let Execution::Generated(_, executed, _) = *self {
-            building.keep_executed(executed);
+    pub(crate) fn kept(self, building: &mut Building) {
+        if let Execution::Generated(generated) = self {
+            building.keep_executed(generated.1);
         }
     }
 
-    /// Records the execution of `buffer`'s commands `commands` with `pipeline`, whose push bytes
-    /// `push` the draw recorded for its first part, each part running as many as its count at
-    /// `counts` says (part `p`'s at `counts` plus `4 * p` bytes) or, with none, all of them.
-    /// Where commands draw indexed strips, `restarts` is their indices' type
-    /// ([`Primitives::restarts`](crate::command_states::Primitives::restarts)).
+    /// Records the execution of `buffer`'s commands `commands`, its parts from part `at` on, with
+    /// `pipeline`, whose push bytes `push` the draw recorded for the first of them, each part
+    /// running as many as its count in `counts` says, that of the `p`th of them part `p`'s, or,
+    /// with none, all of them. Where commands draw indexed strips, `indices` is the index buffer
+    /// they read ([`StripIndices::bound`](crate::command_states::StripIndices::bound)).
     ///
     /// # Safety
     ///
     /// `command` records inside a rendering, with `pipeline` and the state its draws take bound,
-    /// and keeps `buffer`'s block and what the execution holds until it retires.
+    /// and keeps `buffer`'s block, that of `indices` and what the execution holds until it retires.
     #[inline(never)]
     pub(crate) unsafe fn record(
         &self,
         (building, core, command): (&mut Building, &Core, vk::CommandBuffer),
-        (pipeline, restarts): (vk::Pipeline, Option<IndexType>),
+        (pipeline, indices): (vk::Pipeline, Option<(vk::Buffer, u64, vk::IndexType)>),
         push: &mut [u8],
-        (buffer, commands, counts): (&IndirectCommandBuffer, Range<u32>, Option<&Placed>),
+        (buffer, commands, counts): (&IndirectCommandBuffer, Range<u32>, Option<PartCounts>),
+        at: u32,
     ) {
         let layout = buffer.layout();
         let sequences = commands.end - commands.start;
@@ -1506,34 +1585,28 @@ impl Execution {
             // One execution of each part and kind, in order, each part's first command pushed at
             // the base field before every execution but the first (an execution leaves the push
             // bytes undefined). An execution of two kinds runs each command as a part, through
-            // each kind's layout, of which only the command's own kind draws. A strip restarts at the
-            // index its token's type names, but on RADV at the one the last
-            // `vkCmdBindIndexBuffer`'s does (`Primitives::restarts`), so a buffer is bound with
-            // the commands' type before each execution (which leaves the binding undefined too):
-            // the records', which lives as long as the command buffer and of which no index is
-            // read, as each command's token names its own buffer. Nothing keeps a command's own buffer.
-            Execution::Generated(shapes, _, preprocess) => {
+            // each kind's layout, of which only the command's own kind draws. The strips' index
+            // buffer is bound before each execution of them, as each leaves the binding undefined
+            // too.
+            Execution::Generated(generated) => {
+                let (shapes, _, preprocess) = &**generated;
                 let indirect =
                     (core.indirect.as_ref()).expect("a generated execution has its form");
                 let info = crate::dgc::PipelineInfo::new(pipeline);
-                let restarts = restarts.map(|ty| {
-                    let ty = metal2vulkan::metal::state::index_type(ty);
-                    (buffer.records(), vk::IndexType::from_raw(ty.as_raw()))
-                });
                 for (part, from) in (0..sequences).step_by(shapes.part as usize).enumerate() {
                     let count = (sequences - from).min(shapes.part);
-                    let counted = counts.map_or(0, |counts| counts.address + 4 * part as u64);
+                    let counted = counts.map_or(0, |counts| counts.of(part as u32).address);
                     let first = commands.start + from;
                     let stream = buffer.gpu_resource_id() + layout.command(first);
                     let size = u64::from(count) * u64::from(layout.stride());
-                    let region = *preprocess + shapes.part_stride() * part as u64;
+                    let region = *preprocess + shapes.part_stride() * (u64::from(at) + part as u64);
                     for (kind, shape, offset) in shapes.each() {
                         pushed(&[(shapes.base as usize, first)]);
-                        if let Some(((records, at), ty)) = restarts {
-                            // SAFETY: the caller's contract: the records' buffer lives until the
-                            // command buffer retires, of every usage (`floor::BUFFER_USAGE`), and
-                            // they start at a multiple of 256 of it.
-                            unsafe { device.cmd_bind_index_buffer(command, records, at, ty) };
+                        if let (CommandDraw::Strips, Some((indices, at, ty))) = (kind, indices) {
+                            // SAFETY: the caller's contract: the buffer lives until the command
+                            // buffer retires, of every usage (`floor::BUFFER_USAGE`), and `at` is
+                            // inside it and a multiple of an index's size.
+                            unsafe { device.cmd_bind_index_buffer(command, indices, at, ty) };
                         }
                         // SAFETY: the caller's contract.
                         unsafe {
@@ -1550,15 +1623,21 @@ impl Execution {
                 }
             }
             // One multi-draw of each part and kind over the draws in the commands' records, in
-            // order, each part's first command pushed at the base field, and of plain and indexed
-            // draws the kind in the layout's word, before every one but the first.
+            // order, each part's first command pushed at the base field, and of two kinds the
+            // kind in the layout's word, before every one but the first. Strips draw through their
+            // index buffer, bound once: to the vertex function theirs are draws whose builtins
+            // are the command's, as a plain one's are.
             Execution::Draws(draws) => {
-                let (records, at) = buffer.records();
+                let (records, base) = buffer.records();
                 let inherits = buffer.commands().inherits_buffers;
+                if let Some((indices, at, ty)) = indices {
+                    // SAFETY: as for a generated execution's.
+                    unsafe { device.cmd_bind_index_buffer(command, indices, at, ty) };
+                }
                 for (part, from) in (0..sequences).step_by(draws.part as usize).enumerate() {
                     let count = (sequences - from).min(draws.part);
                     let first = commands.start + from;
-                    let record = at + layout.command(first);
+                    let record = base + layout.command(first);
                     for &kind in draws.kinds {
                         let word = layout.push_word(inherits, kind == CommandDraw::Indexed);
                         let words = [
@@ -1568,18 +1647,32 @@ impl Execution {
                         pushed(&words[..1 + usize::from(draws.layout.is_some())]);
                         let place = record + u64::from(kind.place(layout));
                         let stride = layout.stride();
-                        // SAFETY: the caller's contract.
+                        let strips = kind == CommandDraw::Strips;
+                        let counted = counts.map(|counts| counts.of(part as u32));
+                        // SAFETY: the caller's contract; strips' index buffer is bound.
                         unsafe {
-                            match counts {
-                                None => {
+                            match (counted, strips) {
+                                (None, false) => {
                                     device.cmd_draw_indirect(command, records, place, count, stride)
                                 }
-                                Some(counts) => device.cmd_draw_indirect_count(
+                                (None, true) => device.cmd_draw_indexed_indirect(
+                                    command, records, place, count, stride,
+                                ),
+                                (Some(counted), false) => device.cmd_draw_indirect_count(
                                     command,
                                     records,
                                     place,
-                                    counts.buffer,
-                                    counts.offset + 4 * part as u64,
+                                    counted.buffer,
+                                    counted.offset,
+                                    count,
+                                    stride,
+                                ),
+                                (Some(counted), true) => device.cmd_draw_indexed_indirect_count(
+                                    command,
+                                    records,
+                                    place,
+                                    counted.buffer,
+                                    counted.offset,
                                     count,
                                     stride,
                                 ),
@@ -1591,12 +1684,6 @@ impl Execution {
             }
         }
     }
-}
-
-/// Whether an execution draws with a state of `draws`: its vertex function tests its command
-/// against the execution's range, as one made with `supportIndirectCommandBuffers` does.
-pub(crate) fn executes_commands(draws: &Draws) -> bool {
-    (draws.fields.iter()).any(|(.., value)| matches!(value, FieldValue::IndirectRange))
 }
 
 /// The copies of `template`'s commands over commands `range` of `buffer`: one region for each run
@@ -1629,7 +1716,8 @@ pub(crate) fn reset_regions(
 /// or `None` for an empty range and one onto itself: their records, which both buffers hold in one
 /// layout, as memmove copies them ([`buffer_to_buffer`]).
 ///
-/// Err: [`Refusal::CommandRange`], [`Refusal::CommandSlots`] and [`Refusal::CommandStates`].
+/// Err: [`Refusal::CommandRange`], [`Refusal::CommandSlots`] and [`Refusal::CommandStates`];
+/// [`Limit::OverlappingCopy`](crate::Limit::OverlappingCopy).
 pub(crate) fn command_copy(
     source: &IndirectCommandBuffer,
     range: Range<u32>,
@@ -1680,86 +1768,6 @@ impl Template {
     }
 }
 
-/// A preprocess region of `size` bytes in a memory type of `bits` and the buffer's own, its
-/// allocation made again after a free of the pool's idle memory where it fails for want of some
-/// ([`memory::allocate_retried`]).
-///
-/// # Safety
-///
-/// The device is live, and the caller holds none of the locks that free takes.
-unsafe fn make_region(core: &Core, size: u64, bits: u32) -> Result<Region, Error> {
-    let device = &core.device;
-    let mut usage = vk::BufferUsageFlags2CreateInfoKHR::default()
-        .usage(dgc::PREPROCESS_USAGE | vk::BufferUsageFlags2KHR::SHADER_DEVICE_ADDRESS);
-    let info = vk::BufferCreateInfo::default()
-        .size(size)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .push_next(&mut usage);
-    // SAFETY: the device is live, and the create info valid.
-    let buffer =
-        unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
-    // SAFETY: the buffer is the device's.
-    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let allowed = bits & requirements.memory_type_bits;
-    let types = (0..u32::BITS).filter(|&index| allowed & (1 << index) != 0);
-    let Some(memory_type) = types.min_by_key(|&index| core.device_local & (1 << index) == 0) else {
-        // SAFETY: the buffer is unused.
-        unsafe { device.destroy_buffer(buffer, None) };
-        return Err(Error::Vulkan {
-            call: "vkGetGeneratedCommandsMemoryRequirementsEXT",
-            result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
-        });
-    };
-    let mut flags =
-        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    let allocate = vk::MemoryAllocateInfo::default()
-        .allocation_size(requirements.size.max(size))
-        .memory_type_index(memory_type)
-        .push_next(&mut flags);
-    // One call of the region's allocation, made again after a free where it fails for want of
-    // memory, as an allocation of the pool is.
-    let call = || {
-        // The device tests' full device fails the call before the driver is called.
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        if let Some(error) = core.fails_first(MemoryClass::Private) {
-            return Err(error);
-        }
-        let max = core.max_allocations;
-        // SAFETY: the memory type is one the buffer allows, and `bufferDeviceAddress` is enabled.
-        unsafe { memory::allocate(device, &core.counters, max, &allocate, None) }
-    };
-    let memory = match memory::allocate_retried(core, MemoryClass::Private, call) {
-        Ok(memory) => memory,
-        Err(error) => {
-            // SAFETY: the buffer is unused.
-            unsafe { device.destroy_buffer(buffer, None) };
-            return Err(error);
-        }
-    };
-    let region = Region {
-        buffer,
-        memory,
-        memory_type,
-        address: 0,
-        size,
-        idle_since: memory::Stamp::default(),
-    };
-    // SAFETY: the memory is the buffer's type and size, and unbound.
-    if let Err(result) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
-        // SAFETY: nothing uses it.
-        unsafe { region.destroy(core) };
-        return Err(Error::Vulkan {
-            call: "vkBindBufferMemory",
-            result,
-        });
-    }
-    let address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
-    // SAFETY: the buffer is bound and of `SHADER_DEVICE_ADDRESS` usage.
-    let address = unsafe { device.get_buffer_device_address(&address_info) };
-    (core.spans).made(buffer, address, size, RangeKind::Preprocess);
-    Ok(Region { address, ..region })
-}
-
 impl Device {
     /// `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`: a buffer of
     /// `max_command_count` plain, indexed, patch or indexed patch draw commands, of the kinds the
@@ -1785,28 +1793,7 @@ impl Device {
         descriptor: &IndirectCommandBufferDescriptor,
         max_command_count: u32,
     ) -> Result<IndirectCommandBuffer, Error> {
-        let core = self.core();
-        if core.closed() {
-            return Err(Error::Quiesced);
-        }
-        crate::command::not_in_scheduled_handler()?;
-        let (draws, commands) = commands_of(core, descriptor, max_command_count)?;
-        let memory = core.take_memory(
-            MemoryClass::Private,
-            commands.layout.bytes(max_command_count),
-            Site::PrivateTake,
-        )?;
-        let records = Arc::new(Block::new(memory, Arc::clone(core)));
-        let states = [
-            descriptor.inherit_pipeline_state,
-            descriptor.support_dynamic_attribute_stride,
-        ];
-        command_buffer(
-            core,
-            (records, 0),
-            (draws, commands, states),
-            max_command_count,
-        )
+        indirect_command_buffer(self.core(), descriptor, max_command_count, None)
     }
 
     /// `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:` with the records at
@@ -1841,24 +1828,8 @@ impl Device {
         block: BlockId,
         offset: u64,
     ) -> Result<IndirectCommandBuffer, Error> {
-        let core = self.core();
-        if core.closed() {
-            return Err(Error::Quiesced);
-        }
-        crate::command::not_in_scheduled_handler()?;
-        let (draws, commands) = commands_of(core, descriptor, max_command_count)?;
-        let length = commands.layout.bytes(max_command_count);
-        let records = core.object_place(MemoryClass::Private, block, offset, length)?;
-        let states = [
-            descriptor.inherit_pipeline_state,
-            descriptor.support_dynamic_attribute_stride,
-        ];
-        command_buffer(
-            core,
-            (records, offset),
-            (draws, commands, states),
-            max_command_count,
-        )
+        let place = Some((block, offset));
+        indirect_command_buffer(self.core(), descriptor, max_command_count, place)
     }
 
     /// Nearest Metal counterpart: the `allocatedSize` of a buffer of
@@ -1990,6 +1961,40 @@ fn commands_of(
         inherits_buffers: descriptor.inherit_buffers,
     };
     Ok((draws, commands))
+}
+
+/// An indirect command buffer of `descriptor` and `max_command_count` commands, its records in a
+/// block of its own, or where `place` names a Private block, `place`'s bytes into it.
+///
+/// Err: as [`Device::new_indirect_command_buffer_in`], or, with no `place`,
+/// [`Device::new_indirect_command_buffer`].
+fn indirect_command_buffer(
+    core: &Arc<Core>,
+    descriptor: &IndirectCommandBufferDescriptor,
+    max_command_count: u32,
+    place: Option<(BlockId, u64)>,
+) -> Result<IndirectCommandBuffer, Error> {
+    if core.closed() {
+        return Err(Error::Quiesced);
+    }
+    crate::command::not_in_scheduled_handler()?;
+    let (draws, commands) = commands_of(core, descriptor, max_command_count)?;
+    let length = commands.layout.bytes(max_command_count);
+    let records = match place {
+        None => {
+            let memory = core.take_memory(MemoryClass::Private, length, Site::PrivateTake)?;
+            (Arc::new(Block::new(memory, Arc::clone(core))), 0)
+        }
+        Some((block, offset)) => {
+            let records = core.object_place(MemoryClass::Private, block, offset, length)?;
+            (records, offset)
+        }
+    };
+    let states = [
+        descriptor.inherit_pipeline_state,
+        descriptor.support_dynamic_attribute_stride,
+    ];
+    command_buffer(core, records, (draws, commands, states), max_command_count)
 }
 
 /// The buffer of `capacity` commands of `draws`, which inherit the encoder's pipeline state where

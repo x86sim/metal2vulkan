@@ -3,17 +3,17 @@
 //! another thread wrote. At a length of 4,112 bytes and `n` words of 4,352, which lie in one step
 //! of 512 bytes, each word is right, in a direct dispatch and an indirect one. A length whose step
 //! passes the device's threadgroup memory runs as the program set it. The kernel is LLVM text
-//! written here (`llvm-as`); without it the test skips visibly.
+//! written here (`llvm-as`).
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{run, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::Buffers;
     use crate::{
         ComputePipelineDescriptor, DispatchType, FunctionDescriptor, Library, StageSource,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     const THREADS: u32 = 64;
     const GROUPS: u32 = 48;
@@ -99,20 +99,13 @@ declare void @air.wg.barrier(i32, i32)
 
     #[test]
     fn every_device_gives_a_kernel_the_step_its_threadgroup_length_lies_in() {
-        let bitcode = match llvm_assemble_text(KERNEL) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("step: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(KERNEL);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("step").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
-        each_device(Label::ThreadgroupStep, |name, _, device| {
+        each_device(|name, _, device| {
             let state = device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -155,7 +148,7 @@ declare void @air.wg.barrier(i32, i32)
                 }
                 .unwrap_or_else(|error| panic!("{name}: {length} bytes: {error}"));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let word = |g: u32, w: u32| {
                     // SAFETY: `g * n + w` is a word of the buffer, and its work completed.
                     unsafe { contents.as_ptr().add((g * n + w) as usize).read_volatile() }

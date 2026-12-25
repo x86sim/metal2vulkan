@@ -18,7 +18,7 @@ use crate::ir::{Callee, CastOp, Const, Idx, InstId, InstKind, Type, Value};
 use super::super::rewrite::{filled, invariant};
 use super::cells::{self, Cells};
 use super::leaves::{constant_leaf, Leaves};
-use super::{shares, Cx, Space};
+use super::{atomic, shares, Cx, Space};
 
 /// Each generic instruction's group space and nullness, and each leaf's space.
 pub(super) struct Plan {
@@ -35,7 +35,7 @@ pub(super) struct Plan {
 }
 
 /// The generic operands of `kind` that share the result's group (or, for an `icmp`, each other's).
-fn linked(kind: &InstKind) -> Vec<Value> {
+pub(super) fn linked(kind: &InstKind) -> Vec<Value> {
     match kind {
         InstKind::Gep { base, .. } => vec![*base],
         InstKind::Cast {
@@ -231,7 +231,7 @@ pub(super) fn plan(cx: &Cx<'_>, m: &mut Meter, held: &mut usize) -> Result<Optio
                 for &a in call.args.iter() {
                     crossing |= cx.is_generic(a) || holds(cx, cx.ty(a))?;
                 }
-                if crossing && !query {
+                if crossing && !query && atomic(&inst.kind).is_none() {
                     return Err(cx.refuse(GenericPointer::Call, i));
                 }
                 folds |= query;
@@ -417,7 +417,7 @@ pub(super) fn plan(cx: &Cx<'_>, m: &mut Meter, held: &mut usize) -> Result<Optio
             continue;
         }
         let r = match &inst.kind {
-            // A query's or a comparison's group is its pointer's.
+            // A query's, an atomic's or a comparison's group is its pointer's.
             InstKind::Call(call) if !cx.generic(inst.ty) => match call.args.first() {
                 Some(Value::Inst(p)) => g.find(p.index()),
                 _ => continue,
@@ -442,7 +442,7 @@ pub(super) fn plan(cx: &Cx<'_>, m: &mut Meter, held: &mut usize) -> Result<Optio
     *held = held.saturating_add(g.flow.capacity() * std::mem::size_of::<(u32, u32)>());
     g.flow.sort_unstable();
     let mut stack: Vec<u32> = Vec::new();
-    m.reserve(&mut stack, nodes)?;
+    m.reserve_exact(&mut stack, nodes)?;
     *held = held.saturating_add(nodes * std::mem::size_of::<u32>());
     for (k, &z) in g.null.iter().enumerate() {
         if z {

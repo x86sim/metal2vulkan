@@ -70,7 +70,6 @@ use crate::lower::emit::EmitCx;
 use crate::metal::bicubic::BicubicTexels;
 use crate::metal::format::ExtendedRange;
 use crate::metal::sampler::SamplerWord;
-use crate::metal::texel_format::PackedTexels;
 use crate::metal::{PixelFormat, TextureSwizzleChannels};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
@@ -79,8 +78,8 @@ use crate::spirv::ids::{DemoteTy, FuncId, TypeId, Value as SValue};
 use crate::spirv::ir::{BinOp, ConvOp, DerivOp, GlslOp, ImageQuery};
 
 use super::bicubic::{
-    footprint_of_image, missing_routine, scalar, value, Addressing, Bits, Footprint, Tap,
-    TapAddress, TapBase, Taps, Tys,
+    footprint_of_image, missing_routine, value, Addressing, Bits, Footprint, Tap, TapAddress,
+    TapBase, Taps, Tys,
 };
 use super::routine::{Extended, Padded, PlaneTaps, Shape};
 use super::{CombinedImage, Pixel, Sampling};
@@ -440,7 +439,7 @@ fn emit_live(
         }
     };
     let x = fb.call(f, &args)?.ok_or_else(missing_routine)?;
-    crate::lower::texture::with_word(cx, fb, &e.result, x, None)
+    crate::lower::texture::with_word(cx, fb, &e.result, x)
 }
 
 /// The level sample `e` (its coordinate `coord`) reads at, as its sampler's mip filter takes it:
@@ -456,10 +455,7 @@ fn level_at(
     let t = Tys::new(fb)?;
     match at {
         LevelAt::Explicit(Some(v)) => cx.operand(fb, v),
-        LevelAt::Explicit(None) => {
-            let z = scalar(fb, t.f32_, 0)?;
-            value(fb, z)
-        }
+        LevelAt::Explicit(None) => fb.scalar_value(t.f32_, 0),
         LevelAt::Derived { bias, grad } => {
             let (_, img) = crate::lower::texture::slot_image(cx, fb, e.texture)?;
             let grad = match grad {
@@ -494,7 +490,7 @@ fn define(
     r: &Extended,
     tys: &[TypeId],
 ) -> BResult<FuncId> {
-    let f32_ = mb.ty(crate::spirv::ir::Type::Float { width: 32 })?;
+    let f32_ = mb.f32_ty()?;
     let ret = mb.ty(crate::spirv::ir::Type::Vector { elem: f32_, len: 4 })?;
     let mut fb = mb.kept_routine(ret)?;
     let mut params = Vec::with_capacity(tys.len());
@@ -616,10 +612,7 @@ pub(super) fn padded_sample(
     let t = Tys::new(fb)?;
     let word = match chroma::sampler_word(cx, fb, s)? {
         chroma::Word::Read(v) => v,
-        chroma::Word::Known(w) => {
-            let w = scalar(fb, t.u32_, u64::from(w))?;
-            value(fb, w)?
-        }
+        chroma::Word::Known(w) => fb.scalar_value(t.u32_, u64::from(w))?,
     };
     let mut args = vec![h, cx.operand(fb, s.coord)?, word];
     if let (PlaneTaps::Either, SampleOp::Sample { lod, min_lod, .. }) = (taps, &s.op) {
@@ -668,7 +661,7 @@ pub(super) fn padded_sample(
         }
     };
     let x = fb.call(f, &args)?.ok_or_else(missing_routine)?;
-    crate::lower::texture::with_word(cx, fb, &s.result, x, None)
+    crate::lower::texture::with_word(cx, fb, &s.result, x)
 }
 
 /// Define routine `r` ([`Padded`]) in `mb`, its parameters of types `tys` in [`padded_sample`]'s
@@ -680,7 +673,7 @@ fn define_padded(
     (r, group): (Padded, u32),
     tys: &[TypeId],
 ) -> BResult<FuncId> {
-    let f32_ = mb.ty(crate::spirv::ir::Type::Float { width: 32 })?;
+    let f32_ = mb.f32_ty()?;
     let ret = mb.ty(crate::spirv::ir::Type::Vector { elem: f32_, len: 4 })?;
     let mut fb = mb.kept_routine(ret)?;
     let mut params = Vec::with_capacity(tys.len());
@@ -711,13 +704,12 @@ fn padded_value(
     let (decl, img) = crate::lower::texture::padded_image(cx, fb, group, h)?;
     // Which channels the plane has decides its border texels alone: the image of a one-channel
     // plane reads a green of 0, which is its decoded texel's.
-    let green = scalar(fb, t.u32_, u64::from(crate::lower::texture::PADDED_GREEN))?;
-    let green = value(fb, green)?;
+    let green = fb.scalar_value(t.u32_, u64::from(crate::lower::texture::PADDED_GREEN))?;
     let have = fb.binary(BinOp::BitwiseAnd, h, green)?;
     let rg = fb.binary(BinOp::IEqual, have, green)?;
     let form = ExtendedRange::Rg10X12;
-    let both = scalar(fb, t.u32_, u64::from(flags(true)))?;
-    let one = scalar(fb, t.u32_, u64::from(flags(false)))?;
+    let both = fb.module().scalar_const(t.u32_, u64::from(flags(true)))?;
+    let one = fb.module().scalar_const(t.u32_, u64::from(flags(false)))?;
     let (both, one) = (value(fb, both)?, value(fb, one)?);
     let tex = Texture {
         img,
@@ -759,7 +751,7 @@ fn sampled(
     let (decl, img) = crate::lower::texture::slot_image(cx, fb, r.texture)?;
     let t = Tys::new(fb)?;
     let flags = flags(r.form == ExtendedRange::Rg10X12);
-    let flags = scalar(fb, t.u32_, u64::from(flags))?;
+    let flags = fb.module().scalar_const(t.u32_, u64::from(flags))?;
     let tex = Texture {
         img,
         image: CombinedImage {
@@ -812,8 +804,7 @@ fn sampled(
             first,
             blend: Some((second, weight)),
         }) => {
-            let zero = scalar(fb, t.f32_, 0)?;
-            let zero = value(fb, zero)?;
+            let zero = fb.scalar_value(t.f32_, 0)?;
             let blends = fb.binary(BinOp::FOrdNotEqual, weight, zero)?;
             let (t, tex, state) = (&t, &tex, &r.state);
             let both: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
@@ -955,14 +946,11 @@ fn levels(
         return Err(cx.fail("an extended-range sample's mip filter without its level"));
     };
     let count = fb.query(ImageQuery::Levels, tex.img)?;
-    let one = scalar(fb, t.u32_, 1)?;
-    let one = value(fb, one)?;
+    let one = fb.scalar_value(t.u32_, 1)?;
     let last = fb.binary(BinOp::ISub, count, one)?;
     let last_f = fb.convert(ConvOp::ConvertUToF, last, t.f32_)?;
-    let min = scalar(fb, t.f32_, u64::from(stated.min))?;
-    let min = value(fb, min)?;
-    let max = scalar(fb, t.f32_, u64::from(stated.max))?;
-    let max = value(fb, max)?;
+    let min = fb.scalar_value(t.f32_, u64::from(stated.min))?;
+    let max = fb.scalar_value(t.f32_, u64::from(stated.max))?;
     if !stated.linear {
         let grid = super::level::clamped_on_grid(fb, x, (min, Some(max)), last_f)?;
         let n = super::level::nearest_on_grid(fb, grid)?;
@@ -975,8 +963,7 @@ fn levels(
     // sampler's clamp and the texture's levels, in `f32`, its floor and fraction.
     let h = fb.glsl(GlslOp::NMax, &[x, min])?;
     let h = fb.glsl(GlslOp::NMin, &[h, max])?;
-    let zero = scalar(fb, t.f32_, 0)?;
-    let zero = value(fb, zero)?;
+    let zero = fb.scalar_value(t.f32_, 0)?;
     let h = fb.glsl(GlslOp::NMax, &[h, zero])?;
     let h = fb.glsl(GlslOp::NMin, &[h, last_f])?;
     let l = fb.glsl(GlslOp::Floor, &[h])?;
@@ -1000,8 +987,7 @@ pub(super) fn derived_level(
     (dx, dy): (SValue, SValue),
     bias: Option<SValue>,
 ) -> BResult<SValue> {
-    let zero = scalar(fb, t.u32_, 0)?;
-    let zero = value(fb, zero)?;
+    let zero = fb.scalar_value(t.u32_, 0)?;
     let size = fb.query(ImageQuery::SizeLod(zero), img)?;
     // The plane axes' sizes (a 2D array's layer count left out).
     let mut scaled = Vec::with_capacity(usize::from(axes));
@@ -1047,8 +1033,7 @@ pub(super) fn filtered(
 /// The fraction `k / 256` of `k` (a `u32`, below 256) in every lane of a `vec4`, exact.
 pub(super) fn fraction(fb: &mut FunctionBuilder<'_>, t: &Tys, k: SValue) -> BResult<SValue> {
     let x = fb.convert(ConvOp::ConvertUToF, k, t.f32_)?;
-    let step = scalar(fb, t.f32_, u64::from((1f32 / 256.0).to_bits()))?;
-    let step = value(fb, step)?;
+    let step = fb.scalar_value(t.f32_, u64::from((1f32 / 256.0).to_bits()))?;
     let f = fb.binary(BinOp::FMul, x, step)?;
     fb.composite_construct(t.vec4, &[f; 4])
 }
@@ -1113,16 +1098,14 @@ pub(super) fn word_filter(
     level: Option<SValue>,
 ) -> BResult<SValue> {
     let constant = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> {
-        let c = scalar(fb, t.u32_, u64::from(v))?;
-        value(fb, c)
+        fb.scalar_value(t.u32_, u64::from(v))
     };
     let zero = constant(fb, 0)?;
     let min = constant(fb, SamplerWord::LEVEL_MIN)?;
     let min = fb.binary(BinOp::BitwiseAnd, word, min)?;
     let mut minifies = fb.binary(BinOp::INotEqual, min, zero)?;
     if let Some(level) = level {
-        let step = scalar(fb, t.f32_, u64::from((1f32 / 64.0).to_bits()))?;
-        let step = value(fb, step)?;
+        let step = fb.scalar_value(t.f32_, u64::from((1f32 / 64.0).to_bits()))?;
         let above = fb.binary(BinOp::FOrdGreaterThanEqual, level, step)?;
         let above = fb.binary(BinOp::LogicalOr, above, minifies)?;
         // The field holds 15 less the level: all ones is a maximum of level 0.
@@ -1228,16 +1211,14 @@ fn tap(
 }
 
 /// The bits of `RG10Unorm_X12` where `green`, else of `R10Unorm_X6`, which the border texel reads:
-/// `EXACT`, `UNORM` and `RGB10A2Unorm`'s packed field, its channels, and Metal's border texels
-/// through them (`metal::sampler::border_texel`: a channel the format lacks reads 0, alpha 1).
+/// its channels, and Metal's border texels through them (`metal::sampler::border_texel`: a channel
+/// the format lacks reads 0, alpha 1).
 fn flags(green: bool) -> u32 {
     let (pf, channels) = match green {
         true => (PixelFormat::RG10UnormX12, 0b0011),
         false => (PixelFormat::R10UnormX6, 0b0001),
     };
-    let field = BicubicTexels::UNORM | PackedTexels::Rgb10A2.class().0;
-    let bits = BicubicTexels::EXACT | field | channels << BicubicTexels::PRESENT;
-    BicubicTexels(bits)
+    BicubicTexels(channels << BicubicTexels::PRESENT)
         .with_border(pf, TextureSwizzleChannels::DEFAULT)
         .0
 }

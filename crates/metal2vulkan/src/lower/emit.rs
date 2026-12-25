@@ -40,7 +40,7 @@ use std::rc::Rc;
 use crate::air::ir::{Body, InstId, InstKind, Value, ValueId, ValueIndex};
 use crate::air::Entry;
 use crate::budget::{tree_bytes, vec_bytes, Growth, Meter};
-use crate::error::{Error, InternalError, InternalKind, LowerFamily};
+use crate::error::{invariant, Error, LowerFamily};
 use crate::lower::select::{entry_param_family, param_binding, FamilyPlans, Plan, SelectorForm};
 use crate::lower::strategy::Strategy;
 use crate::lower::view::EntryView;
@@ -54,18 +54,14 @@ use crate::pipeline::sym::{PushField, SlotRef, Stage};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::dead::{remove_dead_keeping, Offer};
-use crate::spirv::error::{BResult, BuildError, Dangling};
+use crate::spirv::error::{BResult, BuildError, ControlRule, Dangling};
 use crate::spirv::ids::{BlockId as SBlockId, DemoteTy, GlobalId, TypeId, Value as SValue, VarId};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, ExecMode, ExecModel, MemAccess, PushMember, Type,
-    TypedModule, ValueOrigin,
+    BinOp, Constant, ConvOp, ExecMode, ExecModel, MemAccess, PushMember, Type, TypedModule,
+    ValueOrigin,
 };
-use crate::structurize::emit::{CodeEmitter, Poll, StructVars};
+use crate::structurize::emit::{CodeEmitter, Poll, Segment, StructVars};
 use crate::structurize::promote::promote_single_store;
-
-fn invariant(detail: impl Into<String>) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
 
 /// Each family's module-scope objects, declared by its `declare` hook.
 #[derive(Clone, Debug, Default)]
@@ -96,6 +92,15 @@ pub struct Declared {
     pub modes: Vec<ExecMode>,
 }
 
+/// The words of memory at a device address: a runtime array of `u32`.
+fn device_words(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
+    let elem = fb.uint_ty(32)?;
+    fb.module().ty(Type::RuntimeArray {
+        elem,
+        stride: Some(4),
+    })
+}
+
 /// Declare the plan's module-scope objects: the access family's views, the push block, then
 /// every other family's objects.
 fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
@@ -107,35 +112,12 @@ fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
     let mut d = Declared::default();
     let modes = &mut d.modes;
     d.families.access = access::declare(mb, plan, modes)?;
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = mb.uint_ty(32)?;
     for f in &plan.push.fields {
         let PushLoc::Push { offset } = f.loc else {
             continue;
         };
-        let ty = match crate::lower::push::shape(f.field) {
-            crate::lower::push::FieldShape::U32 => u32_,
-            // Interned only when placed: a 64-bit type requires `shaderInt64`.
-            crate::lower::push::FieldShape::U64 => mb.ty(Type::Int {
-                width: 64,
-                signed: false,
-            })?,
-            crate::lower::push::FieldShape::UVec2 => mb.ty(Type::Vector { elem: u32_, len: 2 })?,
-            crate::lower::push::FieldShape::UVec4Array(n) => {
-                let v4 = mb.ty(Type::Vector { elem: u32_, len: 4 })?;
-                let len = mb.constant(Constant::Scalar {
-                    ty: u32_,
-                    bits: ConstBits(u64::from(n)),
-                })?;
-                mb.ty(Type::Array {
-                    elem: v4,
-                    len,
-                    stride: Some(16),
-                })?
-            }
-        };
+        let ty = access::table::shape_type(mb, crate::lower::push::shape(f.field))?;
         d.push.push(mb.push_member(f.field, ty, offset)?);
     }
     // The floor's tail word, above every placed field (`PushPlacement::tail_word`).
@@ -233,6 +215,9 @@ pub struct EmitCx<'a> {
     /// The quad votes and lanes the open SPIR-V block's fragment quad operations made, which its
     /// later ones share (`simd::QuadSeen`).
     pub(crate) quad: Rc<RefCell<crate::lower::simd::QuadSeen>>,
+    /// The upper bounds of the integers and threadgroup offsets the emission has read
+    /// (`access::extent`).
+    pub(crate) extents: access::extent::Extents,
 }
 
 /// A value that is the same wherever an invocation computes it, so a block computes it once, and
@@ -243,18 +228,12 @@ pub struct EmitCx<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Invariant {
     Push(PushField),
-    /// A fragment function's tile's first word in the pass's tile memory buffer
-    /// (`access::tile_memory::base`), computed at entry (`access::tile_memory::emit_entry`).
-    TileBase,
     /// A kernel's slot of the runtime's private arena, placed as a pointer to its words
     /// ([`EmitCx::arena_slot`]), in the function's first block.
     ArenaSlot,
-    /// An indexed capture form's raw index (`stage_io::read_captured_index`), read at entry
-    /// (`stage_io::emit_draw_entry`): the index buffer is read-only to the draw.
-    CapturedIndex,
-    /// The private list form's base vertex (`stage_io::read_listed_base`), read at entry
-    /// (`stage_io::emit_draw_entry`): the list is read-only to the draw.
-    ListedBase,
+    /// The pipeline's constant data, placed as a pointer to its words
+    /// ([`EmitCx::constant_data`]), in the function's first block.
+    ConstantData,
     /// A checked slot's `PushField::SlotBounds` split ([`EmitCx::slot_bounds`]): its buffer's
     /// bytes before the bind offset (`false`) or its length (`true`).
     Bounds(SlotRef, bool),
@@ -308,18 +287,18 @@ pub(crate) enum SlotMemo {
     DirectBase(SlotRef, bool),
     /// The slot's Metal address, a `u64` (`access::pointer::slot_address`).
     Address(SlotRef),
+    /// Unit `1` of group `0` of the function's joined loads (`access::joined`).
+    Joined(usize, u32),
 }
 
 impl<'a> EmitCx<'a> {
-    /// A context for a new function of the module (an entry wrapper): the same entry, plan, and
-    /// declarations, with no value bound and nothing remembered, so no value of another function is
-    /// recalled. It calls the extended-range routines the module holds.
-    pub(crate) fn for_new_function(&self) -> EmitCx<'a> {
+    /// A context with no value bound and nothing remembered.
+    fn new(entry: &'a Entry, body: &'a Body, plan: &'a Plan, decl: &'a Declared) -> EmitCx<'a> {
         EmitCx {
-            entry: self.entry,
-            body: self.body,
-            plan: self.plan,
-            decl: self.decl,
+            entry,
+            body,
+            plan,
+            decl,
             env: Vec::new(),
             bound: Vec::new(),
             memo: Vec::new(),
@@ -335,9 +314,21 @@ impl<'a> EmitCx<'a> {
             fence_words: Vec::new(),
             fault: None,
             sampling: Default::default(),
+            xr_transfers: Default::default(),
+            xr_filters: Default::default(),
+            quad: Default::default(),
+            extents: Default::default(),
+        }
+    }
+
+    /// A context for a new function of the module (an entry wrapper): the same entry, plan, and
+    /// declarations, with no value bound and nothing remembered, so no value of another function is
+    /// recalled. It calls the extended-range routines the module holds.
+    pub(crate) fn for_new_function(&self) -> EmitCx<'a> {
+        EmitCx {
             xr_transfers: self.xr_transfers.clone(),
             xr_filters: self.xr_filters.clone(),
-            quad: Default::default(),
+            ..EmitCx::new(self.entry, self.body, self.plan, self.decl)
         }
     }
 
@@ -450,22 +441,6 @@ impl<'a> EmitCx<'a> {
         Ok(v)
     }
 
-    /// The first word of a fragment function's tile memory in the pass's buffer, the tile that
-    /// `tile` places (`access::tile_memory::base`), computed once where it dominates:
-    /// `access::tile_memory::emit_entry` computes it in the function's first block.
-    pub(crate) fn tile_base(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        tile: crate::memory::arena::FragmentTile,
-    ) -> BResult<SValue> {
-        if let Some(v) = self.recall(fb, Invariant::TileBase) {
-            return Ok(v);
-        }
-        let v = crate::lower::access::tile_memory::base(self, fb, tile)?;
-        self.remember(fb, Invariant::TileBase, v);
-        Ok(v)
-    }
-
     /// The invocation's slot of the runtime's memory that holds the kernel's private arena, placed:
     /// a `PhysicalStorageBuffer` pointer to its words, a runtime array of `u32` at the slot's
     /// device address (`dispatch::KernelDecl::arena_slot`, of the pushed
@@ -494,40 +469,27 @@ impl<'a> EmitCx<'a> {
         let v = fb.in_entry_block(|fb| {
             let arena = self.push_field(fb, PushField::PrivateArenaAddress)?;
             let slot = kernel.arena_slot(fb, arena, slot_bytes)?;
-            let u32_ = fb.module().ty(Type::Int {
-                width: 32,
-                signed: false,
-            })?;
-            let words = fb.module().ty(Type::RuntimeArray {
-                elem: u32_,
-                stride: Some(4),
-            })?;
+            let words = device_words(fb)?;
             fb.device_place(slot, words)
         })?;
         self.remember_at_entry(fb, Invariant::ArenaSlot, v);
         Ok(v)
     }
 
-    /// An indexed capture form's raw index, read once where it dominates:
-    /// `stage_io::emit_draw_entry` reads it in the function's first block, which dominates every block of the function, the
-    /// merge of the restart test it then closes included.
-    pub(crate) fn captured_index(&mut self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-        if let Some(v) = self.recall(fb, Invariant::CapturedIndex) {
+    /// The constant data the pipeline holds (`memory::blob`), placed: a `PhysicalStorageBuffer`
+    /// pointer to its words, a runtime array of `u32` nothing writes, at the pushed
+    /// `PushField::ConstantDataAddress`. Made once in the function's first block, as
+    /// [`arena_slot`](Self::arena_slot) is.
+    pub(crate) fn constant_data(&mut self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+        if let Some(v) = self.recall(fb, Invariant::ConstantData) {
             return Ok(v);
         }
-        let v = crate::lower::stage_io::read_captured_index(self, fb)?;
-        self.remember(fb, Invariant::CapturedIndex, v);
-        Ok(v)
-    }
-
-    /// The private list form's base vertex, read once where it dominates, as
-    /// [`EmitCx::captured_index`] reads the index.
-    pub(crate) fn listed_base(&mut self, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-        if let Some(v) = self.recall(fb, Invariant::ListedBase) {
-            return Ok(v);
-        }
-        let v = crate::lower::stage_io::read_listed_base(self, fb)?;
-        self.remember(fb, Invariant::ListedBase, v);
+        let v = fb.in_entry_block(|fb| {
+            let address = self.push_field(fb, PushField::ConstantDataAddress)?;
+            let words = device_words(fb)?;
+            fb.device_place_read_only(address, words)
+        })?;
+        self.remember_at_entry(fb, Invariant::ConstantData, v);
         Ok(v)
     }
 
@@ -771,10 +733,9 @@ impl<'a> EmitCx<'a> {
     }
 
     /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
-    /// runtime sampler slot `sampler`, for sites of `lanes` plane lanes
-    /// (`lower::sampler::emit::pair_scaling`): made by `make` once, in the function's first block,
-    /// which dominates every site; its operands are the slots' push fields, the texture's image and
-    /// constants.
+    /// runtime sampler slot `sampler`, for sites of `lanes` plane lanes: made by `make` once, in
+    /// the function's first block, which dominates every site; its operands are the slots' push
+    /// fields, the texture's image and constants.
     pub(crate) fn pixel_pair(
         &mut self,
         fb: &mut FunctionBuilder<'_>,
@@ -853,8 +814,7 @@ impl<'a> EmitCx<'a> {
     /// Load member `index` of push block `push` in the open block.
     fn load_member(fb: &mut FunctionBuilder<'_>, push: GlobalId, index: u32) -> BResult<SValue> {
         let base = fb.module().global_value(push)?;
-        let index = fb.u32_const(index)?;
-        let index = fb.module().const_value(index)?;
+        let index = fb.u32_value(index)?;
         let ptr = fb.access_chain(base, &[index])?;
         fb.load(ptr, MemAccess::default())
     }
@@ -892,6 +852,10 @@ impl<'a> EmitCx<'a> {
         let Some(k) = val.and_then(|val| arith::constant(self.entry, val)) else {
             // A null buffer pointer constant is the null fat pointer.
             if let Some(x) = access::pointer::null_operand(self, fb, v)? {
+                return Ok(x);
+            }
+            // A constant table's address, where a wide pointer is used.
+            if let Some(x) = access::dynamic::table_operand(self, fb, v)? {
                 return Ok(x);
             }
             return Err(self.fail(format!("{v:?} has no value in this block")));
@@ -1045,6 +1009,9 @@ pub struct Emitter<'a> {
     /// Demoted values whose emitted value is a plain constant: a block importing one after its
     /// definition was emitted uses the constant instead of loading it.
     constants: BTreeMap<ValueId, SValue>,
+    /// The demoted result of the synchronization last emitted in a predicated walk, which the
+    /// segment after it stores.
+    synced: Option<(VarId, SValue)>,
     /// The heap bytes of `phis` and `imports`, which do not change after [`Emitter::new`].
     lists: usize,
     /// The peak heap bytes of the transient sets [`Emitter::new`] computed the lists with.
@@ -1057,33 +1024,14 @@ impl<'a> Emitter<'a> {
         let lists = lists_bytes(&phis) + lists_bytes(&imports);
         Emitter {
             cx: EmitCx {
-                entry,
-                body,
-                plan,
-                decl,
                 env: vec![None; plan.values.len()],
-                bound: Vec::new(),
-                memo: Vec::new(),
-                spine: Vec::new(),
-                entry_block: None,
-                hooks_block: None,
-                draw_block: None,
-                live: None,
-                active: None,
-                entry_live: None,
-                entry_threads: None,
-                merged: BTreeSet::new(),
-                fence_words: Vec::new(),
-                fault: None,
-                sampling: Default::default(),
-                xr_transfers: Default::default(),
-                xr_filters: Default::default(),
-                quad: Default::default(),
+                ..EmitCx::new(entry, body, plan, decl)
             },
             vars: None,
             phis,
             imports,
             constants: BTreeMap::new(),
+            synced: None,
             lists,
             scratch,
         }
@@ -1277,95 +1225,12 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// One segment of a predicated block: `seg` under `if live`, after the phis' demoted copies
-    /// when `first` and before the parallel copy when `last`. What the segment bound is forgotten
-    /// after it.
-    fn segment(
-        &mut self,
-        b: crate::air::ir::BlockId,
-        fb: &mut FunctionBuilder<'_>,
-        live: SValue,
-        seg: &[(InstId, ValueId)],
-        first: bool,
-        last: bool,
-        vars: &StructVars,
-        poll: &mut Poll<'_>,
-    ) -> BResult<()> {
-        let phis = first
-            && self
-                .phis
-                .get(&b.raw())
-                .is_some_and(|ps| ps.iter().any(|v| vars.demoted_var(*v).is_some()));
-        if seg.is_empty() && !phis && !last {
-            return Ok(());
-        }
-        let mark = self.cx.mark();
-        let seg = seg.to_vec();
-        fb.if_(
-            self,
-            live,
-            Box::new(move |fb, em: &mut Self| {
-                em.cx.on_spine(fb);
-                if phis {
-                    em.phi_loads(b, fb, vars, true)?;
-                }
-                for (id, v) in seg {
-                    em.ensure_operands(fb, id)?;
-                    em.inst(fb, id, v, vars)?;
-                    poll.count(fb)?;
-                }
-                if last {
-                    em.copies(b, fb, vars, true)?;
-                }
-                Ok(if fb.current_block().is_some() {
-                    ArmEnd::FallThrough(Vec::new())
-                } else {
-                    ArmEnd::Exits
-                })
-            }),
-            None,
-        )?;
-        self.cx.unwind(mark);
-        self.cx.on_spine(fb);
-        Ok(())
-    }
-
-    /// A synchronization of a predicated block: its operands reloaded, emitted with `live` as the
-    /// lane's active flag (every lane is active in a workgroup-uniform block, where every
-    /// invocation is live or none is), its demoted result stored where live.
-    fn sync_inst(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        id: InstId,
-        v: ValueId,
-        live: SValue,
-        uniform: bool,
-        vars: &StructVars,
-    ) -> BResult<()> {
-        self.ensure_operands(fb, id)?;
-        self.cx.live = Some(live);
-        self.cx.active = (!uniform).then_some(live);
-        let r = self.emit_inst(fb, id, v);
-        self.cx.live = None;
-        self.cx.active = None;
-        r?;
-        self.cx.on_spine(fb);
-        if let Some(var) = vars.demoted_var(v) {
-            let x = self.cx.operand(fb, v)?;
-            let mark = self.cx.mark();
-            fb.if_(
-                self,
-                live,
-                Box::new(move |fb, _em: &mut Self| {
-                    Self::store_var(fb, var, x)?;
-                    Ok(ArmEnd::FallThrough(Vec::new()))
-                }),
-                None,
-            )?;
-            self.cx.unwind(mark);
-            self.cx.on_spine(fb);
-        }
-        Ok(())
+    /// The value of instruction `id`, and whether a block emits it: a terminator is the walk's and
+    /// a phi its variable's.
+    fn code_value(&self, id: InstId) -> Option<(ValueId, bool)> {
+        let kind = &self.cx.body.insts.get(id)?.kind;
+        let code = !kind.is_terminator() && !matches!(kind, InstKind::Phi { .. });
+        Some((self.cx.plan.values.inst(id)?, code))
     }
 
     fn emit_inst(&mut self, fb: &mut FunctionBuilder<'_>, id: InstId, v: ValueId) -> BResult<()> {
@@ -1442,7 +1307,6 @@ impl<'a> Emitter<'a> {
             Strategy::Sampler(s) => sampler::emit(cx, fb, id, s),
             Strategy::Simd(s) => simd::emit(cx, fb, id, s),
             Strategy::Barrier(s) => sync::barrier::emit(cx, fb, id, s),
-            Strategy::MemoryModel(s) => sync::memory_model::emit(cx, fb, id, s),
             Strategy::Fragment(s) => fragment::emit(cx, fb, id, s),
             Strategy::Tessellation(s) => tessellation::emit(cx, fb, id, s),
             Strategy::RayTracing(s) => raytracing::emit(cx, fb, id, s),
@@ -1453,12 +1317,9 @@ impl<'a> Emitter<'a> {
 
 impl CodeEmitter for Emitter<'_> {
     fn var_type(&mut self, ty: &DemoteTy, m: &mut ModuleBuilder) -> BResult<TypeId> {
-        let found = match ty {
-            DemoteTy::FatPtr
-            | DemoteTy::Address
-            | DemoteTy::ArenaOffset
-            | DemoteTy::HandleIndex => access::spirv_type(m, ty)?,
-            _ => arith::spirv_type(m, ty)?,
+        let found = match ty.is_pointer() {
+            true => access::spirv_type(m, ty)?,
+            false => arith::spirv_type(m, ty)?,
         };
         match found {
             Some(t) => Ok(t),
@@ -1483,7 +1344,6 @@ impl CodeEmitter for Emitter<'_> {
         self.cx.open_block();
         self.cx.on_spine(fb);
         let body = self.cx.body;
-        let values = self.cx.plan.values;
         // Loads at the top: demoted values used here, and this block's phis.
         for v in self.imports.get(&b.raw()).cloned().unwrap_or_default() {
             let Some(var) = vars.demoted_var(v) else {
@@ -1500,17 +1360,13 @@ impl CodeEmitter for Emitter<'_> {
             return Err(self.cx.fail(format!("{b:?} is not a block")));
         };
         for id in block.inst_ids() {
-            let Some(inst) = body.insts.get(id) else {
-                return Err(self.cx.fail(format!("{id:?} is missing")));
-            };
-            if inst.kind.is_terminator() || matches!(inst.kind, InstKind::Phi { .. }) {
-                continue;
-            }
-            let Some(v) = values.inst(id) else {
+            let Some((v, code)) = self.code_value(id) else {
                 return Err(self.cx.fail(format!("{id:?} is out of range")));
             };
-            self.inst(fb, id, v, &vars)?;
-            poll.count(fb)?;
+            if code {
+                self.inst(fb, id, v, &vars)?;
+                poll.count(fb)?;
+            }
         }
         self.copies(b, fb, &vars, false)
     }
@@ -1553,60 +1409,118 @@ impl CodeEmitter for Emitter<'_> {
             .is_some_and(|p| p.uniform_cond(v))
     }
 
-    /// Block `b` in a predicated walk: its instructions in segments between its synchronizations,
-    /// each segment guarded by `live` (the phis' demoted copies in the first, the parallel copy in
-    /// the last); each synchronization unguarded with `live` as the lane's active flag (in a
-    /// divergent block), its operands reloaded from their variables (a value a guard defined does
-    /// not dominate it) and its result stored where live.
-    fn block_live(
+    /// A block's instructions between its synchronizations: the phis' demoted copies are the
+    /// first's, the parallel copy the last's, and the demoted result of a synchronization is
+    /// stored by the segment after it.
+    fn segments(&self, b: crate::air::ir::BlockId) -> BResult<Vec<Segment>> {
+        let body = self.cx.body;
+        let plan = self.cx.plan;
+        let missing = BuildError::Control(ControlRule::NoCurrentBlock);
+        let (Some(block), Some(vars)) = (body.blocks.get(b), &self.vars) else {
+            return Err(missing);
+        };
+        let phis = |b: crate::air::ir::BlockId| self.phis.get(&b.raw()).into_iter().flatten();
+        let predication = plan.families.simd.predication.as_ref();
+        let mut out = Vec::new();
+        let mut s = Segment {
+            block: b,
+            insts: (block.start, block.start),
+            first: true,
+            sync: false,
+            empty: !phis(b).any(|v| vars.demoted_var(*v).is_some()),
+        };
+        for id in block.inst_ids() {
+            let Some((v, true)) = self.code_value(id) else {
+                continue;
+            };
+            let sync =
+                (plan.strategy(v)).is_some_and(|x| predication.is_some_and(|p| p.is_sync(x)));
+            if !sync {
+                s.empty = false;
+                continue;
+            }
+            s.insts.1 = id;
+            s.sync = true;
+            out.push(s);
+            s = Segment {
+                block: b,
+                insts: (InstId::new(id.raw() + 1), block.end),
+                first: false,
+                sync: false,
+                empty: vars.demoted_var(v).is_none(),
+            };
+        }
+        s.insts.1 = block.end;
+        s.empty &= !body.successors(b).any(|to| phis(to).next().is_some());
+        out.push(s);
+        Ok(out)
+    }
+
+    fn segment(
         &mut self,
-        b: crate::air::ir::BlockId,
-        live: Option<SValue>,
+        s: &Segment,
         fb: &mut FunctionBuilder<'_>,
         poll: &mut Poll<'_>,
     ) -> BResult<()> {
-        let Some(live) = live else {
-            return self.block(b, fb, poll);
-        };
         let vars = self.vars()?;
-        self.cx.open_block();
         self.cx.on_spine(fb);
-        let body = self.cx.body;
-        let plan = self.cx.plan;
-        let uniform = self.uniform_block(b);
-        let Some(block) = body.blocks.get(b) else {
-            return Err(self.cx.fail(format!("{b:?} is not a block")));
-        };
-        let mut seg: Vec<(InstId, ValueId)> = Vec::new();
-        let mut first = true;
-        for id in block.inst_ids() {
-            let Some(inst) = body.insts.get(id) else {
-                return Err(self.cx.fail(format!("{id:?} is missing")));
-            };
-            if inst.kind.is_terminator() || matches!(inst.kind, InstKind::Phi { .. }) {
-                continue;
-            }
-            let Some(v) = plan.values.inst(id) else {
+        if let Some((var, x)) = self.synced.take() {
+            Self::store_var(fb, var, x)?;
+        }
+        if s.first {
+            self.phi_loads(s.block, fb, &vars, true)?;
+        }
+        for id in (s.insts.0.raw()..s.insts.1.raw()).map(InstId::new) {
+            let Some((v, code)) = self.code_value(id) else {
                 return Err(self.cx.fail(format!("{id:?} is out of range")));
             };
-            let sync = plan.strategy(v).is_some_and(|s| {
-                plan.families
-                    .simd
-                    .predication
-                    .as_ref()
-                    .is_some_and(|p| p.is_sync(s))
-            });
-            if !sync {
-                seg.push((id, v));
-                continue;
+            if code {
+                self.ensure_operands(fb, id)?;
+                self.inst(fb, id, v, &vars)?;
+                poll.count(fb)?;
             }
-            self.segment(b, fb, live, &seg, first, false, &vars, poll)?;
-            seg.clear();
-            first = false;
-            self.sync_inst(fb, id, v, live, uniform, &vars)?;
-            poll.count(fb)?;
         }
-        self.segment(b, fb, live, &seg, first, true, &vars, poll)
+        if !s.sync {
+            self.copies(s.block, fb, &vars, true)?;
+        }
+        Ok(())
+    }
+
+    /// Its operands are reloaded from their variables: a value a guard defined does not dominate
+    /// it.
+    fn sync(
+        &mut self,
+        s: &Segment,
+        live: SValue,
+        fb: &mut FunctionBuilder<'_>,
+        poll: &mut Poll<'_>,
+    ) -> BResult<()> {
+        let id = s.insts.1;
+        let Some((v, _)) = self.code_value(id) else {
+            return Err(self.cx.fail(format!("{id:?} is out of range")));
+        };
+        self.cx.on_spine(fb);
+        self.ensure_operands(fb, id)?;
+        self.cx.live = Some(live);
+        self.cx.active = (!self.uniform_block(s.block)).then_some(live);
+        let r = self.emit_inst(fb, id, v);
+        self.cx.live = None;
+        self.cx.active = None;
+        r?;
+        self.cx.on_spine(fb);
+        if let Some(var) = self.vars()?.demoted_var(v) {
+            self.synced = Some((var, self.cx.operand(fb, v)?));
+        }
+        poll.count(fb)
+    }
+
+    fn mark(&self) -> (usize, usize) {
+        self.cx.mark()
+    }
+
+    fn unwind(&mut self, mark: (usize, usize), fb: &FunctionBuilder<'_>) {
+        self.cx.unwind(mark);
+        self.cx.on_spine(fb);
     }
 
     fn vote(&mut self, live: SValue, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
@@ -1622,10 +1536,7 @@ impl CodeEmitter for Emitter<'_> {
         // (`texture::cooperative`); the condition has no other use.
         if self.cx.plan.families.texture.cooperative.contains(&v) {
             let b = fb.module().ty(crate::spirv::ir::Type::Bool)?;
-            let t = fb.module().constant(crate::spirv::ir::Constant::Scalar {
-                ty: b,
-                bits: crate::spirv::ir::ConstBits(1),
-            })?;
+            let t = fb.module().scalar_const(b, 1)?;
             return fb.module().const_value(t);
         }
         if self.predicated() {
@@ -1642,14 +1553,8 @@ impl CodeEmitter for Emitter<'_> {
             self.ensure(fb, v)?;
         }
         let x = self.cx.operand(fb, v)?;
-        let u32_ = fb.module().ty(Type::Int {
-            width: 32,
-            signed: false,
-        })?;
-        let k = |fb: &mut FunctionBuilder<'_>, n: u32| -> BResult<SValue> {
-            let c = fb.u32_const(n)?;
-            fb.module().const_value(c)
-        };
+        let u32_ = fb.uint_ty(32)?;
+        let k = |fb: &mut FunctionBuilder<'_>, n: u32| -> BResult<SValue> { fb.u32_value(n) };
         match form {
             SelectorForm::Direct => Ok(x),
             SelectorForm::Bool => {
@@ -1658,16 +1563,9 @@ impl CodeEmitter for Emitter<'_> {
             }
             SelectorForm::ZeroExtend => fb.convert(ConvOp::UConvert, x, u32_),
             SelectorForm::Narrow64 { miss } => {
-                let u64_ = fb.module().ty(Type::Int {
-                    width: 64,
-                    signed: false,
-                })?;
+                let u64_ = fb.uint_ty(64)?;
                 let wide = |fb: &mut FunctionBuilder<'_>, n: u64| -> BResult<SValue> {
-                    let c = fb.module().constant(Constant::Scalar {
-                        ty: u64_,
-                        bits: ConstBits(n),
-                    })?;
-                    fb.module().const_value(c)
+                    fb.scalar_value(u64_, n)
                 };
                 let shift = wide(fb, 32)?;
                 let high = fb.binary(BinOp::ShiftRightLogical, x, shift)?;
@@ -1771,16 +1669,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
             (r, None) => r?,
         };
         grown?;
-        // The tile staging's entry-wrapper hook: a tile function that stages an attachment runs
-        // `body` between the loads and the stores of its tile's cells.
         let mut wrapper = em.cx.for_new_function();
-        let func = match (
-            access::tile::wrap_entry(&mut wrapper, &mut mb, func),
-            &wrapper.fault,
-        ) {
-            (_, Some(fault)) => return Err(fault.clone()),
-            (r, None) => r?,
-        };
         // An object or mesh function's wrapper: its grid's launch, or its outputs'
         // initialization and the culling of the slots past its count.
         let func = match (

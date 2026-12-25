@@ -9,21 +9,20 @@
 //! encoding of a command's draw and the CPU's of its buffers are both there. Each field is
 //! written as a kernel's encoding writes it (the translator's `lower/access/icb.rs`).
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use metal2vulkan::metal::{IndexType, PrimitiveType};
 use metal2vulkan::pipeline::IndirectDrawLayout;
 
 use crate::buffer::{Buffer, BufferObject};
-use crate::command_states::Primitives;
+use crate::command_states::{strips, Primitives, StripIndices};
 use crate::device::{lock, Core};
 use crate::encoder::attribute_stride;
 use crate::error::{Error, Gap, IndirectCommandsKind, Refusal};
-use crate::indirect::{executes_commands, IndirectCommandBuffer};
-use crate::memory::Block;
+use crate::indirect::{IndirectCommandBuffer, WeakCommands};
 use crate::pipeline::address_word;
 use crate::render::RenderPipelineState;
 use crate::render_encoder::{IndexBuffer, PatchIndexBuffers};
@@ -43,22 +42,31 @@ struct Record {
 
 /// What the CPU set of a buffer's commands since the last commit.
 struct Pending {
-    /// The block the buffer's records lie in, which the buffer and each command buffer that uses
-    /// it keep, and the records' first byte there.
-    block: Weak<Block>,
-    offset: u64,
-    layout: IndirectDrawLayout,
+    /// The buffer, which its handles keep, and each command buffer that uses it until its commit.
+    /// Past the last of them the bytes its records lay in may be another resource's, and nothing
+    /// is written there.
+    buffer: WeakCommands,
     /// By the command's index.
     records: BTreeMap<u32, Record>,
 }
 
-/// A device's buffers whose commands the CPU set since the last commit, each by its records'
-/// device address.
+/// The buffers whose commands the CPU set since the last commit, each by its records' device
+/// address.
+#[derive(Default)]
+struct Buffers {
+    pending: BTreeMap<u64, Pending>,
+    /// The address of the one a commit took and records, until it is recorded or another buffer is
+    /// made at the address: what was set of it goes back to `pending` where the recording fails.
+    recording: Option<u64>,
+}
+
+/// A device's buffers whose commands the CPU set since the last commit.
 #[derive(Default)]
 pub(crate) struct Encoded {
-    /// Whether `buffers` holds one, which a commit looks at without the lock.
+    /// Whether `buffers` holds one, or a commit records one, which a commit looks at without the
+    /// lock.
     any: AtomicBool,
-    buffers: Mutex<BTreeMap<u64, Pending>>,
+    buffers: Mutex<Buffers>,
     /// Held by the commit that writes the commands into their records, from its first buffer to its
     /// last: another that finds `any` waits for it, so that what was set before a commit lies in an
     /// upload ahead of it, whichever commit takes it. The encoding calls take `buffers` alone.
@@ -72,13 +80,14 @@ pub(crate) struct Encoded {
     pub(crate) waited: AtomicBool,
 }
 
-/// What a device test runs at a place of [`Encoded::upload`].
+/// What a device test runs at a place of the runtime's: [`Encoded::upload`], a commit
+/// (`Work::commit_let_go`) or a submission (`Work::handed_over`).
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
 
 /// Runs `hook`'s, where a test set one, off its lock.
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-fn at(hook: &Mutex<Option<Hook>>) {
+pub(crate) fn at(hook: &Mutex<Option<Hook>>) {
     let hook = lock(hook).clone();
     if let Some(hook) = hook {
         hook();
@@ -91,12 +100,10 @@ impl Encoded {
     fn write(&self, buffer: &IndirectCommandBuffer, range: Range<u32>, fields: &[(u32, &[u8])]) {
         let layout = buffer.layout();
         let mut buffers = lock(&self.buffers);
-        let pending = buffers
+        let pending = (buffers.pending)
             .entry(buffer.gpu_resource_id())
             .or_insert_with(|| Pending {
-                block: Arc::downgrade(buffer.block()),
-                offset: buffer.offset(),
-                layout,
+                buffer: buffer.downgrade(),
                 records: BTreeMap::new(),
             });
         for command in range {
@@ -116,7 +123,9 @@ impl Encoded {
     /// Forgets what was set of a buffer whose records lay at `address`, where another is made.
     pub(crate) fn forget(&self, address: u64) {
         if self.any.load(Ordering::Acquire) {
-            lock(&self.buffers).remove(&address);
+            let mut buffers = lock(&self.buffers);
+            buffers.pending.remove(&address);
+            buffers.recording.take_if(|recording| *recording == address);
         }
     }
 
@@ -124,8 +133,8 @@ impl Encoded {
     /// commit that calls it, ordered after the upload's earlier writes of them. Where another commit
     /// is writing some, the call returns once those are in an upload too.
     ///
-    /// Err: as [`Work::write`](crate::submit::Work::write): what was set of the buffer it was
-    /// recording is lost.
+    /// Err: as [`Work::write`](crate::submit::Work::write): nothing of the buffer it was recording
+    /// is written, and what was set of it waits for the next commit, under what was set since.
     pub(crate) fn upload(&self, core: &Core) -> Result<(), Error> {
         // Past a loss the command buffer ends as it is committed, and nothing executes.
         if !self.any.load(Ordering::Acquire) || core.work.lock().lost() {
@@ -138,27 +147,63 @@ impl Encoded {
         let _writing = lock(&self.writing);
         loop {
             // Off the lock while it records, which may wait for the GPU.
-            let pending = {
+            let (address, pending) = {
                 let mut buffers = lock(&self.buffers);
-                let Some((_, pending)) = buffers.pop_first() else {
+                let first = buffers.pending.pop_first();
+                buffers.recording = first.as_ref().map(|&(address, _)| address);
+                let Some(first) = first else {
                     self.any.store(false, Ordering::Release);
                     return Ok(());
                 };
-                pending
+                first
             };
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             at(&self.taken);
-            pending.record(core)?;
+            if let Err(error) = pending.record(core) {
+                let mut buffers = lock(&self.buffers);
+                if buffers.recording.take().is_some() {
+                    match buffers.pending.entry(address) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(pending);
+                        }
+                        Entry::Occupied(mut entry) => entry.get_mut().over(pending),
+                    }
+                }
+                return Err(error);
+            }
         }
     }
 }
 
 impl Pending {
-    /// The runs of bytes set, in order: each its first byte's offset in the block and its bytes.
-    fn runs(&self) -> Vec<(u64, Vec<u8>)> {
+    /// Takes the words `earlier`, set of the same buffer before these, holds and these do not.
+    fn over(&mut self, earlier: Pending) {
+        for (command, earlier) in earlier.records {
+            match self.records.entry(command) {
+                Entry::Vacant(entry) => {
+                    entry.insert(earlier);
+                }
+                Entry::Occupied(mut entry) => {
+                    let record = entry.get_mut();
+                    let words = (record.bytes.as_chunks_mut::<4>().0.iter_mut())
+                        .zip(earlier.bytes.as_chunks::<4>().0)
+                        .zip(record.set.iter_mut().zip(earlier.set));
+                    for ((word, held), (set, earlier)) in words {
+                        if earlier && !*set {
+                            (*word, *set) = (*held, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The runs of bytes set of `buffer`'s commands, in order: each its first byte's offset in the
+    /// block and its bytes.
+    fn runs(&self, buffer: &IndirectCommandBuffer) -> Vec<(u64, Vec<u8>)> {
         let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
         for (&command, record) in &self.records {
-            let first = self.offset + self.layout.command(command);
+            let first = buffer.offset() + buffer.layout().command(command);
             let words = record.bytes.as_chunks::<4>().0;
             let words = words.iter().zip(&record.set).enumerate();
             for (word, (bytes, _)) in words.filter(|(_, (_, &set))| set) {
@@ -174,27 +219,28 @@ impl Pending {
         runs
     }
 
-    /// Records the runs into the upload, where anything still keeps the records.
+    /// Records the runs into the upload, where anything still keeps the buffer.
     ///
     /// Err: as [`Work::write`](crate::submit::Work::write).
     fn record(&self, core: &Core) -> Result<(), Error> {
-        let Some(block) = self.block.upgrade() else {
+        let Some(buffer) = self.buffer.upgrade() else {
             return Ok(());
         };
-        let runs = self.runs();
+        let runs = self.runs(&buffer);
+        let block = buffer.block();
         let (Some((start, _)), Some((last, run))) = (runs.first(), runs.last()) else {
             return Ok(());
         };
-        let written = (&*block, *start, last + run.len() as u64);
-        let held = [Held::Block(Arc::clone(&block))];
-        let (buffer, base) = block.memory.range(0);
+        let written = (&**block, *start, last + run.len() as u64);
+        let held = [Held::Block(Arc::clone(block))];
+        let (records, base) = block.memory.range(0);
         core.work.write(core, written, held, |device, upload| {
             for (start, run) in &runs {
                 for (n, bytes) in run.chunks(UPDATE_BYTES).enumerate() {
                     let at = base + start + (n * UPDATE_BYTES) as u64;
                     // SAFETY: the upload is recording and keeps the block, which holds the
                     // buffer's records and so every run of them, each of whole 4-byte words.
-                    unsafe { device.cmd_update_buffer(upload, buffer, at, bytes) };
+                    unsafe { device.cmd_update_buffer(upload, records, at, bytes) };
                 }
             }
         })
@@ -360,7 +406,7 @@ impl IndirectRenderCommand {
         if compiled.mesh.is_some() {
             return Err(Error::Refused(Refusal::MeshDraw));
         }
-        if !executes_commands(&compiled.draws) {
+        if !compiled.draws.addresses.whole {
             return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
                 kind: IndirectCommandsKind::UnflaggedState,
             }));
@@ -509,7 +555,7 @@ impl IndirectRenderCommand {
         instance_count: u32,
         base_instance: u32,
     ) -> Result<(), Error> {
-        self.set_primitives(Primitives::new(primitive_type, None))?;
+        self.set_primitives(Primitives::new(primitive_type))?;
         let layout = self.buffer.layout();
         let index = index_token(self.buffer.nil(), 0, IndirectDrawLayout::INDEX_UINT32);
         let draw = words([vertex_count, instance_count, vertex_start, base_instance]);
@@ -524,15 +570,18 @@ impl IndirectRenderCommand {
     /// `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:`
     /// which an execution of a buffer whose types hold
     /// [`IndirectCommandType::DRAW_INDEXED`](crate::IndirectCommandType::DRAW_INDEXED) draws. A
-    /// strip restarts at the all-ones index of its index type, as Metal's; commands of strips with
-    /// indices of two types are different executions on the device, as those of two primitive types
-    /// are, and a strip's index type is set when its primitive type is.
+    /// strip restarts at the all-ones index of its index type, as Metal's. Commands of strips whose
+    /// indices are of two types or lie in two blocks are different executions on the device, as
+    /// those of two primitive types are, and a strip's index type and block are set when its
+    /// primitive type is. The command does not keep the index buffer, as Metal's does not: a strip
+    /// whose index buffer's block is gone when an execution of it is encoded draws nothing, where
+    /// Metal defines nothing.
     ///
-    /// Err: as [`draw_primitives`](Self::draw_primitives); [`Gap::IndirectCommandBuffers`] of
-    /// [`IndirectCommandsKind::Primitives`] for a strip on a device that runs the commands as
-    /// multi-draws over their records; [`Refusal::IndexBufferOffset`] for an offset that is not a
-    /// multiple of the index size, or indices past the buffer's end; [`Refusal::OtherDevice`] for
-    /// another device's buffer.
+    /// Err: as [`draw_primitives`](Self::draw_primitives); [`Refusal::IndexBufferOffset`] for an
+    /// offset that is not a multiple of the index size, or indices past the buffer's end;
+    /// [`Refusal::ArgumentPlace`] for a strip's indices at a byte of their block that is no
+    /// multiple of the index size;
+    /// [`Refusal::OtherDevice`] for another device's buffer.
     pub fn draw_indexed_primitives(
         &self,
         primitive_type: PrimitiveType,
@@ -542,27 +591,30 @@ impl IndirectRenderCommand {
         base_vertex: i32,
         base_instance: u32,
     ) -> Result<(), Error> {
-        let strip = matches!(
-            primitive_type,
-            PrimitiveType::LineStrip | PrimitiveType::TriangleStrip
-        );
-        if strip && self.buffer.draws_over_records() {
-            return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
-                kind: IndirectCommandsKind::Primitives { primitive_type },
-            }));
-        }
+        let strip = strips(primitive_type);
         let (size, ty) = match indices.index_type {
             IndexType::UInt16 => (2, IndirectDrawLayout::INDEX_UINT16),
             IndexType::UInt32 => (4, IndirectDrawLayout::INDEX_UINT32),
         };
         let address = self.indices(indices.buffer, indices.offset, size, index_count)?;
-        self.set_primitives(Primitives::new(primitive_type, Some(indices.index_type)))?;
+        let mut primitives = Primitives::new(primitive_type);
+        // The draw's first index: a strip's in the index buffer its execution binds, any other's in
+        // the one its token names.
+        let mut first = 0;
+        if strip {
+            let (_, place) = indices.buffer.argument_place(indices.offset, size)?;
+            let (block, _) = indices.buffer.reached();
+            let block = Arc::downgrade(block);
+            let (bound, at) = StripIndices::of(indices.index_type, block, place);
+            (primitives.indices, first) = (Some(bound), at);
+        }
+        self.set_primitives(primitives)?;
         let layout = self.buffer.layout();
         let index = index_token(address, index_count.wrapping_mul(size as u32), ty);
         let draw = words([
             index_count,
             instance_count,
-            0,
+            first,
             base_vertex as u32,
             base_instance,
         ]);

@@ -30,7 +30,7 @@
 use super::*;
 use crate::copy_out::regions;
 use crate::error::{TextureContentsCause, TextureContentsDiffers};
-use crate::own::{sample_write, DrawKey, SampleRun};
+use crate::own::{sample_write, units_format, DrawKey, SampleRun};
 use metal2vulkan::pipeline::{OwnKernel, SampleAspect, SampleBytes, TexelBytes};
 
 /// The version of the form: another where the pieces' cut or order, or what a word of the form
@@ -214,11 +214,7 @@ fn sample_aspect(format: vk::Format, unit: CopyUnit) -> Option<SampleAspect> {
 /// the texel's bytes, else the image's.
 fn passing_view(format: vk::Format, aspect: SampleAspect) -> vk::Format {
     match aspect {
-        SampleAspect::Color(TexelBytes::One) => vk::Format::R8_UINT,
-        SampleAspect::Color(TexelBytes::Two) => vk::Format::R16_UINT,
-        SampleAspect::Color(TexelBytes::Four) => vk::Format::R32_UINT,
-        SampleAspect::Color(TexelBytes::Eight) => vk::Format::R32G32_UINT,
-        SampleAspect::Color(TexelBytes::Sixteen) => vk::Format::R32G32B32A32_UINT,
+        SampleAspect::Color(texel) => units_format(texel).1,
         _ => format,
     }
 }
@@ -381,8 +377,7 @@ impl TextureInner {
     ///
     /// Err: [`Limit::TextureContentsSamples`] where it does not, and for a stencil where the
     /// driver-bug row `DriverBug::MultisampleStencilCopy` applies
-    /// (`Core::multisample_stencil_copy`; for the device tests also under
-    /// `Core::multisample_stencil_copy_row`), as the copy between the two images is wrong there.
+    /// (`Core::has_bug`), as the copy between the two images is wrong there.
     fn passing_samples(&self, image: &Image, unit: CopyUnit) -> Result<SampleAspect, Error> {
         let sample_count = self.descriptor.sample_count;
         let refused = |counts: vk::SampleCountFlags| {
@@ -393,9 +388,9 @@ impl TextureInner {
         };
         let aspect = sample_aspect(image.format, unit)
             .ok_or_else(|| refused(vk::SampleCountFlags::empty()))?;
-        let row = self.core.multisample_stencil_copy;
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        let row = row || (self.core.multisample_stencil_copy_row).load(Ordering::Relaxed);
+        let row = self
+            .core
+            .has_bug(crate::floor::DriverBug::MultisampleStencilCopy);
         if row && aspect == SampleAspect::Stencil {
             return Err(refused(vk::SampleCountFlags::empty()));
         }
@@ -491,7 +486,7 @@ impl TextureInner {
                 let copies = (piece.parts.iter())
                     .filter(|part| part.plane == plane)
                     .map(|part| {
-                        let copy = part.copy.buffer_image_copy(offset + part.staged, 0, 0);
+                        let copy = part.copy.buffer_image_copy(offset + part.staged);
                         (part.copy.unit, copy)
                     });
                 if import {
@@ -586,11 +581,11 @@ impl TextureInner {
             homed: AtomicBool::new(false),
             released: Mutex::new(None),
             waiting: AtomicBool::new(false),
+            depth_zeros: AtomicU8::new(0),
             zero: None,
             imported: None,
             drawable: None,
             plane: None,
-            copied_over: false,
             _under: None,
         };
         let aspects = match import {
@@ -675,7 +670,7 @@ fn every_slice(
 }
 
 /// The barrier that makes what the copies wrote the host's to read.
-fn to_host() -> vk::MemoryBarrier2<'static> {
+pub(super) fn to_host() -> vk::MemoryBarrier2<'static> {
     use vk::AccessFlags2 as Access;
     use vk::PipelineStageFlags2 as Stage;
     between(
@@ -711,7 +706,7 @@ impl Plan {
             usage,
             samples: vk::SampleCountFlags::from_raw(samples),
             sampled: None,
-            natural: vk::ComponentMapping::default(),
+            natural: ComponentMapping::IDENTITY,
             swizzled: false,
             read: false,
             storage: false,
@@ -904,7 +899,7 @@ impl Texture {
             // their writes are visible to the host, and no other call takes it while this one
             // reads it; the piece's runs lie in `into` (`named_piece`).
             unsafe { crate::readback::texels(stage.host.get().as_ptr(), into, taken.runs()) };
-            core.counters.copied(taken.len);
+            core.counters.count_by(Metric::BytesStaged, taken.len);
         }
         core.work.unread(&stage);
         waited.map(|()| taken.len)
@@ -986,7 +981,7 @@ impl Texture {
             }
             Some(aspect) => self.import_samples(given, aspect, fill)?,
         }
-        core.counters.copied(given.len);
+        core.counters.count_by(Metric::BytesStaged, given.len);
         let value = core.work.flush();
         core.done.wait(core, value)?;
         // What it holds is not its buffer's: no fill is owed over it.

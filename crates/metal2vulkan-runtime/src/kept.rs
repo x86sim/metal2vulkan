@@ -1,7 +1,8 @@
 //! What a command buffer keeps of the objects its encoders use: each buffer, texture, sampler
 //! state and pipeline state once, as Metal's command buffer retains each object once, each
-//! kernel variant past its kernel's cells that it dispatches (`crate::pipeline::Listed`), and each
-//! attachment view its passes render through (`crate::texture::AttachmentView`), until the
+//! kernel variant past its kernel's cells that it dispatches (`crate::pipeline::Listed`), each
+//! attachment view its passes render through (`crate::texture::AttachmentView`), what they begin
+//! through (`crate::render_pass::BegunHeld`) and each heap's block they use, until the
 //! command buffer retires; and what of memory another API shares each of its segments uses,
 //! noted for its commit's hand-over lists (`crate::handed::Noted`), with no count. The first use
 //! of an object in a recording takes its one reference, of the object alone ([`Handle::Kept`]): nothing a command buffer keeps counts as a
@@ -16,12 +17,17 @@
 //! buffers, so a command buffer allocates and frees none of it.
 
 use crate::buffer::Buffer;
+use crate::encoder::Parameters;
 use crate::handed::Noted;
+use crate::joined::Ranges;
+use crate::memory::Block;
 use crate::pass::Pass;
 use crate::pipeline::{Compiled, ComputePipelineState, Listed};
 use crate::render::RenderPipelineState;
-use crate::render_encoder::ArgumentTables;
+use crate::render_encoder::DrawLists;
+use crate::render_pass::BegunHeld;
 use crate::sampler::SamplerState;
+use crate::tables::ArgumentTables;
 use crate::texture::{AttachmentView, Texture};
 use std::hash::Hasher;
 use std::mem::ManuallyDrop;
@@ -45,6 +51,19 @@ pub(crate) trait Handle {
     /// The object's address ([`address_of`](Self::address_of)).
     fn address(&self) -> usize {
         Self::address_of(self.object())
+    }
+}
+
+/// A thing of the runtime's own that is no object of the consumer's: its `Arc` alone.
+impl<T> Handle for Arc<T> {
+    type Kept = Arc<T>;
+
+    fn object(&self) -> &Arc<T> {
+        self
+    }
+
+    fn address_of(object: &Arc<T>) -> usize {
+        Arc::as_ptr(object) as usize
     }
 }
 
@@ -140,12 +159,15 @@ impl<T> Deref for Uncounted<T> {
 /// bound for one kind would make every recording that used one more object of it allocate again.
 ///
 /// At most, then, a queue keeps in each record of a retired command buffer (`crate::command::Gpu`)
-/// eight lists at the bound, each 128 handles (1 KiB) and an address set of 256 places (2 KiB), the
-/// set of blocks written ([`ByKind::wrote_blocks`]) of 256 places (2 KiB) and the notes of memory
-/// another API shares ([`ByKind::handed`]), 128 of 24 bytes (3 KiB): 29 KiB; however many render
-/// encoders it had, one's argument tables ([`ByKind::render_tables`], at most 12 KiB) and checked
-/// pass with its lists' room ([`ByKind::pass`], at most 8 KiB); and the record's own lists
-/// (`crate::command::Gpu::clear`, at most 12 KiB): 61 KiB, so 3.8 MiB for the 64 records a queue
+/// eleven lists at the bound, each 128 handles (1 KiB) and an address set of 256 places (2 KiB),
+/// the set of blocks written ([`ByKind::wrote_blocks`]) of 256 places (2 KiB) and the notes of
+/// memory another API shares ([`ByKind::handed`]), 128 of 24 bytes (3 KiB), and the bytes a
+/// segment's commands reach ([`ByKind::ranges`]), 384 of 32 bytes (12 KiB): 50 KiB; however many
+/// encoders it had, one's argument tables ([`ByKind::tables`], at most 12 KiB), dispatch parameters
+/// ([`ByKind::parameters`], at most 14 KiB: the fields of every slot, twice for the lists' growth),
+/// vertex buffers and push bytes ([`ByKind::draw_lists`], at most 2 KiB) and checked pass with its
+/// lists' room ([`ByKind::pass`], at most 8 KiB); and the record's own lists
+/// (`crate::command::Gpu::clear`, at most 10 KiB): 96 KiB, so 6 MiB for the 64 records a queue
 /// keeps at most (`crate::queue`).
 pub(crate) const KEPT_BOUND: usize = 128;
 
@@ -313,6 +335,11 @@ impl<T: Handle> Kept<T> {
         self.list.iter()
     }
 
+    /// How many objects are kept.
+    pub(crate) fn len(&self) -> usize {
+        self.list.len()
+    }
+
     /// The objects the list has room for.
     pub(crate) fn capacity(&self) -> usize {
         self.list.capacity()
@@ -331,7 +358,8 @@ impl<T: Handle> Kept<T> {
 }
 
 /// An allocation an encoder holds from its making to its end, where it goes back to the lists its
-/// command buffer keeps for the next encoder ([`ByKind::render_tables`], [`ByKind::pass`]).
+/// command buffer keeps for the next encoder ([`ByKind::tables`], [`ByKind::parameters`],
+/// [`ByKind::pass`]).
 pub(crate) struct Loan<T>(ManuallyDrop<Box<T>>);
 
 impl<T> Loan<T> {
@@ -379,6 +407,15 @@ pub(crate) struct ByKind {
     /// The attachment views the recording's passes rendered through: a texture evicts only a
     /// view no list holds.
     pub(crate) attachment_views: Kept<Arc<AttachmentView>>,
+    /// Each heap's block the commands use (`useHeap:`): a block released meanwhile is reused only
+    /// after the command buffer retires.
+    pub(crate) blocks: Kept<Arc<Block>>,
+    /// Each block declared read (`CommandBuffer::declare_read_block`): reached, and not written
+    /// (`crate::coherence`).
+    pub(crate) read_blocks: Kept<Arc<Block>>,
+    /// The render pass objects and framebuffers the recording's passes began through, on a device
+    /// without the attachment feedback loop (`crate::render_pass`).
+    pub(crate) render_passes: Kept<Arc<BegunHeld>>,
     /// The address of each Managed buffer with a device copy the recording's encoders named, as
     /// [`Handle::address_of`] gives it: one entry at the first keep of each buffer of `buffers`
     /// that is one, and of each texture of `textures` over one (`crate::command`), so at most
@@ -398,9 +435,17 @@ pub(crate) struct ByKind {
     /// (`crate::command`). Past [`KEPT_BOUND`] it is freed at the command buffer's retirement, as
     /// a list past the bound is.
     pub(crate) handed: Vec<(Noted, usize)>,
-    /// The argument tables the recording's render encoders took in turn, binding nothing while
-    /// they lie here; `None` before the first and while one holds them.
-    pub(crate) render_tables: Option<ArgumentTables>,
+    /// The bytes of buffers the current segment's commands reach (`crate::joined`).
+    pub(crate) ranges: Ranges,
+    /// The argument tables the recording's compute and render encoders took in turn, binding
+    /// nothing while they lie here; `None` before the first and while one holds them.
+    pub(crate) tables: Option<ArgumentTables>,
+    /// The parameters the dispatches of the recording's compute encoders filled in turn, whose room
+    /// the next encoder's take, likewise.
+    pub(crate) parameters: Option<Box<Parameters>>,
+    /// The room the draws of the recording's render encoders in turn took for their vertex buffers
+    /// and push bytes, likewise.
+    pub(crate) draw_lists: Option<DrawLists>,
     /// The checked pass of the recording's render encoders in turn, likewise: it holds nothing
     /// while it lies here.
     pub(crate) pass: Option<Box<Pass>>,
@@ -410,6 +455,9 @@ impl ByKind {
     /// Releases every object, keeping each list's capacity, within [`KEPT_BOUND`], for the next
     /// recording.
     pub(crate) fn clear(&mut self) {
+        self.blocks.clear();
+        self.read_blocks.clear();
+        self.render_passes.clear();
         // Before the textures: a texture whose last hold is that list's frees its views as it drops.
         self.attachment_views.clear();
         self.buffers.clear();
@@ -426,6 +474,7 @@ impl ByKind {
             self.wrote_blocks.clear();
         }
         empty(&mut self.handed, KEPT_BOUND);
+        self.ranges.retire();
     }
 }
 

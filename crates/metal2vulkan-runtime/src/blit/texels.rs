@@ -4,12 +4,15 @@
 //! time to copy a 1206 x 2622 `BGRA8Unorm` target into a buffer of any kind of memory, and this
 //! kernel 0.4 ms (a Core Ultra 7 155U, both in one run).
 
-use super::{buffer_copy, BlitCommandEncoder, BufferLayout, Lies, Side, TexturePlace};
+use super::{buffer_copy, sides, BlitCommandEncoder, BufferLayout, Lies, Side, TexturePlace};
 use crate::buffer::{Buffer, BufferObject};
 use crate::counters::Metric;
 use crate::error::{Error, Refusal};
+use crate::over::Reached;
 use crate::own::SampleRun;
+use crate::pipeline::PUSH_STAGES;
 use crate::texture::{Texture, TextureObject};
+use ash::vk;
 use metal2vulkan::metal::{PixelFormat, TextureType};
 use metal2vulkan::pipeline::{OwnKernel, SampleBytes, TexelOrder};
 use std::sync::Arc;
@@ -61,8 +64,7 @@ impl BlitCommandEncoder {
             len: destination.length(),
             layout,
         };
-        let mut side = Side::of(source);
-        side.rows = side.rows.or_else(|| source.rows_in(destination));
+        let side = Side::of(source);
         let Some(copy) = buffer_copy(&side, from, size, lies, false)? else {
             return Ok(());
         };
@@ -94,6 +96,49 @@ impl BlitCommandEncoder {
         // region lies in the texture and its rows in the buffer's device range (`buffer_copy`).
         unsafe { self.kernel_into_buffer(source, destination, pipeline, &block, groups)? };
         self.building().count(Metric::TexelCopies);
+        Ok(())
+    }
+
+    /// Records a dispatch of `groups` workgroups of `pipeline`, a kernel of the runtime's own that
+    /// reads `texture` through its element of set 1's sampled-image array and stores into `buffer`
+    /// at its device address, as `block`, its parameter block, says: after a barrier that orders
+    /// every earlier command, its write noted for the next barrier (`Building::wrote_memory`).
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    ///
+    /// # Safety
+    ///
+    /// `pipeline` is the device's own kernel, of its layout. The element `block` names is
+    /// `texture`'s, which names the image's home layout. What the kernel reads lies in the
+    /// texture, and what it stores in the buffer's device range.
+    unsafe fn kernel_into_buffer(
+        &mut self,
+        texture: &Texture,
+        buffer: &Buffer,
+        pipeline: vk::Pipeline,
+        block: &[u8],
+        groups: [u32; 2],
+    ) -> Result<(), Error> {
+        let core = Arc::clone(&self.core);
+        let building = self.building();
+        let touched = sides((texture, Reached::Texture(texture.object())), buffer, false);
+        let command = building.touch(&touched)?;
+        let placed = building.write_ring_placed(block)?;
+        let push = placed.address.to_le_bytes();
+        let device = &core.device;
+        // SAFETY: the command buffer records outside any rendering and keeps the texture and the
+        // buffer until it retires; the pipeline's one push field lies in the layout's push range;
+        // its block lies in the ring, which the command buffer keeps; the rest is the caller's
+        // contract.
+        unsafe {
+            building.order(command, &[], Metric::BlitBarriers);
+            building.bind_compute(&core, command, pipeline);
+            if building.push_needed(&push) {
+                device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &push);
+            }
+            device.cmd_dispatch(command, groups[0], groups[1], 1);
+        }
+        building.wrote_memory();
         Ok(())
     }
 }

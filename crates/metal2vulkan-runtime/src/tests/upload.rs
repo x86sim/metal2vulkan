@@ -12,7 +12,8 @@
 //!   its last call's bytes; once the reads have waited for every copy, the next copy's span starts
 //!   at the first region's start;
 //! - textures released while the upload holds them for a copy, and a block released while it
-//!   holds it for a zero fill, each send it: each is freed with no later call;
+//!   holds it for a zero fill, each send it: each is freed with no later call; so does the release
+//!   of a block it holds for a Managed buffer's device copy, that buffer gone;
 //! - zero fills past [`UPLOAD_ENTRIES`] submit it;
 //! - a call finds an object the upload holds in one look, however many it holds;
 //! - the staging gauge counts the first region once a copy made it, a further region for a copy
@@ -22,8 +23,10 @@
 //!   read ends: once, with no spin, waking at a read's end, and a quiesce ends the sleep;
 //! - a quiesce past its deadline, a `get_bytes`'s copy in flight behind busy work, leaves the
 //!   completion thread to end alone once the copy completes, and the device then frees itself;
-//! - a `replace_region` and a new texture made after a commit held at an event wait go in the
-//!   submission of the next commit, so the held one copies out the bytes from before the call;
+//! - a `replace_region` and a new texture made after a commit the submit thread has not taken go in
+//!   the submission of the next commit, so that one copies out the bytes from before the call;
+//! - made after a commit held at a shared event the host then sets, they go in the held command
+//!   buffer's submission, which copies out the call's bytes;
 //! - the first `replace_region` of a texture made before a commit, called after that commit, leaves
 //!   what the committed command buffer writes elsewhere in the texture: its slice, its level, and
 //!   its region of the same slice;
@@ -42,28 +45,21 @@ mod on_device {
     use crate::staging::{At, BAND_LEN, REGIONS, REGION_LEN};
     use crate::submit::{HOMES_PRUNE, UPLOAD_BYTES, UPLOAD_ENTRIES};
     use crate::tests::command::on_device::{
-        behind_busy, each_device, each_device_in_both_forms, finished, stocked, within, Busy,
-        Resume, PATIENCE,
+        behind_busy, each_device, each_device_in_both_forms, fill, finished, ran, stocked, within,
+        Arena, Busy, Resume, PATIENCE,
     };
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::bytes_of;
+    use crate::tests::skips::other_form;
     use crate::{
         Buffer, BufferLayout, CommandBuffer, CommandBufferStatus, Device, DeviceOptions, Error,
         Gauges, IndexClass, MemoryClass, PixelFormat, Region, StorageMode, Texture,
         TextureDescriptor, TexturePlace, TextureType,
     };
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::{Duration, Instant};
-
-    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
 
     /// A Shared RGBA8 texture of `side` texels square.
     fn square(side: u32) -> TextureDescriptor {
@@ -103,7 +99,7 @@ mod on_device {
                 (device.new_texture(&square(256), Some(4096)))
                     .unwrap_or_else(|error| panic!("{name}: {error}")),
             );
-            wait_until("the next Private allocation", || {
+            within("the next Private allocation", || {
                 core.pool.stocked(MemoryClass::Private) && counters.gauges().textures == 0
             });
             drop(clock);
@@ -128,10 +124,10 @@ mod on_device {
                     "{name}: {homes} textures await a move"
                 );
             }
-            wait_until("the released textures freed", || {
+            within("the released textures freed", || {
                 counters.gauges().textures == 0
             });
-            wait_until("their allocations idle", || in_use() == base);
+            within("their allocations idle", || in_use() == base);
             println!(
                 "upload: {name}: after the released textures, {:?}",
                 counters.gauges()
@@ -226,7 +222,7 @@ mod on_device {
             // copy that finds no room makes a further region rather than wait. So no count of
             // submissions is bound; once the thread has taken every flushed upload, the calls
             // left unsent are those since the last flush, which take less than half the region.
-            wait_until(
+            within(
                 &format!("{name}: the flushed uploads of {calls} copies of {call} bytes submitted"),
                 || !core.work.flushing() && submissions() > before,
             );
@@ -253,7 +249,7 @@ mod on_device {
             // those waits. Once the mark reaches the reads' last submission, the ring is empty,
             // and starts again at 0.
             let (last_read, seen) = (core.work.progress(), core.done.completed());
-            wait_until(
+            within(
                 "the completion thread's mark at the reads' last submission",
                 || core.done.completed() >= last_read,
             );
@@ -310,7 +306,7 @@ mod on_device {
                     )
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 drop(texture);
-                wait_until("the released texture freed with no later call", || {
+                within("the released texture freed with no later call", || {
                     counters.gauges().textures == targets.len() as u64
                 });
             }
@@ -325,7 +321,7 @@ mod on_device {
             device
                 .release_block(released)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            wait_until(
+            within(
                 "the released block back in the pool with no later call",
                 || core.pool.holds(released_id),
             );
@@ -359,7 +355,7 @@ mod on_device {
                 .release_block(fills)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
             println!(
                 "upload: {name}: {calls} copies waited {waited} times, {rounds} released textures; \
                  metrics {:?}",
@@ -423,7 +419,7 @@ mod on_device {
                     // The read's span taken, the first of a region of its own, its copy behind
                     // the busy work; then the rest of the region filled.
                     let spans = index * (fills + 1);
-                    wait_until("the read's span", || {
+                    within("the read's span", || {
                         core.work.staging_spans(core).len() > spans
                     });
                     for _ in 0..fills {
@@ -433,7 +429,7 @@ mod on_device {
                 // Each region's first span a read's, sent: a call that finds no room finds every
                 // region's oldest span held by its read, not an upload to send.
                 let per = fills + 1;
-                wait_until("the reads' copies sent", || {
+                within("the reads' copies sent", || {
                     let spans = core.work.staging_spans(core);
                     spans.len() == REGIONS * per
                         && (spans.iter().step_by(per))
@@ -457,7 +453,7 @@ mod on_device {
                         len,
                     )
                 });
-                wait_until("the write's sleep", || {
+                within("the write's sleep", || {
                     counters.metrics().staging_sleeps > sleeps
                 });
                 thread::sleep(Duration::from_millis(50));
@@ -508,7 +504,7 @@ mod on_device {
                 );
                 drop(busy);
                 drop((fill, device));
-                wait_until("the teardown", || counters.gauges() == Gauges::default());
+                within("the teardown", || counters.gauges() == Gauges::default());
             }
         }
     }
@@ -545,7 +541,7 @@ mod on_device {
                 let mut bytes = vec![0; len as usize];
                 read.get_bytes(&mut bytes, u64::from(side * 4), len, whole(side), 0, 0)
             });
-            wait_until("the read's submission", || {
+            within("the read's submission", || {
                 counters.metrics().submissions > submitted
             });
             assert!(
@@ -556,7 +552,7 @@ mod on_device {
             let _ = reader.join().expect("the reader");
             drop(busy);
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
         }
     }
 
@@ -603,7 +599,7 @@ mod on_device {
             let core = device.core();
             let value = core.work.flush();
             (core.done.wait(core, value)).unwrap_or_else(|error| panic!("{name}: {error}"));
-            wait_until("the completion thread's mark at the wait", || {
+            within("the completion thread's mark at the wait", || {
                 core.done.completed() >= value
             });
             let bytes: Vec<u8> = (0..large * large * 4).map(|i| (i % 251) as u8).collect();
@@ -635,7 +631,7 @@ mod on_device {
             // room, so the read's bands find it in the two regions.
             let value = core.work.flush();
             (core.done.wait(core, value)).unwrap_or_else(|error| panic!("{name}: {error}"));
-            wait_until("the completion thread's mark at the write", || {
+            within("the completion thread's mark at the write", || {
                 core.done.completed() >= value
             });
             let mut read = vec![0; len as usize];
@@ -650,18 +646,18 @@ mod on_device {
             drop(clock);
             drop((texture, big));
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
         }
     }
 
-    /// The uploads are cut at commits: a `replace_region` and a new texture made after a commit
-    /// go in the submission that carries the next commit, not in that of the one before, though
-    /// the submit thread holds that one at an event wait until after the calls. The first command
-    /// buffer copies out the texture's bytes from before the later call, the next its bytes after
-    /// it, and the new texture's move home completes with the next one's submission.
+    /// The uploads are cut at commits: a `replace_region` and a new texture made after a commit go
+    /// in the submission that carries the next commit, not in that of the one before, though the
+    /// submit thread, parked in a scheduled handler, has not taken that one by the calls. The first
+    /// command buffer copies out the texture's bytes from before the later call, the next its bytes
+    /// after it, and the new texture's move home completes with the next one's submission.
     #[test]
     fn every_device_puts_a_call_after_a_commit_in_the_next_commit_s_submission() {
-        each_device(Label::UploadCut, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             device
                 .grant_indices(IndexClass::Texture, 4096, 2)
@@ -678,30 +674,41 @@ mod on_device {
             let texture = (device.new_texture(&square(side), Some(4096)))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
-            let event = device.new_shared_event().expect("an event");
+            // A command buffer of another queue, with nothing for the GPU, whose scheduled handler
+            // parks the submit thread until the calls are made.
+            let park = Arc::new(Barrier::new(2));
+            let parked = device.new_command_queue(1).expect("a queue");
+            let parked = parked.command_buffer().expect("a command buffer");
+            let gate = Arc::clone(&park);
+            (parked.add_scheduled_handler(move |_: &CommandBuffer| {
+                gate.wait();
+                gate.wait();
+            }))
+            .expect("a handler");
 
             replace(name, &texture, side, 0xA1);
             let before = core.work.ready_point();
             let first = queue.command_buffer().expect("a command buffer");
-            (first.encode_wait_for_event(event.as_event(), 1)).expect("a wait");
             copy_out(name, &first, &texture, side, &first_out);
+            parked.commit().expect("a commit");
+            park.wait();
             first.commit().expect("a commit");
-            // After the commit, the first command buffer held at its wait.
+            // After the commit, the first command buffer not yet taken.
             replace(name, &texture, side, 0xB2);
             let made = (device.new_texture(&square(side), Some(4097)))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let after = core.work.ready_point();
-            let next = queue.command_buffer().expect("a command buffer");
-            copy_out(name, &next, &texture, side, &next_out);
-            next.commit().expect("a commit");
             assert_eq!(
                 first.status(),
                 CommandBufferStatus::Committed,
-                "{name}: the first command buffer is held at its wait"
+                "{name}: the submit thread has not taken the first command buffer"
             );
-            event.set_signaled_value(1);
-            finished(name, &next);
+            park.wait();
             finished(name, &first);
+            let next = queue.command_buffer().expect("a command buffer");
+            copy_out(name, &next, &texture, side, &next_out);
+            next.commit().expect("a commit");
+            finished(name, &next);
             assert_eq!(first.error(), None, "{name}");
             assert_eq!(next.error(), None, "{name}");
 
@@ -725,16 +732,96 @@ mod on_device {
                 "{name}: the calls after the first commit go with the next one"
             );
             assert!(
-                read(&first_out) == vec![0xA1; len as usize],
+                bytes_of(&first_out) == vec![0xA1; len as usize],
                 "{name}: the first command buffer reads the bytes from before the later call"
             );
             assert!(
-                read(&next_out) == vec![0xB2; len as usize],
+                bytes_of(&next_out) == vec![0xB2; len as usize],
                 "{name}: the next command buffer reads the bytes of the later call"
             );
             drop((
-                first, next, event, queue, made, texture, first_out, next_out,
+                first, next, parked, queue, made, texture, first_out, next_out,
             ));
+            (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        });
+    }
+
+    /// A `replace_region` and a new texture made after a commit, before the host sets the value of
+    /// the shared event the committed command buffer waits for, go ahead of that command buffer,
+    /// in its submission, with no commit after them: MTLCommandBuffer.h says the wait "pauses
+    /// execution of this command buffer until the specified event reaches a given value", and the
+    /// calls ended before it did. The command buffer copies out the call's bytes, and a write of
+    /// its own behind the wait lands over the call's. Metal's record of it is the conformance case
+    /// `event-host-writes-behind-a-wait`.
+    #[test]
+    fn every_device_puts_a_call_before_the_host_s_signal_ahead_of_what_waits_for_it() {
+        each_device(|name, _, device| {
+            let core = device.core();
+            device
+                .grant_indices(IndexClass::Texture, 4096, 3)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let side = 16;
+            let len = u64::from(side * side * 4);
+            let block = (device.take_block(MemoryClass::Shared, 4 * len))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let out = |offset| {
+                (device.new_buffer(block.id, offset, len, Some(0)))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+            };
+            let seen = out(0);
+            let texture = (device.new_texture(&square(side), Some(4096)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let event = device.new_shared_event().expect("an event");
+
+            replace(name, &texture, side, 0xA1);
+            let written = (device.new_texture(&square(side), Some(4098)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            replace(name, &written, side, 0x3C);
+            let held = queue.command_buffer().expect("a command buffer");
+            (held.encode_wait_for_event(event.as_event(), 1)).expect("a wait");
+            copy_out(name, &held, &texture, side, &seen);
+            let mut encoder = held.blit_command_encoder().expect("an encoder");
+            let at = TexturePlace::default();
+            (encoder.copy_from_texture(&written, at, [side, side, 1], &texture, at))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.end_encoding();
+            held.commit().expect("a commit");
+            // After the commit, the command buffer held at its wait.
+            replace(name, &texture, side, 0xB2);
+            let made = (device.new_texture(&square(side), Some(4097)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let ready = core.work.ready_point();
+            assert_eq!(
+                held.status(),
+                CommandBufferStatus::Committed,
+                "{name}: held at its wait"
+            );
+            event.set_signaled_value(1);
+            finished(name, &held);
+            assert_eq!(held.error(), None, "{name}");
+            let (carried, last) = (ready.load(Ordering::Relaxed), core.work.progress());
+            println!(
+                "upload raised: {name}: the calls' upload went in submission {carried} of {last}, \
+                 the held command buffer's"
+            );
+            assert_eq!(
+                carried, last,
+                "{name}: the calls go with the held command buffer"
+            );
+            assert!(
+                bytes_of(&seen) == vec![0xB2; len as usize],
+                "{name}: the held command buffer reads the call's bytes"
+            );
+            let copied = queue.command_buffer().expect("a command buffer");
+            copy_out(name, &copied, &texture, side, &seen);
+            copied.commit().expect("a commit");
+            finished(name, &copied);
+            assert!(
+                bytes_of(&seen) == vec![0x3C; len as usize],
+                "{name}: its own write lands over the call's"
+            );
+            drop((held, copied, event, queue, made, written, texture, seen));
             (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
         });
     }
@@ -785,7 +872,7 @@ mod on_device {
                 part(0, 0, SIDE / 2, half),
             ),
         ];
-        each_device(Label::UploadLateReplace, |name, _, device| {
+        each_device(|name, _, device| {
             device
                 .grant_indices(IndexClass::Texture, 4096, cases.len() as u32)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -882,7 +969,7 @@ mod on_device {
     #[test]
     fn every_device_ends_a_read_flushed_before_a_quiesce_in_a_scheduled_handler() {
         use std::sync::mpsc::channel;
-        each_device(Label::ScheduledQuiesceRead, |name, _, device| {
+        each_device(|name, _, device| {
             const SIDE: u32 = 16;
             device
                 .grant_indices(IndexClass::Texture, 4096, 1)
@@ -939,7 +1026,7 @@ mod on_device {
     }
 
     /// A texture's image that the upload of its move home holds past the texture's release goes by
-    /// the release's own mark (`crate::memory::Wait`), the commits made by then, not by the
+    /// the release's own mark (`crate::reaching`), the commits made by then, not by the
     /// commits made by the time that upload retires. Each command buffer is of a queue of its own,
     /// and each fills four bytes of a Shared buffer, so each takes a submission. The first's completed
     /// handler holds the completion thread. A new Private texture's zeroing upload goes with the
@@ -952,7 +1039,7 @@ mod on_device {
     #[test]
     fn every_device_frees_an_image_its_upload_held_past_its_release_by_the_release_s_mark() {
         use std::sync::mpsc::channel;
-        each_device(Label::UploadHeldImage, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1047,7 +1134,7 @@ mod on_device {
     /// image with a barrier of its own, as command buffer boundaries add no order.
     #[test]
     fn every_device_orders_a_copy_after_a_copy_in_two_uploads_of_one_submission() {
-        each_device(Label::UploadCopyAfterCopy, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             device
                 .grant_indices(IndexClass::Texture, 4096, 1)
@@ -1129,7 +1216,7 @@ mod on_device {
                  {carried:?}, the queue's expected run {run:?} ns as the group went; {trace:?}"
             );
             assert!(
-                read(&out) == vec![0xD4; len as usize],
+                bytes_of(&out) == vec![0xD4; len as usize],
                 "{name}: the later copy's bytes are the texture's"
             );
             drop((held, points, queue, texture, out));
@@ -1137,13 +1224,85 @@ mod on_device {
         });
     }
 
-    /// The runtime's own command buffers, counted as they go and timed as they retire
-    /// (`Metrics::runtime_command_buffers`, `Metrics::runtime_command_buffer_gpu_nanos`): the
-    /// first commit carries one upload, of every call before it (a new texture's move home and
-    /// its zeroing, and a Managed device copy's zeroing), and, where Managed buffers keep a device
-    /// copy, the copy-in of the range `didModifyRange:` named: two, or one on a device of unified
-    /// memory. Then a `get_bytes` of the texture, whose upload goes alone, counts one more. On
-    /// lavapipe each pair is read, none untimed or read as not available, and each adds GPU time.
+    /// A Managed buffer's device copy made of zeros, dropped with no commit after its making: its
+    /// block's release sends the upload that keeps it, one submission, and the pool has the block
+    /// back with no later call. A block released while its buffer lives, which keeps it, sends
+    /// nothing, and goes back with the submission of the next commit; what such releases leave to
+    /// the uploads is bounded as every released block's is: past [`UPLOAD_BYTES`] of them with no
+    /// commit, a call submits the uploads and waits.
+    #[test]
+    fn every_device_s_upload_gives_a_released_device_copy_back() {
+        const COPY: u64 = 1 << 20;
+        each_device_in_both_forms(|name, _, device| {
+            if device.has_unified_memory() {
+                other_form(name, "unified memory: no copy of a Managed buffer");
+                return;
+            }
+            let core = device.core();
+            let counters = device.counters();
+            let sent = || {
+                let metrics = counters.metrics();
+                [metrics.submissions, metrics.held_release_starts]
+            };
+            let other = Arena::new(&device).buffer();
+            let bytes = (device.take_block(MemoryClass::Shared, COPY)).expect("a block");
+            let made = || {
+                let block = (device.take_block(MemoryClass::Private, COPY)).expect("a block");
+                let buffer =
+                    (device.new_managed_buffer((bytes.id, 0), Some((block.id, 0)), COPY, 0))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                (block.id, block, buffer)
+            };
+            let commit = || {
+                let queue = device.new_command_queue(1).expect("a queue");
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                fill(&command_buffer, &other, 1);
+                ran(name, &command_buffer);
+            };
+            commit();
+
+            let before = sent();
+            let (id, block, buffer) = made();
+            drop(buffer);
+            assert_eq!(sent(), before, "{name}: a buffer dropped sends nothing");
+            drop(block);
+            within("the block back with no later call", || core.pool.holds(id));
+            assert_eq!(
+                sent(),
+                before.map(|count| count + 1),
+                "{name}: one submission, which the release started"
+            );
+
+            let before = sent();
+            let (id, block, buffer) = made();
+            drop(block);
+            assert_eq!(
+                (sent(), core.work.pending().1),
+                (before, COPY),
+                "{name}: a live buffer's block released"
+            );
+            drop(buffer);
+            commit();
+            within("the block back after a commit", || core.pool.holds(id));
+
+            let waits = counters.metrics().upload_waits;
+            for turn in 0..2 * UPLOAD_BYTES / COPY {
+                let (_, block, buffer) = made();
+                drop(block);
+                drop(buffer);
+                let (_, released, _) = core.work.pending();
+                assert!(
+                    released <= UPLOAD_BYTES + COPY,
+                    "{name}: turn {turn}: {released} bytes left to the uploads"
+                );
+            }
+            let waits = counters.metrics().upload_waits - waits;
+            println!("device copies released: {name}: one send, then {waits} waits at the bound");
+            assert!(waits >= 1, "{name}: no call waited at the bound");
+            drop((bytes, other));
+        });
+    }
+
     /// An upload finds an object it holds in one look however many it holds: 1,024 textures are
     /// each written by a `replace_region` into the one upload not yet submitted (no commit, and
     /// their copies far short of half a staging region), and the last call looks for its texture
@@ -1152,7 +1311,7 @@ mod on_device {
     #[test]
     fn every_device_s_upload_finds_a_held_object_in_one_look() {
         const TEXTURES: usize = 1024;
-        each_device(Label::UploadHeldLooks, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let counters = device.counters();
             let count = TEXTURES as u32;
@@ -1191,13 +1350,21 @@ mod on_device {
         });
     }
 
+    /// The runtime's own command buffers, counted as they go (`Metrics::runtime_command_buffers`):
+    /// the first commit carries one upload, of every call before it (a new texture's move home and
+    /// its zeroing, and a Managed device copy's zeroing), and, where Managed buffers keep a device
+    /// copy, the copy-in of the range `didModifyRange:` named: two, or one on a device of unified
+    /// memory. Then a `get_bytes` of the texture, whose upload goes alone, counts one more. None of
+    /// them takes a pair of timestamps: beside them the device carves the one pair of the command
+    /// buffer they go with, which the later one takes again. Each of the two holds only a blit
+    /// encoder's commands and reports its own GPU times: a start that is not zero, no earlier than
+    /// its commit, and an end no earlier than its start.
     #[test]
-    fn every_device_counts_and_times_its_own_command_buffers() {
+    fn every_device_counts_its_own_command_buffers_and_times_none() {
         use crate::tests::managed::on_device::new_managed;
-        each_device_in_both_forms(Label::OwnCommandBuffers, |name, _, device| {
+        each_device_in_both_forms(|name, _, device| {
             let counters = device.counters();
             let copies = !device.has_unified_memory();
-            let timed = cfg!(m2v_cpu_icd);
             (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
             let cpu = (device.take_block(MemoryClass::Shared, 256))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1209,12 +1376,23 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
             let own = || {
-                let metrics = counters.metrics();
                 (
-                    metrics.runtime_command_buffers,
-                    metrics.runtime_command_buffer_gpu_nanos,
-                    metrics.untimed_command_buffers + metrics.stamps_not_available,
+                    counters.metrics().runtime_command_buffers,
+                    device.core().stamps.carved(),
                 )
+            };
+            // The GPU times of a command buffer of blits alone, which the consumer reads.
+            let timed = |what: &str, command_buffer: &CommandBuffer| {
+                let committed = command_buffer.kernel_start_time();
+                let (start, end) = (
+                    command_buffer.gpu_start_time(),
+                    command_buffer.gpu_end_time(),
+                );
+                println!("own command buffers: {name}: {what}: GPU times {start} {end}");
+                assert!(
+                    0 < committed && committed <= start && start <= end,
+                    "{name}: {what}: GPU times {start} {end}, committed at {committed}"
+                );
             };
             let before = own();
 
@@ -1230,10 +1408,8 @@ mod on_device {
             (blit.copy_from_buffer_to_buffer(&managed, 0, &out, 0, 256))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             blit.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            assert_eq!(read(&out), vec![0xA5; 256], "{name}: the bytes named");
+            ran(name, &command_buffer);
+            assert_eq!(bytes_of(&out), vec![0xA5; 256], "{name}: the bytes named");
             let committed = own();
             println!("own command buffers: {name}: copy-in {copies}; {before:?} -> {committed:?}");
             assert_eq!(
@@ -1241,8 +1417,12 @@ mod on_device {
                 1 + u64::from(copies),
                 "{name}: the upload and the copy-in"
             );
-            assert!(!timed || committed.1 > before.1, "{name}: their GPU time");
-            assert!(!timed || committed.2 == before.2, "{name}: every pair read");
+            assert_eq!(
+                committed.1 - before.1,
+                1,
+                "{name}: the pairs of timestamps carved, the command buffer's alone"
+            );
+            timed("the blits beside the upload", &command_buffer);
 
             let mut bytes = vec![0u8; (side * side * 4) as usize];
             (texture.get_bytes(&mut bytes, u64::from(side * 4), 0, whole(side), 0, 0))
@@ -1261,8 +1441,8 @@ mod on_device {
             let flushed = own();
             println!("own command buffers: {name}: the flush {committed:?} -> {flushed:?}");
             assert_eq!(flushed.0 - committed.0, 1, "{name}: the upload alone");
-            assert!(!timed || flushed.1 > committed.1, "{name}: its GPU time");
-            assert!(!timed || flushed.2 == before.2, "{name}: every pair read");
+            assert_eq!(flushed.1, committed.1, "{name}: no pair for it");
+            timed("the blits after it", &after);
             drop((command_buffer, after, queue, texture, managed, out));
             (device.release_block(out_block)).unwrap_or_else(|error| panic!("{name}: {error}"));
             (device.release_block(cpu)).unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1309,12 +1489,5 @@ mod on_device {
         ))
         .unwrap_or_else(|error| panic!("{name}: {error}"));
         encoder.end_encoding();
-    }
-
-    /// A Shared buffer's bytes, as the host reads them.
-    fn read(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the buffer is alive, `length` bytes long, and no GPU work uses it.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
     }
 }

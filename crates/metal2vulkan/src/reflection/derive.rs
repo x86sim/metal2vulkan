@@ -2,7 +2,7 @@
 //! `air.struct_type_info` layout, as Metal's answers state them (the module docs list the rules
 //! and their measurements).
 
-use super::types::{array_element, data_type, texture};
+use super::types::{array_element, data_type, pointee_type, texture, NO_POINTEE};
 use super::{
     ArrayType, Binding, BindingKind, BufferBinding, ObjectPayloadBinding, PointerType,
     StructMember, StructType, TextureBinding, TextureReferenceType, ThreadgroupBinding, TypeDetail,
@@ -15,13 +15,30 @@ use crate::air::abi::{
     StructInfo, StructRef,
 };
 use crate::air::error::{DiagName, Location};
-use crate::air::ir::{AddrSpace, FuncId, Module, Value};
+use crate::air::ir::{AddrSpace, FuncId, Module};
 use crate::error::{Error, Feature, Unsupported};
 use crate::metal::{BindingAccess, BindingType, DataType};
 
-/// The least alignment Metal reports for a `constant` buffer binding, whatever its pointee's
-/// own alignment is (the measurement is stated where it is applied, in `buffer`).
+/// The least alignment Metal reports for a `constant` pointee, whatever its own alignment is (the
+/// measurement is [`pointer_align`]'s).
 const CONSTANT_ALIGNMENT: u64 = 4;
+
+/// The alignment Metal reports for a pointer into `space` to a pointee aligned to `natural`.
+///
+/// A `constant` pointer's has a floor of 4; a `device` pointer's is the pointee's own. Measured on
+/// an Apple M3 Max under Metal 27.0.1, over the four shapes that separate the two variables:
+/// `constant half&` answers 4 and `device half*` answers 2; `constant char&` answers 4 and `device
+/// char*` answers 1; and wrapping either scalar in a one-member struct changes neither answer, so
+/// it is the address space that decides and not the pointee's shape. Above the floor the natural
+/// value stands on both sides (`constant half3&` answers 8). An argument buffer's member answers as
+/// a binding does. The data **size** is never clamped: `constant char&` answers size 1 beside
+/// alignment 4.
+fn pointer_align(space: AddrSpace, natural: u64) -> u64 {
+    match space {
+        AddrSpace::Constant => natural.max(CONSTANT_ALIGNMENT),
+        _ => natural,
+    }
+}
 
 /// Whose answer a reflection gives. They differ in one measured respect: an argument buffer's
 /// array of textures, samplers, pointers or structs has its element size as its stride in a
@@ -108,7 +125,7 @@ pub(crate) fn specialization_decides_reads(abi: &AirAbi) -> bool {
 /// the specialized code with: the parameters its body's instructions name, and its control-point
 /// inputs, which specialization drops where the constants leave them unread. Empty where its module
 /// declares no function constant.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UnspecializedReads {
     read: BTreeSet<u32>,
     control_points: Vec<ParamBinding>,
@@ -140,17 +157,9 @@ impl UnspecializedReads {
 
 /// The parameters (by index) that the instructions of function `func`'s body in `module` name.
 fn args_read(module: &Module, func: FuncId) -> BTreeSet<u32> {
-    let mut read = BTreeSet::new();
-    if let Some(body) = module.func(func).and_then(|f| f.body.as_ref()) {
-        for inst in body.insts.values() {
-            inst.kind.for_each_value(|v| {
-                if let Value::Arg(a) = v {
-                    read.insert(a.raw());
-                }
-            });
-        }
-    }
-    read
+    let body = module.func(func).and_then(|f| f.body.as_ref());
+    body.map(|b| crate::lower::users::params_used(b))
+        .unwrap_or_default()
 }
 
 /// The specialized entry `spec`'s entry point, each argument its code read before specialization
@@ -278,10 +287,12 @@ impl Cx<'_> {
             .ok_or_else(|| self.gap(Some(param), None))
     }
 
-    /// The size and alignment of a pointee.
+    /// The size and alignment of a pointee: 0 and 0 for `void`, of which AIR states neither, and
+    /// Metal answers both 0.
     fn size_align(&self, param: u32, ty: &ArgTypeInfo) -> Result<(u64, u64), Error> {
         match (ty.size, ty.align) {
             (Some(size), Some(align)) => Ok((u64::from(size), u64::from(align))),
+            (None, None) if self.type_name(param, ty)? == NO_POINTEE => Ok((0, 0)),
             _ => Err(self.gap(Some(param), ty.name.as_ref())),
         }
     }
@@ -432,18 +443,7 @@ impl Cx<'_> {
         argument_buffer: bool,
     ) -> Result<BufferBinding, Error> {
         let (size, natural) = self.size_align(arg, ty)?;
-        // A `constant` buffer's reported alignment has a floor of 4; a `device` buffer's is the
-        // pointee's own. Measured on an Apple M3 Max under Metal 27.0.1, over the four shapes that
-        // separate the two variables: `constant half&` answers 4 and `device half*` answers 2;
-        // `constant char&` answers 4 and `device char*` answers 1; and wrapping either scalar in a
-        // one-member struct changes neither answer, so it is the address space that decides and
-        // not the pointee's shape. Above the floor the natural value stands on both sides
-        // (`constant half3&` answers 8). The data **size** is never clamped: `constant char&`
-        // answers size 1 beside alignment 4.
-        let align = match b.space {
-            AddrSpace::Constant => natural.max(CONSTANT_ALIGNMENT),
-            _ => natural,
-        };
+        let align = pointer_align(b.space, natural);
         let (data_type, detail) = self.pointee(arg, ty, b.layout, argument_buffer)?;
         let struct_type = detail.struct_type().cloned();
         let pointer = PointerType::new(
@@ -479,7 +479,8 @@ impl Cx<'_> {
             )),
             None => {
                 let name = self.type_name(arg, ty)?;
-                let dt = data_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
+                let dt =
+                    pointee_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
                 Ok((dt, TypeDetail::Plain))
             }
         }
@@ -565,7 +566,7 @@ impl Cx<'_> {
                 let r = m.layout.ok_or_else(gap)?;
                 let detail = TypeDetail::Struct(self.struct_type(arg, r, argument_buffer)?);
                 let per = self.id_span(arg, r)?;
-                let stride = self.struct_array_stride(arg, r, u64::from(m.size), &m.type_name)?;
+                let stride = self.struct_array_stride(arg, r, u64::from(m.size))?;
                 let (dt, detail) = array_of(m, DataType::Struct, detail, per, stride);
                 Ok(StructMember::new(name, offset, dt, *first_id, detail))
             }
@@ -589,7 +590,8 @@ impl Cx<'_> {
                     ParamRole::Sampler { .. } => (DataType::Sampler, TypeDetail::Plain),
                     ParamRole::Buffer(b) | ParamRole::ArgumentBuffer(b) => {
                         let nested = matches!(ia.role, ParamRole::ArgumentBuffer(_));
-                        let (size, align) = self.size_align(arg, &ia.ty)?;
+                        let (size, natural) = self.size_align(arg, &ia.ty)?;
+                        let align = pointer_align(b.space, natural);
                         let (pointee, detail) = self.pointee(arg, &ia.ty, b.layout, nested)?;
                         let pointer = PointerType::new(
                             pointee,
@@ -615,10 +617,28 @@ impl Cx<'_> {
                     ParamRole::RenderPipelineState(_) => {
                         (DataType::RenderPipeline, TypeDetail::Plain)
                     }
-                    // A visible function table, likewise (the fixture `tables_in_arguments`).
+                    ParamRole::DepthStencilState(_) => {
+                        (DataType::DepthStencilState, TypeDetail::Plain)
+                    }
+                    // A visible function table, likewise (the fixture `tables_in_arguments`), and
+                    // what ray tracing takes (`ray_members`).
                     ParamRole::FunctionTable(_) => {
                         (DataType::VisibleFunctionTable, TypeDetail::Plain)
                     }
+                    ParamRole::IntersectionTable(_) => {
+                        (DataType::IntersectionFunctionTable, TypeDetail::Plain)
+                    }
+                    ParamRole::AccelerationStructure { kind, .. } => (
+                        match kind {
+                            AccelerationStructureKind::Instance => {
+                                DataType::InstanceAccelerationStructure
+                            }
+                            AccelerationStructureKind::Primitive => {
+                                DataType::PrimitiveAccelerationStructure
+                            }
+                        },
+                        TypeDetail::Plain,
+                    ),
                     _ => return Err(gap()),
                 };
                 // An `array<T, N>` of handles states its total size, and its length as its slot's
@@ -655,39 +675,39 @@ impl Cx<'_> {
         }
     }
 
-    /// The stride of an argument buffer's array of structs of layout `r` (type `ty`, reached
-    /// through parameter `arg`) of elements `element_size` bytes. A library's answer is the
-    /// element size. A pipeline's is 0 when every member of the struct is a resource (a texture,
-    /// sampler, pointer, ...), as for an array of resources, and the element size when a member
-    /// is a constant (argument_buffers' `pairs`, encoder_arrays' `a0` to `a4`, `a7` and `a8`,
-    /// encoders' `a8`, on an M3 Max and an M4). A pipeline's stride of a struct whose members are
-    /// no constant but hold a struct is unmeasured: refused.
-    fn struct_array_stride(
-        &self,
-        arg: u32,
-        r: StructRef,
-        element_size: u64,
-        ty: &DiagName,
-    ) -> Result<u64, Error> {
-        if matches!(self.channel, Channel::Library) {
-            return Ok(element_size);
-        }
-        let mut nested = false;
-        for m in &self.layout(arg, r)?.members {
-            match &m.kind {
-                MemberKind::Indirect(ia) => {
-                    if matches!(ia.role, ParamRole::IndirectConstant { .. }) {
-                        return Ok(element_size);
-                    }
-                }
-                MemberKind::IndirectStruct { .. } | MemberKind::Plain => nested = true,
-            }
-        }
-        if nested {
-            Err(self.gap(Some(arg), Some(ty)))
+    /// The stride of an argument buffer's array of structs of layout `r`, reached through parameter
+    /// `arg`, of elements `element_size` bytes. A library's answer is the element size. A
+    /// pipeline's is 0 when the struct holds resources alone (textures, samplers, pointers, ...),
+    /// as for an array of resources, and the element size when it holds a constant, in either case
+    /// through its members' structs too (argument_buffers' `pairs`, encoder_arrays' `a0` to `a4`,
+    /// `a7` and `a8`, encoders' `a8`, on an M3 Max and an M4; nested_members' arrays, on an M3
+    /// Max).
+    fn struct_array_stride(&self, arg: u32, r: StructRef, element_size: u64) -> Result<u64, Error> {
+        if matches!(self.channel, Channel::Library) || self.holds_constant(arg, r)? {
+            Ok(element_size)
         } else {
             Ok(0)
         }
+    }
+
+    /// Whether layout `r`, reached through parameter `arg`, holds a constant, itself or through a
+    /// member's struct. A pointer's pointee is no part of it.
+    fn holds_constant(&self, arg: u32, r: StructRef) -> Result<bool, Error> {
+        for m in &self.layout(arg, r)?.members {
+            let constant = match &m.kind {
+                MemberKind::Indirect(ia) => matches!(ia.role, ParamRole::IndirectConstant { .. }),
+                MemberKind::IndirectStruct { .. } => {
+                    let inner = m.layout.ok_or_else(|| self.gap(Some(arg), None))?;
+                    self.holds_constant(arg, inner)?
+                }
+                // A member without an argument index, which `member` refuses.
+                MemberKind::Plain => return Err(self.gap(Some(arg), Some(&m.type_name))),
+            };
+            if constant {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

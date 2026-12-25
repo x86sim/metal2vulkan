@@ -24,8 +24,13 @@ const fn nvidia(major: u32, minor: u32, patch: u32) -> u32 {
 }
 
 /// The `driverVersion` of Intel's driver for Windows 101.2140, where the multisample stencil copy
-/// row starts: the build's first number above 14 bits of its second.
+/// row starts and the wrong pages row was measured: the build's first number above 14 bits of its
+/// second.
 const INTEL_101_2140: u32 = (101 << 14) | 2140;
+
+/// The first version of the branch of Intel's driver for Windows the 6th to 10th generation chips
+/// have, and the first number no version of it has: the wrong pages row's range.
+const INTEL_LEGACY: std::ops::Range<u32> = (101 << 14) | 2111..(101 << 14) | 3000;
 
 /// The first reported version of the input attachment reads row, 0x80320040.
 const QUALCOMM_512_800_64: u32 = (512 << 22) | (800 << 12) | 64;
@@ -39,45 +44,43 @@ const MESA_KOSMICKRISP: vk::DriverId = vk::DriverId::from_raw(28);
 
 /// The rows a driver of ID `driver` holds at `version`: the pipeline-library row on AMD's
 /// open-source (AMDVLK) and proprietary drivers, the linear plane pitch row on RADV and the
-/// capture-replay rows on NVIDIA's proprietary driver and Intel's for Windows, each at every
-/// version; the multisample stencil copy row on Intel's for Windows from [`INTEL_101_2140`] on; the
-/// array-bind, compute-write and raster-order writes rows on Qualcomm's and the indirect patch
-/// instances row on KosmicKrisp, each at every version, and on Qualcomm's the input attachment
-/// reads row from [`QUALCOMM_512_800_64`] on and the drawless resolve row from
-/// [`QUALCOMM_512_842_3`] on; none elsewhere (the Mali rows' closed ranges hold one version,
-/// checked by their own tests).
+/// capture-replay rows on NVIDIA's and AMD's proprietary drivers and Intel's for Windows, each at
+/// every version; the multisample stencil copy row on Intel's for Windows from
+/// [`INTEL_101_2140`] on, and the wrong pages row in [`INTEL_LEGACY`] alone; the raster-order
+/// writes row on Qualcomm's and the indirect patch instances row on KosmicKrisp, each at every
+/// version, and the input attachment reads row on Qualcomm's from [`QUALCOMM_512_800_64`] and the
+/// drawless resolve row from [`QUALCOMM_512_842_3`]; and the layered input reads row on lavapipe at
+/// every version.
 fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
     match driver {
         vk::DriverId::NVIDIA_PROPRIETARY => &[DriverBug::CaptureReplay],
-        vk::DriverId::INTEL_PROPRIETARY_WINDOWS if version < INTEL_101_2140 => {
-            &[DriverBug::CaptureReplay]
-        }
         vk::DriverId::INTEL_PROPRIETARY_WINDOWS => {
-            &[DriverBug::CaptureReplay, DriverBug::MultisampleStencilCopy]
+            match (version >= INTEL_101_2140, INTEL_LEGACY.contains(&version)) {
+                (false, false) => &[DriverBug::CaptureReplay],
+                (false, true) => &[DriverBug::CaptureReplay, DriverBug::WrongPages],
+                (true, true) => &[
+                    DriverBug::CaptureReplay,
+                    DriverBug::MultisampleStencilCopy,
+                    DriverBug::WrongPages,
+                ],
+                (true, false) => &[DriverBug::CaptureReplay, DriverBug::MultisampleStencilCopy],
+            }
         }
-        vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY => {
-            &[DriverBug::PipelineLibraries]
-        }
+        vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
+        vk::DriverId::AMD_PROPRIETARY => &[DriverBug::PipelineLibraries, DriverBug::CaptureReplay],
         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
         vk::DriverId::QUALCOMM_PROPRIETARY if version >= QUALCOMM_512_842_3 => &[
-            DriverBug::UpdateAfterBindReadAtBind,
-            DriverBug::ComputeAddressWritesUnseen,
             DriverBug::RasterOrderWrites,
             DriverBug::InputAttachmentReads,
             DriverBug::DrawlessResolve,
         ],
         vk::DriverId::QUALCOMM_PROPRIETARY if version >= QUALCOMM_512_800_64 => &[
-            DriverBug::UpdateAfterBindReadAtBind,
-            DriverBug::ComputeAddressWritesUnseen,
             DriverBug::RasterOrderWrites,
             DriverBug::InputAttachmentReads,
         ],
-        vk::DriverId::QUALCOMM_PROPRIETARY => &[
-            DriverBug::UpdateAfterBindReadAtBind,
-            DriverBug::ComputeAddressWritesUnseen,
-            DriverBug::RasterOrderWrites,
-        ],
+        vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::RasterOrderWrites],
         MESA_KOSMICKRISP => &[DriverBug::IndirectPatchInstances],
+        vk::DriverId::MESA_LLVMPIPE => &[DriverBug::LayeredInputReads],
         _ => &[],
     }
 }
@@ -92,15 +95,19 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
 /// its repro read wrong, and at every version below and past them, its range being open at both
 /// ends, and not to NVK's ID, which drives the same cards; and to Intel's driver for Windows, where
 /// its other repro made no buffer on a second device, at every version, and not to ANV's ID, which
-/// drives the same cards under Linux. The multisample stencil copy row applies to Intel's driver for
-/// Windows at 101.2140, where part of a stencil was copied, and at every version past it, its range
-/// being open at the end, at none below it, which are not measured, and to no other driver ID. The
-/// raster-order writes row applies to Qualcomm's driver at 512.842.3, where a read missed a draw's
-/// writes, and at every version below and past it, and not to Turnip's ID, which drives the same
-/// GPUs. The drawless resolve row starts at 512.842.3 and stays open.
-/// The indirect patch instances row applies to KosmicKrisp at Mesa 26.3.1, where a later
-/// instance's patches ran on an earlier one's control points, and at every version below and past
-/// it, and not to MoltenVK's ID, which drives the same GPUs.
+/// drives the same cards under Linux; and to AMD's proprietary driver at every version, and not to
+/// AMDVLK's or RADV's ID, which drive the same cards. The multisample stencil copy row applies to
+/// Intel's driver for Windows at 101.2140, where part of a stencil was copied, and at every version
+/// past it, its range being open at the end, at none below it, which are not measured, and to no
+/// other driver ID. The wrong pages row applies to that driver at 101.2140, where a shader read
+/// another page's bytes, from 101.2111 on and not at 101.3000 or past it, 101.3222, 101.6987 and
+/// 101.7076 of the newer chips among them. The raster-order writes row applies to Qualcomm's driver
+/// at 512.842.3, where a read missed a draw's writes, and at every version below and past it, and
+/// not to Turnip's ID, which drives the same GPUs. The drawless resolve row starts at 512.842.3 and
+/// stays open. The indirect patch instances row applies to KosmicKrisp at Mesa 26.3.1, where a
+/// later instance's patches ran on an earlier one's control points, and at every version below and
+/// past it, and not to MoltenVK's ID, which drives the same GPUs. The layered input reads row
+/// applies to lavapipe at every version and to no other driver ID.
 #[test]
 fn each_row_applies_to_its_own_driver_alone() {
     let versions = [
@@ -122,6 +129,13 @@ fn each_row_applies_to_its_own_driver_alone() {
         INTEL_101_2140 - 1,
         INTEL_101_2140,
         INTEL_101_2140 + 1,
+        INTEL_LEGACY.start - 1,
+        INTEL_LEGACY.start,
+        INTEL_LEGACY.end - 1,
+        INTEL_LEGACY.end,
+        (101 << 14) | 3222,
+        (101 << 14) | 6987,
+        (101 << 14) | 7076,
         QUALCOMM_512_800_64 - 1,
         QUALCOMM_512_800_64,
         QUALCOMM_512_800_64 + 1,
@@ -213,42 +227,14 @@ fn the_linear_plane_pitch_row_misreads_a_slice_off_its_alignment() {
     assert!(misread_pitch(u64::MAX, 2, 4), "a pitch times rows past u64");
 }
 
-/// The ARM Mali AFBC row applies only to ARM's proprietary driver at `0x0c40_1000` and dies at
-/// `0x0c40_1001`, leaving other Mali versions (e.g. Mali-G52/G715) and other drivers untouched.
-#[test]
-fn mali_optimal_color_afbc_bug_range() {
-    let mali = vk::DriverId::ARM_PROPRIETARY;
-    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
-    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::OptimalColorAfbc));
-    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
-    assert_eq!(
-        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
-        Vec::<DriverBug>::new()
-    );
-}
-
-/// The ARM Mali declared-shared-heap row applies only to ARM's proprietary driver at `0x0c40_1000`
-/// and dies at `0x0c40_1001`, leaving Mali-G52/G715 and all other drivers untouched.
-#[test]
-fn mali_declared_shared_heap_coherence_bug_range() {
-    let mali = vk::DriverId::ARM_PROPRIETARY;
-    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
-    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::DeclaredSharedHeapCoherence));
-    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
-    assert_eq!(
-        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
-        Vec::<DriverBug>::new()
-    );
-}
-
 /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
 /// graphics pipeline libraries where Vulkan names AMD's open-source or proprietary driver, the
 /// linear plane pitch row where it names RADV, the capture-replay row and no capture and replay
-/// where it names NVIDIA's proprietary driver or Intel's for Windows, the raster-order writes row
-/// where it names Qualcomm's, the input attachment reads row there from 512.800.64,
+/// where it names NVIDIA's or AMD's proprietary driver or Intel's for Windows, the raster-order
+/// writes row where it names Qualcomm's, the input attachment reads row there from 512.800.64,
 /// the drawless resolve row there from 512.842.3, the indirect
-/// patch instances row where it names KosmicKrisp, and no row elsewhere. Its capabilities line is
-/// printed, for the leg's log.
+/// patch instances row where it names KosmicKrisp, the layered input reads row where it names
+/// lavapipe, and no row elsewhere. Its capabilities line is printed, for the leg's log.
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 #[test]
 fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {

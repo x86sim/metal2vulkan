@@ -359,8 +359,9 @@ fn bgra10_xr_blends_in_the_function_only_when_the_codes_cannot() {
 /// factors: with it, Vulkan's blend of the codes, which covers each of them and reads the
 /// destination factor from a second output (`SRC1_COLOR` or its complement, with the second
 /// output's lanes); without it, the function's ([`shader_blend`]: a fetch of the destination),
-/// with no Vulkan blend. Every other `BGR10_XR` blend is the same on both: Vulkan's, the
-/// function's, or refused.
+/// with no Vulkan blend. Each other blend is the same on both devices, including equations
+/// that need decoded channels or reverse subtraction. A constant or a second Metal source
+/// stays outside the function's blend.
 #[test]
 fn bgr10_xr_blends_of_the_source_color_are_dual_source_or_the_functions() {
     use vk::BlendFactor as V;
@@ -388,17 +389,51 @@ fn bgr10_xr_blends_of_the_source_color_are_dual_source_or_the_functions() {
                 let want = matches!(op, O::Add | O::Subtract)
                     && matches!(dst, F::SourceColor | F::OneMinusSourceColor)
                     && folds(pf, src);
-                let other = match want {
-                    true => Some(ShaderBlend::Fetch),
-                    false => shader_blend(pf, &b, true),
+                let color = |f| matches!(f, F::DestinationColor | F::OneMinusDestinationColor);
+                let available = |f| folds(pf, f) || color(f);
+                let needs_function = op == O::ReverseSubtract
+                    || color(src)
+                    || color(dst)
+                    || dst == F::SourceAlphaSaturated;
+                let regular = if needs_function
+                    && !matches!(op, O::Min | O::Max)
+                    && available(src)
+                    && available(dst)
+                {
+                    let read = color(src)
+                        || !matches!(
+                            dst,
+                            F::Zero | F::OneMinusDestinationAlpha | F::SourceAlphaSaturated
+                        );
+                    Some(if read {
+                        ShaderBlend::Fetch
+                    } else {
+                        ShaderBlend::Source
+                    })
+                } else {
+                    None
                 };
-                assert_eq!(shader_blend(pf, &b, false), other, "{what}");
+                assert_eq!(shader_blend(pf, &b, true), regular, "{what}");
+                assert_eq!(
+                    shader_blend(pf, &b, false),
+                    if want {
+                        Some(ShaderBlend::Fetch)
+                    } else {
+                        regular
+                    },
+                    "{what}"
+                );
                 let mut c = ColorAttachmentDescriptor::new(pf);
                 c.blending_enabled = true;
                 c.source_rgb_blend_factor = src;
                 c.destination_rgb_blend_factor = dst;
                 c.rgb_blend_operation = op;
                 let (on_dual, on_single) = (extended_blend(&c, &dual), extended_blend(&c, &single));
+                if regular.is_some() {
+                    assert!(matches!(on_dual, Ok(None)), "{what}: a Vulkan blend");
+                    assert!(matches!(on_single, Ok(None)), "{what}: a Vulkan blend");
+                    continue;
+                }
                 if !want {
                     assert_eq!(on_dual.is_ok(), on_single.is_ok(), "{what}");
                     assert_eq!(

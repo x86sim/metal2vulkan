@@ -22,31 +22,33 @@
 //! - The same again on each device opened without `dualSrcBlend` and without the
 //!   attachment-read extensions (`floor::ATTACHMENT_READ_EXTENSIONS`): every destination is read in
 //!   place through the colour's input attachment, ordered within a draw where the device orders
-//!   input reads so (`Core::raster_order`) and between draws elsewhere.
+//!   input reads so (`floor::Capabilities::raster_order`) and between draws elsewhere.
 //!
 //! Each run prints, per blend, how many texels equal the model and how many lie one or more codes
 //! from it, before the checks.
+//!
+//! `BGR10_XR` also has equations that need decoded values with or without a second
+//! output (`DECODED`). The four source-only cases can run without an attachment read.
 //!
 //! `BGRA10_XR` stores alpha in a fourth field. Without dual-source blending, check the
 //! function's separate color and alpha equations over random 16-bit fields, through both
 //! forms of attachment read, including a device where neither is available. Test
 //! equations that need the decoded destination even on devices with dual-source blending. At
 //! four samples the function reads and blends each sample of its own (`bgra_samples`).
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::tests::command::on_device::ran;
     use crate::tests::command::on_device::{each_device, each_device_with};
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, run, without_dual_source, Buffers, SIDE,
+        descriptor, examples, floats, library, pass, put, read, texels_of, without_dual_source,
+        Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{
-        ClearColor, ColorAttachmentDescriptor, Device, FunctionDescriptor, HostBytes, IndexClass,
-        Library, LoadAction, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
-        RenderPipelineDescriptor, RenderPipelineState, StageSource, StorageMode, StoreAction,
-        Texture, TextureDescriptor, TextureType, TextureUsage,
+        ClearColor, ColorAttachmentDescriptor, Device, FunctionDescriptor, IndexClass, Library,
+        LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor,
+        RenderPipelineState, StageSource, StorageMode, StoreAction, Texture, TextureDescriptor,
+        TextureType, TextureUsage,
     };
     use metal2vulkan::metal::format::ExtendedRange;
     use metal2vulkan::metal::{BlendFactor as F, BlendOperation as O, ColorWriteMask as M};
@@ -57,7 +59,8 @@ mod on_device {
     const H: u32 = 64;
 
     /// The blends: a name, the color's source factor, its destination factor and its operation.
-    const BLENDS: [(&str, F, F, O); 6] = [
+    type Blend = (&'static str, F, F, O);
+    const BLENDS: [Blend; 6] = [
         ("screen", F::One, F::OneMinusSourceColor, O::Add),
         ("modulate", F::Zero, F::SourceColor, O::Add),
         (
@@ -80,6 +83,47 @@ mod on_device {
             O::Subtract,
         ),
     ];
+
+    /// A destination colour factor, a saturated alpha factor or a reverse subtraction.
+    const DECODED: [Blend; 10] = {
+        use F::{
+            DestinationColor as D, One, OneMinusDestinationColor as Inverse, SourceAlpha,
+            SourceAlphaSaturated as Sat, SourceColor, Zero,
+        };
+        use O::{Add, ReverseSubtract as Rev, Subtract};
+        [
+            ("multiply", D, Zero, Add),
+            ("screen-source", Inverse, One, Add),
+            ("dst-factor", One, D, Add),
+            ("dst-inverse", SourceAlpha, Inverse, Add),
+            ("minus", D, One, Subtract),
+            ("minus-dst", Inverse, D, Subtract),
+            ("reverse", One, One, Rev),
+            ("reverse-dst", SourceAlpha, Inverse, Rev),
+            ("dest-source", D, SourceColor, Add),
+            ("saturate", Sat, D, Add),
+        ]
+    };
+
+    /// On this target destination alpha is one and saturated source alpha is zero.
+    const SOURCE_ONLY: [Blend; 4] = {
+        use F::{
+            One, OneMinusDestinationAlpha, OneMinusSourceAlpha, OneMinusSourceColor,
+            SourceAlphaSaturated as Sat, Zero,
+        };
+        use O::{ReverseSubtract as Rev, Subtract};
+        [
+            ("reverse-source", One, Zero, Rev),
+            (
+                "reverse-opaque",
+                OneMinusSourceAlpha,
+                OneMinusDestinationAlpha,
+                Rev,
+            ),
+            ("saturate-dst", One, Sat, Subtract),
+            ("sat-quiet", OneMinusSourceColor, Sat, Rev),
+        ]
+    };
 
     /// A splitmix64 stream.
     struct Rng(u64);
@@ -147,11 +191,13 @@ mod on_device {
 
     /// Metal's factor `f` of a color term for the clamped source channel `s` and alpha `a`, with
     /// `BGR10_XR`'s destination alpha 1.
-    fn factor(f: F, s: f64, a: f64) -> f64 {
+    fn factor(f: F, s: f64, a: f64, d: f64) -> f64 {
         match f {
             F::Zero | F::OneMinusDestinationAlpha => 0.0,
             F::One | F::DestinationAlpha => 1.0,
             F::SourceColor => s,
+            F::DestinationColor => d,
+            F::OneMinusDestinationColor => 1.0 - d,
             F::OneMinusSourceColor => 1.0 - s,
             F::SourceAlpha => a,
             F::OneMinusSourceAlpha => 1.0 - a,
@@ -173,10 +219,11 @@ mod on_device {
             let v = f64::from(half_value(half_bits(
                 x.read_value(stored, false).expect("a code"),
             )));
-            let (fs, fd) = (factor(src, s, a), factor(dst, s, a));
+            let (fs, fd) = (factor(src, s, a, v), factor(dst, s, a, v));
             let blended = match op {
                 O::Add => fs * s + fd * v,
                 O::Subtract => fs * s - fd * v,
+                O::ReverseSubtract => fd * v - fs * s,
                 other => panic!("{other:?}: not an operation of these blends"),
             };
             (blended * 510.0 + 384.0)
@@ -191,8 +238,8 @@ mod on_device {
         [(word >> 20) & 1023, (word >> 10) & 1023, word & 1023]
     }
 
-    /// The fixture's library; `None` (skipped) without `llvm-as`.
-    fn fills() -> Option<Library> {
+    /// The fixture's library.
+    fn fills() -> Library {
         library(&engine_dir().join("rt6_samples.ll"))
     }
 
@@ -232,6 +279,8 @@ mod on_device {
         DualSource,
         /// The fragment function's blend over its own read of the destination.
         Function,
+        /// The fragment function computes the result from the source alone.
+        Source,
     }
 
     /// Whether `device` was made with `dualSrcBlend`, as its translator's profile states.
@@ -239,8 +288,13 @@ mod on_device {
         device.translator().profile().fragment().dual_src_blend
     }
 
-    /// The draws of [`BLENDS`] on `device` in `form` (the module docs), printed, then checked.
-    fn blend_all(name: &str, device: &Device, library: &Library, form: Form) {
+    /// Draw each blend and check its codes and reads against the expected form.
+    fn blend_all(
+        name: &str,
+        device: &Device,
+        library: &Library,
+        blends: impl IntoIterator<Item = (Blend, Form)>,
+    ) {
         let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let core = device.core();
@@ -254,16 +308,12 @@ mod on_device {
         let values = buffers.of(device, &values);
         let shape = buffers.of(device, &[W.to_le_bytes(), 1u32.to_le_bytes()].concat());
         let queue = device.new_command_queue(1).expect("a queue");
-        let region = Region {
-            origin: [0; 3],
-            size: [W, H, 1],
-        };
         let row = u64::from(W) * 4;
         let mut p = RenderPassDescriptor::default();
         p.color_attachments[0].texture = Some(target.clone());
         p.color_attachments[0].load_action = LoadAction::Load;
         let mut failures = Vec::new();
-        for (blend, src, dst, op) in BLENDS {
+        for ((blend, src, dst, op), form) in blends {
             let what = format!("{name}: {blend}");
             let mut a = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
             a.blending_enabled = true;
@@ -280,8 +330,7 @@ mod on_device {
                 Err(e) => panic!("{what}: {e}"),
             };
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            (target.replace_region(region, 0, 0, HostBytes::from(&bytes[..]), row, 0))
-                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            put(&target, 0, 0, &bytes);
             let before = device.counters().metrics();
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut encoder = (command_buffer.render_command_encoder(&p))
@@ -292,11 +341,9 @@ mod on_device {
             draw(encoder.set_fragment_buffer(Some(&shape), 0, 1));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = device.counters().metrics();
-            let mut got = vec![0u8; (row * u64::from(H)) as usize];
-            (target.get_bytes(&mut got, row, row * u64::from(H), region, 0, 0))
-                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let got = texels_of(&target, 0, 0, (row * u64::from(H)) as usize);
             let (mut equal, mut one, mut more, mut largest, mut tops) = (0, 0, 0, 0, 0);
             for (word, (&o, &d)) in (got.as_chunks::<4>().0.iter())
                 .map(|&b| u32::from_le_bytes(b))
@@ -327,17 +374,24 @@ mod on_device {
                  {}, in place {}",
                 reads.0, reads.1
             );
-            if (form == Form::Function && more > 0) || tops > 0 {
+            if (form != Form::DualSource && more > 0) || tops > 0 {
                 failures.push(format!(
                     "{what}: {more} texels more than one code from Metal's blend (largest \
                      {largest}), {tops} with other top bits"
                 ));
             }
-            let want_reads = match (form, core.feedback_loop && !core.tile_image_color_read) {
-                (Form::DualSource, _) => (0, 0),
+            let want_reads = match (
+                form,
+                core.capabilities.feedback_loop && !core.capabilities.tile_image_color_read,
+            ) {
+                (Form::DualSource | Form::Source, _) => (0, 0),
                 (Form::Function, true) => (1, 0),
                 (Form::Function, false) => (0, 1),
             };
+            assert_eq!(
+                after.attachment_read_copies, before.attachment_read_copies,
+                "{what}: a copy"
+            );
             if reads != want_reads {
                 failures.push(format!(
                     "{what}: reads (loop, in place) {reads:?}, where the form reads {want_reads:?}"
@@ -346,64 +400,66 @@ mod on_device {
         }
         assert!(failures.is_empty(), "{failures:#?}");
         println!(
-            "{name}: BGR10_XR blends of the source color, feedback loop {}, ordered input {}",
-            core.feedback_loop, core.raster_order
+            "{name}: BGR10_XR blends, feedback loop {}, ordered input {}",
+            core.capabilities.feedback_loop, core.capabilities.raster_order
         );
     }
 
     #[test]
     fn every_device_blends_bgr10_xr_by_the_source_color_through_a_second_output() {
-        let Some(library) = fills() else {
-            return;
-        };
-        each_device(Label::ExtendedRangeSourceColorBlend, |name, _, device| {
+        let library = fills();
+        each_device(|name, _, device| {
             let form = match dual_source(&device) {
                 true => Form::DualSource,
                 false => Form::Function,
             };
-            blend_all(name, &device, &library, form);
+            blend_all(name, &device, &library, BLENDS.map(|b| (b, form)));
         });
     }
 
     #[test]
     fn bgr10_xr_source_color_blends_without_dual_source_blending_are_the_functions() {
-        let Some(library) = fills() else {
-            return;
-        };
+        let library = fills();
         let options = || crate::DeviceOptions {
             reported: Some(without_dual_source),
             ..crate::DeviceOptions::default()
         };
-        each_device_with(
-            Label::ExtendedRangeSourceColorFunction,
-            options,
-            |name, _, device| {
-                assert!(!dual_source(&device), "{name}: dualSrcBlend");
-                blend_all(name, &device, &library, Form::Function);
-            },
-        );
+        each_device_with(options, |name, _, device| {
+            assert!(!dual_source(&device), "{name}: dualSrcBlend");
+            blend_all(name, &device, &library, BLENDS.map(|b| (b, Form::Function)));
+        });
     }
 
     #[test]
     fn bgr10_xr_source_color_blends_read_in_order_without_the_feedback_loop() {
         use crate::floor::ATTACHMENT_READ_EXTENSIONS;
-        let Some(library) = fills() else {
-            return;
-        };
+        let library = fills();
         let options = || crate::DeviceOptions {
             without: ATTACHMENT_READ_EXTENSIONS,
             reported: Some(without_dual_source),
             ..crate::DeviceOptions::default()
         };
-        each_device_with(
-            Label::ExtendedRangeSourceColorInput,
-            options,
-            |name, _, device| {
-                assert!(!device.core().feedback_loop, "{name}: the loop");
-                assert!(!dual_source(&device), "{name}: dualSrcBlend");
-                blend_all(name, &device, &library, Form::Function);
-            },
-        );
+        each_device_with(options, |name, _, device| {
+            assert!(
+                !device.core().capabilities.feedback_loop,
+                "{name}: the loop"
+            );
+            assert!(!dual_source(&device), "{name}: dualSrcBlend");
+            blend_all(name, &device, &library, BLENDS.map(|b| (b, Form::Function)));
+        });
+    }
+
+    #[test]
+    fn bgr10_xr_blends_with_destination_color_and_reverse_subtraction() {
+        use crate::tests::command::on_device::{each_device_and_without, Without};
+        let library = fills();
+        each_device_and_without(Without::FeedbackLoop, |name, _, device| {
+            let blends = DECODED
+                .into_iter()
+                .map(|b| (b, Form::Function))
+                .chain(SOURCE_ONLY.map(|b| (b, Form::Source)));
+            blend_all(name, &device, &library, blends);
+        });
     }
 
     type Equation = (F, F, O);
@@ -483,12 +539,11 @@ mod on_device {
         let d = loaded((field >> 6).clamp(lo, hi));
         let da = loaded((alpha >> 6).clamp(384, 894));
         let weight = |f| match f {
-            F::DestinationColor => d,
             F::DestinationAlpha => da,
             F::OneMinusDestinationAlpha => 1.0 - da,
             F::SourceAlphaSaturated if j == 3 => 1.0,
             F::SourceAlphaSaturated => a.min(1.0 - da),
-            _ => factor(f, s, a),
+            _ => factor(f, s, a, d),
         };
         let v = match op {
             O::Add => s * weight(src) + d * weight(dst),
@@ -550,11 +605,6 @@ mod on_device {
         let values = buffers.of(device, &values);
         let shape = buffers.of(device, &[W.to_le_bytes(), 1u32.to_le_bytes()].concat());
         let queue = device.new_command_queue(1).expect("queue");
-        let region = Region {
-            origin: [0; 3],
-            size: [W, H, 1],
-        };
-        let row = u64::from(W) * 8;
         let mut pass = RenderPassDescriptor::default();
         pass.color_attachments[0].texture = Some(target.clone());
         pass.color_attachments[0].load_action = LoadAction::Load;
@@ -578,9 +628,7 @@ mod on_device {
                 Ok(state) => state,
             };
             let bytes = initial_fields(mask);
-            target
-                .replace_region(region, 0, 0, HostBytes::from(&bytes[..]), row, 0)
-                .expect("initial fields");
+            put(&target, 0, 0, &bytes);
             let before = device.counters().metrics();
             let cb = queue.command_buffer().expect("a command buffer");
             let mut e = cb.render_command_encoder(&pass).expect("a pass");
@@ -590,14 +638,15 @@ mod on_device {
             e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
                 .expect("a draw");
             e.end_encoding();
-            run(name, &cb);
+            ran(name, &cb);
             let after = device.counters().metrics();
             let reads = (
                 after.attachment_loop_reads - before.attachment_loop_reads,
                 after.attachment_in_place_reads - before.attachment_in_place_reads,
                 after.attachment_read_copies - before.attachment_read_copies,
             );
-            let looped = core.feedback_loop && !core.tile_image_color_read;
+            let looped =
+                core.capabilities.feedback_loop && !core.capabilities.tile_image_color_read;
             assert_eq!(
                 reads,
                 if !read {
@@ -609,10 +658,7 @@ mod on_device {
                 },
                 "{name}: {blend}"
             );
-            let mut got = vec![0u8; bytes.len()];
-            target
-                .get_bytes(&mut got, row, 0, region, 0, 0)
-                .expect("the fields");
+            let got = texels_of(&target, 0, 0, bytes.len());
             let mut largest = 0;
             for (i, (&pixel, &old)) in got
                 .as_chunks::<8>()
@@ -653,14 +699,12 @@ mod on_device {
 
     #[test]
     fn bgra10_xr_blends_both_terms_without_dual_source_blending() {
-        let Some(library) = fills() else {
-            return;
-        };
+        let library = fills();
         let options = || crate::DeviceOptions {
             reported: Some(without_dual_source),
             ..Default::default()
         };
-        each_device_with(Label::ExtendedRangeBgraBlend, options, |name, _, device| {
+        each_device_with(options, |name, _, device| {
             assert!(!dual_source(&device));
             bgra_blends(name, &device, &library, SECOND.iter().chain(DESTINATION));
         });
@@ -668,16 +712,14 @@ mod on_device {
 
     #[test]
     fn bgra10_xr_blends_both_terms_without_the_feedback_loop() {
-        let Some(library) = fills() else {
-            return;
-        };
+        let library = fills();
         let options = || crate::DeviceOptions {
             without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
             reported: Some(without_dual_source),
             ..Default::default()
         };
-        each_device_with(Label::ExtendedRangeBgraInput, options, |name, _, device| {
-            assert!(!device.core().feedback_loop);
+        each_device_with(options, |name, _, device| {
+            assert!(!device.core().capabilities.feedback_loop);
             assert!(!dual_source(&device));
             bgra_blends(name, &device, &library, SECOND.iter().chain(DESTINATION));
         });
@@ -685,10 +727,8 @@ mod on_device {
 
     #[test]
     fn bgra10_xr_blends_with_destination_factors() {
-        let Some(library) = fills() else {
-            return;
-        };
-        each_device(Label::ExtendedRangeBgraDestination, |name, _, device| {
+        let library = fills();
+        each_device(|name, _, device| {
             bgra_blends(name, &device, &library, DESTINATION);
         });
     }
@@ -765,7 +805,7 @@ mod on_device {
                 .expect("a draw");
         }
         e.end_encoding();
-        run(name, &cb);
+        ran(name, &cb);
         let (drawn, cleared) = (image_codes(over(first)), image_codes(over(clear)));
         let mean = std::array::from_fn(|i| (drawn[i] + cleared[i]) / 2.0);
         for (i, texel) in read(&resolved, 8).as_chunks::<8>().0.iter().enumerate() {
@@ -789,30 +829,30 @@ mod on_device {
 
     #[test]
     fn bgra10_xr_blends_each_sample_over_its_own() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device(Label::ExtendedRangeBgraSamples, |name, _, device| {
+        let library = examples();
+        each_device(|name, _, device| {
             bgra_samples(name, &device, &library);
         });
     }
 
+    /// The same over an ordered input attachment, in the view of a device without the attachment
+    /// feedback loop. No lab GPU offers raster order, and lavapipe does, so the test runs under
+    /// `m2v_cpu_icd`, asserts that it does, and skips visibly elsewhere.
     #[test]
     fn bgra10_xr_blends_each_sample_without_the_feedback_loop() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let options = || crate::DeviceOptions {
             without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
             ..Default::default()
         };
-        each_device_with(
-            Label::ExtendedRangeBgraSamplesInput,
-            options,
-            |name, _, device| {
-                assert!(!device.core().feedback_loop);
-                bgra_samples(name, &device, &library);
-            },
-        );
+        each_device_with(options, |name, _, device| {
+            assert!(!device.core().capabilities.feedback_loop);
+            #[cfg(m2v_cpu_icd)]
+            assert!(
+                device.core().capabilities.raster_order,
+                "{name}: lavapipe offers raster order"
+            );
+            bgra_samples(name, &device, &library);
+        });
     }
 }

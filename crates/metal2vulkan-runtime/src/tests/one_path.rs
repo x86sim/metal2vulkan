@@ -89,52 +89,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "metal2vulkan-runtime/src/floor.rs",
         "*SMALL.get_or_init(|| std::env::var_os(\"M2V_SMALL_FLOOR\").is_some())",
     ),
-    // Diagnostics only: samples GPU timestamps without choosing a rendering path.
-    (
-        "metal2vulkan-runtime/src/pass_trace.rs",
-        "std::env::var(\"M2V_TRACE_PASSES\")",
-    ),
     // Unified memory, decided by Vulkan's device type alone (rule 2).
     (
         "metal2vulkan-runtime/src/device.rs",
-        "properties.properties.device_type,",
-    ),
-    (
-        "metal2vulkan-runtime/src/device.rs",
-        "if std::env::var_os(\"M2V_DUMP_SPIRV\").is_some() {",
-    ),
-    (
-        "metal2vulkan-runtime/src/device.rs",
-        "let driver_version = properties.properties.driver_version;",
-    ),
-    (
-        "metal2vulkan-runtime/src/device.rs",
-        "let driver_id = vulkan12.driver_id.as_raw();",
-    ),
-    (
-        "metal2vulkan-runtime/src/device.rs",
-        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={}\",",
-    ),
-    ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
-    ("metal2vulkan-runtime/src/device.rs", "driver_version,"),
-    // iDroid's: on aarch64 Android alone (`cfg!`), host-pointer imports are taken non-coherently
-    // on ARM's and PanVK's Mali drivers, whose data caches are PIPT, and coherently elsewhere. Not
-    // a driver bug, so not a row: an identity key rule 2 does not allow, kept from iDroid's series
-    // so its Android devices keep their memory types. No Linux x86-64 build reaches it.
-    ("metal2vulkan-runtime/src/device.rs", "vulkan12.driver_id,"),
-    (
-        "metal2vulkan-runtime/src/device.rs",
-        "vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK",
-    ),
-    // Diagnostics only: the SPIR-V of each module and the pipelines' descriptions, written where
-    // named, as device.rs's line above prints the device's; neither chooses a path.
-    (
-        "metal2vulkan-runtime/src/render.rs",
-        "let kept = std::env::var_os(\"M2V_DUMP_SPIRV\").is_some();",
-    ),
-    (
-        "metal2vulkan-runtime/src/render.rs",
-        "if let Some(dir) = std::env::var_os(\"M2V_DUMP_SPIRV\") {",
+        "properties.device_type,",
     ),
     // The stage cache's key: a stage kept on disk is read back only on the device and driver that
     // made it, as a Vulkan pipeline cache's header keeps its data to them.
@@ -147,7 +105,16 @@ const ALLOWED: &[(&str, &str)] = &[
         "[ids.device_uuid, ids.driver_uuid]",
     ),
     // A replay's identity: a block's capture is taken again only on the device and driver that made
-    // it, compared with this device's own and with nothing else.
+    // it, compared with this device's own and with nothing else. The device's making hands the two
+    // UUIDs of its one read of the properties to it.
+    (
+        "metal2vulkan-runtime/src/device.rs",
+        "vulkan11.device_uuid,",
+    ),
+    (
+        "metal2vulkan-runtime/src/device.rs",
+        "vulkan11.driver_uuid,",
+    ),
     (
         "metal2vulkan-runtime/src/replay.rs",
         "bytes.extend([of.vendor_id, of.device_id].map(u32::to_le_bytes).concat());",
@@ -264,10 +231,6 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "metal2vulkan/src/spv.rs",
         "HitObjectGetShaderBindingTableRecordIndexEXT = 5348,",
-    ),
-    (
-        "metal2vulkan/src/spv.rs",
-        "5348 => Self::HitObjectGetShaderBindingTableRecordIndexEXT,",
     ),
     ("metal2vulkan/src/spv.rs", "PhysicalStorageBuffer64 = 5348,"),
 ];

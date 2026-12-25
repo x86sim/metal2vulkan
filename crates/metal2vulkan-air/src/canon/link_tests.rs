@@ -2,45 +2,21 @@
 //! through reference stubs, and linked modules define them.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use super::tests::{abi, arg, buffer, kernel, linked_name, refusal, request, slot, store, visible};
 use super::*;
 use crate::abi::{
-    AbiInt, Access, AirAbi, ArgTypeInfo, BufferArg, CompileOptions, EntryPoint, ModuleLimits,
-    ParamBinding, ParamRole, Slot, Stage, VisibleFunction, VisibleFunctionRef, VisibleSymbol,
+    Access, AirAbi, ArgTypeInfo, BufferArg, ParamRole, VisibleFunctionRef, VisibleSymbol,
     VisibleTarget,
 };
-use crate::budget::{Budget, Meter};
+use crate::bitcode::Decoded;
+use crate::budget::tests::meter;
 use crate::error::LinkProblem;
 use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 use crate::ir::print::print;
-use crate::ir::{
-    AddrSpace, Align, BinOp, Call, Const, ConstId, FastMath, Global, Linkage, Section, TailKind,
-    Value,
-};
+use crate::ir::{AddrSpace, Align, BinOp, Const, ConstId, Global, Linkage, Section, Value};
 use crate::metal::DataType;
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
-
-fn abi() -> AirAbi {
-    AirAbi {
-        air_version: None,
-        language: None,
-        compile: CompileOptions::default(),
-        limits: ModuleLimits::default(),
-        entries: Vec::new(),
-        function_constants: Vec::new(),
-        static_samplers: Vec::new(),
-        global_bindings: Vec::new(),
-        visible_function_refs: Vec::new(),
-        visible_functions: Vec::new(),
-        core_image_kernels: Vec::new(),
-        linkage_signature: None,
-        structs: Vec::new(),
-        producer: None,
-    }
-}
 
 fn reference(stub: FuncId, symbol: &str) -> VisibleFunctionRef {
     VisibleFunctionRef {
@@ -49,42 +25,8 @@ fn reference(stub: FuncId, symbol: &str) -> VisibleFunctionRef {
     }
 }
 
-fn visible(func: FuncId, name: &str) -> VisibleFunction {
-    VisibleFunction {
-        func,
-        params: Vec::new(),
-        outputs: Vec::new(),
-        stitching: None,
-        name: DiagName::new(name),
-    }
-}
-
 fn call(f: &mut FunctionBuilder<'_>, ty: TypeId, callee: FuncId, args: &[Value]) -> Value {
-    f.push(
-        ty,
-        InstKind::Call(Box::new(Call {
-            callee: Callee::Direct(callee),
-            args: args.into(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        })),
-    )
-}
-
-fn store(f: &mut FunctionBuilder<'_>, val: Value, ptr: Value) {
-    f.push_void(InstKind::Store {
-        val,
-        ptr,
-        align: Align::from_bytes(4),
-        volatile: false,
-        atomic: None,
-    });
-}
-
-fn arg(i: u32) -> Value {
-    Value::Arg(crate::ir::ArgIdx::new(i))
+    f.push(ty, InstKind::call(Callee::Direct(callee), args))
 }
 
 /// `kernel k(device i32* out, i32 tid)`: `*out = f(tid)` through the stub of `f`, an `i32
@@ -116,36 +58,8 @@ fn caller(dead: bool) -> (Module, AirAbi) {
     k.ret(None);
     let k = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
-    abi.entries = vec![EntryPoint {
-        func: k,
-        stage: Stage::Kernel {
-            max_total_threads: None,
-            work_group_size: None,
-        },
-        params: vec![ParamBinding {
-            param: 0,
-            role: ParamRole::Buffer(BufferArg {
-                location: Slot {
-                    index: AbiInt::Const(0),
-                    count: AbiInt::Const(1),
-                },
-                access: Access::ReadWrite,
-                space: AddrSpace::Device,
-                buffer_size: None,
-                layout: None,
-                raster_order_group: None,
-            }),
-            unused: false,
-            predicate: None,
-            ty: ArgTypeInfo::default(),
-            name: None,
-        }],
-        outputs: Vec::new(),
-        name: DiagName::new("k"),
-        user_annotation: None,
-        mismatched_component_counts: false,
-    }];
+    let mut abi = abi(Vec::new(), Vec::new());
+    abi.entries = vec![kernel(k, vec![buffer(0, 0)])];
     abi.visible_function_refs = vec![reference(stub, "f")];
     (module, abi)
 }
@@ -192,13 +106,7 @@ fn callee(name: &str, calls: &[&str]) -> LinkedModule {
     let x3 = f.bin(BinOp::Mul, arg(0), three);
     let i = f.bin(BinOp::And, arg(0), three);
     let i64t = f.module().int(64);
-    let idx = f.push(
-        i64t,
-        InstKind::Cast {
-            op: crate::ir::CastOp::ZExt,
-            v: i,
-        },
-    );
+    let idx = f.push(i64t, InstKind::cast(crate::ir::CastOp::ZExt, i));
     let ptr = f.module().ptr(AddrSpace::Constant);
     let at = f.push(
         ptr,
@@ -209,17 +117,7 @@ fn callee(name: &str, calls: &[&str]) -> LinkedModule {
             inbounds: true,
         },
     );
-    let word = f.push(
-        i32t,
-        InstKind::Load {
-            ptr: at,
-            align: Align::from_bytes(4),
-            volatile: false,
-            atomic: None,
-            range: None,
-            speculative: false,
-        },
-    );
+    let word = f.push(i32t, InstKind::load(at, Align::from_bytes(4)));
     let mut v = f.bin(BinOp::Add, x3, word);
     for &(stub, _) in &stubs {
         v = call(&mut f, i32t, stub, &[v]);
@@ -227,7 +125,7 @@ fn callee(name: &str, calls: &[&str]) -> LinkedModule {
     f.ret(Some(v));
     let func = f.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.visible_functions = vec![visible(func, name)];
     abi.visible_function_refs = stubs.iter().map(|&(s, c)| reference(s, c)).collect();
     linked(name, module, abi)
@@ -236,35 +134,19 @@ fn callee(name: &str, calls: &[&str]) -> LinkedModule {
 /// The linked module `module` (with `abi`) linking its function `name` with no constants.
 fn linked(name: &str, module: Module, abi: AirAbi) -> LinkedModule {
     LinkedModule {
-        functions: vec![LinkedName {
-            name: name.as_bytes().into(),
-            function: name.as_bytes().into(),
-            specialized: false,
-            constants: Ok(BTreeMap::new()),
-            handle: None,
-            resolves_references: true,
-        }],
-        code: Ok(LinkedCode { module, abi }),
+        functions: vec![linked_name(name, name, None)],
+        code: Ok(Arc::new(Decoded::of(module, abi))),
     }
 }
 
 /// The decoded module of `l`.
-fn code(l: &mut LinkedModule) -> &mut LinkedCode {
-    l.code.as_mut().expect("a decoded linked module")
-}
-
-fn request() -> SpecRequest {
-    SpecRequest {
-        call_stack_depth: 1,
-        open_cl_mode: false,
-        entry: "k".into(),
-        constants: BTreeMap::new(),
-    }
+fn code(l: &mut LinkedModule) -> &mut Decoded {
+    Arc::make_mut(l.code.as_mut().expect("a decoded linked module"))
 }
 
 fn link(linked: &[LinkedModule]) -> Result<Entry, Error> {
     let (module, abi) = caller(false);
-    specialize_linked(module, &abi, &request(), linked, &mut meter())
+    specialize_linked(module, &abi, &request(&[]), linked, &mut meter())
 }
 
 fn text(e: &Entry) -> String {
@@ -358,7 +240,7 @@ fn a_function_only_binary_functions_lists_resolves_no_reference() {
     let v = f.bin(BinOp::Xor, arg(0), seven);
     f.ret(Some(v));
     let func = f.finish();
-    let mut other_abi = abi();
+    let mut other_abi = abi(Vec::new(), Vec::new());
     other_abi.visible_functions = vec![visible(func, "f")];
     let other = linked("f", m.finish().unwrap(), other_abi);
     for listed in [
@@ -377,9 +259,9 @@ fn a_function_only_binary_functions_lists_resolves_no_reference() {
 #[test]
 fn a_dead_reference_needs_nothing_and_unreferenced_functions_change_nothing() {
     let (module, abi) = caller(true);
-    let alone = specialize(module.clone(), &abi, &request(), &mut meter()).unwrap();
+    let alone = specialize(module.clone(), &abi, &request(&[]), &mut meter()).unwrap();
     let extra = [callee("f", &[]), callee("g", &[])];
-    let with = specialize_linked(module, &abi, &request(), &extra, &mut meter()).unwrap();
+    let with = specialize_linked(module, &abi, &request(&[]), &extra, &mut meter()).unwrap();
     assert_eq!(text(&alone), text(&with));
 }
 
@@ -416,7 +298,7 @@ fn a_linked_function_that_cannot_resolve_the_reference_is_a_typed_descriptor_err
 
     // Constants for a function that declares none.
     let mut valued = callee("f", &[]);
-    let values = valued.functions[0].constants.as_mut().unwrap();
+    let values = &mut valued.functions[0].constants;
     values.insert(
         2,
         ConstValue {
@@ -438,7 +320,7 @@ fn a_linked_function_that_cannot_resolve_the_reference_is_a_typed_descriptor_err
 #[test]
 fn a_linked_module_s_signature_is_read_as_the_entry_s() {
     use crate::abi::{LinkageSignature, LinkageSignatureKind};
-    let signed = |code: &mut LinkedCode, kind| {
+    let signed = |code: &mut Decoded, kind| {
         code.abi.linkage_signature = Some(LinkageSignature { kind, operands: 2 });
     };
     for kind in [
@@ -457,20 +339,13 @@ fn a_linked_module_s_signature_is_read_as_the_entry_s() {
         signed(&mut code, kind);
         link(&[LinkedModule {
             functions: vec![LinkedName {
-                name: b"f".as_slice().into(),
-                function: b"free".as_slice().into(),
                 specialized: true,
-                constants: Ok(BTreeMap::new()),
-                handle: None,
-                resolves_references: true,
+                ..linked_name("f", "free", None)
             }],
-            code: Ok(code),
+            code: Ok(Arc::new(code)),
         }])
     };
-    let u = match constants(LinkageSignatureKind::LinkedConstants) {
-        Err(Error::Unsupported(u)) => u,
-        other => panic!("{other:?}"),
-    };
+    let u = refusal(constants(LinkageSignatureKind::LinkedConstants));
     assert_eq!(u.feature, Feature::Linking, "{u}");
     assert_eq!(u.symbol, Some(DiagName::new("f")), "{u}");
     let at = Location::function(DiagName::new("k"), Some(0), Some(0));
@@ -489,10 +364,7 @@ fn a_linked_module_with_program_scope_bindings_is_refused() {
     code(&mut l).abi.global_bindings = vec![crate::abi::GlobalBinding {
         global: GlobalId::new(0),
         role: ParamRole::Buffer(BufferArg {
-            location: Slot {
-                index: AbiInt::Const(5),
-                count: AbiInt::Const(1),
-            },
+            location: slot(5),
             access: Access::Read,
             space: AddrSpace::Constant,
             buffer_size: None,
@@ -502,10 +374,7 @@ fn a_linked_module_with_program_scope_bindings_is_refused() {
         ty: ArgTypeInfo::default(),
         name: None,
     }];
-    let u = match link(&[l]) {
-        Err(Error::Unsupported(u)) => u,
-        other => panic!("{other:?}"),
-    };
+    let u = refusal(link(&[l]));
     assert_eq!(u.feature, Feature::ProgramScopeLinked, "{u}");
     assert_eq!(u.symbol, Some(DiagName::new("f")), "{u}");
 }
@@ -515,7 +384,7 @@ fn a_linked_module_with_program_scope_bindings_is_refused() {
 /// initializer copies `c` into the internal global `c.copy`, and `<c, 5>` into `pair`, which the
 /// functions read. `reads`: `x * c`; `guarded`: `is_function_constant_defined(c) ? x * c : x + 1`;
 /// `beside`: `x * pair[1]`; `free`: `x + 5`.
-fn constant_callee() -> LinkedCode {
+fn constant_callee() -> Decoded {
     let mut m = ModuleBuilder::new();
     let i1 = m.int(1);
     let i32t = m.int(32);
@@ -547,17 +416,7 @@ fn constant_callee() -> LinkedCode {
     let is_def = m.declare("air.is_function_constant_defined", is_def_ty);
     let (one, five) = (m.const_int(i32t, 1), m.const_int(i32t, 5));
     let load_of = |f: &mut FunctionBuilder<'_>, ty: TypeId, ptr: Value| {
-        f.push(
-            ty,
-            InstKind::Load {
-                ptr,
-                align: Align::from_bytes(4),
-                volatile: false,
-                atomic: None,
-                range: None,
-                speculative: false,
-            },
-        )
+        f.push(ty, InstKind::load(ptr, Align::from_bytes(4)))
     };
     let load = |f: &mut FunctionBuilder<'_>, ptr: Value| load_of(f, i32t, ptr);
     let void = m.void();
@@ -593,32 +452,20 @@ fn constant_callee() -> LinkedCode {
     let mut guarded = m.define("guarded", fty);
     let defined = guarded.push(
         i1,
-        InstKind::Call(Box::new(Call {
-            callee: Callee::Air {
+        InstKind::call(
+            Callee::Air {
                 decl: is_def,
                 op: crate::intrinsics::AirIntrinsic::FunctionConstant(
                     crate::intrinsics::FunctionConstant::IsDefined,
                 ),
             },
-            args: vec![c].into(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        })),
+            [c],
+        ),
     );
     let v = load(&mut guarded, copy);
     let t = guarded.bin(BinOp::Mul, arg(0), v);
     let f = guarded.bin(BinOp::Add, arg(0), one);
-    let r = guarded.push(
-        i32t,
-        InstKind::Select {
-            c: defined,
-            t,
-            f,
-            fmf: FastMath::NONE,
-        },
-    );
+    let r = guarded.push(i32t, InstKind::select(defined, t, f));
     guarded.ret(Some(r));
     let guarded = guarded.finish();
 
@@ -641,7 +488,7 @@ fn constant_callee() -> LinkedCode {
     let free = free.finish();
 
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.visible_functions = vec![
         visible(reads, "reads"),
         visible(guarded, "guarded"),
@@ -649,7 +496,7 @@ fn constant_callee() -> LinkedCode {
         visible(free, "free"),
     ];
     abi.function_constants = vec![super::tests::fc_decl(0, GlobalId::new(0), i32t)];
-    LinkedCode { module, abi }
+    Decoded::of(module, abi)
 }
 
 /// The caller's reference `f` linked to `function` of [`constant_callee`], made specialized or
@@ -666,14 +513,11 @@ fn constant_link(function: &str, specialized: bool, c: Option<u32>) -> Result<En
         .unwrap_or_default();
     link(&[LinkedModule {
         functions: vec![LinkedName {
-            name: b"f".as_slice().into(),
-            function: function.as_bytes().into(),
             specialized,
-            constants: Ok(constants),
-            handle: None,
-            resolves_references: true,
+            constants,
+            ..linked_name("f", function, None)
         }],
-        code: Ok(constant_callee()),
+        code: Ok(Arc::new(constant_callee())),
     }])
 }
 
@@ -731,17 +575,10 @@ fn an_unspecialized_linked_function_that_reaches_a_constant_is_refused() {
     assert!(free.contains("add i32 %a1, i32 5"), "{free}");
     let (module, abi) = caller(true);
     let dead = LinkedModule {
-        functions: vec![LinkedName {
-            name: b"f".as_slice().into(),
-            function: b"reads".as_slice().into(),
-            specialized: false,
-            constants: Ok(BTreeMap::new()),
-            handle: None,
-            resolves_references: true,
-        }],
-        code: Ok(constant_callee()),
+        functions: vec![linked_name("f", "reads", None)],
+        code: Ok(Arc::new(constant_callee())),
     };
-    assert!(specialize_linked(module, &abi, &request(), &[dead], &mut meter()).is_ok());
+    assert!(specialize_linked(module, &abi, &request(&[]), &[dead], &mut meter()).is_ok());
 }
 
 /// A linked function links under its name (a specialized name, where it has one) and is defined
@@ -752,12 +589,8 @@ fn a_linked_function_links_under_its_name_not_its_function_s() {
     assert!(text(&e).contains("add i32 %a1, i32 5"));
     let own = LinkedModule {
         functions: vec![LinkedName {
-            name: b"other".as_slice().into(),
-            function: b"f".as_slice().into(),
             specialized: true,
-            constants: Ok(BTreeMap::new()),
-            handle: None,
-            resolves_references: true,
+            ..linked_name("other", "f", None)
         }],
         ..callee("f", &[])
     };
@@ -793,15 +626,8 @@ fn a_linked_module_s_static_initializer_runs_before_the_import() {
     c.section = None;
     code.module = Module::new(parts, &mut meter()).unwrap();
     let e = link(&[LinkedModule {
-        functions: vec![LinkedName {
-            name: b"f".as_slice().into(),
-            function: b"reads".as_slice().into(),
-            specialized: false,
-            constants: Ok(BTreeMap::new()),
-            handle: None,
-            resolves_references: true,
-        }],
-        code: Ok(code),
+        functions: vec![linked_name("f", "reads", None)],
+        code: Ok(Arc::new(code)),
     }])
     .unwrap_or_else(|e| panic!("{e}"));
     assert!(text(&e).contains("mul i32 %a1, i32 9"), "{}", text(&e));
@@ -813,10 +639,13 @@ fn a_linked_module_s_static_initializer_runs_before_the_import() {
 fn a_call_to_another_declaration_is_still_linking() {
     let (module, mut abi) = caller(false);
     abi.visible_function_refs.clear();
-    let u = match specialize_linked(module, &abi, &request(), &[callee("f", &[])], &mut meter()) {
-        Err(Error::Unsupported(u)) => u,
-        other => panic!("{other:?}"),
-    };
+    let u = refusal(specialize_linked(
+        module,
+        &abi,
+        &request(&[]),
+        &[callee("f", &[])],
+        &mut meter(),
+    ));
     assert_eq!(u.feature, Feature::Linking);
     assert_eq!(u.symbol, Some(DiagName::new("f.MTL_VISIBLE_FN_REF")));
 }
@@ -900,7 +729,7 @@ fn a_struct_of_another_name_and_the_same_body_is_the_same_type() {
     let mut labi = abi_with_visible(func, "f");
     labi.visible_function_refs.clear();
     let lf = linked("f", m.finish().unwrap(), labi);
-    let e = specialize_linked(module, &abi, &request(), &[lf], &mut meter()).unwrap();
+    let e = specialize_linked(module, &abi, &request(&[]), &[lf], &mut meter()).unwrap();
     let t = text(&e);
     assert!(!t.contains("call "), "{t}");
     assert!(t.contains("mul i32"), "{t}");
@@ -910,7 +739,7 @@ fn a_struct_of_another_name_and_the_same_body_is_the_same_type() {
 
 /// The ABI of a linked module exporting `func` as `name`.
 fn abi_with_visible(func: FuncId, name: &str) -> AirAbi {
-    let mut a = abi();
+    let mut a = abi(Vec::new(), Vec::new());
     a.visible_functions = vec![visible(func, name)];
     a
 }
@@ -1000,10 +829,13 @@ fn a_second_reference_of_an_isomorphic_other_type_is_not_implemented() {
     gabi.visible_function_refs = vec![reference(fstub, "f")];
     let lg = linked("g", m.finish().unwrap(), gabi);
 
-    let u = match specialize_linked(module, &abi, &request(), &[lf, lg], &mut meter()) {
-        Err(Error::Unsupported(u)) => u,
-        other => panic!("{other:?}"),
-    };
+    let u = refusal(specialize_linked(
+        module,
+        &abi,
+        &request(&[]),
+        &[lf, lg],
+        &mut meter(),
+    ));
     assert_eq!(u.feature, Feature::Linking, "{u}");
     assert_eq!(u.symbol, Some(DiagName::new("f")), "{u}");
 }
@@ -1050,7 +882,7 @@ fn by_position(
     f.ret(r);
     let func = f.finish();
     let l = linked("f", m.finish().unwrap(), abi_with_visible(func, "f"));
-    specialize_linked(module, &abi, &request(), &[l], &mut meter())
+    specialize_linked(module, &abi, &request(&[]), &[l], &mut meter())
 }
 
 /// The printed entry `by_position` made, every call inlined.
@@ -1082,7 +914,7 @@ fn add(f: &mut FunctionBuilder<'_>, a: Value, b: Value) -> Value {
 }
 
 fn cast(f: &mut FunctionBuilder<'_>, op: crate::ir::CastOp, v: Value, to: TypeId) -> Value {
-    f.push(to, InstKind::Cast { op, v })
+    f.push(to, InstKind::cast(op, v))
 }
 
 /// Metal passes a reference's arguments by position whatever the definition's type (the probe
@@ -1339,17 +1171,7 @@ fn a_difference_no_adapter_passes_is_not_implemented() {
                 },
                 |f| {
                     let i32t = f.module().int(32);
-                    Some(f.push(
-                        i32t,
-                        InstKind::Load {
-                            ptr: arg(0),
-                            align: Align::from_bytes(4),
-                            volatile: false,
-                            atomic: None,
-                            range: None,
-                            speculative: false,
-                        },
-                    ))
+                    Some(f.push(i32t, InstKind::load(arg(0), Align::from_bytes(4))))
                 },
             ),
         ),
@@ -1378,11 +1200,33 @@ fn a_difference_no_adapter_passes_is_not_implemented() {
         ),
     ];
     for (what, made) in refused {
-        let u = match made {
-            Err(Error::Unsupported(u)) => u,
-            other => panic!("{what}: {other:?}"),
-        };
+        let u = refusal(made);
         assert_eq!(u.feature, Feature::Linking, "{what}: {u}");
         assert_eq!(u.symbol, Some(DiagName::new("f")), "{what}: {u}");
     }
+}
+
+/// The search for the functions whose address a body takes reads a constant once, however many
+/// instructions name it: a thousand uses of one constant are one more work unit than a thousand
+/// of a parameter.
+#[test]
+fn a_constant_named_again_is_not_read_again() {
+    let work = |constant: bool| {
+        let mut m = ModuleBuilder::new();
+        let i32t = m.int(32);
+        let fty = m.fn_ty(i32t, &[i32t]);
+        let three = m.const_int(i32t, 3);
+        let mut f = m.define("k", fty);
+        let mut v = arg(0);
+        for _ in 0..1000 {
+            v = f.bin(BinOp::Add, v, if constant { three } else { arg(0) });
+        }
+        f.ret(Some(v));
+        let func = f.finish();
+        let mut parts = m.finish().unwrap().into_parts();
+        let m = &mut meter();
+        super::recursion::prepare(&mut parts, &Stubs::default(), func, (&[], 1), 1, m).unwrap();
+        m.work()
+    };
+    assert_eq!(work(true) - work(false), 1);
 }

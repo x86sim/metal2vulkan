@@ -162,11 +162,6 @@ impl Pointees {
         }
         slot.params[index] = pointee;
     }
-
-    /// Record the pointee of `func`'s return value.
-    pub fn set_ret(&mut self, func: FuncId, pointee: Option<TypeId>) {
-        self.slot(func).ret = pointee;
-    }
 }
 
 /// Decode `bitcode` for this writer: keeping the enum attributes the IR does not carry, which the
@@ -175,10 +170,7 @@ pub fn decode_as_written(
     bitcode: &[u8],
     m: &mut Meter,
 ) -> Result<Decoded, metal2vulkan::error::Error> {
-    let opts = DecodeOptions {
-        enum_attrs: true,
-        ..DecodeOptions::default()
-    };
+    let opts = DecodeOptions { enum_attrs: true };
     decode_with(bitcode, opts, m).map_err(metal2vulkan::error::Error::from)
 }
 

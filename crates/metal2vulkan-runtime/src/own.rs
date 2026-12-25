@@ -12,14 +12,17 @@
 //! A kernel that reads an image of the runtime's own, which no index of set 1 names, reads it
 //! through a set 1 of its own that holds that image alone ([`Reads`]).
 
-use crate::counters::Gauge;
+use crate::cache::Key;
+use crate::counters::{FirstUse, Gauge, OWN};
 use crate::device::{lock, Core};
 use crate::error::Error;
 use crate::pipeline::made_through_cache;
+use crate::times::host_time;
 use ash::vk;
+use metal2vulkan::metal::PixelFormat;
 use metal2vulkan::pipeline::{
-    own_draw, own_kernel, own_ycbcr_draw, OwnDrawModules, OwnKernel, SampleAspect, SampleBytes,
-    SampleWrite, YCbCrDraw,
+    own_draw, own_kernel, own_level_draw, own_ycbcr_draw, OwnDrawModules, OwnKernel, SampleAspect,
+    SampleBytes, SampleWrite, TexelBytes, YCbCrDraw,
 };
 use std::sync::{Mutex, MutexGuard};
 
@@ -32,6 +35,11 @@ pub(crate) struct DrawKey {
     /// The attachment's samples, one bit.
     pub(crate) samples: vk::SampleCountFlags,
 }
+
+/// What a draw that makes a texture's level from the one above it is made for: whether the
+/// texture's element is a 2D array's, and the format of the attachment. As many as the colour
+/// formats a device filters and renders, twice.
+type LevelKey = (bool, vk::Format);
 
 impl DrawKey {
     /// The draws that write one region of the attachment, each its bit ([`SampleBytes::BIT_AT`],
@@ -59,6 +67,18 @@ pub(crate) fn sample_write(core: &Core, aspect: SampleAspect) -> SampleWrite {
             true => SampleWrite::StencilExport,
             false => SampleWrite::StencilBit,
         },
+    }
+}
+
+/// The unsigned integer format of the bytes of a colour texel, Metal's and Vulkan's, which the
+/// runtime's own work reads and renders a multisample image's samples in, whatever its format.
+pub(crate) fn units_format(texel: TexelBytes) -> (PixelFormat, vk::Format) {
+    match texel {
+        TexelBytes::One => (PixelFormat::R8Uint, vk::Format::R8_UINT),
+        TexelBytes::Two => (PixelFormat::R16Uint, vk::Format::R16_UINT),
+        TexelBytes::Four => (PixelFormat::R32Uint, vk::Format::R32_UINT),
+        TexelBytes::Eight => (PixelFormat::RG32Uint, vk::Format::R32G32_UINT),
+        TexelBytes::Sixteen => (PixelFormat::RGBA32Uint, vk::Format::R32G32B32A32_UINT),
     }
 }
 
@@ -110,6 +130,7 @@ pub(crate) struct OwnKernels {
     made: Mutex<Vec<(OwnKernel, vk::ShaderModule, vk::Pipeline)>>,
     drawn: Mutex<Vec<(DrawKey, [vk::ShaderModule; 2], vk::Pipeline)>>,
     ycbcr: Mutex<Vec<(YCbCrDraw, [vk::ShaderModule; 2], vk::Pipeline)>>,
+    levels: Mutex<Vec<(LevelKey, [vk::ShaderModule; 2], vk::Pipeline)>>,
     /// Made at the first use ([`OwnKernels::reads`]).
     reads: Mutex<Option<Reads>>,
 }
@@ -251,6 +272,11 @@ fn module(core: &Core, words: &[u32]) -> Result<vk::ShaderModule, Error> {
     })
 }
 
+/// The calling thread waited since `began` for a pipeline of the runtime's own.
+fn waited(core: &Core, began: u64) {
+    (core.counters).first_use_wait(FirstUse::Own, host_time().saturating_sub(began));
+}
+
 /// `kernel`'s pipeline of `layout` among `made`, made now where it is not yet
 /// ([`OwnKernels::pipeline`]).
 fn kernel_pipeline(
@@ -262,6 +288,7 @@ fn kernel_pipeline(
     if let Some(&(_, _, pipeline)) = made.iter().find(|(held, ..)| *held == kernel) {
         return Ok(pipeline);
     }
+    let began = host_time();
     let words = own_kernel(kernel, core.translator.profile()).map_err(Error::translation)?;
     let module = module(core, &words)?;
     let stage = vk::PipelineShaderStageCreateInfo::default()
@@ -271,7 +298,8 @@ fn kernel_pipeline(
     let info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout);
-    let pipeline = made_through_cache(core, "vkCreateComputePipelines", |cache, feedback| {
+    let (key, call) = (Some(Key::of(&words)), "vkCreateComputePipelines");
+    let pipeline = made_through_cache(core, &OWN, key, call, |cache, feedback| {
         let info = info.push_next(feedback);
         // SAFETY: the module, the layout and the cache are the device's; the feedback is
         // Vulkan 1.3's.
@@ -280,6 +308,7 @@ fn kernel_pipeline(
     match pipeline {
         Ok(pipeline) => {
             made.push((kernel, module, pipeline));
+            waited(core, began);
             Ok(pipeline)
         }
         Err(error) => {
@@ -293,6 +322,9 @@ fn kernel_pipeline(
 /// What a draw's pipeline of the runtime's own is made with, past its modules
 /// ([`draw_pipeline`]).
 struct DrawStates<'a> {
+    /// What the states differ by among the pipelines of one pair of modules: the format of the
+    /// attachment it renders into, undefined where the modules state it, and its samples.
+    of: (vk::Format, vk::SampleCountFlags),
     multisample: vk::PipelineMultisampleStateCreateInfo<'a>,
     depth_stencil: vk::PipelineDepthStencilStateCreateInfo<'a>,
     /// The formats of the attachments it renders into.
@@ -364,7 +396,12 @@ fn draw_pipeline(
         .dynamic_state(&dynamic)
         .layout(states.layout)
         .push_next(&mut rendering);
-    let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
+    let call = "vkCreateGraphicsPipelines";
+    let (format, samples) = states.of;
+    let key = (Key::of(&words.vertex).with(Key::of(&words.fragment)))
+        .and(format.as_raw() as u64)
+        .and(u64::from(samples.as_raw()));
+    let pipeline = made_through_cache(core, &OWN, Some(key), call, |cache, feedback| {
         let info = info.push_next(feedback);
         // SAFETY: the modules, the layout and the cache are the device's; the rendering's formats
         // are the attachments', which render the states' samples; the feedback is Vulkan 1.3's.
@@ -436,6 +473,7 @@ impl OwnKernels {
         if let Some(&(_, _, pipeline)) = drawn.iter().find(|(held, ..)| *held == key) {
             return Ok(pipeline);
         }
+        let began = host_time();
         let words = own_draw(key.write, core.translator.profile()).map_err(Error::translation)?;
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(key.samples)
@@ -470,6 +508,7 @@ impl OwnKernels {
             (false, false) => rendering.color_attachment_formats(&formats),
         };
         let states = DrawStates {
+            of: (key.format, key.samples),
             multisample,
             depth_stencil,
             rendering,
@@ -484,6 +523,7 @@ impl OwnKernels {
         };
         let (modules, pipeline) = draw_pipeline(core, &words, states)?;
         drawn.push((key, modules, pipeline));
+        waited(core, began);
         Ok(pipeline)
     }
 
@@ -494,6 +534,7 @@ impl OwnKernels {
         if let Some(&(_, _, pipeline)) = list.iter().find(|(held, ..)| *held == draw) {
             return Ok(pipeline);
         }
+        let began = host_time();
         let words = own_ycbcr_draw(draw, core.translator.profile()).map_err(Error::translation)?;
         let (formats, layout): (&[vk::Format], _) = match draw {
             YCbCrDraw::StoreRgb84442p => {
@@ -507,6 +548,7 @@ impl OwnKernels {
             ),
         };
         let states = DrawStates {
+            of: (vk::Format::UNDEFINED, vk::SampleCountFlags::TYPE_1),
             multisample: vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1),
             depth_stencil: vk::PipelineDepthStencilStateCreateInfo::default(),
@@ -516,6 +558,37 @@ impl OwnKernels {
         };
         let (modules, pipeline) = draw_pipeline(core, &words, states)?;
         list.push((draw, modules, pipeline));
+        waited(core, began);
+        Ok(pipeline)
+    }
+
+    /// The pipeline of the draw that makes a level of a texture from the one above it
+    /// (`metal2vulkan::pipeline::own_level_draw`), made for `key` at its first use.
+    ///
+    /// Err: as [`draw`](Self::draw).
+    pub(crate) fn level_draw(&self, core: &Core, key: LevelKey) -> Result<vk::Pipeline, Error> {
+        let mut list = lock(&self.levels);
+        if let Some(&(_, _, pipeline)) = list.iter().find(|(held, ..)| *held == key) {
+            return Ok(pipeline);
+        }
+        let began = host_time();
+        let (arrayed, format) = key;
+        let words =
+            own_level_draw(arrayed, core.translator.profile()).map_err(Error::translation)?;
+        let formats = [format];
+        let states = DrawStates {
+            of: (format, vk::SampleCountFlags::TYPE_1),
+            multisample: vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1),
+            depth_stencil: vk::PipelineDepthStencilStateCreateInfo::default(),
+            rendering: vk::PipelineRenderingCreateInfo::default()
+                .color_attachment_formats(&formats),
+            dynamic: &[],
+            layout: core.layout,
+        };
+        let (modules, pipeline) = draw_pipeline(core, &words, states)?;
+        list.push((key, modules, pipeline));
+        waited(core, began);
         Ok(pipeline)
     }
 
@@ -544,7 +617,11 @@ impl OwnKernels {
         let ycbcr = ycbcr
             .drain(..)
             .map(|(_, modules, pipeline)| (modules, pipeline));
-        for (modules, pipeline) in drawn.chain(ycbcr) {
+        let mut levels = lock(&self.levels);
+        let levels = levels
+            .drain(..)
+            .map(|(_, modules, pipeline)| (modules, pipeline));
+        for (modules, pipeline) in drawn.chain(ycbcr).chain(levels) {
             // SAFETY: the caller's contract.
             unsafe {
                 core.device.destroy_pipeline(pipeline, None);

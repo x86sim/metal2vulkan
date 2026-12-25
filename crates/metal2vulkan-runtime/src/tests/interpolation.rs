@@ -10,22 +10,20 @@
 //!   what the function returns where it keeps its fragments;
 //! - the same reads in the first block, and before a discard: the state is made and draws the
 //!   colour.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, pass, read, run, target, texels, vertices, Buffers, BLACK, GREEN,
+        descriptor, examples, pass, read, target, texels, vertices, Buffers, BLACK, GREEN,
     };
-    use crate::tests::labels::Label;
     use crate::{
         Device, Error, Library, PixelFormat, PrimitiveType, RenderPipelineDescriptor,
         RenderPipelineState, StageSource, TextureUsage,
     };
     use metal2vulkan::error::{Feature, Needs};
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The state of `d` on `device`, its main pipelines finished, or None where it is refused as
     /// `Unsupported(DivergentInterpolation)`, `NotImplemented`, the typed gap of a read at a sample
@@ -167,16 +165,10 @@ keep:
 }
 "#;
 
-    /// The library of the fragment functions, or None where `llvm-as` is missing.
-    fn fragments() -> Option<Library> {
-        match llvm_assemble_text(&TEMPLATE.replace("BODIES", BODIES)) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the fragment library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the fragments: {error:?}"),
-        }
+    /// The library of the fragment functions.
+    fn fragments() -> Library {
+        Library::from_air(&llvm_assemble_text(&TEMPLATE.replace("BODIES", BODIES)))
+            .expect("the fragment library")
     }
 
     /// A read at a sample or an offset past the first block, or after a discard in it, is one
@@ -185,9 +177,7 @@ keep:
     /// it keeps its fragments, and is named.
     #[test]
     fn every_device_refuses_interpolation_where_the_quad_may_have_left() {
-        let (Some(examples), Some(fragments)) = (examples(), fragments()) else {
-            return;
-        };
+        let (examples, fragments) = (examples(), fragments());
         let with = |name: &str| {
             let mut d = descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
             d.fragment = Some(StageSource::Function(crate::FunctionDescriptor::new(
@@ -195,7 +185,7 @@ keep:
             )));
             d
         };
-        each_device(Label::DivergentInterpolation, |name, _, device| {
+        each_device(|name, _, device| {
             let mut refused = Vec::new();
             for (function, divergent) in [
                 ("first_block", false),
@@ -228,7 +218,7 @@ keep:
                 draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let want = texels(|_, y| match (function, y) {
                     ("after_discard", _) => BLACK,
                     (_, 0..4) => GREEN,

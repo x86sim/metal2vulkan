@@ -426,6 +426,53 @@ impl ByteLayout {
         }
     }
 
+    /// A buffer's first bytes as `rows` rows of `row_elements` `element`s, `row_pitch` bytes apart.
+    pub fn rows(
+        rows: u32,
+        element: Element,
+        row_elements: u32,
+        row_pitch: u32,
+        gaps: Gaps,
+    ) -> Self {
+        Self {
+            region: Region::Buffer {
+                offset: 0,
+                length: u64::from(rows * row_pitch),
+            },
+            element,
+            row_offset: 0,
+            row_elements,
+            row_pitch,
+            rows,
+            image_pitch: rows * row_pitch,
+            images: 1,
+            gaps,
+        }
+    }
+
+    /// The whole of level 0 of a one-sample 2D texture's `aspect`, `size` texels, as rows of
+    /// `row_elements` `element`s, `row_pitch` bytes apart.
+    pub fn image(
+        aspect: Aspect,
+        size: [u32; 2],
+        element: Element,
+        row_elements: u32,
+        row_pitch: u32,
+        gaps: Gaps,
+    ) -> Self {
+        Self {
+            region: Region::Texture {
+                level: 0,
+                slice: 0,
+                aspect,
+                sample: 0,
+                origin: [0, 0, 0],
+                size: [size[0], size[1], 1],
+            },
+            ..Self::rows(size[1], element, row_elements, row_pitch, gaps)
+        }
+    }
+
     /// The bytes the layout describes, at least.
     pub fn extent(&self) -> usize {
         let images = self.images.saturating_sub(1) as usize * self.image_pitch as usize;
@@ -570,14 +617,6 @@ impl Transcript {
             root: Node::branch("case", children),
             device_gaps: Vec::new(),
         }
-    }
-
-    /// What the venue lacks at `path`, where it lacks anything.
-    pub fn device_gap_at(&self, path: &str) -> Option<&str> {
-        self.device_gaps
-            .iter()
-            .find(|(site, _)| site == path)
-            .map(|(_, needs)| needs.as_str())
     }
 
     /// Every degrade notice the transcript records, by code, with how many times it was

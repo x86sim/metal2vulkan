@@ -733,6 +733,40 @@ const OBSERVED: &[(&str, &str)] = &[
         "air.atomic.private.sub.f32",
         "f32 (p0, f32, i32, i32, i32, i1)",
     ),
+    // MSL 4.1's atomics through a generic pointer (AIR 2.9 only).
+    (
+        "air.atomic.generic.store.i32",
+        "void (p8, i32, i32, i32, i32, i1)",
+    ),
+    ("air.atomic.generic.load.i32", "i32 (p8, i32, i32, i32, i1)"),
+    (
+        "air.atomic.generic.xchg.i32",
+        "i32 (p8, i32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.generic.cmpxchg.weak.i32",
+        "i32 (p8, p0, i32, i32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.generic.add.u.i32",
+        "i32 (p8, i32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.generic.sub.u.i32",
+        "i32 (p8, i32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.generic.max.u.i32",
+        "i32 (p8, i32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.generic.or.u.i32",
+        "i32 (p8, i32, i32, i32, i32, i1)",
+    ),
+    (
+        "air.atomic.generic.add.f32",
+        "f32 (p8, f32, i32, i32, i32, i1)",
+    ),
     // Simdgroup and quad.
     ("air.simd_shuffle_down.u.v4i16", "v4i16 (v4i16, i16)"),
     (
@@ -2501,17 +2535,9 @@ fn texture_immediates_bind() {
 #[test]
 fn an_air_2_8_barrier_s_operand_is_its_memory_scope() {
     let mut c = Consts::new();
-    for (name, barrier, own) in [
-        (
-            "air.wg.barrier",
-            BarrierName::Threadgroup,
-            ThreadScope::Threadgroup,
-        ),
-        (
-            "air.simdgroup.barrier",
-            BarrierName::Simdgroup,
-            ThreadScope::Simdgroup,
-        ),
+    for (name, own) in [
+        ("air.wg.barrier", ThreadScope::Threadgroup),
+        ("air.simdgroup.barrier", ThreadScope::Simdgroup),
     ] {
         let decl = DeclClass::Air(air(name));
         for (raw, memory) in [
@@ -2527,7 +2553,6 @@ fn an_air_2_8_barrier_s_operand_is_its_memory_scope() {
             assert_eq!(
                 s,
                 Sync::Barrier {
-                    name: barrier,
                     flags: MemFlags {
                         threadgroup: true,
                         ..MemFlags::default()
@@ -2559,7 +2584,6 @@ fn barrier_and_fence_immediates_bind() {
     assert_eq!(
         s,
         Sync::Barrier {
-            name: BarrierName::Threadgroup,
             flags,
             order: None,
             scope: ThreadScope::Threadgroup,
@@ -2949,6 +2973,39 @@ fn air_2_9_atomics_read_their_flags() {
     );
 }
 
+/// MSL 4.1's atomics through a generic pointer (`air.atomic.generic.*`) are a thread atomic's
+/// operations and types, in the AIR 2.9 layout alone, on a generic pointer.
+#[test]
+fn generic_atomics_have_a_thread_atomic_s_forms() {
+    let name = "air.atomic.generic.add.u.i32";
+    let AirIntrinsic::Atomic(a) = declared_air(name, "i32 (p8, i32, i32, i32, i32, i1)") else {
+        panic!("{name}");
+    };
+    assert_eq!(
+        (a.space, a.flags),
+        (AddrSpace::Generic, Some(MemFlags::default()))
+    );
+    for decl in [
+        "i32 (p8, i32, i32, i32, i1)",
+        "i32 (p0, i32, i32, i32, i32, i1)",
+        "i32 (p1, i32, i32, i32, i32, i1)",
+    ] {
+        assert_eq!(declared(name, decl), DeclClass::Mismatch, "{decl}");
+    }
+    for (name, decl) in [
+        (
+            "air.atomic.generic.max.u.i64",
+            "i64 (p8, i64, i32, i32, i32, i1)",
+        ),
+        (
+            "air.atomic.generic.min.f32",
+            "f32 (p8, f32, i32, i32, i32, i1)",
+        ),
+    ] {
+        assert_eq!(declared(name, decl), DeclClass::Unknown, "{name}");
+    }
+}
+
 /// MSL 4.1's atomics on thread memory (`air.atomic.private.*`) exist in the AIR 2.9 layout alone,
 /// on a thread pointer, for the 32-bit integer and `float` operations Metal's headers declare;
 /// their immediates bind as the other memories' do.
@@ -2961,12 +3018,8 @@ fn thread_atomics_have_the_air_2_9_form_alone() {
         panic!("add.u.i32");
     };
     assert_eq!(
-        (a.space, a.flags, a.space.space()),
-        (
-            AtomicSpace::Private,
-            Some(MemFlags::default()),
-            AddrSpace::Thread
-        )
+        (a.space, a.flags),
+        (AddrSpace::Thread, Some(MemFlags::default()))
     );
     // No AIR 2.8 form, nor another memory's pointer.
     for (name, decl) in [
@@ -3043,17 +3096,9 @@ fn thread_atomics_have_the_air_2_9_form_alone() {
 /// mismatches.
 #[test]
 fn air_2_9_barriers_read_their_order() {
-    for (name, barrier, own) in [
-        (
-            "air.wg.barrier",
-            BarrierName::Threadgroup,
-            ThreadScope::Threadgroup,
-        ),
-        (
-            "air.simdgroup.barrier",
-            BarrierName::Simdgroup,
-            ThreadScope::Simdgroup,
-        ),
+    for (name, own) in [
+        ("air.wg.barrier", ThreadScope::Threadgroup),
+        ("air.simdgroup.barrier", ThreadScope::Simdgroup),
     ] {
         let old = declared(name, "void (i32, i32)");
         let new = declared(name, "void (i32, i32, i32)");
@@ -3087,7 +3132,6 @@ fn air_2_9_barriers_read_their_order() {
             assert_eq!(
                 s,
                 Sync::Barrier {
-                    name: barrier,
                     flags: MemFlags {
                         threadgroup: true,
                         ..MemFlags::default()
@@ -3567,11 +3611,16 @@ fn known_families_decode_or_are_listed() {
         "air.get_imageblock_num_colors",
         "air.get_color_coverage_mask",
         "air.store.implicit_imageblock.mask.v4f16",
+        // A tensor's element and stride: listed, not decoded.
+        "air.get_data_pointer_private_tensor.s.i32.global",
+        "air.get_stride_private_tensor.i32",
+        // `patch_control_point<T>::size()` without a stated count: listed, not decoded.
+        "air.get_num_patch_control_points",
         // MSL's `__builtin_trap`: listed, not decoded (an `llvm.*` name never decodes as `air.*`).
         "llvm.trap",
     ];
     for name in names {
-        let listed = undecoded_family(name).is_some();
+        let listed = is_undecoded(name);
         let decodes = matches!(classify_self(name), DeclClass::Air(_));
         assert!(
             decodes != listed,
@@ -3579,7 +3628,7 @@ fn known_families_decode_or_are_listed() {
         );
     }
     // Every listed family has a name above.
-    for &(prefix, reason) in UNDECODED {
+    for (prefix, reason, _) in UNDECODED {
         assert!(!reason.is_empty());
         assert!(
             names.iter().any(|n| n.starts_with(prefix)),
@@ -3588,20 +3637,14 @@ fn known_families_decode_or_are_listed() {
     }
 }
 
-/// The typed undecoded families are undecoded `air.*` families, classified by their ABI prefix.
+/// The undecoded `air.*` families of a typed feature are classified by their ABI prefix.
 /// Binding an intersection function table is a function table (dynamic call), and a multisample
 /// imageblock's operations are imageblocks. Decoded siblings of these families (and ray
 /// intersection, decoded, the single-sample imageblock operations, and the render commands'
 /// barriers and object and mesh setters, decoded) and other undecoded names are not classified
 /// here.
 #[test]
-fn undecoded_features_are_undecoded_prefixes() {
-    for (prefix, _) in UNDECODED_FEATURES {
-        assert!(
-            UNDECODED.iter().any(|(listed, _)| listed == prefix),
-            "{prefix} is not an undecoded family"
-        );
-    }
+fn undecoded_names_of_a_feature_are_refused_as_it() {
     // Binding an intersection function table is that feature.
     let name = "air.set_intersection_function_table.p1i8";
     assert_eq!(classify_self(name), DeclClass::Unknown, "{name}");
@@ -3683,6 +3726,21 @@ fn undecoded_features_are_undecoded_prefixes() {
         assert_eq!(
             undecoded_feature(name.as_bytes()),
             Some(Feature::RayTracing),
+            "{name}"
+        );
+    }
+    // A tensor's operations outside `matmul2d`'s, as Apple's compiler declares them.
+    for name in [
+        "air.get_data_pointer_global_tensor.s.i32.global",
+        "air.get_data_pointer_private_tensor.s.i32.global",
+        "air.get_stride_private_tensor.i32",
+        "air.get_extent_global_tensor.i32",
+        "air.is_null_global_tensor",
+    ] {
+        assert_eq!(classify_self(name), DeclClass::Unknown, "{name}");
+        assert_eq!(
+            undecoded_feature(name.as_bytes()),
+            Some(Feature::Tensors),
             "{name}"
         );
     }

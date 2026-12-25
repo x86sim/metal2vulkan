@@ -29,7 +29,7 @@ use crate::lower::arith::ops::{splat, ty};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::{BResult, BuildError, TypeRule};
 use crate::spirv::ids::{FuncId, Value};
-use crate::spirv::ir::{BinOp, Contraction, ConvOp, Type};
+use crate::spirv::ir::{BinOp, Contraction, ConvOp};
 
 /// The quiet NaN Metal answers at precise `fmod`'s domain errors ([`E::metal_nan`]).
 pub(crate) const METAL_NAN: u32 = 0x7FC0_0000;
@@ -56,17 +56,11 @@ pub fn operands(op: FloatFn, f: Form) -> &'static [usize] {
         // `exp2(y · log2(x))`.
         F::FastAtan2 { .. } | F::FastPow | F::FastPowr => &[1, 1],
         F::Atan
-        | F::FastAtan
         | F::Asin
-        | F::FastAsin
         | F::Acos
-        | F::FastAcos
         | F::Sin
         | F::Cos
         | F::Tan
-        | F::FastSin
-        | F::FastCos
-        | F::FastTan
         | F::SinPi
         | F::CosPi
         | F::TanPi
@@ -79,7 +73,6 @@ pub fn operands(op: FloatFn, f: Form) -> &'static [usize] {
         | F::Exp
         | F::Exp10
         | F::Log2
-        | F::FastLog2
         | F::Log
         | F::Log10
         | F::Sinh
@@ -88,16 +81,10 @@ pub fn operands(op: FloatFn, f: Form) -> &'static [usize] {
         | F::Asinh
         | F::Acosh
         | F::Atanh
-        | F::FastSinh
-        | F::FastCosh
-        | F::FastTanh
-        | F::FastAtanh
         | F::FastExp
         | F::FastExp10
         | F::FastLog
-        | F::FastLog10
-        | F::FastAsinh
-        | F::FastAcosh => &[1],
+        | F::FastLog10 => &[1],
         _ => &[],
     }
 }
@@ -190,7 +177,7 @@ fn per_lane(fb: &mut FunctionBuilder<'_>, func: FuncId, f: Form, args: &[Value])
 /// Define precise `fmod`'s routine: a function of two `float` values returning Metal's exact
 /// remainder ([`fmod::fmod`]).
 pub fn define_fmod(mb: &mut ModuleBuilder) -> BResult<FuncId> {
-    let t = mb.ty(Type::Float { width: 32 })?;
+    let t = mb.f32_ty()?;
     let mut fb = mb.function(t)?;
     let (x, y) = (fb.param(t)?, fb.param(t)?);
     let mut e = E { fb: &mut fb };
@@ -246,9 +233,9 @@ impl E<'_, '_> {
     }
 
     /// Metal's NaN at a domain error of precise `fmod` (an infinite dividend or a zero or denormal
-    /// divisor, Metal's rows of case 087758cb, every such lane): the quiet NaN `0x7fc00000` by
-    /// its bits, selected as a constant, so no device's NaN encoding reaches it; a NaN operand's
-    /// answer stays the device's arithmetic's (`PrecisionNote::DeviceNanEncoding`).
+    /// divisor): the quiet NaN `0x7fc00000` by its bits, selected as a constant, so no device's NaN
+    /// encoding reaches it; a NaN operand's answer stays the device's arithmetic's
+    /// (`PrecisionNote::DeviceNanEncoding`).
     pub fn metal_nan(&mut self) -> BResult<Value> {
         self.c(f32::from_bits(METAL_NAN))
     }

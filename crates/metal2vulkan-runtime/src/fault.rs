@@ -78,7 +78,7 @@ pub struct DeviceFault {
 /// No Metal counterpart: Metal's `MTLCommandBufferErrorPageFault` names no command buffer but
 /// the one that reports it.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecentCommandBuffer {
     /// Its queue's number: the device's queues are numbered from 1 in the order made.
     pub queue: u64,
@@ -462,7 +462,7 @@ pub(crate) fn recent(core: &Core) -> Vec<RecentCommandBuffer> {
 
 /// Where one of the driver's addresses lies among the runtime's own ranges a shader reaches by
 /// device address: the pool's allocations, the parameter ring's blocks, imports, exports,
-/// surfaces' buffers, imports over several dma-bufs and indirect command buffers' preprocess
+/// imports over several dma-bufs and indirect command buffers' preprocess
 /// regions, live, or among the last 1,024 freed. Its `Display` is one line. Images, which Vulkan
 /// gives no device address, and the zero source and staging memory, which only copies reach, are
 /// not among them.
@@ -515,9 +515,10 @@ pub struct RangeFreed {
     pub at: u64,
     /// The command buffers committed and not retired at the free.
     pub in_flight: u64,
-    /// For an allocation of the pool, the progress value of the submission its free waited for,
-    /// the last of those committed when it went idle; None where none was in flight then, and for
-    /// every other kind.
+    /// For an allocation of the pool, the place in the device's commit order, from 1, of the last
+    /// command buffer its free waited for: the last that may reach a resource past what it was
+    /// given, of those committed when the allocation went idle. None where there was none yet, and
+    /// for every other kind.
     pub waited_for: Option<u64>,
 }
 
@@ -534,8 +535,6 @@ pub enum RangeKind {
     /// An exported block's allocation of its own, by the block's number
     /// ([`BlockInfo::id`](crate::BlockInfo::id)).
     Export(BlockId),
-    /// An exported surface's buffer.
-    Surface,
     /// An import over several dma-bufs: its sparse buffer, on Unix.
     Sparse,
     /// A block of the parameter ring.
@@ -550,7 +549,6 @@ impl fmt::Display for RangeKind {
             RangeKind::Allocation(id, class) => write!(f, "{class:?} pool allocation {}", id.get()),
             RangeKind::Import => f.write_str("import"),
             RangeKind::Export(block) => write!(f, "export block {}", block.get()),
-            RangeKind::Surface => f.write_str("surface buffer"),
             RangeKind::Sparse => f.write_str("import over dma-bufs"),
             RangeKind::RingBlock => f.write_str("parameter ring block"),
             RangeKind::Preprocess => f.write_str("preprocess region"),
@@ -594,7 +592,7 @@ fn name(f: &mut fmt::Formatter<'_>, span: &FaultRange, from: u64) -> fmt::Result
         freed.in_flight
     )?;
     match freed.waited_for {
-        Some(progress) => write!(f, ", after progress {progress}"),
+        Some(place) => write!(f, ", after command buffer {place} retired"),
         None => Ok(()),
     }
 }
@@ -657,7 +655,7 @@ impl Spans {
     }
 
     /// `buffer`'s range is freed now, with `in_flight` command buffers committed and not retired,
-    /// after the submission of progress `waited_for`. A buffer not noted is skipped.
+    /// after the command buffer committed at place `waited_for`. A buffer not noted is skipped.
     pub(crate) fn freed(&self, buffer: vk::Buffer, in_flight: u64, waited_for: Option<u64>) {
         let at = crate::host_time();
         let mut book = lock(&self.0);
@@ -769,12 +767,17 @@ impl fmt::Debug for FaultAddress {
 /// otherwise. Only then is the device lost, as `vkGetDeviceFaultInfoEXT` requires
 /// (`VUID-vkGetDeviceFaultInfoEXT-device-07336`), so a loss the consumer reports
 /// ([`Device::report_loss`](crate::Device::report_loss)), which may name a device that is not
-/// lost, never comes here.
+/// lost, comes here only once it is the device's first already, and reads nothing.
 pub(crate) fn report(core: &Core, mut loss: DeviceLoss) -> DeviceLoss {
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    (core.pool).meet(|at| matches!(at, crate::memory::GateAt::LossReport));
     let first = !core.work.lock().lost();
     // For the device tests: a live device's stand-in for a lost one has no report to read.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-    let first = first && !core.lost_answers.load(std::sync::atomic::Ordering::SeqCst);
+    let first = first
+        && ![&core.stands.lost_answers, &core.stands.lose_asks]
+            .iter()
+            .any(|stand| stand.load(std::sync::atomic::Ordering::SeqCst));
     loss.fault = (first && loss.result == vk::Result::ERROR_DEVICE_LOST)
         .then(|| read(core))
         .flatten()

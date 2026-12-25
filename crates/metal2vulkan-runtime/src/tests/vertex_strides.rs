@@ -11,12 +11,11 @@
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{library, pass, run, state, target, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{first_words, library, pass, state, target, Buffers};
     use crate::{
-        Buffer, ColorAttachmentDescriptor, CullMode, Device, Error, FunctionDescriptor,
-        PixelFormat, PrimitiveType, RenderCommandEncoder, RenderPipelineDescriptor, StageSource,
-        TextureUsage,
+        ColorAttachmentDescriptor, CullMode, Device, Error, FunctionDescriptor, PixelFormat,
+        PrimitiveType, RenderCommandEncoder, RenderPipelineDescriptor, StageSource, TextureUsage,
     };
     use metal2vulkan::metal::VertexFormat;
     use metal2vulkan::pipeline::{
@@ -88,16 +87,8 @@ mod on_device {
         e.set_cull_mode(CullMode::None);
         body(&mut e);
         e.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         state.inner.compiled.draws.bindings.is_empty()
-    }
-
-    /// The words of Shared `buffer`, `words` of them, once the work that wrote them finished.
-    fn words(buffer: &Buffer, words: usize) -> Vec<u32> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the buffer holds `words` words, which the finished draws wrote and whose writes
-        // reach the host.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), words) }.to_vec()
     }
 
     /// Even with an aligned layout, a device missing the scaled vertex formats must fetch the
@@ -107,9 +98,7 @@ mod on_device {
         use crate::tests::command::on_device::each_device_with;
         use crate::DeviceOptions;
         use metal2vulkan::vk::Format;
-        let Some(library) = library(&engine_dir().join("dsx_int_attributes.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("dsx_int_attributes.ll"));
         let options = || DeviceOptions {
             described: Some(|mut d| {
                 d.formats.formats.remove(&Format::R8G8_USCALED);
@@ -118,7 +107,7 @@ mod on_device {
             }),
             ..DeviceOptions::default()
         };
-        each_device_with(Label::VertexScaled, options, |name, _, device| {
+        each_device_with(options, |name, _, device| {
             for (format, bytes, want) in [
                 (
                     VertexFormat::UChar2,
@@ -158,7 +147,7 @@ mod on_device {
                         ok(&label, e.draw_primitives(PrimitiveType::Point, 0, 2, 1, 0));
                     });
                     assert!(pulled, "{label}");
-                    let got = words(&out, 8);
+                    let got = first_words(&out, 8);
                     let mut want = want.map(f32::to_bits);
                     if halfway {
                         let read = f32::from_bits(got[6]);
@@ -178,10 +167,8 @@ mod on_device {
     /// commands. The device must pull the attribute for each layout its binding cannot fetch.
     #[test]
     fn static_attributes_outside_fixed_function_are_read_in_the_shader() {
-        let Some(library) = library(&engine_dir().join("icb_render_stride_template.ll")) else {
-            return;
-        };
-        each_device(Label::VertexStaticStrides, |name, _, device| {
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
+        each_device(|name, _, device| {
             let limit = device.core().limits.max_vertex_stride;
             for (offset, stride) in [(0, 4096), (1, 8), (0, 7)] {
                 let label = format!("{name}, offset {offset}, stride {stride}, limit {limit}");
@@ -211,7 +198,7 @@ mod on_device {
                         e.draw_primitives(PrimitiveType::Point, 0, VERTICES, 1, 0),
                     );
                 });
-                assert_eq!(words(&out, want.len()), want, "{label}");
+                assert_eq!(first_words(&out, want.len()), want, "{label}");
                 if stride > limit || offset % 4 != 0 || stride % 4 != 0 {
                     assert!(pulled, "{label}");
                 }
@@ -226,11 +213,9 @@ mod on_device {
     #[test]
     fn a_pulled_static_stride_does_not_wrap_into_a_small_binding() {
         use metal2vulkan::metal::VertexStepFunction::{PerInstance, PerVertex};
-        let Some(library) = library(&engine_dir().join("vertex_fetch_reach.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("vertex_fetch_reach.ll"));
         const FIRST: u32 = 715_827_883;
-        each_device(Label::VertexStaticReach, |name, _, device| {
+        each_device(|name, _, device| {
             for step in [PerVertex, PerInstance] {
                 let mut d = descriptor(&library, "vertex_fetch_reach", false);
                 let v = d.vertex_descriptor.as_mut().expect("a descriptor");
@@ -251,7 +236,7 @@ mod on_device {
                     ok(name, draw);
                 });
                 assert!(pulled, "{name}, {step:?}");
-                let got = words(&out, SEGMENT as usize / 4);
+                let got = first_words(&out, SEGMENT as usize / 4);
                 for id in FIRST..FIRST + VERTICES {
                     let slot = (id & 3) as usize * 2;
                     assert_eq!(&got[slot..slot + 2], &[0, id], "{name}, {step:?}");
@@ -268,9 +253,7 @@ mod on_device {
     /// vertex input and through a state made for indirect command buffers alike.
     #[test]
     fn every_device_draws_each_vertex_at_the_stride_its_bind_set() {
-        let Some(library) = library(&engine_dir().join("icb_render_stride_template.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
         // Each draw: its bind offset and stride.
         const DRAWS: [(u64, u64); 5] = [(0, 4), (0, 8), (4, 12), (0, 8), (0, 0)];
         let mut want = Vec::new();
@@ -281,7 +264,7 @@ mod on_device {
             }
             assert_eq!(want.len() as u64, (at as u64 + 1) * SEGMENT / 4);
         }
-        each_device(Label::VertexStrides, |name, _, device| {
+        each_device(|name, _, device| {
             for pulled in [false, true] {
                 let label = format!("{name}, pulled {pulled}");
                 let mut buffers = Buffers::new(&device);
@@ -318,7 +301,7 @@ mod on_device {
                     draw(e, 4);
                 });
                 assert_eq!(in_shader, pulled, "{label}");
-                let got = words(&out, want.len());
+                let got = first_words(&out, want.len());
                 assert_eq!(got, want, "{label}: each vertex's element and id");
             }
             println!("{name}: each vertex at its bind's stride, fixed-function and pulled");
@@ -333,9 +316,7 @@ mod on_device {
     /// serves them all.
     #[test]
     fn every_device_draws_at_strides_vertex_input_does_not_fetch_at() {
-        let Some(library) = library(&engine_dir().join("icb_render_stride_template.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
         const DRAWS: [(u64, u64); 8] = [
             (0, 8),
             (0, 1),
@@ -361,7 +342,7 @@ mod on_device {
                 want.extend([element, v]);
             }
         }
-        each_device(Label::VertexStridesUnfetched, |name, _, device| {
+        each_device(|name, _, device| {
             let mut buffers = Buffers::new(&device);
             let attributes = buffers.of(&device, &bytes);
             let out = buffers.of(&device, &vec![0xee; DRAWS.len() * SEGMENT as usize]);
@@ -382,11 +363,76 @@ mod on_device {
                     );
                 }
             });
-            let got = words(&out, want.len());
+            let got = first_words(&out, want.len());
             assert_eq!(got, want, "{name}: each vertex's element and id");
             let made = device.counters().metrics().pulled_twins - before;
             assert_eq!(made, 1, "{name}: one pulled twin for every such draw");
             println!("{name}: each vertex at a stride vertex input does not fetch at");
+        });
+    }
+
+    /// Bind offsets that are no multiple of the attribute's component size: a draw fetches from
+    /// the multiple below, as an Apple M3 Max does (`vertex-offset-misaligned`), whether the offset
+    /// comes with the buffer or alone, at a layout's own stride and at the bind's. Vulkan's vertex
+    /// input fetches at no other address (`VUID-vkCmdDraw-format-10389`).
+    #[test]
+    fn every_device_rounds_a_vertex_bind_s_offset_down_to_the_component() {
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
+        const OFFSETS: [u64; 6] = [0, 1, 2, 3, 5, 7];
+        // Byte `b` holds `0x10 + b`, so an element names the bytes read.
+        let bytes: Vec<u8> = (0x10..0x50).collect();
+        each_device(|name, _, device| {
+            for (format, size) in [
+                (VertexFormat::UInt, 4),
+                (VertexFormat::UShort, 2),
+                (VertexFormat::UChar, 1),
+            ] {
+                let mut want = Vec::new();
+                for offset in OFFSETS {
+                    for v in 0..VERTICES {
+                        let at = (offset as usize / size) * size + 4 * v as usize;
+                        let mut element = [0; 4];
+                        element[..size].copy_from_slice(&bytes[at..at + size]);
+                        want.extend([u32::from_le_bytes(element), v]);
+                    }
+                }
+                for (stride, alone) in [(Some(4), false), (Some(4), true), (None, false)] {
+                    let label = format!("{name}, {format:?}, stride {stride:?}, alone {alone}");
+                    let mut d = descriptor(&library, ENTRY, false);
+                    let v = d.vertex_descriptor.as_mut().expect("a descriptor");
+                    v.attributes.get_mut(&0).expect("attribute").format = format;
+                    v.layouts.get_mut(&ATTRIBUTES).expect("layout").stride = stride;
+                    let mut buffers = Buffers::new(&device);
+                    let attributes = buffers.of(&device, &bytes);
+                    let out = buffers.of(&device, &vec![0xee; OFFSETS.len() * SEGMENT as usize]);
+                    let in_shader = drawn(&label, &device, &d, |e| {
+                        for (at, offset) in (0..).zip(OFFSETS) {
+                            ok(&label, e.set_vertex_buffer(Some(&out), at * SEGMENT, 0));
+                            let bound = match (stride, alone && at > 0) {
+                                (None, _) => e.set_vertex_buffer_with_attribute_stride(
+                                    Some(&attributes),
+                                    offset,
+                                    4,
+                                    ATTRIBUTES,
+                                ),
+                                (_, true) => e.set_vertex_buffer_offset(offset, ATTRIBUTES),
+                                (_, false) => {
+                                    e.set_vertex_buffer(Some(&attributes), offset, ATTRIBUTES)
+                                }
+                            };
+                            ok(&label, bound);
+                            ok(
+                                &label,
+                                e.draw_primitives(PrimitiveType::Point, 0, VERTICES, 1, 0),
+                            );
+                        }
+                    });
+                    assert!(!in_shader, "{label}: vertex input fetches");
+                    let got = first_words(&out, want.len());
+                    assert_eq!(got, want, "{label}: each vertex's element and id");
+                }
+            }
+            println!("{name}: each bind offset rounded down to the component");
         });
     }
 }

@@ -5,17 +5,17 @@
 
 #![cfg(any(m2v_gpu, m2v_cpu_icd))]
 
-use crate::tests::command::on_device::each_device;
-use crate::tests::labels::Label;
+use crate::tests::command::on_device::{each_device, private_heap_of};
+use crate::tests::draw::on_device::bytes_of;
+use crate::tests::skips::skipped;
 use crate::{
-    BlitOption, Buffer, BufferLayout, Device, DispatchType, Error, HeapRange, IndexClass, Limit,
-    LoadAction, MemoryClass, PixelFormat, Refusal, Region, RenderPassDescriptor, StorageMode,
-    StoreAction, Texture, TextureContentsCause, TextureContentsDiffers, TextureContentsInfo,
-    TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+    BlitOption, BufferLayout, Device, DispatchType, Error, IndexClass, Limit, LoadAction,
+    MemoryClass, PixelFormat, Refusal, Region, RenderPassDescriptor, StorageMode, StoreAction,
+    Texture, TextureContentsCause, TextureContentsDiffers, TextureContentsInfo, TextureDescriptor,
+    TexturePlace, TextureType, TextureUsage,
 };
 use metal2vulkan::metal::format::is_depth_stencil;
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 /// How long the device may take to run what a test committed.
@@ -47,7 +47,7 @@ fn info(what: &str, texture: &Texture) -> TextureContentsInfo {
 }
 
 /// Every piece of `texture`, each in bytes of its own, checked against its info.
-fn save(what: &str, texture: &Texture) -> (TextureContentsInfo, Vec<Vec<u8>>) {
+pub(super) fn save(what: &str, texture: &Texture) -> (TextureContentsInfo, Vec<Vec<u8>>) {
     let info = info(what, texture);
     let mut into = vec![0xa5; info.largest_piece as usize];
     let pieces: Vec<Vec<u8>> = (0..info.pieces)
@@ -69,7 +69,12 @@ fn save(what: &str, texture: &Texture) -> (TextureContentsInfo, Vec<Vec<u8>>) {
 }
 
 /// Gives `texture` the `pieces`, the last first: any order serves.
-fn restore(what: &str, texture: &Texture, info: &TextureContentsInfo, pieces: &[Vec<u8>]) {
+pub(super) fn restore(
+    what: &str,
+    texture: &Texture,
+    info: &TextureContentsInfo,
+    pieces: &[Vec<u8>],
+) {
     for (piece, bytes) in pieces.iter().enumerate().rev() {
         (texture.import_contents(info, piece as u32, bytes.as_slice().into()))
             .unwrap_or_else(|error| panic!("{what}: piece {piece}: {error}"));
@@ -130,7 +135,7 @@ fn defined(d: &TextureDescriptor, pieces: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Contents for a texture of `d` in pieces of `lens`: noise, of depths where they are.
-fn made(d: &TextureDescriptor, lens: &[usize]) -> Vec<Vec<u8>> {
+pub(super) fn made(d: &TextureDescriptor, lens: &[usize]) -> Vec<Vec<u8>> {
     let mut bytes = noise(u64::from(d.pixel_format.as_raw()), lens.iter().sum());
     for (at, len) in depth_runs(d) {
         depths(d.pixel_format, &mut bytes[at..at + len]);
@@ -142,7 +147,7 @@ fn made(d: &TextureDescriptor, lens: &[usize]) -> Vec<Vec<u8>> {
 /// channel -1's two, of a float channel every NaN, of a shared exponent the word with the largest
 /// mantissa it can take. A device's copy may read a texel as its values
 /// and write them again (`Texture::export_contents` says which does).
-fn values(format: PixelFormat, bytes: &[u8]) -> Vec<u8> {
+pub(super) fn values(format: PixelFormat, bytes: &[u8]) -> Vec<u8> {
     use PixelFormat as P;
     let mut bytes = bytes.to_vec();
     match format {
@@ -253,7 +258,7 @@ const USAGES: [TextureUsage; 3] = [
 /// being the device's copy's.
 #[test]
 fn every_device_restores_the_contents_of_every_format() {
-    each_device(Label::TextureContentsFormats, |name, _, device| {
+    each_device(|name, _, device| {
         let (mut ran, mut samples, mut refused) = (0, 0, Vec::new());
         let (mut codes, mut moved) = (0, 0);
         // The bytes that came back as another code of the value given, by format, and the first
@@ -349,7 +354,7 @@ fn every_device_restores_the_contents_of_every_format() {
 /// general one, a target shaders read, and one of every usage.
 #[test]
 fn every_device_zeroes_every_sample_of_a_new_colour_texture() {
-    each_device(Label::TextureContentsZeroed, |name, _, device| {
+    each_device(|name, _, device| {
         // The memory a dropped texture gives back is what the next one takes.
         let _clock = device.core().pool.hold_idle_clock();
         let (mut ran, mut wrong) = (0, Vec::new());
@@ -424,12 +429,16 @@ fn refused_with_no_counts<T: std::fmt::Debug>(
 
 /// Whether the driver-bug row of multisample stencil copies applies to `device`, whose answer for
 /// the contents of multisample `texture`, one with a stencil, is then the refusal with no counts.
+/// Where it does, it prints the skip line of the texture its caller then passes over.
 pub(crate) fn refused_by_the_row(device: &Device, what: &str, texture: &Texture) -> bool {
     let core = device.core();
-    let row = core.multisample_stencil_copy || core.multisample_stencil_copy_row.load(Relaxed);
+    let row = core.has_bug(crate::floor::DriverBug::MultisampleStencilCopy);
     if row {
         refused_with_no_counts(what, texture, texture.contents_info());
-        println!("SKIPPED: {what}: refused by the driver-bug row of multisample stencil copies");
+        skipped(
+            what,
+            "refused by the driver-bug row of multisample stencil copies",
+        );
     }
     row
 }
@@ -440,7 +449,7 @@ pub(crate) fn refused_by_the_row(device: &Device, what: &str, texture: &Texture)
 /// same samples, and a stencil's of one sample.
 #[test]
 fn every_device_refuses_a_multisample_stencil_s_contents_under_the_driver_bug_row() {
-    each_device(Label::TextureContentsRow, |name, _, device| {
+    each_device(|name, _, device| {
         let of = |format, sample_count| {
             let ty = match sample_count {
                 1 => TextureType::Type2D,
@@ -456,10 +465,11 @@ fn every_device_refuses_a_multisample_stencil_s_contents_under_the_driver_bug_ro
         let stencils = stencils.map(|format| of(format, 4));
         // What a save of each is elsewhere, for the import under the row.
         let infos = stencils.each_ref().map(|texture| texture.contents_info());
-        (device.core().multisample_stencil_copy_row).store(true, Relaxed);
+        crate::device::lock(&device.core().stands.driver_bugs)
+            .push(crate::floor::DriverBug::MultisampleStencilCopy);
         for (texture, info) in stencils.iter().zip(infos) {
             let what = format!("{name}: {:?}", texture.descriptor().pixel_format);
-            assert!(refused_by_the_row(&device, &what, texture));
+            refused_with_no_counts(&what, texture, texture.contents_info());
             let mut into = vec![0; 1 << 16];
             refused_with_no_counts(&what, texture, texture.export_contents(0, &mut into));
             if let Ok(info) = info {
@@ -514,7 +524,7 @@ fn level(d: &TextureDescriptor, block: [u32; 2], bytes: u32, level: u32) -> ([u3
 /// them answers them to `get_bytes`; and no upload made before the restore writes over it.
 #[test]
 fn every_device_saves_the_bytes_replace_region_gave_and_restores_them_for_get_bytes() {
-    each_device(Label::TextureContentsBytes, |name, _, device| {
+    each_device(|name, _, device| {
         let formats = [
             (PixelFormat::RGBA8Unorm, [1, 1], 4),
             (PixelFormat::RGBA8UnormSRGB, [1, 1], 4),
@@ -620,7 +630,7 @@ fn every_device_saves_the_bytes_replace_region_gave_and_restores_them_for_get_by
 /// reaches with no usage of the texture's.
 #[test]
 fn every_device_saves_the_samples_a_blit_copies() {
-    each_device(Label::TextureContentsSamples, |name, _, device| {
+    each_device(|name, _, device| {
         (device.grant_indices(IndexClass::Texture, 4096, 2))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         const SIDE: u32 = 64;
@@ -682,12 +692,6 @@ fn every_device_saves_the_samples_a_blit_copies() {
     });
 }
 
-fn bytes_of(buffer: &Buffer) -> Vec<u8> {
-    let contents = buffer.contents().expect("a Shared buffer");
-    // SAFETY: the buffer is alive, `length` bytes long, and no GPU work uses it.
-    unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
-}
-
 /// A colour's samples, one value a sample by their order, survive: contents whose texel names its
 /// own place and sample come back, so no sample stands for another. The save and the restore are
 /// of modules that share no code but the unit's place, which the blit's rows pin in Metal's
@@ -697,7 +701,7 @@ fn bytes_of(buffer: &Buffer) -> Vec<u8> {
 /// within its regions, however long the save.
 #[test]
 fn every_device_saves_a_large_texture_in_bounded_pieces() {
-    each_device(Label::TextureContentsLarge, |name, _, device| {
+    each_device(|name, _, device| {
         let mut plain =
             TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA16Float, 2048, 2047);
         plain.storage_mode = StorageMode::Private;
@@ -748,7 +752,7 @@ fn every_device_saves_a_large_texture_in_bounded_pieces() {
 /// What each call refuses, and what the answer `None` is for.
 #[test]
 fn every_device_names_why_a_texture_has_no_contents_to_save() {
-    each_device(Label::TextureContentsRefusals, |name, _, device| {
+    each_device(|name, _, device| {
         (device.grant_indices(IndexClass::Texture, 4096, 8))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
@@ -912,7 +916,7 @@ fn every_device_names_why_a_texture_has_no_contents_to_save() {
 /// fill owed over them.
 #[test]
 fn every_device_saves_a_tiled_texture_only_once_it_is_filled() {
-    each_device(Label::TextureContentsTiled, |name, _, device| {
+    each_device(|name, _, device| {
         (device.grant_indices(IndexClass::Texture, 4096, 2))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
@@ -983,7 +987,7 @@ fn every_device_saves_a_tiled_texture_only_once_it_is_filled() {
 /// other holds nothing to save; restored alone into the two made again, the first reads back.
 #[test]
 fn every_device_saves_the_last_written_of_two_textures_over_the_same_heap_bytes() {
-    each_device(Label::TextureContentsAliased, |name, _, device| {
+    each_device(|name, _, device| {
         let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 64, 64);
         d.storage_mode = StorageMode::Private;
         d.usage = TextureUsage::RENDER_TARGET;
@@ -1005,14 +1009,7 @@ fn every_device_saves_the_last_written_of_two_textures_over_the_same_heap_bytes(
             idle(name, &device);
         };
         let pair = || {
-            let block = device
-                .take_block(MemoryClass::Private, len)
-                .expect("a block");
-            let heap = HeapRange {
-                block: block.id,
-                offset: 0,
-                len,
-            };
+            let (block, heap) = private_heap_of(name, &device, len);
             let of = || {
                 (device.new_heap_texture_for_views(&d, heap, 0))
                     .unwrap_or_else(|error| panic!("{name}: {error}"))
@@ -1054,7 +1051,7 @@ fn every_device_saves_the_last_written_of_two_textures_over_the_same_heap_bytes(
 /// - Two textures that overlap in part, both written: the first holds nothing.
 #[test]
 fn every_device_finds_the_same_textures_of_a_heap_empty_after_a_restore() {
-    each_device(Label::TextureContentsHeaps, |name, _, device| {
+    each_device(|name, _, device| {
         let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 256, 256);
         d.storage_mode = StorageMode::Private;
         d.usage = TextureUsage::RENDER_TARGET;
@@ -1096,14 +1093,7 @@ fn every_device_finds_the_same_textures_of_a_heap_empty_after_a_restore() {
         for (case, places, over, released) in cases {
             let what = format!("{name}: {case}");
             let make = |over: bool| {
-                let block = device
-                    .take_block(MemoryClass::Private, len)
-                    .expect("a block");
-                let heap = HeapRange {
-                    block: block.id,
-                    offset: 0,
-                    len,
-                };
+                let (block, heap) = private_heap_of(name, &device, len);
                 let textures: Vec<Texture> = (places.iter())
                     .map(|&at| {
                         (device.new_heap_texture_for_views(&d, heap, at))
@@ -1192,7 +1182,7 @@ fn every_device_finds_the_same_textures_of_a_heap_empty_after_a_restore() {
 /// the pass left and what came back is printed for each.
 #[test]
 fn every_device_restores_the_float_depths_a_pass_left() {
-    each_device(Label::TextureContentsDepths, |name, _, device| {
+    each_device(|name, _, device| {
         let least = f64::from(f32::MIN_POSITIVE);
         let values = [
             least,
@@ -1260,7 +1250,7 @@ fn every_device_restores_the_float_depths_a_pass_left() {
 /// `float` depth's slices are longer than a piece, whose moves then keep the slice's texels.
 #[test]
 fn every_device_restores_every_slice_of_a_cleared_depth_array() {
-    each_device(Label::TextureContentsSlices, |name, _, device| {
+    each_device(|name, _, device| {
         let mut ran = Vec::new();
         for format in [PixelFormat::Depth32Float, PixelFormat::Depth32FloatStencil8] {
             for (sample_count, value) in [4, 8, 16].into_iter().flat_map(|n| [(n, 0.0), (n, 1.0)]) {
@@ -1318,7 +1308,7 @@ fn every_device_restores_every_slice_of_a_cleared_depth_array() {
 /// own; and what a save makes is bounded and goes, its images as each piece's work ends.
 #[test]
 fn every_device_keeps_nothing_of_a_save_but_its_pipelines() {
-    each_device(Label::TextureContentsKept, |name, _, device| {
+    each_device(|name, _, device| {
         let mut d = TextureDescriptor::new(
             TextureType::Type2DMultisample,
             PixelFormat::RGBA8Unorm,

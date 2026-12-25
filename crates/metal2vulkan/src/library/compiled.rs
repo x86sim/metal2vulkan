@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::cache::{write_hex, Hash256};
 use crate::device::requirements::Requirements;
 use crate::device::subgroup::SubgroupRequirement;
-use crate::pipeline::artifact::{ModuleStats, PrecisionNote, Reconvergence, StrategyCensus};
+use crate::pipeline::artifact::{ModuleStats, PrecisionNote, StrategyCensus};
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{AttributeFetch, SlotInterface, StageInterface};
 use crate::pipeline::lower_inputs::VertexFetch;
@@ -169,11 +169,6 @@ impl CompiledFunction {
         &self.0.strategies
     }
 
-    /// The reconvergence the function's module relies on (`StageModule::reconvergence`).
-    pub fn reconvergence(&self) -> Reconvergence {
-        self.0.reconvergence
-    }
-
     /// What the function's module contains: its functions, blocks, instructions, structured
     /// constructs and loops, as its linked stage states them (`StageModule::stats`). Linking the
     /// function resolves its symbols and adds no instruction, so these are the counts of the
@@ -306,15 +301,12 @@ pub struct FunctionArtifact {
     /// Runtime facts the function depends on.
     pub facts: Vec<RuntimeFact>,
     pub subgroup: SubgroupRequirement,
-    pub reconvergence: Reconvergence,
     pub precision: Vec<PrecisionNote>,
     pub strategies: StrategyCensus,
     /// What the finalize verifier counted of the module: what its linked stage states as
     /// `StageModule::stats`.
     pub stats: ModuleStats,
     pub requirements: Requirements,
-    /// Specialization and variant bits the function can take.
-    pub variant_bits: u32,
     /// The fingerprint of the profile it was compiled for: a pipeline links it only for that
     /// profile (`DescriptorError::ForeignCompiledFunction`), and a cache load only on a device of
     /// that profile.
@@ -326,13 +318,9 @@ pub struct FunctionArtifact {
     /// compiled function answers its reflection without its AIR. `None` where a binding's answer
     /// is unmeasured (the reflection refuses it).
     pub(crate) reflection: Option<crate::reflection::StageReflection>,
-    /// What the stage may store through each slot its arguments bind, from the entry the function
-    /// compiled (`reflection::entry_slot_writes` over it), so a pipeline of the compiled function
-    /// answers it without its AIR. Never absent: the answer reads each parameter's role, declared
-    /// access and slot alone and derives no type description, so no unmeasured argument type can
-    /// take it away, and a per-slot gap is one undetermined answer among the others
-    /// (`SlotWritability::Unknown`).
-    pub(crate) slot_writes: Vec<crate::reflection::SlotWrite>,
+    /// The constant data the function reads at `PushField::ConstantDataAddress`
+    /// (`StageModule::constant_data`).
+    pub constant_data: Option<Arc<[u8]>>,
 }
 
 /// What a kernel's `ComputePipelineMetalInfo`, and an object or mesh function's checks against its

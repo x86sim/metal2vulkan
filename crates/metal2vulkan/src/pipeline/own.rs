@@ -9,10 +9,12 @@
 //! [`OwnKernel::YCbCrStore`], which reads it and writes set 1's storage-image array.
 
 mod converted;
+mod levels;
 mod samples;
 mod visibility;
 
 pub use converted::{ConvertedLayout, ConvertedPlanes, YCbCrStoreBlock};
+pub use levels::{own_level_draw, LevelBlock};
 pub use samples::{
     own_draw, own_ycbcr_draw, OwnDrawModules, SampleAspect, SampleBytes, SampleWrite, TexelBytes,
     TexelOrder, YCbCrDraw,
@@ -27,7 +29,7 @@ use crate::error::Error;
 use crate::pipeline::sym::PushField;
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
-use crate::spirv::ids::{TypeId, Value};
+use crate::spirv::ids::{GlobalId, TypeId, Value};
 use crate::spirv::ir::{BinOp, ConvOp, ExecMode, ExecModel, IoDir, MemAccess, Type, TypedModule};
 
 /// A kernel of a consumer's own work.
@@ -145,28 +147,86 @@ pub fn own_kernel(kernel: OwnKernel, profile: &DeviceProfile) -> Result<Vec<u32>
     samples::verified(module, profile)
 }
 
-/// A `u32` constant.
-fn k32(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
+/// An access of memory aligned to `bytes`.
+fn aligned(bytes: u32) -> MemAccess {
+    MemAccess {
+        aligned: Some(bytes),
+        ..MemAccess::default()
+    }
 }
 
-/// The `u32` at `offset` bytes past device address `address`, which nothing writes while the
-/// kernel runs.
-fn word(fb: &mut FunctionBuilder<'_>, u32_: TypeId, address: Value, offset: u32) -> BResult<Value> {
+/// The `ty` at `offset` bytes past device address `address`, aligned to `bytes`, which nothing
+/// writes while the kernel runs.
+fn field(
+    fb: &mut FunctionBuilder<'_>,
+    (ty, bytes): (TypeId, u32),
+    address: Value,
+    offset: u32,
+) -> BResult<Value> {
     let at = match offset {
         0 => address,
         offset => {
-            let offset = crate::memory::roots::k64(fb, u64::from(offset))?;
+            let offset = fb.u64_value(u64::from(offset))?;
             fb.binary(BinOp::IAdd, address, offset)?
         }
     };
-    let place = fb.device_place_read_only(at, u32_)?;
-    let access = MemAccess {
-        aligned: Some(4),
-        ..MemAccess::default()
+    let place = fb.device_place_read_only(at, ty)?;
+    fb.load(place, aligned(bytes))
+}
+
+/// The `u32` at `offset` bytes past device address `address`, as [`field`].
+fn word(fb: &mut FunctionBuilder<'_>, address: Value, offset: u32) -> BResult<Value> {
+    let u32_ = fb.uint_ty(32)?;
+    field(fb, (u32_, 4), address, offset)
+}
+
+/// `address + offset`, `offset` a `u32` widened.
+fn advance(fb: &mut FunctionBuilder<'_>, address: Value, offset: Value) -> BResult<Value> {
+    let u64_ = fb.uint_ty(64)?;
+    let offset = fb.convert(ConvOp::UConvert, offset, u64_)?;
+    fb.binary(BinOp::IAdd, address, offset)
+}
+
+/// What a kernel of the crate's own starts with.
+struct Open {
+    u32_: TypeId,
+    u64_: TypeId,
+    /// `WorkgroupId`.
+    group: GlobalId,
+    /// The device address its one push field holds, of the block it reads.
+    block: Value,
+}
+
+/// Start a kernel of the crate's own.
+fn open(mb: &mut ModuleBuilder) -> BResult<(FunctionBuilder<'_>, Open)> {
+    let u32_ = mb.uint_ty(32)?;
+    let u64_ = mb.uint_ty(64)?;
+    let uvec3 = mb.ty(Type::Vector { elem: u32_, len: 3 })?;
+    let void = mb.ty(Type::Void)?;
+    let field = mb.push_member(PushField::ArgumentTableAddress, u64_, 0)?;
+    let push = mb.push_global()?;
+    let group = mb.builtin(crate::spv::BuiltIn::WorkgroupId, IoDir::Input, uvec3)?;
+    let mut fb = mb.function(void)?;
+    let base = fb.module().global_value(push)?;
+    let member = fb.u32_value(field.index)?;
+    let at = fb.access_chain(base, &[member])?;
+    let block = fb.load(at, MemAccess::default())?;
+    let open = Open {
+        u32_,
+        u64_,
+        group,
+        block,
     };
-    fb.load(place, access)
+    Ok((fb, open))
+}
+
+impl Open {
+    /// The part of the dispatch this threadgroup does: its position along the first axis.
+    fn part(&self, fb: &mut FunctionBuilder<'_>) -> BResult<Value> {
+        let group = fb.module().global_value(self.group)?;
+        let group = fb.load(group, MemAccess::default())?;
+        fb.composite_extract(group, &[0])
+    }
 }
 
 /// The lesser of `a` and `b`, unsigned.
@@ -178,38 +238,16 @@ fn umin(fb: &mut FunctionBuilder<'_>, a: Value, b: Value) -> BResult<Value> {
 /// [`OwnKernel::ExecutionCounts`].
 fn execution_counts() -> BResult<TypedModule> {
     let mut mb = ModuleBuilder::new();
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let u64_ = mb.ty(Type::Int {
-        width: 64,
-        signed: false,
-    })?;
-    let uvec3 = mb.ty(Type::Vector { elem: u32_, len: 3 })?;
-    let void = mb.ty(Type::Void)?;
-    let field = mb.push_member(PushField::ArgumentTableAddress, u64_, 0)?;
-    let push = mb.push_global()?;
-    let group = mb.builtin(crate::spv::BuiltIn::WorkgroupId, IoDir::Input, uvec3)?;
-    let mut fb = mb.function(void)?;
-    let base = fb.module().global_value(push)?;
-    let member = k32(&mut fb, field.index)?;
-    let at = fb.access_chain(base, &[member])?;
-    let block = fb.load(at, MemAccess::default())?;
+    let (mut fb, open) = open(&mut mb)?;
+    let (u32_, u64_, block) = (open.u32_, open.u64_, open.block);
     let range_at = fb.device_place_read_only(block, u64_)?;
-    let eight = MemAccess {
-        aligned: Some(8),
-        ..MemAccess::default()
-    };
-    let range = fb.load(range_at, eight)?;
-    let capacity = word(&mut fb, u32_, block, ExecutionCounts::CAPACITY_AT)?;
-    let part = word(&mut fb, u32_, block, ExecutionCounts::PART_AT)?;
-    let run = word(&mut fb, u32_, block, ExecutionCounts::FIRST_AT)?;
-    let location = word(&mut fb, u32_, range, 0)?;
-    let length = word(&mut fb, u32_, range, 4)?;
-    let group = fb.module().global_value(group)?;
-    let group = fb.load(group, MemAccess::default())?;
-    let p = fb.composite_extract(group, &[0])?;
+    let range = fb.load(range_at, aligned(8))?;
+    let capacity = word(&mut fb, block, ExecutionCounts::CAPACITY_AT)?;
+    let part = word(&mut fb, block, ExecutionCounts::PART_AT)?;
+    let run = word(&mut fb, block, ExecutionCounts::FIRST_AT)?;
+    let location = word(&mut fb, range, 0)?;
+    let length = word(&mut fb, range, 4)?;
+    let p = open.part(&mut fb)?;
     // The range, clamped to the run's end: `[first, end)`.
     let first = umin(&mut fb, location, capacity)?;
     let room = fb.binary(BinOp::ISub, capacity, first)?;
@@ -225,20 +263,15 @@ fn execution_counts() -> BResult<TypedModule> {
     let holds = fb.binary(BinOp::LogicalAnd, before_stop, after_start)?;
     let through = umin(&mut fb, end, stop)?;
     let runs = fb.binary(BinOp::ISub, through, start)?;
-    let none = k32(&mut fb, 0)?;
+    let none = fb.u32_value(0)?;
     let count = fb.select(holds, runs, none)?;
-    let four = k32(&mut fb, 4)?;
+    let four = fb.u32_value(4)?;
     let offset = fb.binary(BinOp::IMul, p, four)?;
-    let counts = k32(&mut fb, ExecutionCounts::COUNTS_AT)?;
+    let counts = fb.u32_value(ExecutionCounts::COUNTS_AT)?;
     let offset = fb.binary(BinOp::IAdd, offset, counts)?;
-    let offset = fb.convert(ConvOp::UConvert, offset, u64_)?;
-    let to = fb.binary(BinOp::IAdd, block, offset)?;
+    let to = advance(&mut fb, block, offset)?;
     let to = fb.device_place(to, u32_)?;
-    let access = MemAccess {
-        aligned: Some(4),
-        ..MemAccess::default()
-    };
-    fb.store(to, count, access)?;
+    fb.store(to, count, aligned(4))?;
     fb.ret(None)?;
     let f = fb.finish()?;
     mb.entry(
@@ -252,9 +285,10 @@ fn execution_counts() -> BResult<TypedModule> {
 #[cfg(test)]
 mod tests {
     use super::{
-        execution_counts, own_kernel, own_ycbcr_draw, samples, ExecutionCounts, OwnKernel,
-        TexelOrder, YCbCrDraw,
+        execution_counts, own_kernel, own_ycbcr_draw, samples, ConvertedLayout, ConvertedPlanes,
+        ExecutionCounts, OwnKernel, TexelOrder, YCbCrDraw,
     };
+    use crate::metal::format::{YCbCrMatrix, YCbCrRange};
     use crate::spirv::interp::{run as interpret, Buffer, Config, Resources};
 
     /// Where the interpreter puts the parameter block and the range.
@@ -385,20 +419,64 @@ mod tests {
         }
     }
 
-    /// Every helper draw for `RGB8_444_2P` and `RGB8_420_2P` passes `spirv-val` on every
-    /// committed profile, both vertex and fragment modules after relocation.
+    /// The converted formats' loads, one of each layout, range and matrix.
+    fn converted_loads() -> Vec<YCbCrDraw> {
+        let mut loads = Vec::new();
+        for layout in [
+            ConvertedLayout::Ycbcr8420,
+            ConvertedLayout::Ycbcr8444,
+            ConvertedLayout::Ycbcr10420,
+        ] {
+            for range in [YCbCrRange::Video, YCbCrRange::Full] {
+                for matrix in [YCbCrMatrix::Bt601, YCbCrMatrix::Bt709, YCbCrMatrix::Bt2020] {
+                    loads.push(YCbCrDraw::LoadConverted(ConvertedPlanes {
+                        layout,
+                        range,
+                        matrix,
+                    }));
+                }
+            }
+        }
+        loads
+    }
+
+    /// A load fetches the luma plane once and the chroma plane once where it holds a pair for each
+    /// texel, four times where it holds one for each 2 x 2.
+    #[test]
+    fn a_load_fetches_each_plane_as_often_as_its_layout_needs() {
+        let mut loads = converted_loads();
+        loads.extend([YCbCrDraw::LoadRgb84442p, YCbCrDraw::LoadRgb84202p]);
+        for draw in loads {
+            let whole = match draw {
+                YCbCrDraw::LoadConverted(planes) => !planes.layout.halved(),
+                draw => draw == YCbCrDraw::LoadRgb84442p,
+            };
+            let words = crate::spirv::serialize::serialize(
+                samples::ycbcr_fragment(draw).expect("the fragment module"),
+            )
+            .expect("the words")
+            .words;
+            let fetches = crate::pipeline::testing::count_op(&words, crate::spv::Op::ImageFetch);
+            assert_eq!(fetches, if whole { 2 } else { 5 }, "{draw:?}");
+        }
+    }
+
+    /// Every helper draw for the two-plane formats passes `spirv-val` on every committed profile,
+    /// both vertex and fragment modules after relocation.
     #[test]
     fn ycbcr_draws_are_valid_on_every_committed_profile() {
         let profiles = crate::spirv::testing::committed_profiles().expect("the profiles");
         let vert = samples::triangle().expect("the vertex module");
         for (stem, profile) in &profiles {
-            for draw in [
+            let mut draws = converted_loads();
+            draws.extend([
                 YCbCrDraw::StoreRgb84442p,
                 YCbCrDraw::LoadRgb84442p,
                 YCbCrDraw::StoreRgb84202pLuma,
                 YCbCrDraw::StoreRgb84202pChroma,
                 YCbCrDraw::LoadRgb84202p,
-            ] {
+            ]);
+            for draw in draws {
                 let frag = samples::ycbcr_fragment(draw).expect("the fragment module");
                 let modules = own_ycbcr_draw(draw, profile)
                     .unwrap_or_else(|e| panic!("{stem} ({draw:?}): {e}"));

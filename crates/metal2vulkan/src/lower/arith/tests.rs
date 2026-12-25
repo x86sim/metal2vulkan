@@ -21,7 +21,7 @@ use super::nan::NanTest;
 use super::ops::{self, BitcastPlan, CastKind};
 use crate::air::ir::{BinOp as AirBin, FloatPredicate, IntFlags, IntPredicate};
 use crate::device::DeviceProfile;
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::testing::{buffer_slot, spirv_insts};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder, QuantizeForm};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{FuncId, GlobalId, TypeId, Value};
@@ -97,14 +97,6 @@ fn words(f: Form) -> usize {
 
 // ---- Kernel ----
 
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 fn u32_ty(b: &mut ModuleBuilder) -> BResult<TypeId> {
     b.ty(Type::Int {
         width: 32,
@@ -123,7 +115,7 @@ fn buffer(b: &mut ModuleBuilder, index: u32) -> BResult<GlobalId> {
         members: [rta].into(),
         layout: Some(layout),
     })?;
-    b.resource(slot(index), StorageClass::StorageBuffer, block)
+    b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
 }
 
 fn k32(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
@@ -357,6 +349,7 @@ fn kernel_defs(
         if let Err(e) = crate::spirv::dead::remove_dead_keeping(&mut m, &offers, &mut meter) {
             panic!("remove_dead_keeping: {e:?}");
         }
+        m.rederive()?;
     }
     Ok(m)
 }
@@ -535,12 +528,12 @@ fn dispatch_module(
     let res = Resources {
         buffers: vec![
             Buffer {
-                slot: Some(slot(0)),
+                slot: Some(buffer_slot(0)),
                 address: None,
                 bytes: vec![0; n * words(out) * 4],
             },
             Buffer {
-                slot: Some(slot(1)),
+                slot: Some(buffer_slot(1)),
                 address: None,
                 bytes: input.iter().flat_map(|w| w.to_le_bytes()).collect(),
             },
@@ -919,6 +912,88 @@ fn integer_operators_on_vectors_work_per_lane() {
             },
             false,
         );
+    }
+}
+
+/// A 64-bit add of a constant in `[2^31, 2^32)`, or a subtraction of one or of its negative, goes
+/// by words with one carry a lane, and answers LLVM's result with and without a carry out of the
+/// low word; with any other constant it stays one add. No 64-bit add takes such a constant:
+/// [`check`]'s validation refuses the module (`spirv::testing::check_words_valid`).
+#[test]
+fn a_64_bit_sum_with_a_constant_that_reads_negative_in_32_bits_goes_by_words() {
+    const BIT: u64 = 1 << 31;
+    const TOP: u64 = 1 << 32;
+    let edges = [
+        0,
+        1,
+        BIT - 1,
+        BIT,
+        BIT + 1,
+        TOP - 1,
+        TOP,
+        TOP + BIT - 1,
+        TOP + BIT,
+    ];
+    let mut vals: Vec<u64> = (edges.iter())
+        .flat_map(|&e| [e, e.wrapping_neg(), e ^ (1 << 63)])
+        .collect();
+    vals.sort_unstable();
+    vals.dedup();
+    let constant = |fb: &mut FunctionBuilder<'_>, f: Form, lanes: &[u64]| -> BResult<Value> {
+        let elem = fb.uint_ty(64)?;
+        let parts = (lanes.iter())
+            .map(|&k| fb.module().scalar_const(elem, k))
+            .collect::<BResult<Vec<_>>>()?;
+        let c = match parts.as_slice() {
+            [c] => *c,
+            _ => {
+                let ty = ops::ty(fb, f)?;
+                let parts = parts.into();
+                fb.module().constant(Constant::Composite { ty, parts })?
+            }
+        };
+        fb.module().const_value(c)
+    };
+    // Each constant, and whether an add and a subtraction of it go by words.
+    let table: [(&[u64], bool, bool); 10] = [
+        (&[BIT - 1], false, false),
+        (&[BIT], true, true),
+        (&[BIT + 0x1234], true, true),
+        (&[TOP - 1], true, true),
+        (&[TOP], false, false),
+        (&[TOP + BIT], false, false),
+        (&[BIT.wrapping_neg()], false, true),
+        (&[(TOP - 1).wrapping_neg()], false, true),
+        (&[BIT, 5], true, true),
+        (&[TOP, BIT - 1], false, false),
+    ];
+    for (k, added, subtracted) in table {
+        let n = k.len();
+        let f = if n == 1 {
+            int(64)
+        } else {
+            vec(int(64), n as u8)
+        };
+        let cases: Vec<Case> = (0..vals.len())
+            .map(|i| vec![(0..n).map(|l| vals[(i + l) % vals.len()]).collect()])
+            .collect();
+        for (op, first, words) in [
+            (AirBin::Add, false, added),
+            (AirBin::Add, true, added),
+            (AirBin::Sub, false, subtracted),
+        ] {
+            let what = format!("{op:?} of {k:#x?}, the constant first: {first}");
+            let body = |fb: &mut FunctionBuilder<'_>, x: &[Value]| -> BResult<Value> {
+                let c = constant(fb, f, k)?;
+                let (a, b) = if first { (c, x[0]) } else { (x[0], c) };
+                ops::int_binary(fb, op, IntFlags::NONE, f, true, a, b)
+            };
+            let m = kernel_with(&[f], f, &body, true, false).expect("the kernel");
+            let carries = if words { n } else { 0 };
+            assert_eq!(count(&m, BinOp::IAddCarry), carries, "{what}");
+            let want = |c: &Case| (0..n).map(|l| llvm_int(op, 64, c[0][l], k[l])).collect();
+            check(&what, &[f], f, &body, &cases, &want, false);
+        }
     }
 }
 
@@ -2222,9 +2297,7 @@ fn float_ref(op: FloatFn, bits: u8, a: &[u64]) -> Option<u64> {
         FloatFn::Clamp => r(min(max(x(0), x(1)), x(2))),
         FloatFn::Min3 => r(min(min(x(0), x(1)), x(2))),
         FloatFn::Max3 => r(max(max(x(0), x(1)), x(2))),
-        FloatFn::Median3 | FloatFn::FastMedian3 => {
-            Some(median3_ref([a[0], a[1], a[2]], &|b| fval(bits, b)))
-        }
+        FloatFn::Median3 => Some(median3_ref([a[0], a[1], a[2]], &|b| fval(bits, b))),
         FloatFn::Mix | FloatFn::MulAdd => {
             // Rounded per operation in the operand width.
             if bits == 32 {
@@ -2364,7 +2437,6 @@ fn exact_float_functions_answer_their_instructions() {
         FloatFn::Min3,
         FloatFn::Max3,
         FloatFn::Median3,
-        FloatFn::FastMedian3,
         FloatFn::Mix,
         FloatFn::MulAdd,
         FloatFn::Sqrt,
@@ -2423,16 +2495,16 @@ fn exact_float_functions_answer_their_instructions() {
 /// The functions the device has an instruction for are that instruction, on `float` and on a
 /// `half` held in `float`: `exp`, `log`, `pow` and `powr`'s magnitude, `sinh`, `cosh`, `tanh`
 /// (`Exp`, `Log`, `Pow`, `Sinh`, `Cosh`, `Tanh`, with no `Exp2` or `Log2` composition of Metal's),
-/// the fast `sin`, `cos`, `tan`, `sinh`, `cosh`, `tanh` and `atanh` (the instruction alone, with no
-/// flush past Metal's last evaluated quadrant and no MSL Table 8.2 formula), `fabs`, `sign`,
+/// `sin`, `cos`, `tan` and `atanh` (in both modes the instruction alone, with no flush past Metal's
+/// last evaluated quadrant and no MSL Table 8.2 formula), `fabs`, `sign`,
 /// `fract` and `fast::fract` (`FAbs`, `FSign`, `Fract`, with no bit operation), `median3` (`NMin`
 /// and `NMax` alone), `mix` (`FMix`) and `fast::sqrt` (`Sqrt`). `round` is Metal's from the
 /// device's `Trunc`.
 #[test]
 fn functions_with_an_instruction_are_that_instruction() {
     use crate::spv::GlslStd450Op as G;
-    const OP_EXT_INST: u32 = 12;
-    const OP_BITCAST: u32 = 124;
+    const OP_EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+    const OP_BITCAST: u32 = crate::spv::Op::Bitcast as u32;
     let read = |op: FloatFn, f: Form, lib: Lib| {
         let m = kernel(&vec![f; op.arity()], f, &|fb, a| {
             math::float_fn(fb, op, f, Contraction::Forbidden, a, &lib)
@@ -2440,25 +2512,20 @@ fn functions_with_an_instruction_are_that_instruction() {
         .expect("kernel");
         let words = crate::spirv::serialize::serialize(m).expect("words").words;
         let (mut ext, mut bitcasts) = (Vec::new(), 0);
-        let mut i = 5;
-        while i < words.len() {
-            let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        for inst in spirv_insts(&words) {
+            let code = inst[0] & 0xFFFF;
             if code == OP_EXT_INST {
-                ext.extend(words.get(i + 4).copied());
+                ext.extend(inst.get(4).copied());
             }
             bitcasts += usize::from(code == OP_BITCAST);
-            i += n.max(1);
         }
         (ext, bitcasts)
     };
-    let cases: [(FloatFn, &[G]); 22] = [
-        (FloatFn::FastSin, &[G::Sin]),
-        (FloatFn::FastCos, &[G::Cos]),
-        (FloatFn::FastTan, &[G::Tan]),
-        (FloatFn::FastSinh, &[G::Sinh]),
-        (FloatFn::FastCosh, &[G::Cosh]),
-        (FloatFn::FastTanh, &[G::Tanh]),
-        (FloatFn::FastAtanh, &[G::Atanh]),
+    let cases: [(FloatFn, &[G]); 19] = [
+        (FloatFn::Sin, &[G::Sin]),
+        (FloatFn::Cos, &[G::Cos]),
+        (FloatFn::Tan, &[G::Tan]),
+        (FloatFn::Atanh, &[G::Atanh]),
         (FloatFn::Exp, &[G::Exp]),
         (FloatFn::Log, &[G::Log]),
         (FloatFn::Sinh, &[G::Sinh]),
@@ -2482,17 +2549,7 @@ fn functions_with_an_instruction_are_that_instruction() {
                 let f = vec(lane, lanes);
                 for (op, want) in cases {
                     // `refine_float` gives a narrow call no fast function.
-                    let fast = matches!(
-                        op,
-                        FloatFn::FastSqrt
-                            | FloatFn::FastSin
-                            | FloatFn::FastCos
-                            | FloatFn::FastTan
-                            | FloatFn::FastSinh
-                            | FloatFn::FastCosh
-                            | FloatFn::FastTanh
-                            | FloatFn::FastAtanh
-                    );
+                    let fast = op == FloatFn::FastSqrt;
                     if fast && lane.float_fmt() == Some(FloatFmt::Half) {
                         continue;
                     }
@@ -2511,13 +2568,10 @@ fn functions_with_an_instruction_are_that_instruction() {
                             | FloatFn::Sinh
                             | FloatFn::Cosh
                             | FloatFn::Tanh
-                            | FloatFn::FastSin
-                            | FloatFn::FastCos
-                            | FloatFn::FastTan
-                            | FloatFn::FastSinh
-                            | FloatFn::FastCosh
-                            | FloatFn::FastTanh
-                            | FloatFn::FastAtanh
+                            | FloatFn::Sin
+                            | FloatFn::Cos
+                            | FloatFn::Tan
+                            | FloatFn::Atanh
                             | FloatFn::Abs
                             | FloatFn::Sign
                             | FloatFn::FastFract
@@ -2540,11 +2594,9 @@ fn functions_with_an_instruction_are_that_instruction() {
                         let m = kernel(&vec![f; op.arity()], f, &|_, a| Ok(a[0])).expect("kernel");
                         let words = crate::spirv::serialize::serialize(m).expect("words").words;
                         let mut own = 0;
-                        let mut i = 5;
-                        while i < words.len() {
-                            let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+                        for inst in spirv_insts(&words) {
+                            let code = inst[0] & 0xFFFF;
                             own += usize::from(code == OP_BITCAST);
-                            i += n.max(1);
                         }
                         assert_eq!(bitcasts, own, "{what}: on the bits");
                     }
@@ -2597,18 +2649,16 @@ fn round_adds_its_step_without_contraction() {
                 .expect("kernel");
                 let words = crate::spirv::serialize::serialize(m).expect("words").words;
                 let (mut adds, mut uncontracted) = (Vec::new(), Vec::new());
-                let mut i = 5;
-                while i < words.len() {
-                    let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+                for inst in spirv_insts(&words) {
+                    let code = inst[0] & 0xFFFF;
                     if code == Op::FAdd as u32 {
-                        adds.extend(words.get(i + 2).copied());
+                        adds.extend(inst.get(2).copied());
                     }
                     if code == Op::Decorate as u32
-                        && words.get(i + 2) == Some(&(Decoration::NoContraction as u32))
+                        && inst.get(2) == Some(&(Decoration::NoContraction as u32))
                     {
-                        uncontracted.extend(words.get(i + 1).copied());
+                        uncontracted.extend(inst.get(1).copied());
                     }
-                    i += n.max(1);
                 }
                 assert_eq!(adds.len(), 1, "{what}: OpFAdds {adds:?}");
                 assert!(
@@ -2834,13 +2884,25 @@ fn half_nan_answers_follow_the_measured_states() {
     }
 }
 
-/// The float facts of a profile whose `half` fused multiply-add is the device's `float` `Fma`, and
-/// whose `float` functions are the device's.
-const DEVICE_FACTS: super::FloatFacts = super::FloatFacts {
-    routes: super::fma::Routes {
-        half: super::fma::Route::Native,
-    },
+/// The routes of a profile whose `half` fused multiply-add is the device's `float` `Fma`.
+const DEVICE_ROUTES: super::fma::Routes = super::fma::Routes {
+    half: super::fma::Route::Native,
 };
+
+/// [`super::float_call`], with the notes it records.
+fn noted_call(
+    op: FloatFn,
+    fast: bool,
+    fmf: crate::air::ir::FastMath,
+    f: Form,
+    routes: super::fma::Routes,
+) -> Option<(
+    super::FloatCall,
+    std::collections::BTreeSet<crate::pipeline::artifact::PrecisionNote>,
+)> {
+    let mut notes = std::collections::BTreeSet::new();
+    super::float_call(&mut notes, op, fast, fmf, f, routes).map(|call| (call, notes))
+}
 
 /// `ldexp` on `float` is lowered on the bits ([`math::ldexp_bits`]), which answer a NaN operand
 /// itself, bit for bit, as Metal does (`NanAnswer::Operand`): no NaN of the device's reaches the
@@ -2861,27 +2923,27 @@ fn float_ldexp_answers_metals_nan_itself() {
     let every = FastMath::ALL
         .iter()
         .fold(FastMath::NONE, |a, (b, _)| a.union(*b));
-    let facts = DEVICE_FACTS;
+    let routes = DEVICE_ROUTES;
     for fmf in [FastMath::NONE, every] {
-        let call = super::float_call(FloatFn::Ldexp, false, fmf, form(FloatFmt::F32), facts)
+        let call = noted_call(FloatFn::Ldexp, false, fmf, form(FloatFmt::F32), routes)
             .expect("float ldexp");
-        assert_eq!(call.nan, None, "{fmf:?}");
-        let noted = (call.notes.iter()).any(|n| matches!(n, PrecisionNote::NativeNanEncoding));
-        assert!(!noted, "{fmf:?}: {:?}", call.notes);
+        assert_eq!(call.0.nan, None, "{fmf:?}");
+        let noted = (call.1.iter()).any(|n| matches!(n, PrecisionNote::NativeNanEncoding));
+        assert!(!noted, "{fmf:?}: {:?}", call.1);
     }
-    let half = super::float_call(
+    let half = noted_call(
         FloatFn::Ldexp,
         false,
         FastMath::NONE,
         form(FloatFmt::Half),
-        facts,
+        routes,
     )
     .expect("half ldexp");
-    assert_eq!(half.nan, Some(A::Canonical));
+    assert_eq!(half.0.nan, Some(A::Canonical));
     assert!(
-        half.notes.contains(&PrecisionNote::NativeNanEncoding),
+        half.1.contains(&PrecisionNote::NativeNanEncoding),
         "{:?}",
-        half.notes
+        half.1
     );
 }
 
@@ -2899,30 +2961,28 @@ fn precise_pow_notes_its_measured_nan_as_the_devices() {
         held: Held::Float(FloatFmt::F32),
         lanes: 1,
     };
-    let facts = DEVICE_FACTS;
-    let call = super::float_call(FloatFn::Pow, false, FastMath::NONE, f, facts).expect("float pow");
-    assert_eq!(call.nan, Some(A::BaseToExponentOne));
+    let routes = DEVICE_ROUTES;
+    let call = noted_call(FloatFn::Pow, false, FastMath::NONE, f, routes).expect("float pow");
+    assert_eq!(call.0.nan, Some(A::BaseToExponentOne));
     assert!(
-        call.notes.contains(&PrecisionNote::NativeNanEncoding),
+        call.1.contains(&PrecisionNote::NativeNanEncoding),
         "{:?}",
-        call.notes
+        call.1
     );
-    let every_note = call.notes.iter();
+    let every_note = call.1.iter();
     assert!(
         !every_note
             .clone()
             .any(|n| *n == PrecisionNote::DeviceNanEncoding),
         "{:?}",
-        call.notes
+        call.1
     );
-    let sin = super::float_call(FloatFn::Sin, true, FastMath::NONE, f, facts).expect("fast sin");
-    assert_eq!(sin.nan, None);
+    let sin = noted_call(FloatFn::Sin, true, FastMath::NONE, f, routes).expect("fast sin");
+    assert_eq!(sin.0.nan, None);
     assert!(
-        sin.notes
-            .iter()
-            .any(|n| *n == PrecisionNote::DeviceNanEncoding),
+        sin.1.iter().any(|n| *n == PrecisionNote::DeviceNanEncoding),
         "{:?}",
-        sin.notes
+        sin.1
     );
 }
 
@@ -2938,10 +2998,10 @@ fn unary_denormals_are_the_device_s() {
     };
     for op in [FloatFn::Floor, FloatFn::Ceil, FloatFn::Abs, FloatFn::Trunc] {
         for fast in [false, true] {
-            let call = super::float_call(op, fast, FastMath::NONE, f, DEVICE_FACTS)
+            let call = noted_call(op, fast, FastMath::NONE, f, DEVICE_ROUTES)
                 .unwrap_or_else(|| panic!("{op:?}: no float call"));
             assert!(
-                call.notes.contains(&PrecisionNote::DeviceDenormals),
+                call.1.contains(&PrecisionNote::DeviceDenormals),
                 "{op:?}, fast {fast}"
             );
         }
@@ -2969,20 +3029,20 @@ fn float_sign_operations_are_the_device_instructions() {
         .fold(FastMath::NONE, |a, (b, _)| a.union(*b));
     for fmf in [FastMath::NONE, every] {
         for fast in [false, true] {
-            let call = super::float_call(FloatFn::Abs, fast, fmf, scalar(f), DEVICE_FACTS)
-                .expect("float fabs");
-            assert_eq!(call.nan, Some(A::Operand), "fast {fast}, {fmf:?}");
+            let call =
+                noted_call(FloatFn::Abs, fast, fmf, scalar(f), DEVICE_ROUTES).expect("float fabs");
+            assert_eq!(call.0.nan, Some(A::Operand), "fast {fast}, {fmf:?}");
             for note in [
                 PrecisionNote::NativeNanEncoding,
                 PrecisionNote::NativeTranscendentals,
                 PrecisionNote::DeviceDenormals,
             ] {
-                assert!(call.notes.contains(&note), "{note:?} {fmf:?}");
+                assert!(call.1.contains(&note), "{note:?} {fmf:?}");
             }
         }
-        let call = super::float_call(FloatFn::Abs, false, fmf, scalar(h), DEVICE_FACTS)
-            .expect("half fabs");
-        assert_eq!(call.nan, Some(A::CanonicalExact), "{fmf:?}");
+        let call =
+            noted_call(FloatFn::Abs, false, fmf, scalar(h), DEVICE_ROUTES).expect("half fabs");
+        assert_eq!(call.0.nan, Some(A::CanonicalExact), "{fmf:?}");
     }
     let mut vals = nan_operands();
     vals.extend([0x8000_0001, 0x807F_FFFF, 0x007F_FFFF, 0xFF7F_FFFF]);
@@ -3085,7 +3145,7 @@ fn nan_answers_follow_the_measured_flag_states() {
         (FloatFn::Atan, true, true, Some(A::Canonical)),
         (FloatFn::Atan, true, false, None),
         (FloatFn::Atan, false, true, Some(A::OperandSign)),
-        (FloatFn::FastAsinh, true, true, Some(A::Canonical)),
+        (FloatFn::Asinh, true, true, Some(A::Canonical)),
         (FloatFn::Asinh, true, false, None),
         (FloatFn::Asinh, false, true, Some(A::OperandSign)),
         (FloatFn::Atanh, false, true, Some(A::OperandSign)),
@@ -3094,7 +3154,7 @@ fn nan_answers_follow_the_measured_flag_states() {
         (FloatFn::Atan2, false, true, Some(A::Canonical)),
         (FloatFn::Pow, false, false, Some(A::BaseToExponentOne)),
         (FloatFn::Pow, false, true, None),
-        (FloatFn::FastSin, true, true, None),
+        (FloatFn::Sin, true, true, None),
         (FloatFn::Sign, false, false, None),
         (FloatFn::SinPi, false, false, Some(A::Canonical)),
         (FloatFn::Rsqrt, true, true, Some(A::Canonical)),
@@ -3108,7 +3168,7 @@ fn nan_answers_follow_the_measured_flag_states() {
             "{op:?} fast {fast} flagged {flagged}"
         );
         // The function a call selects (`refine_float`) answers as the call was measured, so a
-        // `fast_` refinement of its own (the `FastTan`, `FastAsin`, ...) keeps the answer.
+        // `fast_` refinement of its own (`FastExp`, `FastRsqrt`, ...) keeps the answer.
         let all = FastMath::ALL
             .iter()
             .fold(FastMath::NONE, |every, (flag, _)| every.union(*flag));
@@ -3545,16 +3605,13 @@ fn pi_scaled_functions_stay_within_their_word_estimate() {
 }
 
 /// The function a call computes follows its `air` symbol's `fast_` variant, never a name: on
-/// `float`, `fast_tanh` is the fast-math formula, `fast_fract` is unbounded, `fast_fmedian3`
-/// records the device's pick of two NaNs, `fast_pow` the canonical NaN for a NaN base to the
-/// exponent one, `fast_atan2` is the turned `atan` of the quotient, `fast_sin` and `fast_cos` flush
-/// past the last evaluated quadrant, `fast_sqrt` is the device's `Sqrt`, and `fast_exp`,
-/// `fast_log`, and `fast_powr` are Metal's formulas; a narrow `fast_` call and the precise ones
-/// keep the precise function. The fast-math flags change only `fast_atan2`'s quotient beyond
-/// `2^126` (a call with every flag divides there, any other call flushes the reciprocal) and the
-/// infinities of `fast_asinh` (a call with every flag answers a NaN; any other call is the precise
-/// `asinh`), and `llvm.minnum` and `llvm.maxnum` on `float`, which with every flag are Metal's
-/// `fmin` and `fmax`.
+/// `float`, `fast_fract` is unbounded, `fast_pow` the canonical NaN for a NaN base to the exponent
+/// one, `fast_atan2` is the turned `atan` of the quotient, `fast_sqrt` is the device's `Sqrt`, and
+/// `fast_exp`, `fast_log`, and `fast_powr` are Metal's formulas; the functions the device answers
+/// by one instruction or its picks in both modes, a narrow `fast_` call and the precise ones keep
+/// the precise function. The fast-math flags change only `fast_atan2`'s quotient beyond `2^126` (a
+/// call with every flag divides there, any other call flushes the reciprocal), and `llvm.minnum` and
+/// `llvm.maxnum` on `float`, which with every flag are Metal's `fmin` and `fmax`.
 #[test]
 fn fast_variants_refine_float_functions() {
     use crate::air::ir::FastMath;
@@ -3567,28 +3624,11 @@ fn fast_variants_refine_float_functions() {
     let f32_ = float(32);
     for fmf in [FastMath::NONE, some, every] {
         for (op, fast) in [
-            (FloatFn::Tanh, FloatFn::FastTanh),
-            (
-                FloatFn::Asinh,
-                if fmf == every {
-                    FloatFn::FastAsinh
-                } else {
-                    FloatFn::Asinh
-                },
-            ),
             (FloatFn::Fract, FloatFn::FastFract),
-            (FloatFn::Median3, FloatFn::FastMedian3),
             (FloatFn::Pow, FloatFn::FastPow),
-            (FloatFn::Sin, FloatFn::FastSin),
-            (FloatFn::Cos, FloatFn::FastCos),
-            (FloatFn::Tan, FloatFn::FastTan),
-            (FloatFn::Asin, FloatFn::FastAsin),
-            (FloatFn::Acos, FloatFn::FastAcos),
-            (FloatFn::Atan, FloatFn::FastAtan),
             (FloatFn::Sqrt, FloatFn::FastSqrt),
             (FloatFn::Exp, FloatFn::FastExp),
             (FloatFn::Log, FloatFn::FastLog),
-            (FloatFn::Log2, FloatFn::FastLog2),
             (FloatFn::Powr, FloatFn::FastPowr),
             (
                 FloatFn::Atan2,
@@ -3607,7 +3647,25 @@ fn fast_variants_refine_float_functions() {
             assert_eq!(refine(op, false, fmf, float(16)), op);
             assert_eq!(refine(op, true, fmf, bfloat()), op);
         }
-        for op in [FloatFn::Sign, FloatFn::Saturate] {
+        // Each of these is one function in both modes.
+        for op in [
+            FloatFn::Sign,
+            FloatFn::Saturate,
+            FloatFn::Median3,
+            FloatFn::Sin,
+            FloatFn::Cos,
+            FloatFn::Tan,
+            FloatFn::Asin,
+            FloatFn::Acos,
+            FloatFn::Atan,
+            FloatFn::Sinh,
+            FloatFn::Cosh,
+            FloatFn::Tanh,
+            FloatFn::Asinh,
+            FloatFn::Acosh,
+            FloatFn::Atanh,
+            FloatFn::Log2,
+        ] {
             assert_eq!(refine(op, true, fmf, f32_), op);
         }
         // `llvm.minnum` and `llvm.maxnum` (never `fast_`), Metal's fast-math `a < b ? a : b` and
@@ -3622,11 +3680,10 @@ fn fast_variants_refine_float_functions() {
             assert_eq!(refine(op, false, fmf, bfloat()), op);
         }
     }
-    // The fast `tanh`, `tan` and `atanh` are the device's instructions, which divide by nothing.
-    for op in [FloatFn::FastTanh, FloatFn::FastTan, FloatFn::FastAtanh] {
+    // `tanh`, `tan` and `atanh` are the device's instructions, which divide by nothing.
+    for op in [FloatFn::Tanh, FloatFn::Tan, FloatFn::Atanh] {
         assert!(!op.divides(), "{op:?}");
     }
-    assert!(!FloatFn::Tanh.divides());
     for by_reciprocal in [false, true] {
         assert!(FloatFn::FastAtan2 { by_reciprocal }.divides());
     }
@@ -3634,7 +3691,7 @@ fn fast_variants_refine_float_functions() {
 }
 
 /// The transcendental and device-precision functions build and pass L3 (the interpreter does not
-/// model them), `fast::tanh` among them; `ldexp` and `dot` run: part `part` of `of`
+/// model them); `ldexp` and `dot` run: part `part` of `of`
 /// of the checks.
 fn device_precision_float_functions(part: usize, of: usize) {
     let device = [
@@ -3647,26 +3704,17 @@ fn device_precision_float_functions(part: usize, of: usize) {
         FloatFn::Log,
         FloatFn::FastLog,
         FloatFn::Log2,
-        FloatFn::FastLog2,
         FloatFn::Log10,
         FloatFn::Sin,
         FloatFn::Cos,
-        FloatFn::FastSin,
-        FloatFn::FastCos,
         FloatFn::Tan,
-        FloatFn::FastTan,
         FloatFn::Asin,
-        FloatFn::FastAsin,
         FloatFn::Acos,
-        FloatFn::FastAcos,
         FloatFn::Atan,
-        FloatFn::FastAtan,
         FloatFn::Sinh,
         FloatFn::Cosh,
         FloatFn::Tanh,
-        FloatFn::FastTanh,
         FloatFn::Asinh,
-        FloatFn::FastAsinh,
         FloatFn::Acosh,
         FloatFn::Atanh,
         FloatFn::SinPi,
@@ -4253,6 +4301,7 @@ mod convert_suffix;
 mod divide;
 mod fast;
 mod fused;
+mod interleave;
 mod libm;
 mod narrow;
 mod pack;
@@ -4380,8 +4429,8 @@ fn float_to_bool_convert_is_metals_reading() {
 #[test]
 fn the_minimum_and_maximum_family_takes_the_device_instructions() {
     // SPIR-V `OpExtInst`, `OpIsNan`; GLSL.std.450 `NMin`, `NMax`, `NClamp`.
-    const OP_EXT_INST: u32 = 12;
-    const OP_IS_NAN: u32 = 156;
+    const OP_EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+    const OP_IS_NAN: u32 = crate::spv::Op::IsNan as u32;
     const DEVICE: [u32; 3] = [79, 80, 81];
     let counts = |op: FloatFn, f: Form| -> (usize, usize) {
         let m = kernel(&vec![f; op.arity()], f, &|fb, a| {
@@ -4390,16 +4439,14 @@ fn the_minimum_and_maximum_family_takes_the_device_instructions() {
         .expect("kernel");
         let words = crate::spirv::serialize::serialize(m).expect("words").words;
         let (mut ext, mut nan) = (0, 0);
-        let mut i = 5;
-        while i < words.len() {
-            let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-            if code == OP_EXT_INST && words.get(i + 4).is_some_and(|g| DEVICE.contains(g)) {
+        for inst in spirv_insts(&words) {
+            let code = inst[0] & 0xFFFF;
+            if code == OP_EXT_INST && inst.get(4).is_some_and(|g| DEVICE.contains(g)) {
                 ext += 1;
             }
             if code == OP_IS_NAN {
                 nan += 1;
             }
-            i += n.max(1);
         }
         (ext, nan)
     };
