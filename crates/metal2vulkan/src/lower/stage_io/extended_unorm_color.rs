@@ -105,7 +105,7 @@ pub(super) fn plan(
     // stores none where Vulkan blends the image's codes, whose note is `ExtendedRangeBlend`.
     let shader = e
         .blend
-        .and_then(|b| takes_shader_blend(e.pixel_format, &b, cx.profile));
+        .and_then(|b| takes_shader_blend(e.pixel_format, &b, cx.profile, e.no_second_output));
     let vulkan_blends =
         shader.is_none() && e.blend.is_some_and(|b| !b.stores_source(e.pixel_format));
     if !vulkan_blends {

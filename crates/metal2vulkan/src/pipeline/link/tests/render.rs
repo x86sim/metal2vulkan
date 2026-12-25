@@ -1749,6 +1749,61 @@ fn attachment_states_are_identical_or_need_independent_blend() {
     assert!(independent(&g), "the masks agree, the blends differ");
 }
 
+/// Premultiplied alpha into `BGRA10_XR` (`One`, `OneMinusSourceAlpha`) reads the source's alpha
+/// from a second output the function adds on a device with `dualSrcBlend`, but lavapipe takes a
+/// second output only where the function writes at most two colors (`maxFragmentDualSrcAttachments`
+/// 2, Dozen's 1). Beside four more colors the blend is the function's
+/// (`extended_blend::no_second_output`), as QuartzCore's `path_blit_frag_lph` needs in WebKit's GPU
+/// process: the pipeline links with no Vulkan blend at color 0 and no `dualSrcBlend`. Alone,
+/// color 0 keeps Vulkan's blend of the codes.
+#[test]
+fn an_xr_blend_beside_other_colors_is_the_functions() {
+    use crate::metal::BlendFactor;
+    use crate::pipeline::descriptor::ColorAttachmentDescriptor;
+    let f4 = io_ty(IoNumeric::Float, 4);
+    let va = artifact(iface(Stage::Vertex, vec![], vec![]), None);
+    let lavapipe = profile("lavapipe").expect("profile");
+    assert!(lavapipe.fields().fragment.dual_src_blend);
+    let mut xr = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+    xr.blending_enabled = true;
+    xr.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
+    xr.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
+    let mut r = RenderLinkInputs::new();
+    r.color_attachments[0] = Some(xr);
+    for c in 1..5 {
+        r.color_attachments[c] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+    }
+    let fa = io_stage(
+        Stage::Fragment,
+        stage_io(vec![], (0..5).map(|c| color(c, 0, f4)).collect()),
+    );
+    let g = link(&[&va, &fa], &LinkInputs::Render(Box::new(r)), &lavapipe)
+        .expect("beside four colors")
+        .graphics
+        .expect("graphics");
+    assert_eq!(
+        g.color_blend_attachments()[0].1,
+        None,
+        "the function's blend"
+    );
+    assert_eq!(g.color_blend_features(), BTreeSet::new());
+    let mut alone = RenderLinkInputs::new();
+    alone.color_attachments[0] = Some(xr);
+    let fa = io_stage(
+        Stage::Fragment,
+        stage_io(vec![], vec![color(0, 0, f4), color(0, 1, f4)]),
+    );
+    let g = link(&[&va, &fa], &LinkInputs::Render(Box::new(alone)), &lavapipe)
+        .expect("alone")
+        .graphics
+        .expect("graphics");
+    assert!(g.color_blend_attachments()[0].1.is_some(), "Vulkan's blend");
+    assert_eq!(
+        g.color_blend_features(),
+        BTreeSet::from([VkFeature::DualSrcBlend])
+    );
+}
+
 /// A blend that reads the fragment's second output needs `dualSrcBlend`: the color blend features
 /// name it exactly then, and a device without it refuses the factor at link.
 #[test]

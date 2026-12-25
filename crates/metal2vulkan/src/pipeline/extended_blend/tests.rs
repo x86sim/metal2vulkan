@@ -428,7 +428,10 @@ fn bgr10_xr_blends_of_the_source_color_are_dual_source_or_the_functions() {
                 c.source_rgb_blend_factor = src;
                 c.destination_rgb_blend_factor = dst;
                 c.rgb_blend_operation = op;
-                let (on_dual, on_single) = (extended_blend(&c, &dual), extended_blend(&c, &single));
+                let (on_dual, on_single) = (
+                    extended_blend(&c, &dual, false),
+                    extended_blend(&c, &single, false),
+                );
                 if regular.is_some() {
                     assert!(matches!(on_dual, Ok(None)), "{what}: a Vulkan blend");
                     assert!(matches!(on_single, Ok(None)), "{what}: a Vulkan blend");
@@ -807,7 +810,7 @@ fn two_plane_blends_split_between_the_planes() {
         ("plus", [F::One, F::One], V::ONE),
     ] {
         let c = two_plane(factors[0], factors[1], O::Add);
-        let b = extended_blend(&c, &p)
+        let b = extended_blend(&c, &p, false)
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .unwrap_or_else(|| panic!("{name}: a blend"));
         assert_eq!(
@@ -847,7 +850,7 @@ fn two_plane_blends_split_between_the_planes() {
         ),
         ("reverse", two_plane(F::One, F::One, O::ReverseSubtract)),
     ] {
-        let blend = extended_blend(&c, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let blend = extended_blend(&c, &p, false).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(blend.is_none(), "{name}: the function's blend");
         let b = ExtendedUnormBlend::of(&c);
         assert!(shader_blend(c.pixel_format, &b, true).is_some(), "{name}");
@@ -856,14 +859,16 @@ fn two_plane_blends_split_between_the_planes() {
         ("constant", two_plane(F::BlendColor, F::One, O::Add)),
         ("second", two_plane(F::One, F::OneMinusSource1Alpha, O::Add)),
     ] {
-        let e = extended_blend(&c, &p).expect_err(name);
+        let e = extended_blend(&c, &p, false).expect_err(name);
         assert!(two_plane_refusal(&e), "{name}: {e}");
     }
     // The mask uses the color output's alpha lane independently of the alpha equation.
     let mut mask = two_plane(F::DestinationColor, F::Zero, O::Add);
     mask.source_alpha_blend_factor = F::Zero;
     mask.destination_alpha_blend_factor = F::One;
-    let b = extended_blend(&mask, &p).expect("multiply").expect("blend");
+    let b = extended_blend(&mask, &p, false)
+        .expect("multiply")
+        .expect("blend");
     assert_eq!(
         (
             b.state.src_color,

@@ -103,10 +103,11 @@ pub(crate) fn held_colors(
                 .find(|&&(own, _)| own == color)
                 .map(|&(_, at)| at);
             let rules = metal_rules(color, colors, modes, p).unwrap_or_default();
+            let crowded = crate::pipeline::extended_blend::no_second_output(colors, color, p);
             let held = HeldColor {
                 rules: words(rules),
-                form: color_form((color, c), plane, modes, p),
-                factors: second_output_lanes(c, p),
+                form: color_form((color, c), plane, crowded, modes, p),
+                factors: second_output_lanes(c, crowded, p),
             };
             (held != HeldColor::default()).then_some((color, held))
         })
@@ -115,10 +116,12 @@ pub(crate) fn held_colors(
 
 /// What the image of color attachment `color`, described by `c`, holds on `p`
 /// ([`HeldColor::form`]); `plane` is the Vulkan color attachment of its alpha plane, where it has
-/// one.
+/// one, and `crowded` whether the pipeline's colors leave no room for a second output there
+/// (`extended_blend::no_second_output`).
 fn color_form(
     (color, c): (u32, &ColorAttachmentDescriptor),
     plane: Option<u32>,
+    crowded: bool,
     (alpha_to_coverage, _, rounding): (bool, bool, TextureWriteRoundingMode),
     p: &DeviceProfile,
 ) -> ColorForm {
@@ -129,7 +132,8 @@ fn color_form(
     }
     if metal::format::extended_unorm(pf) {
         let mut write = ExtendedUnormColor::new(pf);
-        (write.blend, write.plane) = (extended_unorm_blend(c, p), plane);
+        (write.blend, write.plane) = (extended_unorm_blend(c, crowded, p), plane);
+        write.no_second_output = crowded;
         return ColorForm::Unorm(write);
     }
     if let Some(word) = word_color(color, c, alpha_to_coverage, p) {
@@ -739,11 +743,17 @@ pub(crate) fn opaque_color(
     })
 }
 
-/// Whether the fragment function handles the blend `b` on `p`. This includes all blends
-/// on `BGR10_XR_sRGB` and the linear XR blends selected by `takes_shader_blend`.
-fn blends_in_function(pf: metal::PixelFormat, b: &ExtendedUnormBlend, p: &DeviceProfile) -> bool {
+/// Whether the fragment function handles the blend `b` on `p`, `crowded` as `color_form`'s. This
+/// includes all blends on `BGR10_XR_sRGB` and the linear XR blends selected by
+/// `takes_shader_blend`.
+fn blends_in_function(
+    pf: metal::PixelFormat,
+    b: &ExtendedUnormBlend,
+    crowded: bool,
+    p: &DeviceProfile,
+) -> bool {
     pf == metal::PixelFormat::BGR10XRSRGB
-        || crate::pipeline::extended_blend::takes_shader_blend(pf, b, p).is_some()
+        || crate::pipeline::extended_blend::takes_shader_blend(pf, b, p, crowded).is_some()
 }
 
 /// The blend of extended UNORM attachment `c` on `p`. A blend the function computes
@@ -752,6 +762,7 @@ fn blends_in_function(pf: metal::PixelFormat, b: &ExtendedUnormBlend, p: &Device
 /// specialization bit keeps every channel, as in `metal::state::color_write_mask`.
 fn extended_unorm_blend(
     c: &ColorAttachmentDescriptor,
+    crowded: bool,
     p: &DeviceProfile,
 ) -> Option<ExtendedUnormBlend> {
     use metal::ColorWriteMask as M;
@@ -764,12 +775,17 @@ fn extended_unorm_blend(
         || metal::format::second_plane(c.pixel_format).is_some();
     let channels = if alpha { rgb.union(M::ALPHA) } else { rgb };
     let masked = (c.write_mask & channels).is_empty();
-    (!masked || !blends_in_function(c.pixel_format, &blend, p)).then_some(blend)
+    (!masked || !blends_in_function(c.pixel_format, &blend, crowded, p)).then_some(blend)
 }
 
-/// Whether this attachment blends by more than storing its source as it is, on `p`.
-pub(crate) fn extended_unorm_blended(c: &ColorAttachmentDescriptor, p: &DeviceProfile) -> bool {
-    extended_unorm_blend(c, p).is_some_and(|b| !b.stores_source(c.pixel_format))
+/// Whether this attachment blends by more than storing its source as it is, on `p`, `crowded` as
+/// `color_form`'s.
+pub(crate) fn extended_unorm_blended(
+    c: &ColorAttachmentDescriptor,
+    crowded: bool,
+    p: &DeviceProfile,
+) -> bool {
+    extended_unorm_blend(c, crowded, p).is_some_and(|b| !b.stores_source(c.pixel_format))
 }
 
 /// The word view through which profile `p`'s device renders color attachment `index` of a
@@ -851,13 +867,14 @@ pub(crate) fn add_plane_inputs(inputs: &mut crate::pipeline::LoweringInputs) {
 /// blend no Vulkan state gives has none; link refuses its pipeline.
 fn second_output_lanes(
     c: &ColorAttachmentDescriptor,
+    crowded: bool,
     p: &DeviceProfile,
 ) -> Option<[FactorLane; 4]> {
     if metal::format::extended_unorm(c.pixel_format) {
-        if !extended_unorm_blended(c, p) {
+        if !extended_unorm_blended(c, crowded, p) {
             return None;
         }
-        return crate::pipeline::extended_blend::extended_blend(c, p)
+        return crate::pipeline::extended_blend::extended_blend(c, p, crowded)
             .ok()??
             .lanes;
     }

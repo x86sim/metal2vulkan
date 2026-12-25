@@ -1070,7 +1070,7 @@ codec_struct! {
     WordField { shift, bits }
     HeldColor { rules, form, factors }
     ExtendedRangeColor { form, blended, nearest_even }
-    ExtendedUnormColor { pixel_format, blend, plane, exchanged }
+    ExtendedUnormColor { pixel_format, blend, plane, exchanged, no_second_output }
     ExtendedUnormBlend {
         source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha,
         alpha_operation,

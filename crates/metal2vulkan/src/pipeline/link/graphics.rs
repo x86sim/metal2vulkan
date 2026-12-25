@@ -424,9 +424,15 @@ pub fn graphics_state(
                     if metal::format::extended_unorm(a.pixel_format) {
                         use vk::ColorComponentFlags as C;
                         let written_here = written.contains(&(index as u32));
-                        let blend = match written_here && color_writes::extended_unorm_blended(a, p)
+                        let crowded = crate::pipeline::extended_blend::no_second_output(
+                            &r.color_attachments,
+                            index as u32,
+                            p,
+                        );
+                        let blend = match written_here
+                            && color_writes::extended_unorm_blended(a, crowded, p)
                         {
-                            true => crate::pipeline::extended_blend::extended_blend(a, p)?,
+                            true => crate::pipeline::extended_blend::extended_blend(a, p, crowded)?,
                             false => None,
                         };
                         let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);

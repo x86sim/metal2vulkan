@@ -871,6 +871,11 @@ pub struct ExtendedUnormColor {
     /// function writes the two exchanged.
     #[cfg_attr(feature = "serde", serde(default))]
     pub exchanged: bool,
+    /// The pipeline's colors leave no room for a second output at this attachment
+    /// (`pipeline::extended_blend::no_second_output`), so a blend that would read one the
+    /// function adds is the function's own (`pipeline::extended_blend::takes_shader_blend`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub no_second_output: bool,
 }
 
 impl ExtendedUnormColor {
@@ -881,6 +886,7 @@ impl ExtendedUnormColor {
             blend: None,
             plane: None,
             exchanged: false,
+            no_second_output: false,
         }
     }
 
