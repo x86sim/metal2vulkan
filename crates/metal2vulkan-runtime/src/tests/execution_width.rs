@@ -3,20 +3,14 @@
 //! own, `air.thread_execution_width`, where a later one states it as `air.threads_per_simdgroup`.
 //! The kernel here is what Apple's compiler writes for `-std=macos-metal2.4`, a `ushort` parameter;
 //! its state is made, and every thread reads 32, the width of Metal's SIMD-group.
-//!
-//! `llvm-as` assembles the kernel; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
+    use crate::tests::command::on_device::{dispatched, each_device};
     use crate::tests::compute::on_device::words;
-    use crate::tests::labels::Label;
     use crate::tests::no_constexpr_samplers;
-    use crate::{
-        ComputePipelineDescriptor, DispatchType, FunctionDescriptor, Library, MemoryClass,
-        StageSource,
-    };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use crate::{ComputePipelineDescriptor, FunctionDescriptor, Library, MemoryClass, StageSource};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The threads, each writing the word of its index.
     const THREADS: u32 = 64;
@@ -47,36 +41,22 @@ entry:
 
     #[test]
     fn every_device_answers_the_width_an_older_language_version_names() {
-        let bitcode = match llvm_assemble_text(KERNEL) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                println!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("execution_width: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(KERNEL);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("execution_width").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
-        each_device(Label::ExecutionWidth, |name, _, device| {
+        each_device(|name, _, device| {
             let state = (device.new_compute_pipeline_state(&descriptor, no_constexpr_samplers))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let length = u64::from(THREADS) * 4;
             let block = (device.take_block(MemoryClass::Shared, length)).expect("a Shared block");
             let out = (device.new_buffer(block.id, 0, length, None)).expect("the output");
-            let queue = device.new_command_queue(1).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder =
-                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-            encoder.set_compute_pipeline_state(&state).expect("a state");
-            encoder.set_buffer(Some(&out), 0, 0).expect("the output");
-            (encoder.dispatch_threads([THREADS, 1, 1], [THREADS, 1, 1])).expect("a dispatch");
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            dispatched(name, &device, &state, |encoder| {
+                encoder.set_buffer(Some(&out), 0, 0)?;
+                encoder.dispatch_threads([THREADS, 1, 1], [THREADS, 1, 1])
+            });
             assert_eq!(words(&out), [32; THREADS as usize], "{name}: the width");
         });
     }

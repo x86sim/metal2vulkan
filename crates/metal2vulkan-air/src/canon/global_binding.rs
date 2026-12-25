@@ -99,12 +99,15 @@ fn bound<'b>(
 /// (see the module), returning the new body and the parameters added for them (none, and `body`
 /// unchanged, when it loads none).
 pub(super) fn expand(
-    body: Body,
+    mut body: Body,
     parts: &mut ModuleParts,
     ep: &EntryPoint,
     bindings: &[GlobalBinding],
     m: &mut Meter,
 ) -> Result<(Body, Vec<ParamBinding>), Error> {
+    if bindings.is_empty() {
+        return Ok((body, Vec::new()));
+    }
     // The parameters to add, in the order the body first loads them: one per role and type.
     let mut added: Vec<(&GlobalBinding, TypeId)> = Vec::new();
     let mut loads = false;
@@ -134,7 +137,7 @@ pub(super) fn expand(
             first.checked_add(u32::try_from(at).ok()?)
         })
     };
-    let out = scoped(m, |m, held| {
+    scoped(m, |m, held| {
         let mut edit = BodyEdit::keep_all(&body, m, held)?;
         for (i, inst) in body.insts.iter() {
             m.tick(1)?;
@@ -142,9 +145,8 @@ pub(super) fn expand(
                 edit.replace(i, Value::Arg(ArgIdx::new(p)));
             }
         }
-        apply(&body, &edit, &|c| c, m)
+        apply(&mut body, &edit, &|c| c, m)
     })?;
-    body.release(m);
     let params = added
         .iter()
         .zip(first..)
@@ -157,7 +159,7 @@ pub(super) fn expand(
             name: b.name.clone(),
         })
         .collect();
-    Ok((out, params))
+    Ok((body, params))
 }
 
 /// Whether bindings `a` and `b` bind one argument: one role and one type.

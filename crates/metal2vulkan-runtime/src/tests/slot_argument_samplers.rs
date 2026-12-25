@@ -8,19 +8,17 @@
 //! state bound at sampler slot 0, and `sas_fragment_chosen` through the argument buffer's sampler,
 //! the upper half of texture 0 and the lower half of texture 1. The first two are one sample, bit
 //! for bit. The conformance case `slot-argument-samplers` holds the kernels' forms against Metal.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, run, state, target, Buffers, SIDE,
+        descriptor, examples, floats, library, pass, put, read, state, target, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{
-        Device, Error, FunctionDescriptor, HostBytes, IndexClass, PixelFormat, PrimitiveType,
-        Region, SamplerDescriptor, SamplerMinMagFilter, SamplerMipFilter, StageSource, StorageMode,
+        Device, Error, FunctionDescriptor, IndexClass, PixelFormat, PrimitiveType,
+        SamplerDescriptor, SamplerMinMagFilter, SamplerMipFilter, StageSource, StorageMode,
         Texture, TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan_devtools::engine_dir;
@@ -49,33 +47,18 @@ mod on_device {
                     [(RED * level) as u8, green as u8, (255 * n) as u8, 255]
                 })
                 .collect();
-            let whole = Region {
-                origin: [0; 3],
-                size: [side, side, 1],
-            };
-            let row = u64::from(side) * 4;
-            (texture.replace_region(
-                whole,
-                level,
-                0,
-                HostBytes::from(&bytes[..]),
-                row,
-                row * u64::from(side),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: level {level}: {error}"));
+            put(&texture, level, 0, &bytes);
         }
         texture
     }
 
     #[test]
     fn every_device_samples_a_slots_texture_through_an_argument_buffers_sampler() {
-        let (Some(examples), Some(functions)) = (
+        let (examples, functions) = (
             examples(),
             library(&engine_dir().join("sas_slot_argument_sampler.ll")),
-        ) else {
-            return;
-        };
-        each_device(Label::SlotArgumentSamplers, |name, _, device| {
+        );
+        each_device(|name, _, device| {
             let _grants =
                 [(IndexClass::Texture, 1, 2), (IndexClass::Sampler, 1, 1)].map(|(class, at, n)| {
                     (device.grant_indices(class, at, n))
@@ -125,7 +108,7 @@ mod on_device {
                 }
                 ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 read(&color, 4)
             };
             let slot = drawn("sas_fragment_slot");

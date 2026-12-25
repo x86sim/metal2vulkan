@@ -17,21 +17,6 @@
 //!   the feedback loop or the target's shadow records none, the move's or the copy's own barrier
 //!   ordering every earlier command and taking the target from home; nor does an encoder that
 //!   begins no rendering, which moves nothing home either.
-//! - `Metrics::repeated_state_sets`: the viewport, scissor, cull, winding, stencil reference and
-//!   blend colour setters' calls that set the value the encoder holds.
-//! - `Metrics::renderings_not_begun`: an encoder with no draw begins its rendering only for a
-//!   clear, a resolve or a visibility result query (each once), a colour's, a multisample
-//!   colour's and a depth and stencil target's, a loaded depth beside a cleared stencil among
-//!   them, each texel read back; one that loads and stores, or does not care to store, begins
-//!   none.
-//! - `Metrics::over_copies_before_clears`: of a render target over a buffer in an image of its
-//!   own, none before a pass whose load writes it whole (`Clear` or `DontCare`), at its first use
-//!   in a submission or after a write of its buffer, each `Metrics::over_copies` counted and the
-//!   buffer's texels read back; and of an `RGB10A8_2P_XR10` texture over a surface's two planes,
-//!   each in an image of its own, of render-target usage with shader-read usage and without it,
-//!   none into its alpha plane before a pass that clears it whole, and both planes' before a pass
-//!   that clears part of it; the alpha plane is the texture's element of set 2 only where shaders
-//!   read it.
 //! - `Metrics::over_copies` of a pass and the reads after it, each in a command buffer of its own
 //!   and all in one submission, over a Shared, a Private and a Managed buffer (with one copy and
 //!   with two): a target cleared whole takes no copy in, for the reads neither, though its store
@@ -39,29 +24,29 @@
 //!   every read finds the texels it is owed. So too of a blit into the texture, from a texture or
 //!   a buffer, whole or in part.
 //!
-//! `examples/runtime_examples`' `own_pixel_fragment` reads its texture at the fragment's own
-//! pixel and `colored_fragment` writes the vertices' colour. `llvm-as` assembles them; without it
-//! the tests that draw skip visibly.
+//! And of an encoder of one draw, the walks of its pass's attachments (`crate::pass::TARGET_WALKS`).
+//!
+//! `examples/runtime_examples`' `own_pixel_fragment` reads its texture at the fragment's own pixel
+//! and `colored_fragment` writes the vertices' colour.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::{
-        each_device, each_device_in_both_forms, finished, BODY_RUN,
+        each_device, each_device_in_both_forms, finished, ran, BODY_RUN,
     };
     use crate::tests::draw::on_device::{
-        descriptor, examples, read, readable, run, state, target, texels, vertices, Buffers, BLACK,
-        BLUE, GREEN, SIDE,
+        bytes_of, descriptor, examples, pass_of, put, read, readable, state, target, texels,
+        vertices, Buffers, BLACK, BLUE, GREEN, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::tests::managed::on_device::new_managed;
     use crate::texture::TextureObject;
     use crate::{
-        BlitOption, Buffer, BufferLayout, ClearColor, CommandBuffer, CullMode, Device, Error,
-        HostBytes, IndexClass, LoadAction, MemoryClass, Metrics, PixelFormat, PrimitiveType,
-        Region, RenderPassDescriptor, RenderPipelineState, ScissorRect, StorageMode, StoreAction,
-        Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage, Viewport,
-        VisibilityResultMode, Winding, YCbCrMatrix, YCbCrRange,
+        BlitOption, BufferLayout, ClearColor, CommandBuffer, CullMode, Device, Error, IndexClass,
+        LoadAction, MemoryClass, Metrics, PixelFormat, PrimitiveType, RenderPassDescriptor,
+        RenderPipelineState, ScissorRect, StorageMode, StoreAction, Texture, TextureDescriptor,
+        TexturePlace, TextureType, TextureUsage, Viewport, VisibilityResultMode, Winding,
+        YCbCrMatrix, YCbCrRange,
     };
 
     /// `d`'s render command encoder on `command_buffer`, ended with nothing encoded.
@@ -71,27 +56,10 @@ mod on_device {
             .end_encoding();
     }
 
-    /// A pass of `color` that loads it by `load` and stores it.
-    fn pass_of(color: &Texture, load: LoadAction) -> RenderPassDescriptor {
-        let mut d = RenderPassDescriptor::default();
-        let c = &mut d.color_attachments[0];
-        c.texture = Some(color.clone());
-        c.load_action = load;
-        c.store_action = StoreAction::Store;
-        d
-    }
-
     /// `texture`'s `SIDE` by `SIDE` texels, each `texel`.
     fn fill(texture: &Texture, texel: [u8; 4]) {
         let bytes = texel.repeat((SIDE * SIDE) as usize);
-        let region = Region {
-            origin: [0; 3],
-            size: [SIDE, SIDE, 1],
-        };
-        let row = u64::from(SIDE * 4);
-        let image = row * u64::from(SIDE);
-        (texture.replace_region(region, 0, 0, HostBytes::from(&bytes[..]), row, image))
-            .expect("replace_region");
+        put(texture, 0, 0, &bytes);
     }
 
     /// `SIDE` by `SIDE` texels, each `texel`.
@@ -115,14 +83,11 @@ mod on_device {
     /// pass's texels are compared, and each device prints its form.
     #[test]
     fn every_device_counts_the_renderings_an_encoder_ends_before_its_first_draw() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
-        let label = Label::PassCountsFirstDraw;
-        each_device(label, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let plain = state(name, &device, &plain);
@@ -136,7 +101,7 @@ mod on_device {
             // The upload that moves the new target to its home layout, in a submission apart.
             let upload = queue.command_buffer().expect("a command buffer");
             (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
-            run(name, &upload);
+            ran(name, &upload);
             let counters = device.counters();
             settled(&device);
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -154,7 +119,7 @@ mod on_device {
                     ok(encoder.draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0));
                 }
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
             };
             let counts = |from: &Metrics, to: &Metrics| {
                 [
@@ -194,7 +159,12 @@ mod on_device {
             // A draw, then one that reads the target.
             encode(LoadAction::Load, &[(&plain, 3), (&own, 0)]);
             let after = counters.metrics();
-            let ends = u64::from(!in_place || device.core().separate_input_stores);
+            let ends = u64::from(
+                !in_place
+                    || device
+                        .core()
+                        .has_bug(crate::floor::DriverBug::InputAttachmentReads),
+            );
             assert_eq!(
                 counts(&before, &cleared),
                 [u64::from(looped); 2],
@@ -214,8 +184,6 @@ mod on_device {
                  renderings ended, and of them before its first draw"
             );
             let [interrupts, empty] = counts(&before, &after);
-            println!("M2V-MATRIX metric {label}/rendering_interrupts {interrupts}");
-            println!("M2V-MATRIX metric {label}/renderings_before_first_draw {empty}");
             println!(
                 "pass_counts: {name}: reads through {form}: {interrupts} renderings ended, \
                  {empty} before an encoder's first draw"
@@ -233,13 +201,10 @@ mod on_device {
     /// input attachment takes in its place. The texels are read back.
     #[test]
     fn every_device_records_no_first_barrier_where_a_copy_or_a_move_goes_ahead() {
-        let Some(library) = examples() else {
-            return;
-        };
-        let label = Label::PassCountsFirstBarrier;
-        each_device(label, |name, _, device| {
-            let looped = device.core().feedback_loop;
-            let unified = device.core().unified_layouts;
+        let library = examples();
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
+            let unified = device.core().capabilities.unified_layouts;
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let reading = match looped {
@@ -276,7 +241,7 @@ mod on_device {
                     ok(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
                 }
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let after = counters.metrics();
                 [
                     after.pass_start_barriers - before.pass_start_barriers,
@@ -296,7 +261,6 @@ mod on_device {
                  whose first draw reads its loaded target records {drawn:?} barriers (start, \
                  home, other), one without draws {empty:?}"
             );
-            println!("M2V-MATRIX metric {label}/pass_start_barriers {}", drawn[0]);
             let want = match looped {
                 true => [0, 1, 1],
                 false => [0, u64::from(!unified), 2],
@@ -305,13 +269,6 @@ mod on_device {
             assert_eq!(empty, [0; 3], "{name}: the pass without draws' barriers");
             drop(color);
         });
-    }
-
-    /// The bytes of a Shared buffer, as the host reads them.
-    fn bytes_of(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the buffer is alive, `length` bytes long, and no pending command reaches it.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
     }
 
     /// An encoder that ends with no draw begins its pass's rendering only where the rendering
@@ -325,8 +282,7 @@ mod on_device {
     /// pass writes its result, 0, over bytes of 0xff.
     #[test]
     fn every_device_begins_a_rendering_without_draws_only_where_it_owes_one() {
-        let label = Label::PassCountsNoDraw;
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let color = target(
                 &device,
                 PixelFormat::RGBA8Unorm,
@@ -380,7 +336,7 @@ mod on_device {
                         .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
                 }
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let after = counters.metrics();
                 [
                     after.renderings_not_begun - before.renderings_not_begun,
@@ -493,7 +449,7 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             }
             blit.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             assert_eq!(
                 bytes_of(&depths),
                 0.25f32.to_le_bytes().repeat(texels),
@@ -509,7 +465,6 @@ mod on_device {
                 vec![0u8; 8],
                 "{name}: the visibility result of a pass with no draw"
             );
-            println!("M2V-MATRIX metric {label}/renderings_not_begun {not_begun}");
             println!(
                 "pass_counts: {name}: {not_begun} of 8 encoders with no draw began no rendering"
             );
@@ -529,8 +484,7 @@ mod on_device {
     /// 12 of 20 calls.
     #[test]
     fn every_device_counts_setter_calls_that_set_the_value_the_encoder_holds() {
-        let label = Label::PassCountsRepeatedSets;
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let color = target(
                 &device,
                 PixelFormat::RGBA8Unorm,
@@ -587,13 +541,12 @@ mod on_device {
             encoder.set_scissor_rect(ScissorRect { x: 1, ..whole });
             encoder.set_cull_mode(CullMode::Front);
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let repeated = counters.metrics().repeated_state_sets - before.repeated_state_sets;
             assert_eq!(
                 repeated, 12,
                 "{name}: setter calls that set the value the encoder held"
             );
-            println!("M2V-MATRIX metric {label}/repeated_state_sets {repeated}");
             println!("pass_counts: {name}: {repeated} of 20 setter calls repeated the value held");
             drop(color);
         });
@@ -622,8 +575,7 @@ mod on_device {
     /// fill wrote its buffer, and the copy back at the end (1 copy).
     #[test]
     fn every_device_copies_nothing_into_a_target_its_pass_writes_whole() {
-        let label = Label::PassCountsOverCopies;
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let format = PixelFormat::RGBA8Unorm;
             let align = (device.minimum_linear_texture_alignment(format))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -666,7 +618,7 @@ mod on_device {
             let mut part = pass_of(&over, LoadAction::Clear);
             part.render_target_width = 8;
             encode(name, &command_buffer, &part);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let parted = counters.metrics();
             assert_eq!(
                 counted(&before, &parted),
@@ -683,7 +635,7 @@ mod on_device {
             fill(&command_buffer);
             encode(name, &command_buffer, &blue);
             encode(name, &command_buffer, &pass_of(&over, LoadAction::Load));
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let cleared = counters.metrics();
             assert_eq!(
                 counted(&parted, &cleared),
@@ -709,7 +661,7 @@ mod on_device {
             let mut undefined = pass_of(&over, LoadAction::DontCare);
             undefined.color_attachments[0].store_action = StoreAction::Store;
             encode(name, &command_buffer, &undefined);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             assert_eq!(
                 counted(&cleared, &after),
@@ -719,7 +671,6 @@ mod on_device {
             );
             let [clears, _, _] = counted(&before, &after);
             let copies = after.over_copies - before.over_copies;
-            println!("M2V-MATRIX metric {label}/over_copies_before_clears {clears}");
             println!(
                 "pass_counts: {name}: {clears} copies in before a whole clear, of {copies} copies"
             );
@@ -802,7 +753,7 @@ mod on_device {
         (blit.copy_from_buffer(&red_bytes, packed, all, &red_texture, origin))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         blit.end_encoding();
-        run(name, &filled);
+        ran(name, &filled);
         let mut kept = Vec::new();
         let mut counts = Vec::new();
         for (index, &(what, does, copies_in)) in (first..).zip(cases) {
@@ -969,9 +920,9 @@ mod on_device {
 
     /// [`written_in_one_submission`] of `cases` under `label`, over a buffer of each storage mode,
     /// in both forms of a Managed buffer: every case makes the copies it is owed.
-    fn copies_owed(label: Label, cases: &[Written<'_>]) {
+    fn copies_owed(cases: &[Written<'_>]) {
         let mut wrong = Vec::new();
-        each_device_in_both_forms(label, |name, _, device| {
+        each_device_in_both_forms(|name, _, device| {
             let modes = [
                 StorageMode::Shared,
                 StorageMode::Private,
@@ -1003,15 +954,12 @@ mod on_device {
         const fn clears(whole: bool, stores: bool) -> Does {
             Clears { whole, stores }
         }
-        copies_owed(
-            Label::PassCountsClearedBefore,
-            &[
-                ("cleared whole", &[clears(true, true), Reads], 0),
-                ("cleared, not stored", &[clears(true, false), Reads], 0),
-                ("cleared in part", &[clears(false, true), Reads], 1),
-                ("read first", &[Reads, clears(true, true), Reads], 1),
-            ],
-        );
+        copies_owed(&[
+            ("cleared whole", &[clears(true, true), Reads], 0),
+            ("cleared, not stored", &[clears(true, false), Reads], 0),
+            ("cleared in part", &[clears(false, true), Reads], 1),
+            ("read first", &[Reads, clears(true, true), Reads], 1),
+        ]);
     }
 
     /// A texture a blit writes whole, from a texture or from a buffer, and later command buffers
@@ -1023,20 +971,17 @@ mod on_device {
         const fn blits(whole: bool, bytes: bool) -> Does {
             Blits { whole, bytes }
         }
-        copies_owed(
-            Label::PassCountsBlittedBefore,
-            &[
-                ("a texture's blit whole", &[blits(true, false), Reads], 0),
-                ("a buffer's blit whole", &[blits(true, true), Reads], 0),
-                ("a texture's blit in part", &[blits(false, false), Reads], 1),
-                ("a buffer's blit in part", &[blits(false, true), Reads], 1),
-                (
-                    "a read, then a blit",
-                    &[Reads, blits(true, false), Reads],
-                    1,
-                ),
-            ],
-        );
+        copies_owed(&[
+            ("a texture's blit whole", &[blits(true, false), Reads], 0),
+            ("a buffer's blit whole", &[blits(true, true), Reads], 0),
+            ("a texture's blit in part", &[blits(false, false), Reads], 1),
+            ("a buffer's blit in part", &[blits(false, true), Reads], 1),
+            (
+                "a read, then a blit",
+                &[Reads, blits(true, false), Reads],
+                1,
+            ),
+        ]);
     }
 
     /// A texture of `RGB10A8_2P_XR10` over a surface's two planes (`Buffer::new_ycbcr_texture`), of
@@ -1045,20 +990,14 @@ mod on_device {
     /// [`alpha_plane_copies`] counts it.
     #[test]
     fn every_device_copies_no_alpha_plane_into_a_two_plane_target_its_pass_writes_whole() {
-        alpha_plane_copies(
-            Label::PassCountsAlphaPlane,
-            TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ,
-        );
+        alpha_plane_copies(TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ);
     }
 
     /// The same texture of render-target usage alone, which no shader reads here: its passes copy
     /// as the shader-read target's do ([`alpha_plane_copies`]).
     #[test]
     fn every_device_copies_no_alpha_plane_into_a_two_plane_target_shaders_do_not_read() {
-        alpha_plane_copies(
-            Label::PassCountsAlphaPlaneUnread,
-            TextureUsage::RENDER_TARGET,
-        );
+        alpha_plane_copies(TextureUsage::RENDER_TARGET);
     }
 
     /// Under `label`, on every device, a texture of `RGB10A8_2P_XR10` over a surface's two planes
@@ -1075,9 +1014,9 @@ mod on_device {
     /// planes that shaders read where its usage has `ShaderRead`, and one of render-target usage
     /// alone not while no encoder declares a read of it (`Gauges::two_plane_textures` rises by one,
     /// or by none).
-    fn alpha_plane_copies(label: Label, usage: TextureUsage) {
+    fn alpha_plane_copies(usage: TextureUsage) {
         use metal2vulkan::metal::format::ExtendedRange;
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let two = PixelFormat::RGB10A82PXR10;
             let align = |format| {
                 (device.minimum_linear_texture_alignment(format))
@@ -1164,7 +1103,7 @@ mod on_device {
             let command_buffer = queue.command_buffer().expect("a command buffer");
             fill(&command_buffer);
             encode(name, &command_buffer, &blue);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let whole = counters.metrics();
             assert_eq!(
                 counted(&before, &whole),
@@ -1179,7 +1118,7 @@ mod on_device {
             let mut part = blue.clone();
             part.render_target_width = 8;
             encode(name, &command_buffer, &part);
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let parted = counters.metrics();
             assert_eq!(
                 counted(&whole, &parted),
@@ -1214,7 +1153,7 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: the blit: {error}"));
             blit.end_encoding();
             encode(name, &command_buffer, &pass_of(&surfaced, LoadAction::Load));
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let blitted = counters.metrics();
             assert_eq!(
                 counted(&parted, &blitted),
@@ -1250,12 +1189,9 @@ mod on_device {
     /// the draw's copy back took the pass's.
     #[test]
     fn every_device_begins_twice_only_for_a_first_draws_copy_of_what_its_load_clears() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        let label = Label::PassCountsCopyFirst;
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let format = PixelFormat::RGBA8Unorm;
             let align = (device.minimum_linear_texture_alignment(format))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -1306,8 +1242,8 @@ mod on_device {
                 ok(encoder.set_vertex_buffer(Some(&buffer), 0, 1));
                 ok(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
                 encoder.end_encoding();
-                let after = counters.metrics();
-                run(name, &command_buffer);
+                let after = command_buffer.metrics_for_test();
+                ran(name, &command_buffer);
                 let counts = [
                     after.rendering_interrupts - before.rendering_interrupts,
                     after.renderings_before_first_draw - before.renderings_before_first_draw,
@@ -1339,10 +1275,6 @@ mod on_device {
                  and copied back"
             );
             println!(
-                "M2V-MATRIX metric {label}/renderings_before_first_draw {}",
-                cleared[1]
-            );
-            println!(
                 "pass_counts: {name}: a first draw's copy back of its target: {} renderings ended \
                  before it after a load, {} after a clear",
                 loaded[1], cleared[1]
@@ -1358,12 +1290,9 @@ mod on_device {
     /// `Boolean` result is not 0.
     #[test]
     fn every_device_begins_once_for_a_visibility_query_before_its_first_draw() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        let label = Label::PassCountsQueryFirst;
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let color = target(
                 &device,
                 PixelFormat::RGBA8Unorm,
@@ -1389,8 +1318,8 @@ mod on_device {
             ok(encoder.set_vertex_buffer(Some(&colors), 0, 1));
             ok(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
             encoder.end_encoding();
-            let after = counters.metrics();
-            run(name, &command_buffer);
+            let after = command_buffer.metrics_for_test();
+            ran(name, &command_buffer);
             let counts = [
                 after.rendering_interrupts - before.rendering_interrupts,
                 after.renderings_before_first_draw - before.renderings_before_first_draw,
@@ -1408,15 +1337,89 @@ mod on_device {
                 "{name}: the Boolean result of a draw over the whole target"
             );
             println!(
-                "M2V-MATRIX metric {label}/rendering_interrupts {}",
-                counts[0]
-            );
-            println!(
                 "pass_counts: {name}: a visibility query before the first draw: {} renderings \
                  ended",
                 counts[0]
             );
             drop((color, results, queue));
+        });
+    }
+
+    /// The walks of a pass's attachments ([`Pass::targets`](crate::pass::Pass::targets)) that an
+    /// encoder of one draw makes from its making to its end, over a target the pass holds in its
+    /// home layout, on a device where no texture over a Managed buffer's device copy lives: two of
+    /// the pass's checks (its samples and its extent), four of the encoder's making (the copies
+    /// owed before the pass, what the command buffer keeps, the marks of what the pass writes, the
+    /// copies back it owes) and its end's.
+    const WALKS: u64 = 7;
+
+    /// An encoder of one draw walks its pass's attachments [`WALKS`] times: its first barrier walks
+    /// them only where one has to leave its home layout (`Metrics::home_moves`), one time more,
+    /// and its making looks for a texture over a Managed buffer's device copy only while one lives.
+    /// Where a pass through render pass objects begins without its inputs
+    /// (`DriverBug::InputAttachmentReads`), choosing so walks them once more.
+    ///
+    /// Over a target that is only rendered to and over one a shader reads too, the third pass of
+    /// each, whose lists have their room.
+    #[test]
+    fn every_device_walks_a_pass_s_attachments_only_for_what_they_owe() {
+        let library = examples();
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device(|name, _, device| {
+            (device.grant_indices(IndexClass::Texture, 4096, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let plain = state(name, &device, &plain);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let rendered = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let read = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            for (what, color) in [("rendered to", &rendered), ("read too", &read)] {
+                let mut last = (0, 0);
+                for _ in 0..3 {
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    let before = device.counters().metrics().home_moves;
+                    let walks = || crate::pass::TARGET_WALKS.with(std::cell::Cell::get);
+                    let from = walks();
+                    let d = pass_of(color, LoadAction::Clear);
+                    let mut encoder = (command_buffer.render_command_encoder(&d))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    ok(encoder.set_render_pipeline_state(&plain));
+                    ok(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                    ok(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                    ok(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+                    encoder.end_encoding();
+                    // Whatever comes next but another pass of these attachments ends the rendering
+                    // the encoder's end left open (`crate::joined`), with its end's walk.
+                    let next = command_buffer.compute_command_encoder(crate::DispatchType::Serial);
+                    next.expect("a compute encoder").end_encoding();
+                    let walked = walks() - from;
+                    last = (
+                        walked,
+                        command_buffer.metrics_for_test().home_moves - before,
+                    );
+                    ran(name, &command_buffer);
+                }
+                let (walked, moved) = last;
+                println!(
+                    "pass_counts: {name}: a target {what}: {walked} walks of the attachments, \
+                     {moved} moves of home"
+                );
+                let bug = crate::floor::DriverBug::InputAttachmentReads;
+                let core = device.core();
+                let chooses = !core.capabilities.feedback_loop && core.has_bug(bug);
+                assert_eq!(
+                    walked,
+                    WALKS + u64::from(moved > 0) + u64::from(chooses),
+                    "{name}: a target {what}: the walks of the attachments, {moved} moves of home"
+                );
+            }
+            drop((rendered, read, queue));
         });
     }
 }

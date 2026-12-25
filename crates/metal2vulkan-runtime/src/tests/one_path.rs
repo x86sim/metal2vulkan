@@ -97,7 +97,7 @@ const ALLOWED: &[(&str, &str)] = &[
     // Unified memory, decided by Vulkan's device type alone (rule 2).
     (
         "metal2vulkan-runtime/src/device.rs",
-        "properties.properties.device_type,",
+        "properties.device_type,",
     ),
     (
         "metal2vulkan-runtime/src/device.rs",
@@ -147,7 +147,16 @@ const ALLOWED: &[(&str, &str)] = &[
         "[ids.device_uuid, ids.driver_uuid]",
     ),
     // A replay's identity: a block's capture is taken again only on the device and driver that made
-    // it, compared with this device's own and with nothing else.
+    // it, compared with this device's own and with nothing else. The device's making hands the two
+    // UUIDs of its one read of the properties to it.
+    (
+        "metal2vulkan-runtime/src/device.rs",
+        "vulkan11.device_uuid,",
+    ),
+    (
+        "metal2vulkan-runtime/src/device.rs",
+        "vulkan11.driver_uuid,",
+    ),
     (
         "metal2vulkan-runtime/src/replay.rs",
         "bytes.extend([of.vendor_id, of.device_id].map(u32::to_le_bytes).concat());",
@@ -264,10 +273,6 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "metal2vulkan/src/spv.rs",
         "HitObjectGetShaderBindingTableRecordIndexEXT = 5348,",
-    ),
-    (
-        "metal2vulkan/src/spv.rs",
-        "5348 => Self::HitObjectGetShaderBindingTableRecordIndexEXT,",
     ),
     ("metal2vulkan/src/spv.rs", "PhysicalStorageBuffer64 = 5348,"),
 ];

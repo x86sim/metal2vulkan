@@ -11,7 +11,8 @@
 # directory and the Vulkan ICD come from RUSTFLAGS, CARGO_TARGET_DIR and VK_DRIVER_FILES, as for
 # the other device tests. NEXTEST_ARGS, where given, replace
 # `--release -p metal2vulkan-runtime --all-features`: for one, `--archive-file X --workspace-remap
-# DIR` for an archive of a release build. The lock budget's tests (`--cfg m2v_gpu` alone) count the
+# DIR` for an archive of an optimised build, on lavapipe one of the profile `budgets`
+# (`.cargo/config.toml`). The lock budget's tests (`--cfg m2v_gpu` alone) count the
 # event M2V_LOCK_EVENT names (crates/metal2vulkan-runtime/src/tests/locks.rs).
 #
 # A budget test measures only in an optimised build, with its counter open: otherwise it prints
@@ -23,23 +24,39 @@
 # measured or a not-offered line (nextest indents a test's output, so the lines are read past leading
 # blanks). Its last line is `INSTRUCTIONS-GATE PASS: ...` or `INSTRUCTIONS-GATE FAIL: ...`, with the counts,
 # and it exits 0 only on PASS. A new budget test joins the list below in the commit that adds it.
+#
+# The counts are the test program's: the library compiled with its tests in one program, where the
+# compiler inlines and places code by what the program holds. In release's default codegen units a
+# count moves at commits that change no function on its path: a small draw's by 14 at one. The
+# profile `budgets` compiles the runtime in one unit, where that commit left the small draw's count
+# as it was; a small draw's row may still move by up to 26, and a commit's capture and a segment's
+# encoding by 1 in 100. Before a moved count is laid to a commit, compare the library's own code at
+# the commit and before it, a few minutes each: with CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1,
+# `cargo rustc --release -p metal2vulkan-runtime --lib --all-features -- --emit=asm=FILE`, and
+# each function's instructions and calls in the two files.
 set -uo pipefail
 
 tests=(
   every_device_dispatches_twelve_slots_within_the_instruction_budget
   every_device_dispatches_after_its_own_set_bytes_within_the_instruction_budget
   every_device_dispatches_a_network_s_layers_within_the_instruction_budget
+  every_device_encodes_an_encoder_of_one_dispatch_within_the_instruction_budget
+  every_device_encodes_a_dispatch_of_its_own_state_and_buffers_within_the_instruction_budget
+  every_device_dispatches_through_addresses_past_its_declarations_at_no_cost
   every_device_orders_a_command_buffer_s_first_dispatch_at_no_cost
   every_device_counts_no_instructions_for_a_stage_in_region_a_kernel_does_not_read
   every_device_counts_a_patch_draw_s_instructions
   every_device_draws_stream_shaped_encoders_within_the_instruction_budget
   every_device_draws_small_draws_within_the_instruction_budget
   every_device_draws_small_draws_of_managed_buffers_within_the_instruction_budget
+  every_device_draws_through_an_address_past_many_declarations_at_no_cost
+  every_device_draws_with_two_states_in_turn_within_the_instruction_budget
   every_device_encodes_a_segment_within_the_instruction_budget
   every_device_cuts_a_pass_within_the_instruction_budget
   every_device_sets_and_draws_with_a_four_two_two_texture_alive_within_the_instruction_budget
   every_device_draws_and_dispatches_past_kept_textures_over_buffers_at_no_cost
   every_device_writes_past_many_written_buffers_at_no_cost
+  every_device_copies_between_many_buffers_at_no_cost
   every_device_tracks_writes_while_a_texture_over_a_buffer_lives_at_little_cost
   every_gpu_adds_no_locked_instruction_per_dispatch
   every_gpu_adds_no_locked_instruction_per_draw
@@ -50,6 +67,7 @@ tests=(
   every_device_commits_a_capture_of_sixteen_buffers_within_the_instruction_budget
   every_device_records_a_call_with_two_pipelines_within_the_instruction_budget
   every_device_keeps_a_tiled_texture_owing_nothing_at_no_cost
+  every_device_finds_a_kernel_with_linked_functions_within_the_instruction_budget
   every_device_executes_past_many_idle_preprocess_regions_at_no_cost
 )
 filter="package(metal2vulkan-runtime) & test(/::($(IFS='|'; echo "${tests[*]}"))\$/)"

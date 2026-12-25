@@ -15,8 +15,6 @@
 //! of 16, each element at its own address. The variant a dispatch so bound runs
 //! (`LoweringInputs::word_bound_buffers`) claims and states 4 for those buffers, and answers
 //! Metal's words on the interpreter there, where the plain module traps.
-//!
-//! `llvm-as` assembles the fixture; without it the tests skip visibly.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,11 +25,10 @@ use crate::library::FunctionConstantValues;
 use crate::lower::dispatch::region_bytes;
 use crate::lower::select::LowerInputs;
 use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
     compile, compile_kept_with, compile_with, description, engine_dir, link_and_validate,
-    llvm_assemble, meter, specialized_entry, AssembleError,
+    llvm_assemble, meter, specialized_entry,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::testing::committed_profiles;
@@ -45,15 +42,8 @@ use metal2vulkan_devtools::vector_word_phases::{
 /// `MemoryAccess`'s `Aligned` bit.
 const ALIGNED: u32 = 0x2;
 
-fn bitcode() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{FIXTURE}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{FIXTURE}: {e:?}"),
-    }
+fn bitcode() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join(format!("{FIXTURE}.ll")))
 }
 
 /// The word the runtime pushes for a buffer slot's `SlotGuestBase` at `address` under the identity
@@ -180,9 +170,7 @@ pub(super) fn device_alignments(words: &[u32]) -> Vec<u32> {
 #[test]
 #[ignore = "x86Sim: 16-byte leaves no longer use uvec4 units (memory::leaf::VEC4_UNITS), which changes these outputs"]
 fn device_accesses_claim_at_most_the_proven_alignment() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     let profiles = identity_profiles();
     for stem in [
         "lavapipe",
@@ -221,7 +209,7 @@ fn device_accesses_claim_at_most_the_proven_alignment() {
                 Some(align),
                 "{what}: claimed {claimed:?}, proven {align}"
             );
-            // Both arguments state their alignment, which the binder holds their addresses to.
+            // Both arguments state their alignment, which the consumer holds their addresses to.
             let stated: Vec<u32> = (a.facts.iter())
                 .filter_map(|f| match f {
                     RuntimeFact::AddressAlignment { align, .. } => Some(*align),
@@ -238,9 +226,7 @@ fn device_accesses_claim_at_most_the_proven_alignment() {
 /// buffers, and no access traps on its `Aligned` operand.
 #[test]
 fn vector_accesses_answer_metal_at_every_word_phase() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     let before = inputs();
     for (stem, p) in identity_profiles()
         .iter()
@@ -310,9 +296,7 @@ fn word_bound() -> LowerInputs {
 /// arguments' alignment is 4 already, compiles to its plain module's words. Each module passes L3.
 #[test]
 fn a_word_bound_variant_claims_and_states_4() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     for (stem, p) in &identity_profiles() {
         let what = format!("{VEC16} word-bound on {stem}");
         let a =
@@ -349,9 +333,7 @@ fn a_word_bound_variant_claims_and_states_4() {
 /// address), so its plain module must leave Metal's words too.
 #[test]
 fn vec16_answers_metal_bound_at_a_multiple_of_4() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     let before = inputs();
     let (a_at, b_at) = VEC16_AT_WORDS;
     let want = answer_at(0, VEC16_AT_WORDS);
@@ -395,27 +377,19 @@ fn dispatch(
 ) -> Result<[Vec<u8>; 2], String> {
     let (a, plan, module) = compile_kept_with(bc, name, p, inputs).map_err(|e| e.to_string())?;
     assert!(a.interface.descriptors.is_empty(), "{name}: a descriptor");
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     let region = region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1]).expect("packs");
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            return Err(format!("{f:?} spilled"));
-        };
-        let o = offset as usize;
-        match f.field {
-            PushField::SlotGuestBase(s) => {
-                let (address, bind, _) = &buffers[s.index as usize];
-                push[o..o + 8].copy_from_slice(&slot_word(address + bind).to_le_bytes());
-            }
-            PushField::SlotBounds(s) => {
-                let (_, bind, bytes) = &buffers[s.index as usize];
-                push[o..o + 8].copy_from_slice(&bounds_word(bytes.len(), *bind));
-            }
-            PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO_UNMAPPED.to_le_bytes()),
-            PushField::DispatchRegion => push[o..o + 32].copy_from_slice(&region),
-            _ => return Err(format!("unexpected push field {f:?}")),
+    let push = super::identity_harness::push_block(&plan, |field| match field {
+        PushField::SlotGuestBase(s) => {
+            let (address, bind, _) = &buffers[s.index as usize];
+            Some(slot_word(address + bind).to_le_bytes().to_vec())
         }
-    }
+        PushField::SlotBounds(s) => {
+            let (_, bind, bytes) = &buffers[s.index as usize];
+            Some(bounds_word(bytes.len(), *bind).to_vec())
+        }
+        PushField::DispatchRegion => Some(region.to_vec()),
+        _ => None,
+    });
     let spec = BTreeMap::from(crate::pipeline::threadgroup_constants([THREADS, 1, 1]));
     let [first, second] = buffers;
     let res = Resources {

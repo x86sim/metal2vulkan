@@ -13,7 +13,7 @@ use super::*;
 use crate::lower::access::psb;
 use crate::lower::arith::legal::{f16_to_f64, f64_to_f16};
 use crate::memory::views;
-use crate::pipeline::sym::{ResourceKind, ResourceSlot};
+use crate::pipeline::testing::buffer_slot;
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::interp::{self, Buffer, Config, Resources};
 use crate::spirv::ir::{ExecMode, ExecModel, Type, TypedModule};
@@ -34,14 +34,6 @@ enum Elem {
 const DATA: u64 = 0x2000_0000;
 const ZERO: u64 = 0x3000_0000;
 
-fn kslot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 /// A compute module fetching `encoding` into `form`, checked, from the data at [`DATA`] bound at
 /// the bind offset of buffer 1's parameters (`index`, `base`, `stride`, bind offset, the data's
 /// length), writing each lane's bits to buffer 2.
@@ -58,13 +50,13 @@ fn module_from(
     offset: u32,
 ) -> TypedModule {
     let mut mb = ModuleBuilder::new();
-    let params = views::declare_at(&mut mb, kslot(1)).expect("params");
-    let out = views::declare_at(&mut mb, kslot(2)).expect("out");
+    let params = views::declare_at(&mut mb, buffer_slot(1)).expect("params");
+    let out = views::declare_at(&mut mb, buffer_slot(2)).expect("out");
     let void = mb.ty(Type::Void).expect("void");
     let mut f = mb.function(void).expect("function");
     let fb = &mut f;
     let p = |fb: &mut FunctionBuilder<'_>, i: u32| -> SValue {
-        let w = k32(fb, i).expect("k");
+        let w = fb.u32_value(i).expect("k");
         views::read_word(fb, params, w).expect("param")
     };
     let (index, base, stride, bind) = (p(fb, 0), p(fb, 1), p(fb, 2), p(fb, 3));
@@ -124,7 +116,7 @@ fn module_from(
         } else {
             x
         };
-        let w = k32(fb, i).expect("k");
+        let w = fb.u32_value(i).expect("k");
         let ptr = views::word_ptr(fb, out, w).expect("ptr");
         fb.store(ptr, x, MemAccess::default()).expect("store");
     }
@@ -150,14 +142,14 @@ fn run(m: &TypedModule, data: &[u8], params: [u32; 4], lanes: u8) -> Vec<u32> {
             bytes: data.to_vec(),
         },
         Buffer {
-            slot: Some(kslot(1)),
+            slot: Some(buffer_slot(1)),
             address: None,
             bytes: (params.iter().chain([&length]))
                 .flat_map(|w| w.to_le_bytes())
                 .collect(),
         },
         Buffer {
-            slot: Some(kslot(2)),
+            slot: Some(buffer_slot(2)),
             address: None,
             bytes: vec![0; 16],
         },

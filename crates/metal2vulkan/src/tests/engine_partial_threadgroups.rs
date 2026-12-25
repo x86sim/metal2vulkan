@@ -1,57 +1,23 @@
 //! A kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`), made
 //! with emulated simdgroups and over an imageblock slice write every invocation shares. No GPU is
 //! used.
-//!
-//! `llvm-as` assembles the kernels; a missing tool skips visibly.
-
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::budget::Budget;
 use crate::device::{Device, DeviceDescription};
 use crate::error::{Error, Feature, Unsupported};
 use crate::library::Library;
-use crate::pipeline::testing::{llvm_assemble, typed_module_with, AssembleError};
+use crate::pipeline::testing::{description, llvm_assemble_text, typed_module_with, HEADER};
 use crate::pipeline::{
     ComputePipeline, ComputePipelineDescriptor, FunctionDescriptor, LoweringInputs, StageSource,
 };
 use crate::spirv::ir::TypedModule;
 
-/// `text` assembled by `llvm-as`, or `None` (printed as skipped) where the tool is missing.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-binder-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
-}
-
 /// The device of the committed profile `stem`, its description changed by `tweak`.
 fn device(stem: &str, tweak: impl FnOnce(&mut DeviceDescription)) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let mut desc = description(stem).expect("description");
     tweak(&mut desc);
     Device::from_queries(desc).expect("device")
 }
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// `neighbour`: `a[t] = 3t + 1; threadgroup barrier; out[pos] = n << 24 | a[(t + 1) mod n] << 12 |
 /// simd_sum(t)`, `t` the thread's `thread_index_in_threadgroup` and `n` its threadgroup's
@@ -138,12 +104,8 @@ fn each_structure_the_variant_does_not_take_names_its_cause() {
     use crate::metal::PixelFormat;
     use crate::spirv::testing::committed_profiles;
     use std::collections::BTreeMap;
-    let Some(derivatives) = store_const_with("ptg-dfdx", &[DFDX], &[DFDX_DECL]) else {
-        return;
-    };
-    let Some(tile) = store_const_with("ptg-tile", &[], &[]) else {
-        return;
-    };
+    let derivatives = store_const_with(&[DFDX], &[DFDX_DECL]);
+    let tile = store_const_with(&[], &[]);
     let mut tile_inputs = LoweringInputs::new();
     tile_inputs.tile_attachments = Some(BTreeMap::from([(0, PixelFormat::RGBA8Unorm)]));
     let kernels = [
@@ -190,7 +152,6 @@ fn a_partial_threadgroup_s_shared_slice_holds_zero_past_its_threads() {
     use super::engine_imageblock::{fl, poisoned, shared_slice_kernel, texel, ORIGIN_GUARD};
     use crate::lower::dispatch::nonuniform_region_bytes;
     use crate::metal::PixelFormat;
-    use crate::pipeline::interface::PushLoc;
     use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
     use crate::spirv::interp::{run_with_images, Buffer, Config, Order, Resources};
     use crate::spirv::testing::committed_profiles;
@@ -198,9 +159,7 @@ fn a_partial_threadgroup_s_shared_slice_holds_zero_past_its_threads() {
     use std::collections::BTreeMap;
     const L: u32 = 4;
     const GRID: [u32; 2] = [6, 7];
-    let Some(bc) = assemble_text("shared_slice", &shared_slice_kernel("", ORIGIN_GUARD)) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&shared_slice_kernel("", ORIGIN_GUARD));
     let groups = GRID.map(|g| g.div_ceil(L));
     let extent = groups.map(|g| g * L);
     let region = nonuniform_region_bytes([0; 3], [GRID[0], GRID[1], 1], [L, L, 1]).expect("packs");
@@ -213,17 +172,10 @@ fn a_partial_threadgroup_s_shared_slice_holds_zero_past_its_threads() {
         inputs.partial_threadgroups = true;
         let (plan, m) = typed_module_with(&bc, "shared_slice", &p, &inputs)
             .unwrap_or_else(|e| panic!("{stem}: {e}"));
-        let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-        for f in &plan.push.fields {
-            match (f.field, f.loc) {
-                (PushField::DispatchRegion, PushLoc::Push { offset }) => {
-                    let o = offset as usize;
-                    push[o..o + 32].copy_from_slice(&region);
-                }
-                (field, _) if identity_harness::fills(field) => {}
-                other => panic!("{stem}: unexpected push field {other:?}"),
-            }
-        }
+        let push = super::identity_harness::push_block(&plan, |field| match field {
+            PushField::DispatchRegion => Some(region.to_vec()),
+            _ => None,
+        });
         let mut spec = BTreeMap::from(crate::pipeline::threadgroup_constants([L, L, 1]));
         spec.insert(SpecKey::ImageblockWidth, u64::from(L));
         spec.insert(SpecKey::ImageblockHeight, u64::from(L));
@@ -330,9 +282,7 @@ fn a_vote_word_past_the_shared_memory_limit_refuses_the_variant_naming_the_limit
     let dev = device("moltenvk-m3", |_| {});
     let mut inputs = LoweringInputs::new();
     inputs.partial_threadgroups = true;
-    let Some(full) = assemble_text("scan_full", &scan(8192)) else {
-        return;
-    };
+    let full = llvm_assemble_text(&scan(8192));
     match pipeline(&dev, &full, "scan", &inputs) {
         Err(Error::Unsupported(u)) => {
             assert_eq!(u.feature, Feature::PartialThreadgroups);
@@ -346,9 +296,7 @@ fn a_vote_word_past_the_shared_memory_limit_refuses_the_variant_naming_the_limit
         }
         other => panic!("32,768 bytes: {:?}", other.map(|_| ())),
     }
-    let Some(less) = assemble_text("scan_less", &scan(8188)) else {
-        return;
-    };
+    let less = llvm_assemble_text(&scan(8188));
     if let Err(error) = pipeline(&dev, &less, "scan", &inputs) {
         panic!("32,752 bytes: {error:?}");
     }

@@ -21,11 +21,9 @@
 //!
 //! On macOS each MoltenVK profile's module is also converted with `spirv-cross` under MoltenVK's
 //! options and compiled with `xcrun metal`, as MoltenVK's pipeline creation does
-//! (`moltenvk_msl_compile`); a missing tool skips visibly. `llvm-as` assembles the fixtures. No
-//! GPU is used.
+//! (`moltenvk_msl_compile`). No GPU is used.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use crate::device::{Device, DeviceDescription};
 use crate::error::Error;
@@ -37,34 +35,27 @@ use crate::pipeline::{FunctionDescriptor, LoweringInputs, RenderPipelineDescript
 use crate::spirv::testing::check_words_valid;
 use crate::Budget;
 
-const OP_ENTRY_POINT: u32 = 15;
-const OP_TYPE_BOOL: u32 = 20;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_ARRAY: u32 = 28;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_VARIABLE: u32 = 59;
-const OP_DECORATE: u32 = 71;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_END: u32 = 56;
+const OP_ENTRY_POINT: u32 = crate::spv::Op::EntryPoint as u32;
+const OP_TYPE_BOOL: u32 = crate::spv::Op::TypeBool as u32;
+const OP_TYPE_VECTOR: u32 = crate::spv::Op::TypeVector as u32;
+const OP_TYPE_ARRAY: u32 = crate::spv::Op::TypeArray as u32;
+const OP_TYPE_STRUCT: u32 = crate::spv::Op::TypeStruct as u32;
+const OP_VARIABLE: u32 = crate::spv::Op::Variable as u32;
+const OP_DECORATE: u32 = crate::spv::Op::Decorate as u32;
+const OP_FUNCTION: u32 = crate::spv::Op::Function as u32;
+const OP_FUNCTION_END: u32 = crate::spv::Op::FunctionEnd as u32;
 const DECORATION_BUILTIN: u32 = 11;
 const BUILTIN_SAMPLE_MASK: u32 = 20;
 const STORAGE_INPUT: u32 = 1;
-const OP_SELECT: u32 = 169;
+const OP_SELECT: u32 = crate::spv::Op::Select as u32;
 
-fn library(name: &str) -> Option<Library> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(Library::from_air(&b).expect("library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
+fn library(name: &str) -> Library {
+    Library::from_air(&llvm_assemble(&engine_dir().join(format!("{name}.ll")))).expect("library")
 }
 
 /// Every committed profile, by stem.
 fn devices() -> Vec<(String, Device)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out: Vec<(String, Device)> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.expect("profile directory entry").path())
@@ -190,9 +181,7 @@ fn compiles_as_moltenvk_msl(stem: &str, words: &[u32], what: &str) {
 /// as MoltenVK's MSL.
 #[test]
 fn a_bool_vector_member_is_held_as_words() {
-    let Some(lib) = library("stage_io_tail") else {
-        return;
-    };
+    let lib = library("stage_io_tail");
     for (stem, dev) in devices() {
         let f = FunctionDescriptor::new(lib.function("tail_vertex_bool").expect("vertex"));
         let c = match dev.compile_function(&f, &LoweringInputs::new(), &Budget::standard()) {
@@ -222,9 +211,7 @@ fn a_bool_vector_member_is_held_as_words() {
 /// MoltenVK profiles' modules compile as MoltenVK's MSL.
 #[test]
 fn only_the_entry_reads_the_coverage_of_a_looped_body() {
-    let Some(lib) = library("coverage_loop") else {
-        return;
-    };
+    let lib = library("coverage_loop");
     let mut looped = 0;
     for (stem, dev) in devices() {
         let what = format!("{stem} cov_loop_record at 4");
@@ -259,9 +246,7 @@ fn only_the_entry_reads_the_coverage_of_a_looped_body() {
 /// macOS compiles as MoltenVK's MSL.
 #[test]
 fn no_module_selects_between_arrays() {
-    let Some(lib) = library("sampling_tail") else {
-        return;
-    };
+    let lib = library("sampling_tail");
     let mut compiled = 0;
     for (stem, dev) in devices() {
         let kernel = lib.function("gather_dynamic_offset").expect("kernel");

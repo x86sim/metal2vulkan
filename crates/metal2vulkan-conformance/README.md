@@ -96,7 +96,8 @@ on each device, and repeats them until the device is 10 seconds old, eight devic
 answer that is not the case's first on that device fails the command and is printed with its site
 and the device's age. It compares with no recording, so a case that answers wrongly every time is
 the replay's to find, and it leaves out the sites whose known-gaps row lists several answers for
-the venue.
+the venue, the values a case leaves unchecked, and the cases whose answers vary by design
+(`Case::answers_vary`).
 
 ## The known-gaps ledger
 
@@ -253,6 +254,12 @@ the recording's message contains them. An unexercised leg documents nothing. So 
 explanation in the report, never a pass, and it cannot be made at all unless the validated leg
 really ran.
 
+**A case that faults the GPU ends the command.** The first command buffer of the native side that
+ends in a timeout, a page fault, a revoked queue or another fault of the GPU stops the process,
+which names the case and exits 86 (`src/gpu_fault.rs`): no second run of the case, no other leg of
+it and no case after it, so one mistake hangs the oracle's GPU once at most. An error a case asks
+for, such as a copy of a memoryless texture, is recorded as before.
+
 `record` takes the validated leg in a **child process** of the command, under `MTL_DEBUG_LAYER=1`
 with `MTL_DEBUG_LAYER_ERROR_MODE=nslog`. Two reasons, both measured rather than assumed:
 
@@ -269,25 +276,6 @@ host-specific.
 
 A Metal-less host reads the validated fact out of the recording like everything else, so the axis
 is as portable as the rest of a case.
-
-## Metal's times
-
-`conformance times` takes what each call of the selection costs on native Metal on this Mac and
-prints it. The figures gate nothing.
-
-```sh
-conformance times --runs 8                  # Metal's leg, print the table
-conformance times --runs 8 --show           # and every case's own row
-conformance times --runs 8 --write          # keep the figures in the cases' recordings
-```
-
-The leg is measured at `watch::Watching`'s span: around the Metal call and the side's own handle
-bookkeeping, outside the transcript, the fixtures and the input fingerprint. The table splits each
-call's wall time into the calling thread's own CPU and the time it was blocked. The instrument's own
-cost a call is measured on the host and printed above the table; it is never subtracted.
-
-`--write` keeps the figures in the case's own recording, because Metal's cost on a given macOS build
-cannot be re-taken once the machine updates. `--show` adds every case's own figures to the table.
 
 ## This crate is not the validation suite
 
@@ -323,8 +311,10 @@ one.
 | `measured` | The committed Metal measurements a case reads, under the public fixtures |
 | `argument_encoders` | The argument-encoder vocabulary: what a case asks an `MTLArgumentEncoder` to do, and the layout facts it can observe without a host's own addresses in them |
 | `function_bindings` | What a function's reflection says its arguments are: `MTLBinding` and the type tree under it |
+| `opencl_arguments` | A dispatch of a pipeline of OpenCL mode, its arguments in the kernel's order |
 | `indirect_commands` | The indirect-command-buffer vocabulary: the descriptor a case states whole, and each command as the list of setter calls the host makes on it |
 | `known_gaps` | The ledger of open gaps — a refusal or a divergence, per venue — held in both directions; it sets the exit status, never a verdict |
+| `shader_programs` | A case as rows of compute passes: each row's kernels, buffers, argument-buffer words, textures and grid, and what it compares |
 | `cases` | The case set itself, one module per family |
 
 ## The case set
@@ -342,7 +332,7 @@ one.
 | `texture_fills`' heap runs | Every byte of the heap one two-plane fill changed, where the per-format digest elided the run | run on Metal, through the fill's SPI selector |
 | `two_plane_heap_blits` | What a blit moved between two-plane textures placed in a heap | run on Metal |
 | `heap_plane_targets` | What a fragment function reads, through programmable blending, of an `RGB10A8_2P_XR10` target placed in a heap over a texture rendered just before it, twice in one command buffer | run on Metal |
-| `resolve_read_only` | Every byte of the buffer under a shader-read-only texture that a pass resolved four samples into, and a blit's read of the texture in the same command buffer | run on Metal |
+| `resolve_read_only` | Every byte of the buffer under a shader-read-only texture that a pass resolved four samples into, directly and through a view of it, and a blit's read of the texture in the same command buffer | run on Metal |
 | `two_plane_copies` | What a blit or a fill moved across a two-plane surface's rows | run on Metal where the case fills nothing; carried where it does (`fillTexture:` is Apple SPI) |
 | `mesh_draws` | The texels each mesh threadgroup's primitive drew, and the grids Metal draws nothing for | run on Metal |
 | `mesh_barriers` | Whether a reader draw sees a writer draw's words across a memory barrier | run on Metal |
@@ -353,6 +343,11 @@ one.
 | `indirect_private_types` | An indirect render command's read-back for each primitive type | carried; the getters are private |
 | `pixel_samplers` | A pixel-coordinate sampler's samples, through a slot, an argument buffer, a normalized control and a constexpr sampler | run on Metal |
 | `slot_argument_samplers` | A bound texture sampled and gathered, and one of two bound textures sampled, through the sampler an argument buffer holds | run on Metal |
+| `shader_handles` | What a kernel reads, samples and writes through textures, samplers and pointers it finds at run time: at constant and picked places of argument buffers in an array, in its own arrays and structs, by a choice between an argument buffer's and a bound one or between two bound arrays, and in the merged members of two argument buffers; the atomics, reads and level counts of an argument buffer's textures; and run-time offsets at a pixel sampler | run on Metal |
+| `shader_calls` | What kernels answer through visible functions of another library, one that calls itself and one given an argument buffer as plain memory, and one whose calls reach a dynamic library's functions by name and through an address the thread picks; a thread-local global's words, and a loop whose back edge is an inner loop's too, in the forms of compilers other than Metal's front end | run on Metal |
+| `drawn_words` | What a post-tessellation function reads of its patch, instance, base instance and attributes (a `Constant` layout's and 8- and 16-bit integer ones), and `[[primitive_id]]` behind it; the words a fragment function's float atomics count beside helpers and discarded pixels, and those a SIMD-group barrier orders; the vertex and fragment forms of a converter; and whether pipelines of the packed 10-bit colour formats are made | run on Metal |
+| `mesh_simd_groups` | What SIMD-group and quad-group functions answer each thread of an object and a mesh function, at threadgroups of one SIMD group, two, and one and a part | run on Metal |
+| `shader_words` | The words a kernel makes of the program's own constant tables (past 16 KiB, walked, picked, beside a loaded pointer) and of constants divided by, or left without, a function constant's value; of SIMD-group operations beside 32 KiB of threadgroup memory and over NaN lanes; of bytes moved and pointers kept around a bound address; of packed pixels stored to a buffer and OpenCL C's `mad`; of 16-bit integers an imageblock slice writes to 8-bit channels; and in the forms of AIR 1.8, 2.1, 2.4 and 2.9 and with debug info | run on Metal |
 | `pixel_downscales` | A linear downscale by eight through a pixel-coordinate sampler, at seven texture sizes | run on Metal |
 | `chroma_pairs` | What a copy of a 4:2:2 chroma-pair texture moved, and what a kernel's `read()` of one answers | run on Metal |
 | `ycbcr_textures` | What Metal says about every two-plane YCbCr format's descriptors, and its `read()` of a `420v` surface's texels | the descriptors run on Metal; the texels carried, a YCbCr texture needs an IOSurface |
@@ -363,25 +358,44 @@ one.
 | `extended_range_multiply` | What a multiply blend (`DestinationColor` and `Zero`) leaves in both planes of an `RGB10A8_2P_XR10` target over three clears, for masks inside `[0, 1]`, at its ends and past them, with alpha multiplied, with alpha kept, and under a write mask | run on Metal |
 | `compressed_render_targets` | What a kernel's `read()` and a nearest `sample()` answer of every texel of an `ASTC_4x4_LDR` texture made for `ShaderRead`, for `ShaderRead` and `RenderTarget`, and for `Unknown` usage, and the usage each answers. A pass that attaches such a texture is outside Metal's contract and no case runs it (the probe `compressed_render_targets.m`) | run on Metal |
 | `compute_threadgroups` | What the threads of a 32-, 64- and 1024-thread threadgroup wrote through a simdgroup shuffle | run on Metal; the over-limit row carried from an Apple M4 |
-| `buffer_blits` | Where a blit encoder's buffer fills and copies landed, overlapping ones included | run on Metal |
+| `compute_orders` | What a grid's threads see and in which order one encoder's dispatches run: grids that are not whole threadgroups, 70,000 threadgroups along an axis, a grid with an empty axis, an indirect grid the dispatch before wrote (in a serial encoder, and behind a barrier of a concurrent one), a read through an argument buffer's pointer before the next dispatch writes there, two heap buffers that share bytes, and `setBytes:` of 16 KiB | run on Metal |
+| `linked_functions` | What a kernel computes through the functions its pipeline links: by name, defined with other types than declared, under a specialized name, compiled to a binary, through tables whose resource IDs an argument buffer holds, through a pointer and a table returned in a struct, through ones passed on as arguments, and through pointers chosen at run time; what a kernel reads of a function constant without a value; and which of these creations Metal refuses, one that puts two textures on one slot among them | run on Metal |
+| `debug_info_library` | What a kernel of a library compiled with full debug info computes | run on Metal |
+| `queue_orders` | The order of two command buffers enqueued in one order and committed in the other, which waits answer while a completed handler runs, GPU signals and waits of event values 2^32 and more apart, and which times a command buffer tells while an event holds it, in its scheduled handler and while the GPU runs it | run on Metal |
+| `buffer_blits` | Where a blit encoder's buffer fills and copies landed, overlapping ones and short fills from a 64 KiB boundary included | run on Metal |
 | `simdgroup_lockstep` | The threadgroup words two loops only a simdgroup's lockstep orders came to | run on Metal |
 | `color_write_masks` | Which channels of a texel a draw changes under a write mask of none, some and all of them | run on Metal |
 | `blend_sweeps` | Every settable `MTLBlendFactor` in each of the four slots, every `MTLBlendOperation` against six factor pairs and against each other, all sixteen write masks with the blend on and off, blending enabled against disabled, the blend colour at and outside its range, and the `Source1` factors through a second fragment output | run on Metal |
 | `fresh_contents` | What a new buffer or texture reads before anything writes it, and after memory that was written was released | run on Metal |
 | `command_buffer_errors` | What a command buffer a memoryless texture's blit ended with an error reports, beside the queue's next command buffer, which completes: each one's status and error, the bytes its fills wrote, whether a shared event it signals rises, and whether its `GPUStartTime` and `GPUEndTime` are positive, ordered and one time | run on Metal |
-| `managed_naming` | Which commit takes a Managed buffer's named range to a second copy: a compute slot, `useResource:`, a vertex slot, a blit source and a reach through the address alone, each against a write after the name | carried; an AMD Radeon Pro 5300M's table, as the oracle keeps one copy |
+| `managed_naming` | Which commit takes a Managed buffer's named range to a second copy: a compute slot, `useResource:`, a vertex slot, a blit source and a reach through the address alone, each against a write after the name, and that last reach on a device that keeps one copy | carried; an AMD Radeon Pro 5300M's table, as the oracle keeps one copy, and an Intel UHD Graphics 630's for the reach over one copy |
 | `tiled_textures` | When a texture of a buffer's tiled form takes the buffer's bytes (a blit into the buffer in the first use's command buffer or before it, a use encoded before `didModifyData`, an event wait after or before a blit), what reaches it (a CPU write, `didModifyData`, its own blit, kernel and render writes, which stay in it), what a texture of two and of three levels holds past the first at each take (in `RGBA8Uint` and `RGB9E5Float` too, whose levels each GPU makes its own way), what `getBytes:` reads at every level, and over a Shared, a Private and a Managed buffer whether it is made and of which storage mode | carried; the probe `linear_texture_pitches.m` on an AMD Radeon Pro 5300M and an Intel UHD Graphics 630, as the oracle's buffers do not answer the tiled form |
 | `argument_encoders` | What an argument encoder says of a layout, which word of an argument buffer each argument landed in, and what the kernel then sampled through it | run on Metal |
 | `function_bindings` | What a kernel's reflection says each argument is: the binding, its subprotocol's fields, and an argument buffer's struct type member by member | run on Metal |
 | `indirect_commands` | What an indirect command buffer's CPU-encoded compute and render commands ran: both dispatch kinds, ordinary and indexed draws, the resets, the barriers, an attribute stride, a stage-in region, and the descriptor properties no execution needs | run on Metal |
+| `opencl_arguments` | What each buffer-indexed argument of an OpenCL kernel of 25 to 100 of them held for the kernel, and what the kernel wrote through each pointer, in a pipeline of OpenCL mode; each side binds an argument where its own reflection puts it | run on Metal, the mode reached by its selector |
+| `opencl_functions` | What a function of OpenCL C that MSL has not answers: `shuffle` and `shuffle2`, the work-group copies, and the maths functions from `acospi` to `tgamma`, each compared within twice OpenCL C's bound | run on Metal, the mode reached by its selector |
+| `opencl_types` | What a pipeline of OpenCL mode reflects of an argument whose type OpenCL C has and MSL has not (a vector of 8 or 16, a `double`) | run on Metal, the mode reached by its selector |
 | `reconvergence` | The nearest and trilinear samples at the implicit level of detail and a fine derivative pair, after each construct a fragment reconverges from and through a texture a ternary on two handles chooses; the trilinear sample is a site of its own, since its bits are the device's filter | run on Metal |
 | `quad_helpers` | What a fragment's quad votes, ballot, `is_first` and active mask, and its simdgroup sums, minimum, maximum, bitwise reductions, votes and lane counts answer over quads a triangle covers in part, each before a derivative its helpers still compute; the simdgroup functions over one partly covered quad alone | run on Metal |
 | `unmatched_varyings` | Whether a render pipeline links whose fragment input reads a varying at another numeric class, bit width or component count than its vertex function writes it, or at a key no output writes, and the bits such an input reads where it links | run on Metal |
 | `shared_exponent_draws` | The `RGB9E5Float` word a draw stores for a `half4` output converted from a `float4`, a `half4` output loaded as it is (every bit pattern), and a `float4` output, with and without fast math | run on Metal |
 | `storage_alias_writes` | The bytes a kernel's and a fragment function's `access::write` store into a `BGRA8Unorm`, `A8Unorm`, `BGR10A2Unorm`, `RGBX8Unorm`, `RGBX16Float`, `BGR10_XR` and `BGRA10_XR` texture, the formats the runtime writes through a storage alias where the device does not store them | run on Metal |
 | `usage_flags` | What a render pass leaves in a private texture made without `RenderTarget` usage (`ShaderRead`, `ShaderWrite` and `PixelFormatView` alone, in `BGRA8Unorm`, `RGBA16Float` and `R32Float`, and a slice of a 2D array and a face of a cube): a clear and a draw, then a load and a draw; and what a fragment function and a kernel read of a texture of `RenderTarget` usage alone, at a texture slot and through an argument buffer, after each of two passes into it, and a fragment function's reads of one of `BGR10_XR`, `BGR10_XR_sRGB`, `BGRA10_XR` and `RGB10A8_2P_XR10`, alpha included | run on Metal |
+| `texture_programs` | What copies, clears and the host's calls read back of textures that share memory or stand behind a view: colour, depth, stencil, a mip chain and an array packed in one heap by the size query's answers; a Shared heap's textures, reached by the host and by copies; two textures over the same heap bytes, the older read until the newer is written, the two written in turn by two queues an event orders, and the host's write into the one the other was written over; memoryless textures in a heap, past its end too; two textures over one range of a Shared, Managed and Private buffer at two pitches, beside copies, fills and `synchronizeResource:`; `replaceRegion:` between two copies' writes; one row handed in and taken out by the host's calls at a `bytesPerRow` of 0; copies of texture buffers, multisample textures, and 3D, 1D array and cube array slices; and copies through an sRGB view, an `A8Unorm` view of `R8Unorm`, a 1D view of a slice and views of a cube array | run on Metal |
+| `texture_routes` | One kernel's reads, samples and gathers of a texture at a slot and through an argument buffer: three extended-range formats, the 4:2:2 ones, `R8Unorm` and `RG8Unorm` past their edges, two-plane textures over a video-range and a full-range surface, and a view through a swizzle, with samplers that clamp to the edge and to a border; and texture buffers of the packed formats, read past their last texel too | run on Metal |
+| `texture_uses` | A texture made with a swizzle, copied as stored, read swizzled, and read through views with and without a swizzle of their own; the nil of each view of a memoryless texture, and the error of a command buffer whose draw or dispatch reads one; a copy into a multisample stencil texture between two draws of one pipeline; a texture over a no-copy buffer's pages, read, drawn into and its rows' gaps kept; a texture over a managed buffer sampled through an argument buffer after each copy into the buffer; two textures over one range of a managed buffer, written in turn with it in one command buffer and in two; a stencil and a depth texture of four samples copied in and out between no-copy buffers, their rows 8 KiB long; and a cube array's second cube, sampled in the array and through a cube view | run on Metal |
 | `vertex_attachment_reads` | What a vertex function reads of the texture its own pass renders at colour 0, at the level and slice the pass renders, handed to the fragment stage and written to colour 1: beside the pass's earlier draws, a barrier over the render targets after the fragment stage and before the vertex stage, a clear, the fragment function reading the same texels, the reading pipeline's colour 0 write mask none, a level the pass does not render, and an `RGBA8Unorm` target of managed storage and shader-write and pixel-format-view usage read through vertex texture slot 4 and fragment slot 0 in a draw of 16-bit indices; and the target's texels after the pass | run on Metal |
+| `visibility_targets` | What a counting visibility result counts of one draw and of two where the fragment function writes two, five and seven colours, with all of them attached, one attached, one written under the masks, four samples, a depth attachment tested and written, a depth and a sample mask of its own, and a buffer | run on Metal |
 | `write_after_read` | Whether a draw that reads colour 0 at its own pixels, fetched or through its texture, and stores what it read anywhere but there reads what lay there before the next draw's colour, by its early tests and what it writes | run on Metal |
+| `kernel_words` | The words kernels write through pointers of no named space, of one space or of two or three as the run decides, atomics through them, pointers a thread's own memory holds, a thread pointer whose bits went through device memory, a table of constexpr samplers and a program-scope constant made from function constants; the sign of a zero that `0 - x`, `-x`, `x * 0` and `x + 0` make without fast math, stored and, of `float`s and of `half`s, taken by a product, a quotient or a sum; sums and splits of 64-bit integers about each word's boundary, and 8 and 16-bit integers as `float`s, compared with constants between two whole numbers; a load and a store of the last bytes of a buffer whose length is no multiple of 4; and a kernel's own arrays, past 16 KiB in a thread's memory and in threadgroup memory of its own with the state's `staticThreadgroupMemoryLength` | run on Metal |
+| `stage_words` | Which stores, atomics and texture writes of a fragment stand after its discard, where a quad holds kept and discarded pixels; and with a function constant false and true, which pipelines Metal makes and what they draw where a vertex attribute, a color input, a raster order group or an unattached color input is declared, and `bool` varyings | run on Metal |
+| `mesh_members` | What a fragment function reads of a mesh function's vertex and primitive data where a function constant takes members away, and where it does not | run on Metal |
+| `rate_map_decoders` | What a kernel's `rasterization_rate_map_decoder` answers for whole pixels, both ways, on a map of two layers | run on Metal |
+| `imageblock_cells` | What an explicit imageblock's cells hold where a kernel stores past the layout's data size | run on Metal |
+| `private_render_state` | What AppKit's and OpenGL's private render state draws: `setLineWidth:`'s pixels at whole, fractional, zero and non-finite widths, on lines and on triangles filled as lines; where indexed strips restart after `setPrimitiveRestartEnabled:index:` and `setPrimitiveRestartEnabled:`, direct, indirect and as commands; where lists of triangles, lines and points restart too, in a pass whose descriptor has `setOpenGLModeEnabled:`; `setSampleMask:`'s samples; the alpha test at each comparison against the encoder's reference; the logic operations' codes; the states `setOpenGLModeEnabled:` makes; and the vertex flat inputs are read from, and `[[barycentric_coord]]` weighs first, under each `setProvokingVertexMode:`, in every kind of draw; and the vertices a triangle draws as points under the fill mode of raw value 2 | run on Metal, through the private setters |
+| `render_passes` | What a pass keeps and draws at the edges of its descriptor: memoryless samples resolved and the errors of their other uses, passes without attachments, states without rasterization, viewports of a depth range past `[0, 1]` and chosen by the vertex function, what a draw reads of an `A8Unorm` target and of one over a buffer, the codes of the packed 16-bit, `R8Unorm_sRGB` and `RGB9E5Float` targets, and the blends of a `BGR10_XR_sRGB` target by the source's color and the destination's | run on Metal |
+| `draw_facts` | What one draw's fragments and results hold: the facing of points and lines, and of triangles' edges under the fill mode `Lines`; what a vertex function's two `[[clip_distance]]`s keep of triangles, lines and points; `[[point_coord]]` over points of one to eight pixels, cut by the target's edge and by a scissor, and without a size; the amplification count, the barycentric weights, the coverage of a sample-rate function, visibility counts across a memory barrier and of an indirect execution, patches' primitive IDs, a mesh function's layers, raster-ordered writes, float atomics beside helpers, a multisampled line covering by its alpha, and indirect commands of each primitive type, of restarting strips and of nothing | run on Metal |
 
 A carried answer is our own measurement of this chip, stated in the shape the case emits, and its
 case forbids re-recording with the reason why. Record mode refuses such a case rather than

@@ -1,13 +1,15 @@
 //! The Metal API on Vulkan, with one path for every device.
 //!
 //! Every difference between devices comes from a Vulkan query: a feature, a property, a format, a
-//! limit or a memory type. The crate holds no vendor, device or driver identity, no environment
-//! gate and no runtime policy switch; `tests::one_path` enforces this over its sources.
+//! limit or a memory type. The crate holds no vendor, device or driver identity but the rows of the
+//! driver-bug table (`driver_bugs`), no environment gate and no runtime policy switch;
+//! `tests::one_path` enforces this over its sources.
 //!
 //! It builds only on `metal2vulkan`'s public API, as a separate crate must.
 
 #![warn(missing_docs)]
 
+mod agreed;
 mod alias;
 mod arena;
 mod arrays;
@@ -23,15 +25,16 @@ mod command;
 mod command_records;
 mod command_states;
 mod complete;
+mod constants;
 mod copy_out;
 mod counters;
 #[cfg(windows)]
 mod d3d11;
+mod declared;
 mod depth_stencil;
 mod device;
 mod dgc;
 mod driver_bugs;
-mod driver_guard;
 mod dynamic;
 mod either;
 mod encoded;
@@ -52,28 +55,32 @@ mod host_bytes;
 mod import;
 mod indirect;
 mod instance;
+mod joined;
 mod kept;
 mod kernel_map;
+mod last_used;
+mod made;
 mod memory;
 mod mesh_draw;
 mod over;
 mod own;
+mod own_buffer;
 mod pass;
-mod pass_trace;
+mod past;
 mod pipeline;
 mod pixel_format_info;
 mod places;
 mod positions;
 mod queue;
+mod reaching;
 mod readback;
 mod reaper;
 mod record;
-#[cfg(target_os = "linux")]
-mod release;
 mod render;
 mod render_encoder;
 mod render_pass;
 mod replay;
+mod restart;
 mod ring;
 mod sampler;
 mod settle;
@@ -83,11 +90,15 @@ mod staging;
 mod submit;
 mod submit_calls;
 mod surface;
+mod tables;
 #[cfg(test)]
 mod tests;
 mod texture;
 mod tiled;
 mod times;
+mod turns;
+mod unordered;
+mod unsubmitted;
 mod visibility;
 mod vk12;
 
@@ -95,13 +106,11 @@ pub use arrays::{IndexClass, IndexGrant, ResourceId};
 pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
 pub use block::Block;
 pub use buffer::{Buffer, ModifiedRange, MAX_BUFFER_LENGTH, WHOLE_COPY_IN};
-pub use command::{
-    CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss, RetainedSharedRanges,
-};
+pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
 pub use command_records::{CommandRecord, CommandRecords, RecordedDraw};
 pub use counters::{
-    Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause, OverCopyKind, PlaneLayoutCause,
-    SiteAllocations, Timed, VariantMake, VariantStart,
+    Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause, OverCopies, OverCopyKind,
+    PlaneLayoutCause, SiteAllocations, SlowPipeline, Timed, VariantMake, VariantStart,
 };
 #[cfg(windows)]
 pub use d3d11::D3d11Plane;
@@ -110,13 +119,13 @@ pub use device::{Device, DeviceOptions, RawDevice};
 pub use encoded::{CommandFactors, CommandPatches, IndirectRenderCommand};
 pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage};
 pub use error::{
-    AttachmentReadCause, AttachmentUsageCause, BufferTextureClass, ChromaPairsGap, ChromaPairsRule,
-    DrawInputCause, DrawKind, Error, Gap, IndirectCommandsKind, KernelInputKind, Limit,
-    PartialThreadgroupsCause, PartialThreadgroupsSite, Refusal, RefusalBasis, RenderPassKind,
-    RenderPipelineKind, ReplayDiffers, ReplayGap, SamplePositionsKind, StageGap, StageInKind,
-    StorageElementCase, TextureBacking, TextureBytesCause, TextureContentsCause,
-    TextureContentsDiffers, TextureFormatCause, TextureViewKind, TwoPlaneGap, Unreplayable,
-    WorkGroupLimit, YCbCrPlanesGap, ZerosRefused,
+    AttachmentReadCause, AttachmentUsageCause, BlockMoveRefused, BufferTextureClass,
+    ChromaPairsGap, ChromaPairsRule, DrawInputCause, DrawKind, Error, Gap, IndirectCommandsKind,
+    KernelInputKind, Limit, PartialThreadgroupsCause, PartialThreadgroupsSite, Refusal,
+    RefusalBasis, RenderPassKind, RenderPipelineKind, ReplayDiffers, ReplayGap,
+    SamplePositionsKind, StageGap, StageInKind, StorageElementCase, TextureBacking,
+    TextureBytesCause, TextureContentsCause, TextureContentsDiffers, TextureFormatCause,
+    TextureViewKind, TwoPlaneGap, Unreplayable, WorkGroupLimit, YCbCrPlanesGap, ZerosRefused,
 };
 pub use event::{Event, SharedEvent};
 pub use export::{Export, ExportHandle};
@@ -143,7 +152,7 @@ pub use metal2vulkan::library::Library;
 pub use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
 /// `MTLDepthStencilDescriptor` and its `MTLStencilDescriptor`: the translator's.
 pub use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
-/// `MTLBindingAccess`, which a pipeline state's texture slots answer: the translator's.
+/// `MTLBindingAccess`, which a pipeline state's buffer and texture slots answer: the translator's.
 pub use metal2vulkan::metal::BindingAccess;
 /// `MTLReadWriteTextureTier` and `MTLArgumentBuffersTier`: the translator's.
 pub use metal2vulkan::metal::{ArgumentBuffersTier, ReadWriteTextureTier};
@@ -166,7 +175,7 @@ pub use metal2vulkan::metal::{
 };
 /// `MTLMeshRenderPipelineDescriptor`: the translator's.
 pub use metal2vulkan::pipeline::MeshPipelineDescriptor;
-/// A function's stage, which a render pipeline state's texture slots are asked by: the
+/// A function's stage, which a render pipeline state's buffer and texture slots are asked by: the
 /// translator's.
 pub use metal2vulkan::pipeline::Stage;
 /// `MTLRenderPipelineDescriptor`, its `MTLRenderPipelineColorAttachmentDescriptor` and its
@@ -195,9 +204,10 @@ pub use positions::SamplePosition;
 pub use queue::CommandQueue;
 pub use render::RenderPipelineState;
 pub use render_encoder::{
-    IndexBuffer, KeptWhole, PassCut, PatchIndexBuffers, RenderCommandEncoder, ScissorRect,
-    Viewport, VisibilityResultMode,
+    IndexBuffer, KeptWhole, PassCut, PatchIndexBuffers, ProvokingVertexMode, RenderCommandEncoder,
+    ScissorRect, Viewport, VisibilityResultMode,
 };
+pub use restart::PrimitiveRestart;
 pub use sampler::SamplerState;
 pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
 pub use surface::{
@@ -208,3 +218,4 @@ pub use texture::{
     Texture, TextureContentsInfo, TextureDescriptor,
 };
 pub use times::{host_time, HOST_DOMAIN};
+pub use unsubmitted::UnsubmittedCause;

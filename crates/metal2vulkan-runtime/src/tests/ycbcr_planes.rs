@@ -18,21 +18,25 @@
 //! 1/256 or one and a half of the plane's codes, and the lanes the plane lacks with 0 and 1. A `PROBE` line prints each plane's form and its largest
 //! difference, in the plane's codes.
 //!
-//! `llvm-as` assembles the kernel; without it the test skips visibly.
+//! Such a texture over a Managed buffer with a device copy, its chroma plane at a pitch no linear
+//! image takes: each of Metal's Managed events reaches both planes, the texture's making, the GPU's
+//! write of the buffer, `didModifyData` and a synchronize of the texture.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::chroma_pairs::on_device::byte;
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{
+        dispatched, dispatched_on, each_device, each_device_in_both_forms, ran,
+    };
+    use crate::tests::draw::on_device::{kernel_state, put, texels_of};
+    use crate::tests::skips::{other_form, skipped};
     use crate::texture::TextureObject;
     use crate::{
         Buffer, CommandQueue, ComputePipelineDescriptor, ComputePipelineState, Device,
-        DispatchType, FunctionDescriptor, IndexClass, Library, MemoryClass, NumberedSampler,
-        PixelFormat, Region, SamplerState, StageSource, Texture, TextureDescriptor, TextureType,
-        TextureUsage,
+        FunctionDescriptor, IndexClass, Library, MemoryClass, NumberedSampler, PixelFormat, Region,
+        SamplerState, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
 
     /// The index `sample_up`'s constexpr sampler takes.
     const CONSTEXPR: u32 = 2;
@@ -40,16 +44,10 @@ mod on_device {
     /// The buffers' offset in their blocks: a multiple of every linear image's memory alignment.
     const AT: u64 = 65_536;
 
-    /// The harness's library, or None where `llvm-as` is missing.
-    fn library() -> Option<Library> {
-        match llvm_assemble(&fixtures_dir().join("harness/workloads.ll")) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("workloads.ll: {error:?}"),
-        }
+    /// The harness's library.
+    fn library() -> Library {
+        Library::from_air(&llvm_assemble(&fixtures_dir().join("harness/workloads.ll")))
+            .expect("the library")
     }
 
     /// The state of the harness's `sample_up`: its constexpr sampler at [`CONSTEXPR`], its
@@ -209,26 +207,12 @@ mod on_device {
         out: &Texture,
         (width, height): (u32, u32),
     ) -> Vec<f32> {
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder.set_compute_pipeline_state(up).expect("up");
-        encoder.set_texture(Some(plane), 0).expect("the plane");
-        encoder.set_texture(Some(out), 1).expect("the output");
-        (encoder.dispatch_threads([width, height, 1], [4, 4, 1]))
-            .unwrap_or_else(|error| panic!("{name}: sample_up: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert!(command_buffer.error().is_none(), "{name}");
-        let mut bytes = vec![0u8; (width * height * 16) as usize];
-        let whole = Region {
-            origin: [0; 3],
-            size: [width, height, 1],
-        };
-        let rows = (u64::from(width * 16), u64::from(width * height * 16));
-        (out.get_bytes(&mut bytes, rows.0, rows.1, whole, 0, 0)).expect("the texels");
-        bytes
+        dispatched_on(name, queue, up, |encoder| {
+            encoder.set_texture(Some(plane), 0)?;
+            encoder.set_texture(Some(out), 1)?;
+            encoder.dispatch_threads([width, height, 1], [4, 4, 1])
+        });
+        texels_of(out, 0, 0, (width * height * 16) as usize)
             .as_chunks::<4>()
             .0
             .iter()
@@ -330,10 +314,8 @@ mod on_device {
 
     #[test]
     fn every_device_samples_a_two_plane_surface_s_planes_through_a_linear_filter() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::YcbcrPlanesProbe, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let first = IndexClass::Texture.range().start;
             let _grant = (device.grant_indices(IndexClass::Texture, first, 32)).expect("a grant");
             let _sampler =
@@ -426,7 +408,7 @@ mod on_device {
     #[test]
     fn a_two_plane_surface_s_texture_lies_in_its_planes_and_answers_its_format() {
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
-        each_device(Label::YcbcrPlanesMake, |name, _, device| {
+        each_device(|name, _, device| {
             let first = IndexClass::Texture.range().start;
             let _grant = (device.grant_indices(IndexClass::Texture, first, 6)).expect("a grant");
             let luma = Plane {
@@ -669,6 +651,158 @@ mod on_device {
         [r, g, b, 1.0]
     }
 
+    /// An `RGB8_444_2P` texture over both planes of a Managed buffer with a device copy, the chroma
+    /// plane's rows one alignment past the device's own pitch, so in an image of its own. A read of
+    /// every texel answers both planes' codes: after the buffer's bytes went to the device copy
+    /// ahead of the texture's making; after a GPU fill of the chroma rows; and after the CPU wrote
+    /// both planes and called `did_modify_data`. A pass clears it, and a synchronize of the texture
+    /// puts both planes' codes in the consumer's bytes.
+    #[test]
+    fn every_device_keeps_both_planes_of_a_texture_over_a_managed_buffer() {
+        use crate::tests::chroma_pairs::on_device::{
+            bits, buffer_of, library as swizzled, run, texel_at,
+        };
+        use crate::{BlitCommandEncoder, StoreAction};
+        use crate::{ClearColor, LoadAction, RenderPassDescriptor, Resource, SamplerDescriptor};
+        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
+        let library = swizzled();
+        each_device_in_both_forms(|name, _, device| {
+            if !device.core().translator.profile().second_planes() {
+                skipped(name, "refused, no second-plane array");
+                return;
+            }
+            if device.core().unified_memory() {
+                other_form(name, "unified memory: no copy of a Managed buffer");
+                return;
+            }
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let read = kernel_state(&device, &library, "fpv_swz_read");
+            let align =
+                |format| (device.minimum_linear_texture_alignment(format)).expect("an alignment");
+            let (r8, rg8) = (align(PixelFormat::R8Unorm), align(PixelFormat::RG8Unorm));
+            let surface = Bytes {
+                size: (64, 16),
+                pitch: 64_u64.next_multiple_of(r8),
+                chroma: 16_384,
+                chroma_pitch: 128_u64.next_multiple_of(rg8) + rg8,
+                halved: false,
+            };
+            let (width, height) = surface.size;
+            let mut bytes = surface.bytes();
+            let len = bytes.len().next_multiple_of(256) as u64;
+            bytes.resize(len as usize, 0xee);
+            let cpu = (device.take_block(MemoryClass::Shared, len))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let buffer =
+                (crate::tests::managed::on_device::new_managed(&device, cpu.id, 0, len, 0))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let contents = buffer.contents().expect("the consumer's bytes").as_ptr();
+            let put = |bytes: &[u8]| {
+                // SAFETY: the buffer's bytes, `len` of them, which no command reaches now.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents, bytes.len());
+                }
+            };
+            let queue = device.new_command_queue(1).expect("a queue");
+            let blit = |record: &dyn Fn(&mut BlitCommandEncoder)| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+                record(&mut encoder);
+                encoder.end_encoding();
+                ran(name, &command_buffer);
+            };
+            put(&bytes);
+            (buffer.did_modify_range(0, len)).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let out = buffer_of(name, &device, MemoryClass::Shared, &vec![0; len as usize]);
+            blit(&|encoder| {
+                (encoder.copy_from_buffer_to_buffer(&buffer, 0, &out, 0, len)).expect("a copy");
+            });
+            let pf = PixelFormat::RGB84442P;
+            let mut d = TextureDescriptor::new(TextureType::Type2D, pf, width, height);
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let planes = [(0, surface.pitch), (surface.chroma, surface.chroma_pitch)];
+            let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
+            let texture = (buffer.new_ycbcr_texture(&d, Some(1), planes, conversion))
+                .unwrap_or_else(|error| panic!("{name}: the texture: {error}"));
+            let chroma = (texture.object().plane_texture()).expect("its chroma plane");
+            assert!(
+                chroma.managed_over().is_some(),
+                "{name}: the chroma plane in an image of its own"
+            );
+            let at: Vec<(u32, u32)> = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .collect();
+            let reads: Vec<[u8; 8]> = at.iter().map(|&(x, y)| texel_at(x, y)).collect();
+            let mut wrong = Vec::new();
+            let mut check = |what: &str, codes: &dyn Fn(u32, u32) -> [u32; 3]| {
+                let got = run(name, &device, (&read, &texture, &nearest), &reads);
+                let differ = (got.iter().zip(&at))
+                    .filter(|&(got, &(x, y))| bits(*got) != bits(byte_texel(pf, codes(x, y))))
+                    .count();
+                println!("managed planes: {name}: {what}: {differ} texels differ");
+                if differ > 0 {
+                    wrong.push((what.to_owned(), differ));
+                }
+            };
+            check("made after its bytes went", &|x, y| surface.codes(x, y));
+
+            let rows = surface.chroma..surface.chroma + 16 * surface.chroma_pitch;
+            let rows = rows.start..rows.end.min(len);
+            blit(&|encoder| {
+                (encoder.fill_buffer(&buffer, rows.clone(), 0x40)).expect("a fill");
+            });
+            check("after a fill of the chroma rows", &|x, y| {
+                [surface.luma(x, y), 0x40, 0x40]
+            });
+
+            let mut bytes = vec![0x20; len as usize];
+            bytes[surface.chroma as usize..].fill(0x90);
+            put(&bytes);
+            (texture.did_modify_data()).unwrap_or_else(|error| panic!("{name}: {error}"));
+            check("after didModifyData", &|_, _| [0x20, 0x90, 0x90]);
+
+            let mut pass = RenderPassDescriptor::default();
+            let color = &mut pass.color_attachments[0];
+            color.texture = Some(texture.clone());
+            color.load_action = LoadAction::Clear;
+            color.store_action = StoreAction::Store;
+            let value = |code: u8| f64::from(code) / 255.0;
+            color.clear_color = ClearColor::new(value(0x30), value(0x50), value(0x70), 1.0);
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            (command_buffer.render_command_encoder(&pass))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+                .end_encoding();
+            ran(&format!("{name}: the pass"), &command_buffer);
+            check("after a pass", &|_, _| [0x50, 0x70, 0x30]);
+            blit(&|encoder| {
+                (encoder.synchronize_resource(Resource::Texture(&texture))).expect("a synchronize");
+            });
+            // SAFETY: the buffer's bytes, `len` of them, which no command reaches now.
+            let held = unsafe { std::slice::from_raw_parts(contents, len as usize) };
+            let differ = (at.iter())
+                .filter(|&&(x, y)| {
+                    let (x, y) = (x as usize, u64::from(y));
+                    let luma = (y * surface.pitch) as usize + x;
+                    let pair = (surface.chroma + y * surface.chroma_pitch) as usize + 2 * x;
+                    (held[luma], held[pair], held[pair + 1]) != (0x50, 0x70, 0x30)
+                })
+                .count();
+            println!("managed planes: {name}: a synchronize after a pass: {differ} texels differ");
+            assert_eq!(
+                differ, 0,
+                "{name}: the consumer's bytes after a synchronize"
+            );
+            assert!(wrong.is_empty(), "{name}: (step, texels): {wrong:?}");
+            drop((texture, buffer, out, nearest, read, queue));
+            (device.release_block(cpu)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        });
+    }
+
     /// A `64 x 16` picture with all 1024 luma codes. On an M4 Pro, `RGB10_420_2P` over
     /// `x420` and `xf20` reads Cr, Y and Cb over 1023 and alpha one, whatever the matrix.
     /// Read every texel, sample at its centre and gather at its lower right corner.
@@ -676,16 +810,14 @@ mod on_device {
     fn every_device_reads_ten_bit_codes_from_both_planes_without_converting_them() {
         use crate::error::{Error, Gap, YCbCrPlanesGap};
         use crate::tests::chroma_pairs::on_device::{
-            bits, buffer_of, library as swizzled, point, run, state, texel_at,
+            bits, buffer_of, library as swizzled, point, run, texel_at,
         };
         use crate::{RenderPassDescriptor, SamplerDescriptor, SamplerMinMagFilter};
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
-        let Some(library) = swizzled() else {
-            return;
-        };
-        each_device(Label::YcbcrCodes10, |name, _, device| {
+        let library = swizzled();
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("PROBE ten-bit codes {name}: refused, no second-plane array");
+                skipped(name, "no second-plane array");
                 return;
             }
             let _textures = device
@@ -701,10 +833,10 @@ mod on_device {
             linear.min_filter = SamplerMinMagFilter::Linear;
             linear.mag_filter = SamplerMinMagFilter::Linear;
             let linear = device.new_sampler_state(&linear, 2).expect("linear");
-            let read = state(&device, &library, "fpv_swz_read");
-            let sample = state(&device, &library, "fpv_swz_sample");
+            let read = kernel_state(&device, &library, "fpv_swz_read");
+            let sample = kernel_state(&device, &library, "fpv_swz_sample");
             let gathers = [(0, "fpv_swz_gather_x"), (2, "fpv_swz_gather_z")]
-                .map(|(lane, entry)| (lane, state(&device, &library, entry)));
+                .map(|(lane, entry)| (lane, kernel_state(&device, &library, entry)));
             let luma = |x: u32, y: u32| y * 64 + x;
             let pair = |x: u32, y: u32| {
                 let i = 2 * x;
@@ -821,16 +953,14 @@ mod on_device {
     #[test]
     fn every_device_converts_the_green_of_integer_ycbcr_reads_samples_and_gathers() {
         use crate::tests::chroma_pairs::on_device::{
-            bits, buffer_of, library as swizzled, point, run, state, texel_at,
+            bits, buffer_of, library as swizzled, point, run, texel_at,
         };
         use crate::SamplerDescriptor;
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
-        let Some(library) = swizzled() else {
-            return;
-        };
-        each_device(Label::YcbcrIntegerGreen, |name, _, device| {
+        let library = swizzled();
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("PROBE integer-green {name}: refused, no second-plane array");
+                skipped(name, "no second-plane array");
                 return;
             }
             let _textures = device
@@ -863,7 +993,7 @@ mod on_device {
             let positions = |w, h| (0..h).flat_map(move |y| (0..w).map(move |x| (x, y)));
             let at = |x, y| point(x / width as f32, y / height as f32);
             let dispatch = |entry: &str, points: Vec<[u8; 8]>| {
-                let pipeline = state(&device, &library, entry);
+                let pipeline = kernel_state(&device, &library, entry);
                 run(name, &device, (&pipeline, &texture, &nearest), &points)
             };
             let all = positions(width, height);
@@ -917,16 +1047,14 @@ mod on_device {
     #[test]
     fn every_device_reads_and_samples_byte_two_plane_texels_as_metal_reads_them() {
         use crate::tests::chroma_pairs::on_device::{
-            bits, buffer_of, library as swizzled, point, run, state, texel_at,
+            bits, buffer_of, library as swizzled, point, run, texel_at,
         };
         use crate::{SamplerDescriptor, SamplerMinMagFilter};
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
-        let Some(library) = swizzled() else {
-            return;
-        };
-        each_device(Label::BytePlanes, |name, _, device| {
+        let library = swizzled();
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("PROBE byte-planes {name}: refused, no second-plane array");
+                skipped(name, "no second-plane array");
                 return;
             }
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
@@ -940,10 +1068,10 @@ mod on_device {
             d.mag_filter = SamplerMinMagFilter::Linear;
             let linear =
                 (device.new_sampler_state(&d, 2)).unwrap_or_else(|error| panic!("{name}: {error}"));
-            let read = state(&device, &library, "fpv_swz_read");
-            let sample = state(&device, &library, "fpv_swz_sample");
+            let read = kernel_state(&device, &library, "fpv_swz_read");
+            let sample = kernel_state(&device, &library, "fpv_swz_sample");
             let gathers = [(0, "fpv_swz_gather_x"), (2, "fpv_swz_gather_z")]
-                .map(|(lane, entry)| (lane, state(&device, &library, entry)));
+                .map(|(lane, entry)| (lane, kernel_state(&device, &library, entry)));
             let surface = |size, pitch, chroma, chroma_pitch, halved| Bytes {
                 size,
                 pitch,
@@ -1089,9 +1217,9 @@ mod on_device {
     fn every_device_reads_zero_outside_a_two_plane_texture() {
         use crate::tests::chroma_pairs::on_device::{bits, buffer_of, not_zero, reads_outside};
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
-        each_device(Label::PlaneReadsOutside, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("PROBE plane-reads-outside {name}: refused, no second-plane array");
+                skipped(name, "no second-plane array");
                 return;
             }
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 1))
@@ -1162,26 +1290,13 @@ mod on_device {
         let out = buffer_of(name, device, MemoryClass::Shared, &vec![0xab; 16 * n]);
         let launches = || device.counters().metrics().two_plane_launches;
         let before = launches();
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder
-            .set_compute_pipeline_state(&state)
-            .expect("the state");
-        (encoder.use_resource(Resource::Texture(texture), ResourceUsage::READ))
-            .expect("the texture");
-        encoder.set_buffer(Some(&at), 0, 0).expect("the positions");
-        encoder.set_buffer(Some(&out), 0, 1).expect("the output");
-        encoder
-            .set_buffer(Some(&arguments), 0, 3)
-            .expect("the arguments");
-        (encoder.dispatch_threads([n as u32, 1, 1], [n as u32, 1, 1]))
-            .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        dispatched(name, device, &state, |encoder| {
+            encoder.use_resource(Resource::Texture(texture), ResourceUsage::READ)?;
+            encoder.set_buffer(Some(&at), 0, 0)?;
+            encoder.set_buffer(Some(&out), 0, 1)?;
+            encoder.set_buffer(Some(&arguments), 0, 3)?;
+            encoder.dispatch_threads([n as u32, 1, 1], [n as u32, 1, 1])
+        });
         assert_eq!(
             launches() - before,
             1,
@@ -1206,19 +1321,16 @@ mod on_device {
     fn every_device_reads_ten_bit_codes_whose_words_low_bits_are_set() {
         use crate::tests::chroma_pairs::on_device::{
             bits, buffer_of, library as swizzled, library_of, not_zero, point, reads_outside, run,
-            state,
         };
         use crate::{SamplerDescriptor, SamplerMinMagFilter};
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
         const W: u32 = 64;
         const H: u32 = 16;
         const ROW: u64 = 256;
-        let (Some(slots), Some(handles)) = (swizzled(), library_of("px_edges")) else {
-            return;
-        };
-        each_device(Label::YcbcrCodes10LowBits, |name, _, device| {
+        let (slots, handles) = (swizzled(), library_of("px_edges"));
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("PROBE ten-bit low bits {name}: refused, no second-plane array");
+                skipped(name, "no second-plane array");
                 return;
             }
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2)).expect("textures");
@@ -1227,8 +1339,8 @@ mod on_device {
             linear.min_filter = SamplerMinMagFilter::Linear;
             linear.mag_filter = SamplerMinMagFilter::Linear;
             let linear = (device.new_sampler_state(&linear, 1)).expect("the sampler");
-            let [sample, gather] =
-                ["fpv_swz_sample", "fpv_swz_gather_x"].map(|entry| state(&device, &slots, entry));
+            let [sample, gather] = ["fpv_swz_sample", "fpv_swz_gather_x"]
+                .map(|entry| kernel_state(&device, &slots, entry));
             let texture = |index: u32, [y, cb, cr]: [u16; 3]| {
                 let word = |code: u16| (code << 6 | 0x3f).to_le_bytes();
                 let luma = word(y).repeat((ROW * u64::from(H) / 2) as usize);
@@ -1298,12 +1410,10 @@ mod on_device {
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
         const W: u32 = 4;
         const H: u32 = 3;
-        let Some(library) = library_of("px_edges") else {
-            return;
-        };
-        each_device(Label::PlaneHandleGather, |name, _, device| {
+        let library = library_of("px_edges");
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("PROBE plane-handle-gather {name}: refused, no second-plane array");
+                skipped(name, "no second-plane array");
                 return;
             }
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
@@ -1327,19 +1437,7 @@ mod on_device {
             d.usage = TextureUsage::SHADER_READ;
             let texture =
                 (device.new_texture(&d, Some(2))).unwrap_or_else(|error| panic!("{name}: {error}"));
-            let whole = Region {
-                origin: [0; 3],
-                size: [W, H, 1],
-            };
-            (texture.replace_region(
-                whole,
-                0,
-                0,
-                crate::HostBytes::from(&bytes[..]),
-                4 * u64::from(W),
-                4 * u64::from(W * H),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&texture, 0, 0, &bytes);
             let mut linear = SamplerDescriptor::new();
             linear.min_filter = SamplerMinMagFilter::Linear;
             linear.mag_filter = SamplerMinMagFilter::Linear;
@@ -1391,18 +1489,16 @@ mod on_device {
     #[test]
     fn every_device_samples_a_ten_bit_four_two_zero_texture_past_a_border_edge_as_metal_does() {
         use crate::tests::chroma_pairs::on_device::{
-            bits, buffer_of, library as swizzled, point, run, state, texel_at,
+            bits, buffer_of, library as swizzled, point, run, texel_at,
         };
         use crate::{
             SamplerAddressMode, SamplerBorderColor, SamplerDescriptor, SamplerMinMagFilter,
         };
         use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
-        let Some(library) = swizzled() else {
-            return;
-        };
-        each_device(Label::Border10Bit, |name, _, device| {
+        let library = swizzled();
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("PROBE ten-bit-border {name}: refused, no second-plane array");
+                skipped(name, "no second-plane array");
                 return;
             }
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 1))
@@ -1411,8 +1507,8 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let read = state(&device, &library, "fpv_swz_read");
-            let sample = state(&device, &library, "fpv_swz_sample");
+            let read = kernel_state(&device, &library, "fpv_swz_read");
+            let sample = kernel_state(&device, &library, "fpv_swz_sample");
             let (pitch, chroma) = (256u64, 4096u64);
             let mut bytes = vec![0u8; (chroma + pitch * 2) as usize];
             let mut put = |at: u64, code: u16| {

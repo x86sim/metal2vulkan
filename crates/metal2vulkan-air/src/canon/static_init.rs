@@ -22,14 +22,14 @@
 //! integer (as C++ converts it) or to `bool` (`x != 0`), and of a scalar one to a float (rounded
 //! to nearest even, as `sitofp` and `uitofp` are), unless it names `.sat` or a rounding to a float
 //! other than `rte` (a compute pipeline of OpenCL mode honors those), scalar `fadd`, `fsub`, `fmul`,
-//! `fdiv`, and `fneg` where every IEEE 754 evaluation agrees up to a zero's sign (zero or normal
-//! operands, no division by zero, and a result that is an exact zero or normal:
-//! [`Folder::static_float_binop`]), GEPs with constant indices,
+//! `fdiv`, and `fneg` as IEEE 754 answers them, an infinity, a NaN and a subnormal included
+//! ([`Folder::static_float_binop`]), as Metal does in safe maths (an Apple M3 Max under macOS
+//! 27.0.1, `static_init_float_division.m`), GEPs with constant indices,
 //! non-volatile loads and stores of globals, `llvm.{s,u}{max,min}` and `llvm.ctpop`, and the two
 //! function-constant intrinsics (`air.normalize_function_constant_predicate` maps an undefined
 //! operand to 0). Anything else (a loop, a load of an externally initialized global, a store
 //! outside the constant address space, an overlapping access of another type, an alloca, other
-//! float arithmetic, a call to a declaration) is `StaticInitNotEvaluable`. A branch on an
+//! float arithmetic, a call to a declaration) is `Unsupported{StaticInitializer}`. A branch on an
 //! unsupplied constant takes its false way, a `select` on one is its false arm, and an `and` with
 //! zero, an `or` with all ones and a `mul` by zero are that constant whatever the other operand
 //! holds, as SCCP's are; a branch on `undef` is `UndefCondition`, and a call cycle is
@@ -40,7 +40,7 @@
 //! under macOS 27.0.1, `static_init_division.m`).
 //!
 //! [`super::static_values`] evaluates under [`Unevaluable::Opaque`]: a pure operation the
-//! interpreter does not evaluate (float arithmetic outside the agreement, a conversion from a
+//! interpreter does not evaluate (`frem`, float arithmetic of vectors, a conversion from a
 //! float or of a vector to floats) yields an opaque value instead of refusing, which taints what it flows into
 //! like an undefined value and leaves the globals it reaches unknown. Everything else still
 //! refuses, as does a branch on, an address from, or a store through an opaque value.
@@ -70,6 +70,8 @@ use crate::error::{Error, Feature, Unsupported};
 use crate::intrinsics::{
     AirIntrinsic, Convert, FunctionConstant, LlvmIntrinsic, NumKind, Rounding,
 };
+use crate::ir::gep;
+use crate::ir::inst::switch_dest;
 use crate::ir::layout::Endian;
 use crate::ir::ConstId;
 use crate::ir::{AddrSpace, Arena, BinOp, BlockId, Body, Callee, CastOp, Const, ConstExpr};
@@ -147,7 +149,7 @@ enum Together {
 /// What evaluation does with a pure operation it does not evaluate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Unevaluable {
-    /// Refuse the module (`StaticInitNotEvaluable`): specialization bakes every stored global.
+    /// Refuse the module (`Unsupported{StaticInitializer}`): specialization bakes every stored global.
     Refuse,
     /// Carry the result as an opaque value. A global it reaches is reported opaque, and globals
     /// computed without it still resolve. A branch on it, an address computed from it, or a
@@ -193,12 +195,11 @@ fn honored_in_opencl_mode(c: &Convert) -> bool {
     c.saturate || (c.dst_kind == NumKind::Float && directed)
 }
 
-fn not_evaluable(at: Location) -> Error {
-    InputError::new(
-        InputErrorKind::Canon(CanonError::StaticInitNotEvaluable),
-        at,
-    )
-    .into()
+/// A static initializer no evaluation gives constant bytes.
+pub(super) fn not_evaluable(at: Location) -> Error {
+    Unsupported::not_implemented(Feature::StaticInitializer)
+        .at(at)
+        .into()
 }
 
 /// Evaluate the static initializers of `parts` and fold their stores into initializers.
@@ -222,11 +223,7 @@ pub(super) fn evaluate(
     let mut ev = Eval {
         types: &parts.types,
         layouts: &layouts,
-        folder: Folder {
-            types: &parts.types,
-            consts: &mut parts.consts,
-            held: 0,
-        },
+        folder: Folder::new((&parts.types, &parts.data_layout), &mut parts.consts),
         globals: &parts.globals,
         funcs: &parts.funcs,
         symbols: &parts.symbols,
@@ -562,10 +559,7 @@ impl<'a> Eval<'a> {
                 v, default, cases, ..
             } => {
                 let x = self.decide(val(*v)?, &at)?;
-                let dest = cases
-                    .iter()
-                    .find(|&&(k, _)| k == x)
-                    .map_or(*default, |&(_, d)| d);
+                let dest = switch_dest(*default, cases, x);
                 return self.jump(fr, dest, &at);
             }
             InstKind::Ret(v) => return Ok(Step::Return(v.map(raw).transpose()?)),
@@ -1007,8 +1001,7 @@ impl<'a> Eval<'a> {
                 })) => c = *v,
                 Some(Const::Expr(ConstExpr::Gep { src_ty, ops, .. })) => {
                     let (base, idx) = ops.split_first().ok_or_else(|| not_evaluable(at.clone()))?;
-                    let idx: Vec<SVal> = idx.iter().map(|&k| SVal::C(k)).collect();
-                    let off = self.offset(*src_ty, &idx, at)?;
+                    let off = self.offset(*src_ty, idx.iter().map(|&k| Some(k)), at)?;
                     extra = extra
                         .checked_add(off)
                         .ok_or_else(|| not_evaluable(at.clone()))?;
@@ -1019,61 +1012,22 @@ impl<'a> Eval<'a> {
         }
     }
 
-    /// The byte offset of `getelementptr src_ty, _, idx...` (constant indices only).
-    fn offset(&self, src_ty: TypeId, idx: &[SVal], at: &Location) -> Result<u64, Error> {
-        let err = || not_evaluable(at.clone());
-        let index = |v: &SVal| -> Result<i64, Error> {
-            let SVal::C(c) = *v else { return Err(err()) };
-            let bits = self
-                .folder
-                .consts
-                .ty(c)
-                .and_then(|t| self.types.int_bits(t))
-                .ok_or_else(err)?;
-            let x = self.folder.int(c).ok_or_else(err)?;
-            let shift = 64 - u32::from(bits.clamp(1, 64));
-            Ok(((x << shift) as i64) >> shift)
-        };
-        let Some((first, rest)) = idx.split_first() else {
-            return Ok(0);
-        };
-        let size = self.layouts.alloc_size(src_ty).ok_or_else(err)?;
-        let mut off = index(first)?
-            .checked_mul(i64::try_from(size).map_err(|_| err())?)
-            .ok_or_else(err)?;
-        let mut ty = src_ty;
-        for x in rest {
-            let i = index(x)?;
-            let (step, next) = match self.types.get(ty) {
-                Some(Type::Struct { fields, .. }) => {
-                    let k = usize::try_from(i).map_err(|_| err())?;
-                    let offs = self.layouts.field_offsets(ty).ok_or_else(err)?;
-                    let o = *offs.get(k).ok_or_else(err)?;
-                    (
-                        i64::try_from(o).map_err(|_| err())?,
-                        *fields.get(k).ok_or_else(err)?,
-                    )
-                }
-                // A vector steps by its element's allocation size (LLVM's GEP rule), taken only
-                // for byte-sized elements, where that is also where the element is stored.
-                Some(Type::Array { elem, .. } | Type::Vector { elem, .. }) => {
-                    let l = self.layouts.get(*elem).ok_or_else(err)?;
-                    let vector = matches!(self.types.get(ty), Some(Type::Vector { .. }));
-                    if vector && l.alloc_size != l.store_size {
-                        return Err(err());
-                    }
-                    (
-                        i.checked_mul(i64::try_from(l.alloc_size).map_err(|_| err())?)
-                            .ok_or_else(err)?,
-                        *elem,
-                    )
-                }
-                _ => return Err(err()),
-            };
-            off = off.checked_add(step).ok_or_else(err)?;
-            ty = next;
-        }
-        u64::try_from(off).map_err(|_| err())
+    /// The byte offset of `getelementptr src_ty, _, idx...` (constant indices only, and none that
+    /// leads before the base).
+    fn offset(
+        &self,
+        src_ty: TypeId,
+        idx: impl Iterator<Item = Option<ConstId>>,
+        at: &Location,
+    ) -> Result<u64, Error> {
+        idx.map(|c| c.map(Value::Const))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|idx| {
+                let tables = (self.types, &*self.folder.consts);
+                gep::displacement(tables, self.layouts, src_ty, &idx)
+            })
+            .and_then(|off| u64::try_from(off).ok())
+            .ok_or_else(|| not_evaluable(at.clone()))
     }
 
     fn gep(&self, src_ty: TypeId, base: SVal, idx: &[SVal], at: &Location) -> Result<SVal, Error> {
@@ -1087,6 +1041,10 @@ impl<'a> Eval<'a> {
                 .ok_or_else(|| not_evaluable(at.clone()))?,
             SVal::Fc(_) | SVal::Part(..) | SVal::Opaque => return Ok(base),
         };
+        let idx = idx.iter().map(|v| match v {
+            SVal::C(c) => Some(*c),
+            _ => None,
+        });
         let off = self.offset(src_ty, idx, at)?;
         Ok(SVal::Ptr(
             g,
@@ -1389,7 +1347,7 @@ impl<'a> Eval<'a> {
             _ => None,
         };
         let mut elems = Vec::new();
-        m.reserve(&mut elems, lanes)?;
+        m.reserve_exact(&mut elems, lanes)?;
         for lane in bytes.chunks_exact(size) {
             let mut word = [0u8; 8];
             if let Some(dst) = word.get_mut(..size) {

@@ -1,12 +1,11 @@
-//! `PipelineInterface`: the binder's input and a Metal-reflection-shaped view for the consumer.
+//! `PipelineInterface`: what the consumer binds a pipeline by, and a Metal-reflection-shaped view
+//! of it.
 //!
 //! Per stage and slot it states the argument kind, how the shader accesses it (proven, never
-//! guessed), the buffer form and view the function selected, and the proven window. It replaced
-//! the old engine's `ShaderReflection`, which 0.2.0 removed.
+//! guessed), the buffer form and view the function selected, and the proven window.
 
 use std::collections::BTreeMap;
 
-pub use crate::air::canon::CommandWrites;
 use crate::metal;
 use crate::pipeline::sym::{PushField, ResourceSlot, SampledType, SlotRef, SpecKey, Stage};
 use crate::vk;
@@ -19,21 +18,14 @@ pub struct PipelineInterface {
     /// Every statically used Metal argument slot.
     #[cfg_attr(feature = "serde", serde(with = "crate::pipeline::serde_pairs"))]
     pub slots: BTreeMap<SlotRef, SlotInterface>,
-    /// `[[threadgroup(n)]]` arguments of the kernel.
-    pub threadgroup: Vec<ThreadgroupArgument>,
     /// Each stage's push placement, in stage order: the push bytes and `ArgumentTable` contents the
-    /// binder writes.
+    /// consumer writes.
     pub push: Vec<PushPlacement>,
     /// Some stage's function may reach an indirect command buffer
     /// (`StageInterface::reaches_command_buffers`): only such a pipeline can encode, reset or
     /// copy indirect commands; `false` is proven.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reaches_command_buffers: bool,
-    /// What the stages' functions may write into the indirect command buffers they reach
-    /// (`StageInterface::command_writes`), all stages' together: a clear bit is proven of every
-    /// function of the pipeline.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub command_writes: CommandWrites,
     /// The stages whose function may write a texture (`StageInterface::writes_textures`), in the
     /// pipeline's stage order: a stage not listed writes no texture, which is proven.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -43,6 +35,10 @@ pub struct PipelineInterface {
     /// pipeline.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reads_unbound_resources: bool,
+    /// The stages whose function may read so, in the pipeline's stage order: a stage not listed
+    /// reads through its bound slots alone, which is proven.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub unbound_reading_stages: Vec<Stage>,
     /// Some stage's function may write a resource through something other than its bound slots
     /// (`StageInterface::writes_unbound_resources`); `false` is proven of every function of the
     /// pipeline.
@@ -88,14 +84,6 @@ pub struct PipelineInterface {
     /// pipeline.
     #[cfg_attr(feature = "serde", serde(default))]
     pub handle_float_writes: bool,
-    /// Some stage's function may write a texture through a handle in a way only the texture's
-    /// image serves (`StageInterface::handle_image_writes`); `false` is proven of every function
-    /// of the pipeline. An interface that does not state it may.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default = "crate::pipeline::interface::unproven")
-    )]
-    pub handle_image_writes: bool,
 }
 
 /// The value of a reach fact an interface does not state: unproven, so it reaches.
@@ -220,8 +208,6 @@ impl TextureAccess {
 pub struct SamplerSlot {
     /// The shader samples with depth comparison.
     pub compare: bool,
-    /// A coordinate-sensitive sampling op uses it, so its coordinate mode is a runtime fact.
-    pub coordinate_sensitive: bool,
 }
 
 /// A sampler a pipeline state numbers for one of its functions, as Metal's does: each takes a plain
@@ -321,7 +307,7 @@ pub enum AttributeFetch {
     Pulled { buffer_index: u32 },
 }
 
-/// The interface of one compiled function: what link and the binder need without the module's
+/// The interface of one compiled function: what link and the consumer need without the module's
 /// words.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -331,8 +317,6 @@ pub struct StageInterface {
     /// Every statically used Metal argument slot of the function.
     #[cfg_attr(feature = "serde", serde(with = "crate::pipeline::serde_pairs"))]
     pub slots: BTreeMap<SlotRef, SlotInterface>,
-    /// `[[threadgroup(n)]]` arguments (kernels).
-    pub threadgroup: Vec<ThreadgroupArgument>,
     /// Where each push field lives: the stage's push range and `ArgumentTable` layout.
     pub push: PushPlacement,
     /// Every descriptor binding symbol the module declares, synthetic ones included, with the
@@ -351,8 +335,7 @@ pub struct StageInterface {
     /// The function writes memory another invocation or a later command can read: it stores to
     /// a buffer or a texture, or updates one atomically (`spirv::requirements::writes_memory`).
     /// Metal runs a multisampled fragment function with such a side effect once per covered
-    /// sample. A tile function's color attachment's writes are not the function's: they carry
-    /// Metal's color attachment write.
+    /// sample.
     #[cfg_attr(feature = "serde", serde(default))]
     pub writes_memory: bool,
     /// An object or mesh function's payload arena's bytes (`memory::arena::payload_bytes` of its
@@ -362,6 +345,10 @@ pub struct StageInterface {
     /// object function's (`NeedsInput(ObjectPayload)`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub payload: Option<u32>,
+    /// A mesh function's declared vertices and primitives and what its built-in outputs take at
+    /// each, which link holds its outputs' memory to the device's by; `None` for any other stage.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mesh_outputs: Option<MeshOutputShape>,
     /// The function may reach an indirect command buffer, of the entry its function constants
     /// specialized (a constant that gates an argument or a path off leaves it out); `false` only
     /// where the function provably touches none. It is `true` where the function takes one
@@ -374,13 +361,6 @@ pub struct StageInterface {
     /// of `metal2vulkan-air`). Only such a function can encode, reset or copy indirect commands.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reaches_command_buffers: bool,
-    /// What the function's indirect-command operations may write into the records they reach,
-    /// of the entry its function constants specialized ([`CommandWrites`]: the operations it
-    /// may call and the primitive types its draws may pass; `Entry::command_writes` of
-    /// `metal2vulkan-air`). A clear bit is proven: no operation of the function writes it. Empty
-    /// where `reaches_command_buffers` is `false`.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub command_writes: CommandWrites,
     /// The function may write a texture, of the entry its function constants specialized;
     /// `false` only where the function provably writes none. It is `true` where the function
     /// takes a texture declared `access::write` or `access::read_write`, as an argument or as a
@@ -485,21 +465,6 @@ pub struct StageInterface {
     /// [`LoweringInputs::padded_handles`](crate::pipeline::LoweringInputs::padded_handles).
     #[cfg_attr(feature = "serde", serde(default))]
     pub handle_float_writes: bool,
-    /// The function may write a texture through a handle (an argument buffer's texture, a
-    /// resource ID) in a way only the texture's image serves, never its rows
-    /// (`TextureSlot::rows`): a texture atomic, an imageblock slice write, or a write of a texture
-    /// that is not a plain 2D one (an array, multisampled, 3D, cube or texture buffer texture); an
-    /// intersection and a call the entry cannot see into count too. `false` is proven. Under
-    /// [`LoweringInputs::texture_rows`](crate::pipeline::LoweringInputs::texture_rows) a function
-    /// without it reads and writes each 2D texture it reaches through a handle as rows of its
-    /// buffer where the rows table's entry says so (`SpecKey::TextureRows`), and a function with
-    /// it reaches every texture through a handle through its image alone. An interface that does
-    /// not state it may.
-    #[cfg_attr(
-        feature = "serde",
-        serde(default = "crate::pipeline::interface::unproven")
-    )]
-    pub handle_image_writes: bool,
 }
 
 /// What a tessellation evaluation module (a post-tessellation vertex function) needs of the
@@ -591,6 +556,24 @@ impl StageInterface {
     }
 }
 
+/// What a mesh function's output memory is counted from, beside the locations link gives its user
+/// outputs (`StageInterface::mesh_outputs`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MeshOutputShape {
+    /// The vertices the module declares, the mesh type's `NV`.
+    pub vertices: u32,
+    /// The primitives the module declares, the mesh type's `NP`.
+    pub primitives: u32,
+    /// The locations its built-in outputs take at each vertex (position, point size, clip
+    /// distances).
+    pub vertex_builtins: u32,
+    /// The locations its built-in outputs take at each primitive (whether it is culled, its ID,
+    /// its render target slice and viewport), its indices apart.
+    pub primitive_builtins: u32,
+}
+
 /// One descriptor binding a function's module declares: link numbers it in set 0 and lists it in
 /// the `PipelineLayout` with exactly this type and count.
 #[non_exhaustive]
@@ -677,15 +660,4 @@ pub enum PushLoc {
     /// At this byte offset of the stage's `ArgumentTable` uniform buffer; under the identity
     /// domains, of the parameter block at `PushField::ArgumentTableAddress`.
     ArgumentTable { offset: u32 },
-}
-
-/// A `[[threadgroup(n)]]` argument of a kernel; its length is a runtime fact.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ThreadgroupArgument {
-    pub stage: Stage,
-    pub index: u32,
-    /// The alignment the arena gives the argument.
-    pub alignment: u32,
 }

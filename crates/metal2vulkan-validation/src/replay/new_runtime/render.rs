@@ -338,7 +338,7 @@ impl NewRuntime {
             let device = self.device.clone();
             self.states.give(what, move |numbering, step| {
                 let state = device.new_render_pipeline_state(&descriptor, |s| numbering.ids(s))?;
-                step.modules(Some(state.content_digest()));
+                step.modules(Some(&state))?;
                 state.finish_pipeline()
             });
             return unaddressed(Object::Skipped);
@@ -350,7 +350,7 @@ impl NewRuntime {
             let state = self.numbered(|device, ids| {
                 device.new_render_pipeline_state(&descriptor, |samplers| ids(samplers))
             })?;
-            step.modules(Some(state.content_digest()));
+            step.modules(Some(&state))?;
             state.finish_pipeline()?;
             Ok(state)
         });
@@ -1148,8 +1148,8 @@ impl NewRuntime {
                 let mode = metal(call, uint(call, 0)?)?;
                 self.render(id).encoder.set_depth_clip_mode(mode)
             }
-            // Apple's private line width: kept by the encoder, whose draw of lines at another
-            // width than 1 is the runtime's gap, skipped and counted.
+            // Apple's private line width: kept by the encoder, whose lines draw at it, or 1 pixel
+            // wide on a device without `wideLines`.
             "setLineWidth:" => {
                 let width = match arg(call, 0)?.as_f64() {
                     Some(value) => value as f32,
@@ -1157,6 +1157,49 @@ impl NewRuntime {
                 };
                 self.render(id).encoder.set_line_width(width);
                 Ok(())
+            }
+            // Apple's private provoking vertex, which OpenGL on Metal sets: refused by the runtime
+            // for the last one on a device without it.
+            "setProvokingVertexMode:" => {
+                let mode = match uint(call, 0)? {
+                    0 => rt::ProvokingVertexMode::FirstVertex,
+                    1 => rt::ProvokingVertexMode::LastVertex,
+                    _ => return Err(refuse(call, "a provoking vertex mode past 1")),
+                };
+                self.render(id).encoder.set_provoking_vertex_mode(mode)
+            }
+            // Apple's private restart index. A `NO` is a draw that restarts nowhere. An argument
+            // past the selector's own, a bool, is the recorder's word for lists that restart as
+            // strips do, as in a pass in OpenGL mode. The call without an index is the all ones, but a
+            // `NO` where lists restart, which restarts nothing.
+            "setPrimitiveRestartEnabled:index:" => {
+                let lists = match call.args.get(2).map(Value::as_bool) {
+                    None => false,
+                    Some(Some(lists)) => lists,
+                    Some(None) => return Err(refuse(call, "argument 2 is no bool")),
+                };
+                let restart = match arg(call, 0)?.as_bool() {
+                    // Metal reads the index's low 32 bits.
+                    Some(true) if lists => {
+                        rt::PrimitiveRestart::IndexInLists(uint(call, 1)? as u32)
+                    }
+                    Some(true) => rt::PrimitiveRestart::Index(uint(call, 1)? as u32),
+                    Some(false) => rt::PrimitiveRestart::Never,
+                    None => return Err(refuse(call, "argument 0 is no bool")),
+                };
+                self.render(id).encoder.set_primitive_restart(restart)
+            }
+            "setPrimitiveRestartEnabled:" => {
+                let restart = match call.args.get(1).map(Value::as_bool) {
+                    None | Some(Some(false)) => rt::PrimitiveRestart::AllOnes,
+                    Some(Some(true)) => match arg(call, 0)?.as_bool() {
+                        Some(true) => rt::PrimitiveRestart::AllOnesInLists,
+                        Some(false) => rt::PrimitiveRestart::Never,
+                        None => return Err(refuse(call, "argument 0 is no bool")),
+                    },
+                    Some(None) => return Err(refuse(call, "argument 1 is no bool")),
+                };
+                self.render(id).encoder.set_primitive_restart(restart)
             }
             "setTessellationFactorScale:" => {
                 let scale = factor_scale(call)?;

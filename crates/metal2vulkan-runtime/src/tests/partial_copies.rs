@@ -10,8 +10,7 @@
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::run;
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
     use crate::{
         BufferLayout, Error, IndexClass, MemoryClass, PixelFormat, StorageMode, TextureDescriptor,
         TexturePlace, TextureType, TextureUsage,
@@ -30,7 +29,7 @@ mod on_device {
     #[test]
     #[ignore = "4,000 copies, for a RADV fault; run it by name with --run-ignored only"]
     fn a_copy_into_part_of_a_level_leaves_no_texel_stale() {
-        each_device(Label::PartialCopies, |name, _, device| {
+        each_device(|name, _, device| {
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let len = u64::from(SIZE[0] * BAND);
             let shared = || {
@@ -85,7 +84,7 @@ mod on_device {
                         }
                     });
                     blit.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                 }
                 let (want, got) = (bytes(&from), bytes(&into));
                 if want != got {

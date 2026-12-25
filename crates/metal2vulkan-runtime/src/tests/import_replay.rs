@@ -6,7 +6,8 @@
 //! buffer in it and its padding is bounded, typed; a kernel that reads past a buffer over the whole
 //! block reads zeros, not the padding's bytes; and, on a device that says it replays an import's
 //! address (`Device::dma_buf_replay_granule`), imports of one dma-buf and of several, whole and
-//! padded, captured on one device beside blocks of the pool, are imported again at their device
+//! padded, captured on one device beside blocks of the pool, the same again once each moved into
+//! another dma-buf of its pages (`Device::move_blocks`), are imported again at their device
 //! addresses, over new dma-bufs of the same bytes, on a second device and in a new process, where
 //! commands read and write them through; an import of a length off the granule is refused its
 //! capture for its length, and a replay of another identity, another kind or other bytes is refused
@@ -14,11 +15,14 @@
 
 #[cfg(all(target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
 mod on_device {
+    use crate::tests::block_moves::on_device::moved;
+    use crate::tests::capture_replay::on_device::{capture_of, child, numbers_of};
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::draw::on_device::{examples, run};
+    use crate::tests::draw::on_device::examples;
     use crate::tests::import::on_device::{memfd, releasing, udmabuf, wait_until};
-    use crate::tests::labels::Label;
+    use crate::tests::skips::skipped;
     use crate::{
         Block, BlockCaptureInfo, ComputePipelineDescriptor, Device, DeviceOptions, DispatchType,
         Error, FunctionDescriptor, Gauges, Limit, MemoryClass, PhysicalDevice, Refusal,
@@ -105,12 +109,13 @@ mod on_device {
         let device = Device::new(physical, DeviceOptions::default())
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let Some(granule) = device.dma_buf_replay_granule() else {
-            println!(
-                "import_replay: {name}: replays no import's address; capture and replay {}, \
-                 dma-bufs behind a sparse buffer at {:?}",
+            let why = format_args!(
+                "replays no import's address; capture and replay {}, dma-bufs behind a sparse \
+                 buffer at {:?}",
                 device.buffer_device_address_capture_replay(),
                 device.dma_buf_granule()
             );
+            skipped(name, why);
             return None;
         };
         assert!(device.buffer_device_address_capture_replay(), "{name}");
@@ -125,7 +130,7 @@ mod on_device {
         let mut held = Vec::new();
         for (index, (cuts, length, _)) in shapes(granule).into_iter().enumerate() {
             let Some((chunks, file)) = dma_bufs(index, &cuts) else {
-                println!("import_replay: {name}: no /dev/udmabuf here; not run");
+                skipped(name, "no /dev/udmabuf here");
                 return None;
             };
             let made = import(&device, chunks, length, None);
@@ -151,6 +156,16 @@ mod on_device {
                 "{name}: import {index}"
             );
             through(name, &device, &import, (index, &file), 0);
+            // Moved into one dma-buf of the same pages, it is captured as before.
+            let total = cuts.iter().sum();
+            let memfd = OwnedFd::from(file.try_clone().expect("the memfd"));
+            let whole = udmabuf(&memfd, 0, total).expect("a dma-buf");
+            let (onto, _) = (device.import_dma_buf((whole, total), total, None))
+                .unwrap_or_else(|error| panic!("{name}: import {index}'s pages: {error}"));
+            moved(name, &device, &onto, &[(import.id, 0)]);
+            drop(onto);
+            assert_eq!(capture(&import), captured, "{name}: import {index} moved");
+            through(name, &device, &import, (index, &file), 1);
             held.push((import, file));
         }
         let private = block(MemoryClass::Private);
@@ -214,7 +229,7 @@ mod on_device {
             let mut encoder = commands.blit_command_encoder().expect("an encoder");
             (encoder.copy_from_buffer_to_buffer(from, 0, to, 0, len)).expect("a copy");
             encoder.end_encoding();
-            run(name, &commands);
+            ran(name, &commands);
         };
         let total = file.metadata().expect("the memfd").len();
         let mut before = vec![0; total as usize];
@@ -401,19 +416,7 @@ mod on_device {
         let identity: Vec<u8> = (0..next()).map(|_| next() as u8).collect();
         let mut captures = || {
             (0..next())
-                .map(|_| BlockCaptureInfo {
-                    class: match next() {
-                        1 => MemoryClass::Shared,
-                        _ => MemoryClass::Private,
-                    },
-                    alloc_len: next(),
-                    offset: next(),
-                    len: next(),
-                    gpu_address: next(),
-                    opaque_buffer_address: next(),
-                    opaque_memory_address: next(),
-                    imported: next() == 1,
-                })
+                .map(|_| capture_of(&mut next))
                 .collect::<Vec<_>>()
         };
         let kept = Kept {
@@ -432,26 +435,13 @@ mod on_device {
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
-        let executable = std::env::current_exe().expect("the test executable");
         for (place, (name, physical)) in devices.iter().enumerate() {
             let Some(kept) = captured(name, physical) else {
                 continue;
             };
-            let numbers = |capture: &BlockCaptureInfo| {
-                [
-                    (capture.class == MemoryClass::Shared).into(),
-                    capture.alloc_len,
-                    capture.offset,
-                    capture.len,
-                    capture.gpu_address,
-                    capture.opaque_buffer_address,
-                    capture.opaque_memory_address,
-                    capture.imported.into(),
-                ]
-            };
             let list = |captures: &[BlockCaptureInfo]| {
                 std::iter::once(captures.len() as u64)
-                    .chain(captures.iter().flat_map(numbers))
+                    .chain(captures.iter().flat_map(numbers_of))
                     .collect::<Vec<_>>()
             };
             let words: Vec<String> = [place as u64, kept.identity.len() as u64]
@@ -461,26 +451,14 @@ mod on_device {
                 .chain(list(&kept.blocks))
                 .map(|word| word.to_string())
                 .collect();
-            let output = std::process::Command::new(&executable)
-                .args([
-                    "--exact",
-                    "tests::import_replay::on_device::import_replay_child",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, words.join(","))
-                .output()
-                .expect("a child");
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+            let (text, status) = child(
+                "tests::import_replay::on_device::import_replay_child",
+                CHILD,
+                &words.join(","),
             );
-            println!("{text}");
             assert!(
-                output.status.success() && text.contains("taken again at their device addresses"),
-                "{name}: the new process: {:?}",
-                output.status
+                status.success() && text.contains("taken again at their device addresses"),
+                "{name}: the new process: {status:?}"
             );
         }
     }
@@ -492,12 +470,10 @@ mod on_device {
     /// address, the length the runtime pushes does.
     #[test]
     fn every_device_keeps_an_imports_padding_from_its_shaders() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device(Label::ImportPadding, |name, _, device| {
+        let library = examples();
+        each_device(|name, _, device| {
             let Some(granule) = device.dma_buf_granule() else {
-                println!("import_replay: {name}: no granule, so no padding; not run");
+                skipped(name, "no granule, so no padding");
                 return;
             };
             let total = 4 * granule;
@@ -518,7 +494,7 @@ mod on_device {
             };
             for refused in [0, total + 1, total - granule] {
                 let Some((chunks, _file)) = made() else {
-                    println!("import_replay: {name}: no /dev/udmabuf here; not run");
+                    skipped(name, "no /dev/udmabuf here");
                     return;
                 };
                 let answer = import(&device, chunks, refused, None);
@@ -543,7 +519,7 @@ mod on_device {
                 Err(Error::Limit(
                     refused @ (Limit::ImportType { .. } | Limit::ImportCoherence { .. }),
                 )) => {
-                    println!("import_replay: {name}: no dma-buf of host pages: {refused}");
+                    skipped(name, format_args!("no dma-buf of host pages: {refused}"));
                     return;
                 }
                 Err(error) => panic!("{name}: {error}"),
@@ -578,7 +554,7 @@ mod on_device {
             done(encoder.set_bytes(&1.0f32.to_le_bytes(), 2));
             done(encoder.dispatch_threads([(total / 4) as u32, 1, 1], [64, 1, 1]));
             encoder.end_encoding();
-            run(name, &commands);
+            ran(name, &commands);
             let contents = sums.contents().expect("Shared");
             // SAFETY: the buffer's bytes, which no command writes any more.
             let read = unsafe { std::slice::from_raw_parts(contents.as_ptr(), total as usize) };

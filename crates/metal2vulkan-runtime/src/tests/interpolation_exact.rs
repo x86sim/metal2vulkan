@@ -28,21 +28,20 @@
 //! the three helpers of that pixel leave the loop at once. Over the same one pixel, four samples, it
 //! reads at a constant sample index and at one the invocation computes, in its first block: the
 //! geometry's value at the sample's position, on every device.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{descriptor, examples, floats, pass, run, Buffers, SIDE};
-    use crate::tests::interpolation::on_device::made;
-    use crate::tests::labels::Label;
-    use crate::{
-        CullMode, Device, Error, Library, PixelFormat, PrecisionNote, PrimitiveType, Region,
-        StageSource, StorageMode, StoreAction, Texture, TextureDescriptor, TextureType,
-        TextureUsage,
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{
+        descriptor, examples, floats, pass, texels_of, Buffers, SIDE,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use crate::tests::interpolation::on_device::made;
+    use crate::{
+        CullMode, Device, Error, Library, PixelFormat, PrecisionNote, PrimitiveType, StageSource,
+        StorageMode, StoreAction, Texture, TextureDescriptor, TextureType, TextureUsage,
+    };
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     const HEADER: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v28-apple-macosx26.0.0"
@@ -235,7 +234,7 @@ attributes #2 = { mustprogress nofree nounwind willreturn memory(argmem: read) }
         ("looping_computed", "%computed", (0.375, -0.125)),
     ];
 
-    fn library() -> Option<Library> {
+    fn library() -> Library {
         let mut text = String::from(HEADER);
         let mut defined = Vec::new();
         for kind in ["offset", "sample"] {
@@ -288,14 +287,7 @@ attributes #2 = { mustprogress nofree nounwind willreturn memory(argmem: read) }
         for (i, (name, inputs)) in defined.iter().enumerate() {
             text.push_str(&format!("!{} = !{{ptr @{name}, !10, {inputs}}}\n", 30 + i));
         }
-        match llvm_assemble_text(&text) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the fragment library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the fragments: {error:?}"),
-        }
+        Library::from_air(&llvm_assemble_text(&text)).expect("the fragment library")
     }
 
     /// The texels of a draw of `function` into a target `side` a side: a full-screen triangle of
@@ -370,16 +362,10 @@ attributes #2 = { mustprogress nofree nounwind willreturn memory(argmem: read) }
         ok(encoder.set_vertex_buffer(Some(&colors), 0, 1));
         ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         let row = 16 * side as usize;
         let image = row * side as usize;
-        let mut bytes = vec![0; image];
-        let region = Region {
-            origin: [0; 3],
-            size: [side, side, 1],
-        };
-        (resolved.get_bytes(&mut bytes, row as u64, image as u64, region, 0, 0))
-            .expect("get_bytes");
+        let bytes = texels_of(&resolved, 0, 0, image);
         Some(
             bytes
                 .as_chunks::<4>()
@@ -477,10 +463,8 @@ attributes #2 = { mustprogress nofree nounwind willreturn memory(argmem: read) }
     /// where a device makes it, it reads the reference's value.
     #[test]
     fn interpolation_reads_the_same_wherever_the_lane_is() {
-        let (Some(examples), Some(fragments)) = (examples(), library()) else {
-            return;
-        };
-        each_device(Label::InterpolationExact, |name, _, device| {
+        let (examples, fragments) = (examples(), library());
+        each_device(|name, _, device| {
             let both = (&examples, &fragments);
             let mut measured = Measured::default();
             let mut refusable = Vec::new();
@@ -527,10 +511,8 @@ attributes #2 = { mustprogress nofree nounwind willreturn memory(argmem: read) }
     /// value (every read made in the first block).
     #[test]
     fn interpolation_at_sample_indices_reads_the_same_wherever_the_lane_is() {
-        let (Some(examples), Some(fragments)) = (examples(), library()) else {
-            return;
-        };
-        each_device(Label::InterpolationExactSamples, |name, _, device| {
+        let (examples, fragments) = (examples(), library());
+        each_device(|name, _, device| {
             let both = (&examples, &fragments);
             let mut measured = Measured::default();
             let first = |function: &str| {
@@ -574,10 +556,8 @@ attributes #2 = { mustprogress nofree nounwind willreturn memory(argmem: read) }
     /// every wrong read is named, with its value, before the test fails.
     #[test]
     fn interpolation_in_a_pixel_alone_in_its_quad_reads_the_same_wherever_the_lane_is() {
-        let (Some(examples), Some(fragments)) = (examples(), library()) else {
-            return;
-        };
-        each_device(Label::InterpolationAlone, |name, _, device| {
+        let (examples, fragments) = (examples(), library());
+        each_device(|name, _, device| {
             let both = (&examples, &fragments);
             let mut measured = Measured::default();
             let mut refusable = Vec::new();
@@ -649,10 +629,8 @@ attributes #2 = { mustprogress nofree nounwind willreturn memory(argmem: read) }
     /// sample's position, on every device.
     #[test]
     fn a_function_looping_over_its_samples_reads_its_interpolant_in_a_pixel_alone_in_its_quad() {
-        let (Some(examples), Some(fragments)) = (examples(), library()) else {
-            return;
-        };
-        each_device(Label::InterpolationLooping, |name, _, device| {
+        let (examples, fragments) = (examples(), library());
+        each_device(|name, _, device| {
             let mut wrong = Vec::new();
             for (function, _, at) in LOOPING {
                 let texels = draw(name, &device, (&examples, &fragments), function, (1, 4))

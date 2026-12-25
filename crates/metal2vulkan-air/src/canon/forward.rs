@@ -55,14 +55,14 @@
 //! the body the last rebuilt.
 
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::Error;
 use crate::graph::{Cfg, DomTree};
 use crate::intrinsics::LlvmIntrinsic;
 use crate::ir::{AddrSpace, Const, Type, TypeId, TypeLayouts, Value};
 use crate::ir::{BlockId, Body, Callee, CastOp, Idx, Inst, InstId, InstKind, Layout, ModuleParts};
 
 use super::pieces::{gep_offset, int};
-use super::rewrite::{apply, filled, scoped, BodyEdit};
+use super::rewrite::{apply, filled, invariant, scoped, BodyEdit};
 
 /// The most rounds: a round removes the objects whose stores held the next round's addresses.
 pub(super) const ROUNDS: usize = 4;
@@ -122,11 +122,9 @@ pub(super) fn forward(
     let mut body = body;
     let mut changed = false;
     for _ in 0..ROUNDS {
-        let Some(next) = round(&body, parts, params, m)? else {
+        if !round(&mut body, parts, params, m)? {
             break;
-        };
-        body.release(m);
-        body = next;
+        }
         changed = true;
     }
     Ok((body, changed))
@@ -145,39 +143,41 @@ struct Cx<'a> {
 impl Cx<'_> {
     /// The type of `v`.
     fn ty_of(&self, v: Value) -> Option<TypeId> {
-        match v {
-            Value::Inst(i) => self.body.insts.get(i).map(|n| n.ty),
-            Value::Arg(n) => self.params.get(n.index()).copied(),
-            Value::Const(k) => self.parts.consts.ty(k),
-        }
+        self.body.value_ty(&self.parts.consts, self.params, v)
     }
 }
 
-/// One round over `body`: the rebuilt body, or `None` when the round changes nothing.
+/// One round over `body`: whether it changed it.
 fn round(
-    body: &Body,
+    body: &mut Body,
     parts: &ModuleParts,
     params: &[TypeId],
     m: &mut Meter,
-) -> Result<Option<Body>, Error> {
+) -> Result<bool, Error> {
     if !body
         .insts
         .iter()
         .any(|(_, i)| matches!(i.kind, InstKind::Alloca { .. }))
     {
-        return Ok(None);
+        return Ok(false);
     }
     let layouts = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
     let layout_bytes = parts.types.len() * std::mem::size_of::<Option<Layout>>();
-    let cx = Cx {
-        body,
-        parts,
-        layouts: &layouts,
-        params,
-    };
-    let r = scoped(m, |m, held| plan(cx, m, held));
-    m.release(layout_bytes);
-    r
+    // The plan's tables and the layouts are back in the ledger before the body is rewritten.
+    scoped(m, |m, edit_held| {
+        let cx = Cx {
+            body,
+            parts,
+            layouts: &layouts,
+            params,
+        };
+        let edit = scoped(m, |m, held| plan(cx, m, held, edit_held));
+        m.release(layout_bytes);
+        match edit? {
+            Some(edit) => apply(body, &edit, &|c| c, m).map(|()| true),
+            None => Ok(false),
+        }
+    })
 }
 
 /// Push `x` onto `v`, its growth charged to `m` and counted in `held` (`Meter::grow`).
@@ -193,8 +193,14 @@ fn push<T>(v: &mut Vec<T>, x: T, m: &mut Meter, held: &mut usize) -> Result<(), 
     Ok(())
 }
 
-/// Find the objects of `body`, read its loads, remove what nothing reads, and rebuild it.
-fn plan(cx: Cx<'_>, m: &mut Meter, held: &mut usize) -> Result<Option<Body>, Error> {
+/// Find the objects of `body`, read its loads and remove what nothing reads: the edit that does
+/// so, its tables charged to `edit_held`, or `None` when that changes nothing.
+fn plan(
+    cx: Cx<'_>,
+    m: &mut Meter,
+    held: &mut usize,
+    edit_held: &mut usize,
+) -> Result<Option<BodyEdit>, Error> {
     let Cx {
         body,
         parts,
@@ -250,17 +256,13 @@ fn plan(cx: Cx<'_>, m: &mut Meter, held: &mut usize) -> Result<Option<Body>, Err
     }
 
     // The loads read as their store's value, and the objects nothing reads.
-    let mut edit = BodyEdit::keep_all(body, m, held)?;
-    let mut starts: Vec<InstId> = Vec::new();
-    m.reserve(&mut starts, body.blocks.len())?;
-    *held += body.blocks.len() * std::mem::size_of::<InstId>();
-    starts.extend(body.blocks.iter().map(|(_, b)| b.start));
+    let mut edit = BodyEdit::keep_all(body, m, edit_held)?;
     let mut dom: Option<DomTree<BlockId>> = None;
     let mut changed = false;
     let r = (|| -> Result<(), Error> {
         for o in &objects {
             m.tick(1)?;
-            changed |= decide(cx, o, &starts, &mut dom, &mut edit, m)?;
+            changed |= decide(cx, o, &mut dom, &mut edit, m)?;
         }
         Ok(())
     })();
@@ -272,7 +274,7 @@ fn plan(cx: Cx<'_>, m: &mut Meter, held: &mut usize) -> Result<Option<Body>, Err
         return Ok(None);
     }
     round_trips(cx, &mut edit, m)?;
-    apply(body, &edit, &|c| c, m).map(Some)
+    Ok(Some(edit))
 }
 
 /// Read each `inttoptr` of a load `edit` reads as a pointer's bits, at the pointer's width and to
@@ -437,13 +439,11 @@ fn uses(
 }
 
 /// Read each load of object `o` that one dominating store wrote as its value, and remove `o`
-/// when no read of it is left (module docs). `starts` holds each block's first instruction; the
-/// dominator tree is built the first time a store and its load are in different blocks. Says
-/// whether `edit` changed.
+/// when no read of it is left (module docs). The dominator tree is built the first time a store and
+/// its load are in different blocks. Says whether `edit` changed.
 fn decide(
     cx: Cx<'_>,
     o: &Object,
-    starts: &[InstId],
     dom: &mut Option<DomTree<BlockId>>,
     edit: &mut BodyEdit,
     m: &mut Meter,
@@ -454,7 +454,7 @@ fn decide(
     let len = usize::try_from(bytes).map_err(|_| past_index())?;
     // The one write covering each byte: `NONE` for none, `MANY` for more than one.
     let mut owner: Vec<u32> = Vec::new();
-    m.reserve(&mut owner, len)?;
+    m.reserve_exact(&mut owner, len)?;
     owner.resize(len, NONE);
     let r = (|| -> Result<bool, Error> {
         let mut read_left = o.copied;
@@ -473,10 +473,6 @@ fn decide(
                 *b = if *b == NONE { k } else { MANY };
             }
         }
-        let block_of = |i: InstId| {
-            let k = starts.partition_point(|s| s.raw() <= i.raw());
-            BlockId::new(u32::try_from(k.saturating_sub(1)).unwrap_or(0))
-        };
         let mut changed = false;
         for &(load, at, ty) in &o.loads {
             m.tick(1)?;
@@ -497,7 +493,9 @@ fn decide(
                 read_left = true;
                 continue;
             };
-            let (sb, lb) = (block_of(store), block_of(load));
+            let (Some(sb), Some(lb)) = (cx.body.block_of(store), cx.body.block_of(load)) else {
+                return Err(invariant("an access in no block"));
+            };
             let dominates = if sb == lb {
                 store.raw() < load.raw()
             } else {
@@ -548,13 +546,9 @@ fn memory_null(cx: Cx<'_>, v: Value) -> bool {
 fn memory_call(callee: &Callee) -> Option<bool> {
     match callee {
         Callee::Llvm {
-            op:
-                LlvmIntrinsic::Memcpy {
-                    volatile: false, ..
-                }
-                | LlvmIntrinsic::Memmove {
-                    volatile: false, ..
-                },
+            op: LlvmIntrinsic::Memcpy {
+                volatile: false, ..
+            },
             ..
         } => Some(true),
         Callee::Llvm {
@@ -630,8 +624,5 @@ fn place_of(
 
 /// An object or byte index past its type: the internal invariant's refusal.
 fn past_index() -> Error {
-    Error::Internal(InternalError::new(
-        InternalKind::Invariant,
-        "thread-memory forwarding: an index past its type",
-    ))
+    crate::error::invariant("thread-memory forwarding: an index past its type")
 }

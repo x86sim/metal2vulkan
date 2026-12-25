@@ -14,6 +14,7 @@ mod on_device {
     use crate::tests::command::on_device::{shared_event, within, Release as Unpark, PATIENCE};
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::tests::import::on_device::{free, host_memory, releasing};
+    use crate::tests::skips::skipped;
     use crate::{
         Device, DeviceOptions, IndexClass, PixelFormat, StorageMode, TextureDescriptor, TextureType,
     };
@@ -74,7 +75,7 @@ mod on_device {
             caches.look_hold.hold();
             let held = LookHeld(&caches.look_hold);
             // A creation's end has the reaper look at the cache once creation is quiet.
-            drop(crate::cache::creation(device.core()));
+            drop(crate::cache::creation(device.core(), None));
             within("the reaper's look", || caches.look_hold.waiting());
             let before = counters.gauges();
             drop(view);
@@ -182,7 +183,7 @@ mod on_device {
             let mut unpark = Unpark::of(&park);
             let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
                 unpark.now();
-                println!("releases_done: {name}: imports no host memory");
+                skipped(name, "imports no host memory");
                 continue;
             };
             let len = (64u64 << 10).next_multiple_of(alignment);

@@ -35,25 +35,26 @@
 //!   format) are each refused typed. Its views of its own format are `texture_buffer_views`'.
 //!
 //! The device's gauges read zero once each test's device is gone (`each_device`), every texture
-//! buffer's view freed with it. `llvm-as` assembles the functions; without it the tests skip
-//! visibly.
+//! buffer's view freed with it.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::tests::command::on_device::{
-        each_device, each_device_in_both_forms, each_device_with, finished,
+        dispatched, each_device, each_device_in_both_forms, each_device_with, private_heap_of, ran,
     };
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::kernel_state;
+    use crate::tests::skips::skipped;
+    use crate::tests::texture_buffer_views::on_device::descriptor;
     use crate::{
-        Buffer, BufferLayout, ComputePipelineDescriptor, ComputePipelineState, Device,
-        DeviceOptions, DispatchType, Error, FunctionDescriptor, Gap, HeapRange, IndexClass,
-        Instance, Library, MemoryClass, PixelFormat, Refusal, Region, SizeAndAlign, StageSource,
-        StorageElementCase, StorageMode, Texture, TextureBacking, TextureDescriptor, TexturePlace,
-        TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage, TextureViewKind,
+        Buffer, BufferLayout, ComputePipelineState, Device, DeviceOptions, DispatchType, Error,
+        Gap, HeapRange, IndexClass, Instance, Library, MemoryClass, PixelFormat, Refusal, Region,
+        SizeAndAlign, StorageElementCase, StorageMode, Texture, TextureBacking, TextureDescriptor,
+        TexturePlace, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
+        TextureViewKind,
     };
     use ash::vk;
     use metal2vulkan::device::{DeviceDescription, VkFeature};
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble, llvm_assemble_text};
 
     /// The bytes of the Shared block every buffer of a test lies in.
     const BLOCK: u64 = 16 << 10;
@@ -62,33 +63,9 @@ pub(crate) mod on_device {
     /// What the bytes around a texture buffer hold, before and after.
     const SENTINEL: u32 = 0x5a5a_5a5a;
 
-    /// `bitcode`'s library, or None where `llvm-as` is missing.
-    pub(crate) fn library(name: &str, bitcode: Result<Vec<u8>, AssembleError>) -> Option<Library> {
-        match bitcode {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{name}: {error:?}"),
-        }
-    }
-
-    /// The kernel `name`'s state.
-    pub(crate) fn state(device: &Device, library: &Library, name: &str) -> ComputePipelineState {
-        let function = library.function(name).expect("the kernel");
-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
-            FunctionDescriptor::new(function),
-        ));
-        (device.new_compute_pipeline_state(&descriptor, |samplers| Ok(vec![0; samplers.len()])))
-            .unwrap_or_else(|error| panic!("{name}: {error}"))
-    }
-
-    /// A texture buffer's descriptor: `width` texels of `pixel_format`, of `usage`.
-    fn descriptor(pixel_format: PixelFormat, width: u32, usage: TextureUsage) -> TextureDescriptor {
-        let mut d = TextureDescriptor::new(TextureType::TextureBuffer, pixel_format, width, 1);
-        d.usage = usage;
-        d
+    /// `bitcode`'s library.
+    pub(crate) fn library(bitcode: Vec<u8>) -> Library {
+        Library::from_air(&bitcode).expect("the library")
     }
 
     /// The words of a Shared buffer, as the host reads them.
@@ -134,34 +111,24 @@ pub(crate) mod on_device {
         buffers: &[&Buffer],
         threads: u32,
     ) -> Result<(), Error> {
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder
-            .set_compute_pipeline_state(state)
-            .expect("the state");
-        for (slot, texture) in (0..).zip(textures) {
-            encoder.set_texture(Some(texture), slot).expect("a texture");
-        }
-        for (slot, buffer) in (0..).zip(buffers) {
-            encoder.set_buffer(Some(buffer), 0, slot).expect("a buffer");
-        }
-        let dispatched = encoder.dispatch_threadgroups([1, 1, 1], [threads, 1, 1]);
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished("texture buffers", &command_buffer);
-        assert_eq!(command_buffer.error(), None);
-        dispatched
+        let mut answer = Ok(());
+        dispatched("texture buffers", device, state, |encoder| {
+            for (slot, texture) in (0..).zip(textures) {
+                encoder.set_texture(Some(texture), slot)?;
+            }
+            for (slot, buffer) in (0..).zip(buffers) {
+                encoder.set_buffer(Some(buffer), 0, slot)?;
+            }
+            answer = encoder.dispatch_threadgroups([1, 1, 1], [threads, 1, 1]);
+            Ok(())
+        });
+        answer
     }
 
     #[test]
     fn every_device_reads_and_writes_texture_buffers_over_a_buffer_s_bytes() {
-        let name = "ob1_texel_buffer.ll";
-        let Some(library) = library(name, llvm_assemble(&engine_dir().join(name))) else {
-            return;
-        };
-        each_device(Label::TextureBuffers, |name, _, device| {
+        let library = library(llvm_assemble(&engine_dir().join("ob1_texel_buffer.ll")));
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let block = (device.take_block(MemoryClass::Shared, BLOCK)).expect("a block");
@@ -200,7 +167,7 @@ pub(crate) mod on_device {
             .unwrap_or_else(|error| panic!("{name}: the written texture buffer: {error}"));
             assert_eq!(read.descriptor().storage_mode, StorageMode::Shared);
             assert_eq!(read.gpu_resource_id().index, 1);
-            let kernel = state(&device, &library, "ob1_texel_buffer");
+            let kernel = kernel_state(&device, &library, "ob1_texel_buffer");
             let writes = buffer_features(&device, vk::Format::R32_UINT)
                 .contains(vk::FormatFeatureFlags2::STORAGE_WRITE_WITHOUT_FORMAT);
             match (
@@ -217,7 +184,7 @@ pub(crate) mod on_device {
                         backing: TextureBacking::Buffer,
                     })),
                 ) => {
-                    println!("{name}: a texture buffer written without a format is refused");
+                    skipped(name, "writes no texture buffer without a format");
                     return;
                 }
                 (writes, other) => panic!(
@@ -322,10 +289,7 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
 
     #[test]
     fn every_device_updates_a_texture_buffer_s_texels_by_an_atomic() {
-        let name = "tb_atomic";
-        let Some(library) = library(name, llvm_assemble_text(ATOMIC_KERNEL)) else {
-            return;
-        };
+        let library = library(llvm_assemble_text(ATOMIC_KERNEL));
         let mut case = |name: &str, _: &Instance, device: Device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -339,7 +303,7 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
             let texels =
                 (data.new_texture(&descriptor(PixelFormat::R32Uint, 4, usage), Some(1), 0, 16))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let kernel = state(&device, &library, "tb_atomic");
+            let kernel = kernel_state(&device, &library, "tb_atomic");
             (dispatch(&device, &kernel, &[&texels], &[&out], 4))
                 .unwrap_or_else(|error| panic!("{name}: the dispatch: {error:?}"));
             let answers = words(&out);
@@ -356,13 +320,9 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
             );
             println!("{name}: a texture buffer's atomics update its buffer's bytes");
         };
-        each_device(Label::TextureBufferAtomics, &mut case);
+        each_device(&mut case);
         let edit = described(no_formatless_texel_buffers);
-        each_device_with(
-            Label::TextureBufferAtomicsWithoutFormatlessTexelBuffers,
-            edit,
-            case,
-        );
+        each_device_with(edit, case);
     }
 
     /// Words of a buffer placed in a heap of either class: a Shared one's as the host reads them,
@@ -376,9 +336,7 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
         let mut blit = (command_buffer.blit_command_encoder()).expect("a blit encoder");
         (blit.copy_from_buffer_to_buffer(held, 0, staging, 0, held.length())).expect("the copy");
         blit.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished("heap words", &command_buffer);
-        assert_eq!(command_buffer.error(), None);
+        ran("heap words", &command_buffer);
         words(staging)[..words_in(held)].to_vec()
     }
 
@@ -394,9 +352,7 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
         let mut blit = (command_buffer.blit_command_encoder()).expect("a blit encoder");
         (blit.copy_from_buffer_to_buffer(staging, 0, held, 0, held.length())).expect("the copy");
         blit.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished("heap words", &command_buffer);
-        assert_eq!(command_buffer.error(), None);
+        ran("heap words", &command_buffer);
     }
 
     /// A buffer's words.
@@ -416,11 +372,8 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
     /// (`each_device_in_both_forms`), where a Shared heap's image texture is one of its own.
     #[test]
     fn every_device_makes_texture_buffers_in_place_in_a_heap() {
-        let name = "tb_atomic";
-        let Some(library) = library(name, llvm_assemble_text(ATOMIC_KERNEL)) else {
-            return;
-        };
-        each_device_in_both_forms(Label::HeapTextureBuffers, |name, _, device| {
+        let library = library(llvm_assemble_text(ATOMIC_KERNEL));
+        each_device_in_both_forms(|name, _, device| {
             // One index for each placement, as a texture's index is free again only once it is gone.
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 6))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -428,7 +381,7 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
             let io = (device.take_block(MemoryClass::Shared, BLOCK)).expect("a block");
             let out = (device.new_buffer(io.id, 0, 64, Some(0))).expect("a buffer");
             let staging = (device.new_buffer(io.id, 4096, 64, Some(0))).expect("a buffer");
-            let kernel = state(&device, &library, "tb_atomic");
+            let kernel = kernel_state(&device, &library, "tb_atomic");
             let usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
             let alignment = (device.minimum_texture_buffer_alignment(PixelFormat::R32Uint))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -510,9 +463,7 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
     fn every_device_updates_a_texture_s_texels_by_an_atomic_declared_with_its_format() {
         let kernel = (ATOMIC_KERNEL.replace("texture_buffer_1d", "texture_1d"))
             .replace("texture_buffer<uint", "texture1d<uint");
-        let Some(library) = library("t1d_atomic", llvm_assemble_text(&kernel)) else {
-            return;
-        };
+        let library = library(llvm_assemble_text(&kernel));
         let mut case = |name: &str, _: &Instance, device: Device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -522,7 +473,7 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
             d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
             let texels =
                 (device.new_texture(&d, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
-            let kernel = state(&device, &library, "tb_atomic");
+            let kernel = kernel_state(&device, &library, "tb_atomic");
             (dispatch(&device, &kernel, &[&texels], &[&out], 4))
                 .unwrap_or_else(|error| panic!("{name}: the dispatch: {error:?}"));
             let answers = words(&out);
@@ -533,12 +484,8 @@ declare <4 x i32> @air.atomic_load_explicit_texture_buffer_1d.u.v4i32(ptr addrsp
                 "{name}: each texel 3 past what it held"
             );
         };
-        each_device(Label::TextureAtomics, &mut case);
-        each_device_with(
-            Label::TextureAtomicsWithoutFormatlessReads,
-            described(no_formatless_r32_image_reads),
-            case,
-        );
+        each_device(&mut case);
+        each_device_with(described(no_formatless_r32_image_reads), case);
     }
 
     /// `tb_blit_read(t, out, i)`: thread `i` reads texel `i` of `t`, a `texture_buffer<float,
@@ -582,20 +529,13 @@ declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), 
     /// each texel's channels as their bytes over 255.
     #[test]
     fn every_device_fills_a_texture_buffer_by_a_blit_and_reads_it_back() {
-        let Some(library) = library("tb_blit_read", llvm_assemble_text(BLIT_READ_KERNEL)) else {
-            return;
-        };
-        each_device(Label::TextureBufferBlits, |name, _, device| {
+        let library = library(llvm_assemble_text(BLIT_READ_KERNEL));
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             const LEN: u64 = 4096;
             const AT: u64 = 256;
-            let private = (device.take_block(MemoryClass::Private, BLOCK)).expect("a block");
-            let heap = HeapRange {
-                block: private.id,
-                offset: 0,
-                len: BLOCK,
-            };
+            let (_private, heap) = private_heap_of(name, &device, BLOCK);
             let held = (device.new_heap_buffer(heap, 0, LEN))
                 .unwrap_or_else(|error| panic!("{name}: the heap buffer: {error}"));
             let shared = (device.take_block(MemoryClass::Shared, BLOCK)).expect("a block");
@@ -637,7 +577,7 @@ declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), 
             (blit.copy_from_buffer_to_buffer(&held, 0, &out_bytes, 0, LEN))
                 .unwrap_or_else(|error| panic!("{name}: the buffer's bytes: {error}"));
             blit.end_encoding();
-            let kernel = state(&device, &library, "tb_blit_read");
+            let kernel = kernel_state(&device, &library, "tb_blit_read");
             let mut encoder =
                 (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
             (encoder.set_compute_pipeline_state(&kernel)).expect("the state");
@@ -646,9 +586,7 @@ declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), 
             (encoder.dispatch_threadgroups([1, 1, 1], [64, 1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             // The texture buffer's bytes as the fill and the copy in leave them.
             let mut expected = vec![0x5a_u8; LEN as usize];
             let first = (AT + 16 * 4) as usize;
@@ -688,7 +626,7 @@ declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), 
     /// and 0x5a around them, and A keeps its own.
     #[test]
     fn every_device_copies_between_texture_buffers_and_a_texture_by_a_blit() {
-        each_device(Label::TextureBufferCopies, |name, _, device| {
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 3))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let block = (device.take_block(MemoryClass::Shared, BLOCK)).expect("a block");
@@ -727,9 +665,7 @@ declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), 
             (blit.copy_from_texture(&texture, at(0, 2), [16, 1, 1], &b, at(32, 0)))
                 .unwrap_or_else(|error| panic!("{name}: the texture into B: {error}"));
             blit.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let bytes: Vec<u8> = words(&data)
                 .iter()
                 .flat_map(|word| word.to_ne_bytes())
@@ -746,7 +682,7 @@ declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), 
 
     #[test]
     fn every_device_refuses_what_metal_refuses_of_a_texture_buffer_and_what_is_not_built() {
-        each_device(Label::TextureBufferRefusals, |name, _, device| {
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let block = (device.take_block(MemoryClass::Shared, BLOCK)).expect("a block");

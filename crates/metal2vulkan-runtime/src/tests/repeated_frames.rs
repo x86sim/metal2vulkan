@@ -41,23 +41,19 @@
 //! long one, both of 1024 by 1024. And a one-sample colour target that RADV compresses can lose
 //! writes of a draw of many small triangles: the other two frames' targets are 512 by 512 in the
 //! short tests, a size RADV compresses no one-sample colour of, and 1024 by 1024 in the long ones.
-//!
-//! `llvm-as` assembles the fixture `repeated_frames`; without it the tests skip visibly.
 
 #[cfg(m2v_gpu)]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::draw::on_device::{library, state, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, finished, private_heap};
+    use crate::tests::draw::on_device::{first_words, library, pass_of, stage, state, Buffers};
     use crate::texture::TextureObject;
     use crate::{
-        Buffer, BufferLayout, ColorAttachmentDescriptor, CommandBuffer, CompareFunction,
+        BufferLayout, ColorAttachmentDescriptor, CommandBuffer, CompareFunction,
         ComputePipelineDescriptor, ComputePipelineState, DepthStencilDescriptor, Device,
-        DispatchType, Error, FunctionDescriptor, HeapRange, IndexClass, Library, LoadAction,
-        MemoryClass, PixelFormat, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor,
-        RenderPipelineState, SamplerDescriptor, SamplerMinMagFilter, SamplerMipFilter, StageSource,
-        StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType,
-        TextureUsage,
+        DispatchType, Error, HeapRange, IndexClass, Library, LoadAction, MemoryClass, PixelFormat,
+        PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState,
+        SamplerDescriptor, SamplerMinMagFilter, SamplerMipFilter, StorageMode, StoreAction,
+        Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
     use ash::vk;
     use metal2vulkan::metal::BlendFactor;
@@ -92,20 +88,14 @@ mod on_device {
         result.unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// The fixture's library, or None where `llvm-as` is missing.
-    fn fixture() -> Option<Library> {
+    /// The fixture's library.
+    fn fixture() -> Library {
         library(&fixtures_dir().join("repeated_frames/repeated_frames.ll"))
-    }
-
-    fn function(library: &Library, name: &str) -> StageSource {
-        StageSource::Function(FunctionDescriptor::new(
-            library.function(name).expect("the fixture's function"),
-        ))
     }
 
     fn kernel(device: &Device, library: &Library, name: &str) -> ComputePipelineState {
         ok(device.new_compute_pipeline_state(
-            &ComputePipelineDescriptor::new(function(library, name)),
+            &ComputePipelineDescriptor::new(stage(library, name)),
             crate::tests::no_constexpr_samplers,
         ))
     }
@@ -117,8 +107,8 @@ mod on_device {
         [vertex, fragment]: [&str; 2],
         change: impl FnOnce(&mut RenderPipelineDescriptor, &mut ColorAttachmentDescriptor),
     ) -> RenderPipelineState {
-        let mut d = RenderPipelineDescriptor::new(function(library, vertex));
-        d.fragment = Some(function(library, fragment));
+        let mut d = RenderPipelineDescriptor::new(stage(library, vertex));
+        d.fragment = Some(stage(library, fragment));
         let mut color = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
         change(&mut d, &mut color);
         d.color_attachments[0] = Some(color);
@@ -196,16 +186,6 @@ mod on_device {
         }
     }
 
-    /// A pass of `color` that loads or clears it and stores it.
-    fn pass(color: &Texture, load: LoadAction) -> RenderPassDescriptor {
-        let mut d = RenderPassDescriptor::default();
-        let c = &mut d.color_attachments[0];
-        c.texture = Some(color.clone());
-        c.load_action = load;
-        c.store_action = StoreAction::Store;
-        d
-    }
-
     /// The scene of `seed`, by `state`, into the pass `d`.
     fn scene(
         command_buffer: &CommandBuffer,
@@ -228,20 +208,13 @@ mod on_device {
         state: &RenderPipelineState,
         textures: &[&Texture],
     ) {
-        let mut encoder = ok(command_buffer.render_command_encoder(&pass(into, load)));
+        let mut encoder = ok(command_buffer.render_command_encoder(&pass_of(into, load)));
         ok(encoder.set_render_pipeline_state(state));
         for (at, texture) in textures.iter().enumerate() {
             ok(encoder.set_fragment_texture(Some(texture), at as u32));
         }
         ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
         encoder.end_encoding();
-    }
-
-    /// The first `count` words of `buffer`, whose work has completed.
-    fn words(buffer: &Buffer, count: usize) -> Vec<u32> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the buffer is alive and holds `count` words, which no pending work writes.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), count) }.to_vec()
     }
 
     /// What a failure says of the frames that differ: each one's number and count, and of the first
@@ -333,12 +306,12 @@ mod on_device {
             flight.push_back(command_buffer);
         }
         flight.into_iter().for_each(end);
-        let counts = words(&counts, frames as usize);
-        if let Some(wrong) = differing(&counts, &words(&texels, frames as usize * WORDS)) {
+        let counts = first_words(&counts, frames as usize);
+        if let Some(wrong) = differing(&counts, &first_words(&texels, frames as usize * WORDS)) {
             panic!("{name}: {wrong}");
         }
         // A frame that drew nothing is the same every time too.
-        let held: HashSet<u32> = words(&host, (side * side * 2) as usize)
+        let held: HashSet<u32> = first_words(&host, (side * side * 2) as usize)
             .into_iter()
             .collect();
         assert!(
@@ -350,16 +323,14 @@ mod on_device {
             "{name}: {frames} frames, each the first, of {} different words; images live in one \
              layout: {}",
             held.len(),
-            device.core().unified_layouts
+            device.core().capabilities.unified_layouts
         );
     }
 
     /// Depth and colour of `count` samples, written, then read.
-    fn depth_scene(label: Label, frames: u32, count: u32) {
-        let Some(library) = fixture() else {
-            return;
-        };
-        each_device(label, |name, _, device| {
+    fn depth_scene(frames: u32, count: u32) {
+        let library = fixture();
+        each_device(|name, _, device| {
             let device = &device;
             let format = PixelFormat::RGBA8Unorm;
             let scene_state = draws(
@@ -388,7 +359,7 @@ mod on_device {
             let depth = textures.target(name, PixelFormat::Depth32Float, count);
             let resolved = textures.target(name, format, 1);
             let target = textures.target(name, PixelFormat::RGBA16Float, 1);
-            let mut d = pass(&samples, LoadAction::Clear);
+            let mut d = pass_of(&samples, LoadAction::Clear);
             d.color_attachments[0].store_action = StoreAction::StoreAndMultisampleResolve;
             d.color_attachments[0].resolve_texture = Some(resolved.clone());
             let z = &mut d.depth_attachment;
@@ -411,11 +382,9 @@ mod on_device {
 
     /// Two render targets and a kernel's texture over one memory, each read before the next is
     /// written.
-    fn one_memory(label: Label, frames: u32, side: u32) {
-        let Some(library) = fixture() else {
-            return;
-        };
-        each_device(label, |name, _, device| {
+    fn one_memory(frames: u32, side: u32) {
+        let library = fixture();
+        each_device(|name, _, device| {
             let device = &device;
             let scene_of = ["rf_scene_vertex", "rf_scene_fragment"];
             let over = ["rf_full_vertex", "rf_over"];
@@ -430,13 +399,7 @@ mod on_device {
                 color.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
             });
             let stir = kernel(device, &library, "rf_stir");
-            let len = MemoryClass::Private.block_len();
-            let block = ok(device.take_block(MemoryClass::Private, len));
-            let heap = HeapRange {
-                block: block.id,
-                offset: 0,
-                len,
-            };
+            let (_block, heap) = private_heap(name, device);
             let mut textures = Textures::new(device, side);
             let one = target_descriptor(side, PixelFormat::RGBA8Unorm, 1);
             let mut written = one;
@@ -448,7 +411,7 @@ mod on_device {
             compressible(name, narrow);
             let target = textures.target(name, PixelFormat::RGBA8Unorm, 1);
             repeat(name, &library, frames, &mut textures, &target, |on| {
-                scene(on, &pass(wide, LoadAction::Clear), &wide_scene, 1);
+                scene(on, &pass_of(wide, LoadAction::Clear), &wide_scene, 1);
                 full(on, &target, LoadAction::Clear, &plain, &[wide]);
                 let mut encoder = ok(on.compute_command_encoder(DispatchType::Serial));
                 ok(encoder.set_compute_pipeline_state(&stir));
@@ -457,7 +420,12 @@ mod on_device {
                 ok(encoder.dispatch_threads([side, side, 1], [8, 8, 1]));
                 encoder.end_encoding();
                 full(on, &target, LoadAction::Load, &blended, &[stirred]);
-                scene(on, &pass(narrow, LoadAction::Clear), &narrow_scene, 50_000);
+                scene(
+                    on,
+                    &pass_of(narrow, LoadAction::Clear),
+                    &narrow_scene,
+                    50_000,
+                );
                 full(on, &target, LoadAction::Load, &blended, &[narrow]);
             });
         });
@@ -465,11 +433,9 @@ mod on_device {
 
     /// Vertices, indirect arguments and a mipmapped texture a kernel wrote, fetched and sampled by
     /// the draw of the same command buffer.
-    fn made_draws(label: Label, frames: u32, side: u32) {
-        let Some(library) = fixture() else {
-            return;
-        };
-        each_device(label, |name, _, device| {
+    fn made_draws(frames: u32, side: u32) {
+        let library = fixture();
+        each_device(|name, _, device| {
             let device = &device;
             let made = ["rf_made_vertex", "rf_made_fragment"];
             let draw_state = draws(name, device, &library, made, |d, _| {
@@ -512,7 +478,7 @@ mod on_device {
                 level: 0,
                 origin: [0; 3],
             };
-            let mut d = pass(&target, LoadAction::Clear);
+            let mut d = pass_of(&target, LoadAction::Clear);
             let z = &mut d.depth_attachment;
             z.texture = Some(depth.clone());
             z.load_action = LoadAction::Clear;
@@ -555,34 +521,34 @@ mod on_device {
 
     #[test]
     fn every_card_draws_a_depth_scene_the_same_every_time() {
-        depth_scene(Label::RepeatedDepthFrames, FRAMES, 2);
+        depth_scene(FRAMES, 2);
     }
 
     #[test]
     fn every_card_draws_through_one_memory_the_same_every_time() {
-        one_memory(Label::RepeatedHeapFrames, FRAMES, PLAIN);
+        one_memory(FRAMES, PLAIN);
     }
 
     #[test]
     fn every_card_draws_what_its_kernels_made_the_same_every_time() {
-        made_draws(Label::RepeatedMadeFrames, FRAMES, PLAIN);
+        made_draws(FRAMES, PLAIN);
     }
 
     #[test]
     #[ignore = "6,000 frames, which a 4-sample depth read fails on RDNA3 under RADV (the README's known gaps of textures); run it by name with --run-ignored only"]
     fn every_card_draws_a_depth_scene_the_same_six_thousand_times() {
-        depth_scene(Label::RepeatedDepthFramesLong, LONG, 4);
+        depth_scene(LONG, 4);
     }
 
     #[test]
     #[ignore = "6,000 frames, which RADV's lost colour writes fail on RDNA3 (the README's known gaps of textures); run it by name with --run-ignored only"]
     fn every_card_draws_through_one_memory_the_same_six_thousand_times() {
-        one_memory(Label::RepeatedHeapFramesLong, LONG, SIDE);
+        one_memory(LONG, SIDE);
     }
 
     #[test]
     #[ignore = "6,000 frames, which RADV's lost colour writes fail on RDNA3 (the README's known gaps of textures); run it by name with --run-ignored only"]
     fn every_card_draws_what_its_kernels_made_the_same_six_thousand_times() {
-        made_draws(Label::RepeatedMadeFramesLong, LONG, SIDE);
+        made_draws(LONG, SIDE);
     }
 }

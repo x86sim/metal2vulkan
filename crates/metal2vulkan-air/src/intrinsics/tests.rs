@@ -5,12 +5,9 @@ use super::llvm::BASES;
 use super::math::{Domain, TABLE};
 use super::ty::token;
 use super::*;
-use crate::budget::{Budget, Meter};
+pub(super) use crate::budget::tests::meter;
+use crate::budget::Meter;
 use crate::ir::{AddrSpace, Const, Constant, Type};
-
-pub(super) fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
 
 /// The IR type of one operand shape.
 pub(super) fn operand_ty(t: &mut TypeTable, op: Operand, m: &mut Meter) -> TypeId {
@@ -266,6 +263,13 @@ fn math_conversion_and_atomic_families_decode() {
         // MSL 4's `unpack_snorm10a2_to_float` and `pack_half_to_snorm10a2`.
         "air.unpack.snorm.rgb10a2.v4f32",
         "air.pack.snorm.rgb10a2.v4f16",
+        // MSL 4.1's `interleave` and `deinterleave`.
+        "air.interleave.i16",
+        "air.interleave.i32",
+        "air.interleave.i64",
+        "air.deinterleave.i16",
+        "air.deinterleave.i32",
+        "air.deinterleave.i64",
         "air.atomic.local.store.i32",
         "air.atomic.global.load.i32",
         "air.atomic.global.load.u.i32",
@@ -298,6 +302,9 @@ fn math_conversion_and_atomic_families_decode() {
         "air.convert.s.i32.u.v2i32",      // lane counts differ
         "air.convert.f.i32.s.i32",        // kind disagrees with type
         "air.convert.s.i1.f.f32",         // booleans are `u.i1`
+        "air.interleave.i8",              // no pair of 4-bit halves
+        "air.deinterleave.f32",           // a word is an integer
+        "air.interleave.v2i32",           // no vector form observed
         "air.pack.unorm4x8.v3f32",        // lane count
         "air.atomic.global.min.i32",      // integer min spells its sign
         "air.atomic.global.and.f32",      // no float and
@@ -947,6 +954,7 @@ fn llvm_bases_decode_against_their_declarations() {
                 src: AddrSpace::Device,
                 len: Elem::I64,
                 volatile: false,
+                overlaps: false,
             }),
             "{name}"
         );
@@ -964,6 +972,7 @@ fn llvm_bases_decode_against_their_declarations() {
             src: AddrSpace::Device,
             len: Elem::I64,
             volatile: false,
+            overlaps: false,
         })
     );
     assert!(matches!(
@@ -972,7 +981,7 @@ fn llvm_bases_decode_against_their_declarations() {
             void,
             &[p1, p1, i32s, align, flag]
         ),
-        DeclClass::Llvm(LlvmIntrinsic::Memmove { .. })
+        DeclClass::Llvm(LlvmIntrinsic::Memcpy { overlaps: true, .. })
     ));
     assert!(matches!(
         llvm(
@@ -1077,7 +1086,7 @@ fn llvm_bases_decode_against_their_declarations() {
             &[p1, i16s, i16s, i16s]
         ),
         DeclClass::Llvm(LlvmIntrinsic::Agx(AgxOp::LoadEmask {
-            space: AgxSpace::Global,
+            space: AddrSpace::Device,
             ty
         }))
     );
@@ -1088,7 +1097,7 @@ fn llvm_bases_decode_against_their_declarations() {
             &[p3, v4i32, i16s, i16s, i16s]
         ),
         DeclClass::Llvm(LlvmIntrinsic::Agx(AgxOp::StoreEmask {
-            space: AgxSpace::Local,
+            space: AddrSpace::Threadgroup,
             ty
         }))
     );
@@ -1154,6 +1163,28 @@ fn markers_are_dropped() {
         ),
         DeclClass::Drop(Dropped::Assume)
     );
+    // `llvm.prefetch(ptr, i32, i32, i32)`, whose suffix spells the pointer.
+    let i32s = Operand::Num(NumTy::scalar(Elem::I32));
+    let device = Operand::Ptr(AddrSpace::Device);
+    for name in ["llvm.prefetch.p1", "llvm.prefetch.p1i8"] {
+        assert_eq!(
+            llvm(name, void, &[device, i32s, i32s, i32s]),
+            DeclClass::Drop(Dropped::Prefetch),
+            "{name}"
+        );
+    }
+    for (name, ret, params) in [
+        ("llvm.prefetch.p1", void, &[device, i32s, i32s][..]),
+        ("llvm.prefetch.p1", void, &[device, i32s, i32s, i64s][..]),
+        ("llvm.prefetch.p2", void, &[device, i32s, i32s, i32s][..]),
+        ("llvm.prefetch.p1", i32s, &[device, i32s, i32s, i32s][..]),
+    ] {
+        assert_eq!(
+            llvm(name, ret, params),
+            DeclClass::Mismatch,
+            "{name} {params:?}"
+        );
+    }
     // `llvm.experimental.noalias.scope.decl(metadata)`: no operand kind names a metadata
     // parameter, so its type is built here.
     let mut t = TypeTable::new();
@@ -1203,7 +1234,7 @@ fn markers_are_dropped() {
         );
     }
     let bases: Vec<&str> = BASES.iter().map(|(n, _)| *n).collect();
-    assert_eq!(bases.len(), 34);
+    assert_eq!(bases.len(), 35);
 }
 
 /// `llvm.trap` (MSL's `__builtin_trap`, a call followed by `unreachable`) is outside the closed
@@ -1212,7 +1243,7 @@ fn markers_are_dropped() {
 #[test]
 fn trap_is_listed_not_decoded() {
     assert_eq!(llvm("llvm.trap", Operand::Void, &[]), DeclClass::Unknown);
-    assert!(undecoded_family("llvm.trap").is_some());
+    assert!(is_undecoded("llvm.trap"));
 }
 
 #[test]
@@ -1369,6 +1400,10 @@ fn dropped_family_names_only_the_markers_decode_drops() {
     assert_eq!(dropped_family("llvm.dbg.assign"), None);
     assert_eq!(dropped_family("llvm.dbg.label"), None);
     assert_eq!(dropped_family("llvm.agx3.yield"), Some(Dropped::AgxYield));
+    assert_eq!(
+        dropped_family("llvm.prefetch.p1i8"),
+        Some(Dropped::Prefetch)
+    );
     assert_eq!(dropped_family("llvm.agx3.yield.i16"), None);
     assert_eq!(dropped_family("llvm.agx3.igemm.v8i32.i64.i64.v8i32"), None);
     // Kept intrinsics, a base-name prefix that is not followed by `.`, and non-llvm symbols.
@@ -1497,6 +1532,44 @@ fn mul24_and_mad24_decode_on_32_bit_lanes_alone() {
 }
 
 #[test]
+fn opencl_shuffles_decode_with_a_mask_as_wide_as_the_element() {
+    let n = |elem, lanes| NumTy { elem, lanes };
+    for (name, two, to, from) in [
+        ("air.shuffle.v4f32.v2f32.v4i32", false, n(Elem::F32, 4), 2),
+        ("air.shuffle.v2i8.v16i8.v2i8", false, n(Elem::I8, 2), 16),
+        ("air.shuffle2.v8f16.v4f16.v8i16", true, n(Elem::F16, 8), 4),
+        (
+            "air.shuffle2.v16i64.v8i64.v16i64",
+            true,
+            n(Elem::I64, 16),
+            8,
+        ),
+    ] {
+        let shuffle = Shuffle { two, to, from };
+        assert_eq!(air(name), AirIntrinsic::Shuffle(shuffle), "{name}");
+        assert!(
+            matches!(classify_self(name), DeclClass::Air(_)),
+            "{name} against its own declaration"
+        );
+    }
+    // A vector of 3, a scalar, another element, a mask of another width or length, a name cut
+    // short or run on.
+    for name in [
+        "air.shuffle.v3f32.v4f32.v3i32",
+        "air.shuffle.v4f32.v3f32.v4i32",
+        "air.shuffle.f32.v4f32.i32",
+        "air.shuffle.v4f32.v4i32.v4i32",
+        "air.shuffle.v4f32.v4f32.v4i16",
+        "air.shuffle.v4f32.v4f32.v2i32",
+        "air.shuffle.v4f32.v4f32",
+        "air.shuffle.v4f32.v4f32.v4i32.v4i32",
+        "air.shuffle3.v4f32.v4f32.v4i32",
+    ] {
+        assert_eq!(classify_self(name), DeclClass::Unknown, "{name}");
+    }
+}
+
+#[test]
 fn opencl_vector_data_functions_decode_with_their_strides() {
     use AddrSpace::{Constant as C, Device as G, Thread as P, Threadgroup as L};
     let v = |name: &str| match air(name) {
@@ -1570,40 +1643,28 @@ fn opencl_vector_data_functions_decode_with_their_strides() {
         ),
         (
             "air.vstore_half.global.rtz.f32",
-            VectorDataOp::StoreHalf {
-                aligned: false,
-                rounding: HalfRounding::Rtz,
-            },
+            VectorDataOp::StoreHalf { aligned: false },
             G,
             n(Elem::F32, 1),
             1,
         ),
         (
             "air.vstore_half.private.rtp.v3f32",
-            VectorDataOp::StoreHalf {
-                aligned: false,
-                rounding: HalfRounding::Rtp,
-            },
+            VectorDataOp::StoreHalf { aligned: false },
             P,
             n(Elem::F32, 3),
             3,
         ),
         (
             "air.vstorea_half.global.rtn.v3f32",
-            VectorDataOp::StoreHalf {
-                aligned: true,
-                rounding: HalfRounding::Rtn,
-            },
+            VectorDataOp::StoreHalf { aligned: true },
             G,
             n(Elem::F32, 3),
             4,
         ),
         (
             "air.vstorea_half.local.rte.v16f32",
-            VectorDataOp::StoreHalf {
-                aligned: true,
-                rounding: HalfRounding::Rte,
-            },
+            VectorDataOp::StoreHalf { aligned: true },
             L,
             n(Elem::F32, 16),
             16,

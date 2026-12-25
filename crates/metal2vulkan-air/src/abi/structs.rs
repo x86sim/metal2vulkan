@@ -14,7 +14,7 @@
 //!
 //! [`AirAbi::structs`]: super::AirAbi::structs
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use super::args::{field_holder, key_of, Cx, MemberSpace, Node};
@@ -22,7 +22,7 @@ use super::keys::Key;
 use super::md::{kept_bytes, kept_diag, Ops, Site, Tok};
 use super::{Member, MemberKind, StructInfo, StructRef, UserKey};
 use crate::error::{AbiError, DiagName};
-use crate::error::{Error, InternalError, InternalKind, Limit};
+use crate::error::{Error, Limit};
 use crate::ir::{MdId, TypeId};
 
 /// A layout node together with the IR struct type whose fields its members describe (`None`
@@ -30,8 +30,6 @@ use crate::ir::{MdId, TypeId};
 /// [`Structs::memo`]: a member with no `air.address_space` takes it from its field.
 type LayoutKey = (MdId, Option<TypeId>);
 
-/// Ledger charge for one [`Structs::active`] entry (a tree entry, at twice its size).
-const ACTIVE_ENTRY: usize = 2 * std::mem::size_of::<LayoutKey>();
 /// Ledger charge for one [`Structs::memo`] entry.
 const MEMO_ENTRY: usize = 2 * std::mem::size_of::<(LayoutKey, StructRef)>();
 /// Ledger charge for one [`Structs::by_content`] entry.
@@ -51,18 +49,23 @@ const NODE: usize = std::mem::size_of::<Node>();
 #[derive(Default)]
 pub(super) struct Structs {
     pub(super) list: Vec<StructInfo>,
-    /// The height of each layout of `list`: 1 for a layout with no nested layout.
-    heights: Vec<u32>,
-    /// Whether each layout of `list` holds an argument-buffer member (`air.indirect_argument`)
-    /// at any depth by value.
-    indirect: Vec<bool>,
+    /// What each layout of `list` holds.
+    held: Vec<Held>,
     memo: BTreeMap<LayoutKey, StructRef>,
     /// Each built layout of `list` by the hash of its members: a layout whose members equal an
     /// earlier one's is that layout. Two keys of `memo` can decode alike (one layout node held by
     /// two struct types, or two nodes a spelling does not unique), and the table depends only on
     /// what they decode to.
     by_content: BTreeMap<u64, StructRef>,
-    active: BTreeSet<LayoutKey>,
+}
+
+/// What a built layout holds through the layouts it names.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    /// Its height: 1 for a layout with no nested layout.
+    height: u32,
+    /// Whether it holds an argument-buffer member (`air.indirect_argument`) at any depth by value.
+    indirect: bool,
 }
 
 /// One layout being decoded: its members as read, and the layout nodes they name, which are
@@ -124,7 +127,7 @@ impl Structs {
         while let Some(top) = stack.last_mut() {
             if let Some((child, child_site)) = top.nested.get(top.done) {
                 if let Some(&r) = cx.structs.memo.get(child) {
-                    top.height = top.height.max(cx.structs.height(r));
+                    top.height = top.height.max(cx.structs.held(r).height);
                     top.done += 1;
                 } else {
                     let (child, child_site) = (*child, child_site.clone());
@@ -142,23 +145,17 @@ impl Structs {
             last = Some(r);
         }
         // `open` pushed a frame, and the last frame popped is the one for `id`.
-        last.ok_or_else(|| {
-            Error::Internal(InternalError::new(
-                InternalKind::Invariant,
-                "layout decode finished no frame",
-            ))
-        })
+        last.ok_or_else(|| crate::error::invariant("layout decode finished no frame"))
     }
 
-    /// The height of decoded layout `r`.
-    fn height(&self, r: StructRef) -> u32 {
-        self.heights.get(r.0 as usize).copied().unwrap_or(0)
+    fn held(&self, r: StructRef) -> Held {
+        self.held.get(r.0 as usize).copied().unwrap_or_default()
     }
 
     /// Whether decoded layout `r` holds an argument-buffer member (`air.indirect_argument`), at
     /// any depth by value. Metal writes that key only in an argument buffer's layout.
     pub(super) fn holds_indirect(&self, r: StructRef) -> bool {
-        self.indirect.get(r.0 as usize).copied().unwrap_or(false)
+        self.held(r).indirect
     }
 }
 
@@ -171,9 +168,7 @@ fn open(
     site: &Site,
 ) -> Result<(), Error> {
     let key = Some(Key::StructTypeInfo.name());
-    // Tree entries are charged at twice their size (node overhead), before insertion.
-    cx.meter.charge(ACTIVE_ENTRY)?;
-    if !cx.structs.active.insert(layout) {
+    if stack.iter().any(|frame| frame.key == layout) {
         return Err(site.err(AbiError::BadValue, key));
     }
     cx.meter.cap(Limit::LayoutNesting, stack.len() as u64 + 1)?;
@@ -196,7 +191,7 @@ fn finish(cx: &mut Cx<'_, '_>, frame: Frame) -> Result<(StructRef, u32), Error> 
             + std::mem::size_of::<(LayoutKey, Site)>().saturating_mul(frame.nested.len()),
     );
     let mut members = Vec::new();
-    cx.meter.reserve(&mut members, frame.members.len())?;
+    cx.meter.reserve_exact(&mut members, frame.members.len())?;
     for read in frame.members {
         let decoded = |cx: &Cx<'_, '_>, id: LayoutKey| {
             cx.structs
@@ -235,8 +230,6 @@ fn finish(cx: &mut Cx<'_, '_>, frame: Frame) -> Result<(StructRef, u32), Error> 
             key: read.key,
         });
     }
-    cx.structs.active.remove(&frame.key);
-    cx.meter.release(ACTIVE_ENTRY);
     let info = StructInfo { members };
     let mut hasher = DefaultHasher::new();
     info.hash(&mut hasher);
@@ -248,7 +241,7 @@ fn finish(cx: &mut Cx<'_, '_>, frame: Frame) -> Result<(StructRef, u32), Error> 
                 .release(std::mem::size_of::<Member>().saturating_mul(info.members.len()));
             cx.meter.charge(MEMO_ENTRY)?;
             cx.structs.memo.insert(frame.key, same);
-            return Ok((same, cx.structs.height(same)));
+            return Ok((same, cx.structs.held(same).height));
         }
     }
     let r = u32::try_from(cx.structs.list.len())
@@ -260,11 +253,9 @@ fn finish(cx: &mut Cx<'_, '_>, frame: Frame) -> Result<(StructRef, u32), Error> 
             || mem.layout.is_some_and(|l| cx.structs.holds_indirect(l))
     });
     cx.meter.reserve(&mut cx.structs.list, 1)?;
-    cx.meter.reserve(&mut cx.structs.heights, 1)?;
-    cx.meter.reserve(&mut cx.structs.indirect, 1)?;
+    cx.meter.reserve(&mut cx.structs.held, 1)?;
     cx.structs.list.push(info);
-    cx.structs.heights.push(height);
-    cx.structs.indirect.push(indirect);
+    cx.structs.held.push(Held { height, indirect });
     cx.meter.charge(MEMO_ENTRY)?;
     cx.structs.memo.insert(frame.key, r);
     // A hash shared by two unequal layouts keeps the first: the later one is its own entry.

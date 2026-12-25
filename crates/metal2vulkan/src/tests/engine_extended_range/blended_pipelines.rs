@@ -25,15 +25,14 @@
 //!   properties it needs.
 //!
 //! An unblended mask of some of the codes one word holds (the two-plane `_sRGB`
-//! twin's) is refused `NotImplemented(FramebufferFetch)` on every device: their merge over an ordered read
-//! of the attachment is not built. No GPU is used.
-//!
-//! `llvm-as` assembles the fixture `rt6_samples`; without it the tests skip visibly.
+//! twin's) is refused on every device (`FormatCause::ExtendedRangeMask`): their merge over an
+//! ordered read of the attachment is not built. No GPU is used.
 
 use super::*;
-use crate::error::{Error, Needs, Unsupported};
+use crate::error::{Cause, Error, FormatCause, Needs, Unsupported};
 use crate::metal::{BlendFactor, ColorWriteMask};
 use crate::pipeline::descriptor::{ColorAttachmentDescriptor, RenderPipelineDescriptor};
+use crate::pipeline::testing::{description, device, llvm_assemble};
 use crate::pipeline::RenderPipeline;
 use crate::vk;
 
@@ -48,26 +47,12 @@ const VENUES: [&str; 4] = [
 /// The formats a wide-gamut layer asks for.
 const FORMATS: [PixelFormat; 2] = [PixelFormat::BGRA10XR, PixelFormat::BGRA10XRSRGB];
 
-/// The device of committed profile `stem`.
-fn device(stem: &str) -> Device {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc).expect("device")
-}
-
-/// The fixture's library; `None` (skipped) without `llvm-as`.
-fn library() -> Option<Library> {
-    match llvm_assemble(&crate::pipeline::testing::engine_dir().join("rt6_samples.ll")) {
-        Ok(b) => Some(Library::from_air(&b).expect("library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected rt6_samples.ll: {why}"),
-    }
+/// The fixture's library.
+fn library() -> Library {
+    Library::from_air(&llvm_assemble(
+        &crate::pipeline::testing::engine_dir().join("rt6_samples.ll"),
+    ))
+    .expect("library")
 }
 
 /// Whether `e` is the lavapipe profile's gap at four samples: no multisampled color attachment of
@@ -93,12 +78,15 @@ fn made(
 }
 
 /// Compile `d` on `dev`, which must refuse it as a blend into one of Apple's extended-range forms:
-/// `NotImplemented(Format)` at color 0. A panic naming `what` otherwise.
+/// `NotImplemented(Format)` naming `FormatCause::ExtendedRangeBlend`, at color 0. A panic naming
+/// `what` otherwise.
 fn refused(dev: &Device, d: &RenderPipelineDescriptor, what: &str) {
     match dev.compile_render_pipeline(d, &Budget::standard()) {
         Err(Error::Unsupported(u)) => {
             assert_eq!(u.feature, Feature::Format, "{what}: {u:?}");
             assert_eq!(u.needs, Needs::NotImplemented, "{what}: {u:?}");
+            let cause = Cause::Format(FormatCause::ExtendedRangeBlend);
+            assert_eq!(u.cause, Some(cause), "{what}: {u:?}");
             let at = u.location.as_ref().and_then(|l| l.attachment());
             assert_eq!(
                 at,
@@ -180,9 +168,7 @@ fn with_the_unorm_image(mut desc: DeviceDescription) -> DeviceDescription {
 /// otherwise, and each missing capability on the floor and on MoltenVK.
 #[test]
 fn wide_gamut_client_pipelines_blend_the_codes_or_are_refused() {
-    let Some(library) = library() else {
-        return;
-    };
+    let library = library();
     let function = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
             library.function(name).expect("function"),
@@ -342,9 +328,7 @@ fn wide_gamut_client_pipelines_blend_the_codes_or_are_refused() {
 /// are [`wide_gamut_client_pipelines_blend_the_codes_or_are_refused`]'s.
 #[test]
 fn unwritten_and_masked_extended_range_attachments_are_made() {
-    let Some(library) = library() else {
-        return;
-    };
+    let library = library();
     let function = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
             library.function(name).expect("function"),
@@ -440,9 +424,7 @@ fn unwritten_and_masked_extended_range_attachments_are_made() {
 /// source-over with a second output. The unwritten attachment takes no blend on either.
 #[test]
 fn the_floor_blends_bgra10_xr_codes_and_refuses_its_twin() {
-    let Some(library) = library() else {
-        return;
-    };
+    let library = library();
     let function = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
             library.function(name).expect("function"),
@@ -458,11 +440,7 @@ fn the_floor_blends_bgra10_xr_codes_and_refuses_its_twin() {
     ];
     let plus = [F::One; 4];
     let stem = "runtime-floor";
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let floor = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let floor = description(stem).expect("description");
     let mut desc = with_the_unorm_image(floor);
     let single = Device::from_queries(desc.clone()).expect("device");
     assert!(
@@ -527,16 +505,13 @@ fn the_floor_blends_bgra10_xr_codes_and_refuses_its_twin() {
 }
 
 /// An unblended write of some of the codes one word holds (the two-plane
-/// `_sRGB` twin's color word: `color_writes::merged_extended`), which no mask of the raw
-/// components gives, from a `half4` output and a `float4` one, is refused
-/// `NotImplemented(FramebufferFetch)` on every device here, lavapipe and the floor included: the
+/// `_sRGB` twin's color word), which no mask of the raw components gives, from a `half4` output and
+/// a `float4` one, is refused by `FormatCause::ExtendedRangeMask` on every device here, lavapipe and the floor included: the
 /// merge over an ordered read of the attachment is not built. At four samples a device that lacks
 /// the raw format's samples may name that instead.
 #[test]
 fn a_mask_of_some_codes_of_a_word_is_refused_on_every_device() {
-    let Some(library) = library() else {
-        return;
-    };
+    let library = library();
     let function = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
             library.function(name).expect("function"),
@@ -571,8 +546,9 @@ fn a_mask_of_some_codes_of_a_word_is_refused_on_every_device() {
                             format!("{stem} {pf:?} mask {} {fill} x{samples}", mask.as_raw());
                         match dev.compile_render_pipeline(&d, &Budget::standard()) {
                             Err(Error::Unsupported(u))
-                                if u.feature == Feature::FramebufferFetch
-                                    && u.needs == Needs::NotImplemented =>
+                                if u.needs == Needs::NotImplemented
+                                    && u.cause
+                                        == Some(Cause::Format(FormatCause::ExtendedRangeMask)) =>
                             {
                                 refused += 1;
                             }

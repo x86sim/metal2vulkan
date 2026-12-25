@@ -17,9 +17,7 @@
 //! (`FragmentPlan::ordered_colors`). A read
 //! in place through the attachment's tile image (`LoweringInputs::tile_image_attachments`,
 //! `fragment::input`) is coherent, ordered as Metal's, and records
-//! `PrecisionNote::UndefinedFetchInHelpers` instead, where a color input reads it. It states
-//! `RuntimeFact::FramebufferFetch{color}` for every index it reads, so the render pass can provide
-//! the self-dependency.
+//! `PrecisionNote::UndefinedFetchInHelpers` instead, where a color input reads it.
 //!
 //! **Per sample**. Metal runs a function that reads a color attachment of a multisampled pass once
 //! per covered sample, reading its own sample (measured). Compiled for such a pipeline
@@ -31,7 +29,7 @@
 //! compiled for another sample count.
 //!
 //! **A `BGR10_XR`, `BGR10_XR_sRGB`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment** is the UNORM image of its bits
-//! (`LoweringInputs::extended_unorm_colors`), whose element the read fetches as it does any other
+//! (`ColorForm::Unorm`), whose element the read fetches as it does any other
 //! and decodes: each lane's code, clamped as Metal's tile clamps it, its value rounded to `half`
 //! (`texture::extended_unorm::fetched`). Metal's tile holds the attachment as the `half` each draw
 //! or clear of the pass wrote and rounds it to a code only at the store, where the image holds the
@@ -61,7 +59,7 @@
 //! (`color_writes::pipeline_writes`).
 //!
 //! **An `A8Unorm` attachment whose image holds Metal's alpha in red** (`R8_UNORM` on a device
-//! without `A8_UNORM`, `LoweringInputs::alpha_in_red_colors`) is read through its element, whose
+//! without `A8_UNORM`, `ColorForm::Rotated::alpha_in_red`) is read through its element, whose
 //! view presents Metal's channels (its components `(0, 0, 0, R)`, which a fetch applies too,
 //! Vulkan's Component Swizzle): the read is Metal's `(0, 0, 0, a)` already, converted by nothing
 //! and recorded nowhere.
@@ -88,8 +86,7 @@ use crate::lower::stage_io;
 use crate::lower::texture::extended_unorm::{self, Fields};
 use crate::lower::texture::{ImageDecl, TexelClass};
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::lower_inputs::{ExtendedUnormColor, StorageImageClass};
+use crate::pipeline::lower_inputs::{ColorForm, ExtendedUnormColor, StorageImageClass};
 use crate::pipeline::sym::{
     ImageAccess, ImageDim, ImageHandleClass, PushField, SampledType, Stage, StorageFormatClass,
 };
@@ -166,13 +163,14 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         return Err(not_lowered());
     };
     let form = param_form(cx, b)?;
-    let extended = cx.inputs.extended_range_colors.get(&color).copied();
+    let held = cx.inputs.held(color);
+    let extended = held.raw();
     // A word attachment's element holds the word, which the read decodes none of.
-    if cx.inputs.word_colors.contains_key(&color) {
-        let refused = Unsupported::not_implemented(Feature::Format);
+    if held.word().is_some() {
+        let refused = Unsupported::format_use(FormatCause::WordRead);
         return Err(refused.at_attachment(Attachment::Color(color)).into());
     }
-    let (codes, plane) = match cx.inputs.extended_unorm_colors.get(&color).copied() {
+    let (codes, plane) = match held.unorm() {
         Some(e) => {
             let (fields, plane) = extended_unorm_read(cx, b, (color, form), e)?;
             (Some(fields), plane)
@@ -187,15 +185,11 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
     // A fetch of one of Apple's extended-range forms reads the codes an earlier draw of the pass
     // stored, where Metal's tile holds that draw's `half` (`fetch::codes_round_the_tile`): not
     // implemented. An integer read of it is Metal's pipeline error.
-    if extended.is_some_and(|e| super::fetch::codes_round_the_tile(e.form)) {
-        if !form.is_float() {
-            return Err(Error::InvalidDescriptor(DescriptorError::ColorAttachment {
-                index: color,
-                metal: MetalAnswer::NilWithError,
-            }));
-        }
-        let refused = Unsupported::format_use(FormatCause::ExtendedRangeRead);
-        return Err(refused.at_attachment(Attachment::Color(color)).into());
+    if !form.is_float() && extended.is_some_and(|e| super::fetch::codes_round_the_tile(e.form)) {
+        return Err(Error::InvalidDescriptor(DescriptorError::ColorAttachment {
+            index: color,
+            metal: MetalAnswer::NilWithError,
+        }));
     }
     let input = ColorInput {
         param: b.param,
@@ -216,9 +210,14 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
     // The element of an image holding Metal's channels rotated (`ARGB8Unorm` in
     // `R8G8B8A8_UNORM`) reads them in the image's order: a color input of one is not modelled.
     // One holding Metal's alpha in red is read as Metal's alpha through its view.
-    if cx.inputs.rotated_colors.contains(&color) && !cx.inputs.alpha_in_red_colors.contains(&color)
-    {
-        let refused = Unsupported::not_implemented(Feature::Format);
+    if matches!(
+        held.form,
+        ColorForm::Rotated {
+            alpha_in_red: false,
+            ..
+        }
+    ) {
+        let refused = Unsupported::format_use(FormatCause::RotatedRead);
         return Err(refused.at_attachment(Attachment::Color(color)).into());
     }
     // Two reads of one attachment must agree on its numeric class (one element class).
@@ -248,7 +247,9 @@ pub(crate) fn plan_fetch(
         let texels = class.sampled_type;
         cx.push.insert(PushField::FetchedColor { color, texels });
         cx.families.fragment.fetch_coord = Some(stage_io::frag_coord(cx));
-        cx.facts.insert(RuntimeFact::FramebufferFetch { color });
+        if class.arrayed {
+            cx.families.fragment.fetch_layer = stage_io::layer(cx);
+        }
     }
     // Read in place where the render pass takes the color as its input attachment: a 2D
     // element's read of the input's class (`fragment::input`). An alpha read through
@@ -256,7 +257,13 @@ pub(crate) fn plan_fetch(
     let class = cx.families.fragment.texture_fetches.get(&color).copied();
     if let (Some(class), Some(&input)) = (class, cx.inputs.input_attachments.get(&color)) {
         if !class.arrayed && plane != Some(AlphaPlane::Element) && class.sampled_type == input {
-            let alpha_in_red = cx.inputs.alpha_in_red_colors.contains(&color);
+            let alpha_in_red = matches!(
+                cx.inputs.held(color).form,
+                ColorForm::Rotated {
+                    alpha_in_red: true,
+                    ..
+                }
+            );
             cx.families
                 .fragment
                 .in_place_colors
@@ -343,7 +350,7 @@ fn extended_unorm_read(
     }
     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
     let io = &mut cx.families.stage_io.interface;
-    io.extended_unorm_colors.insert(color, e);
+    io.hold(color).form = ColorForm::Unorm(e);
     Ok((fields, plane))
 }
 
@@ -386,14 +393,8 @@ pub(crate) fn alpha_plane(
 /// insert of another value over lane 3, of the parameter or of a value that carries it whole (a
 /// `phi` of it, a `select` of it, a `freeze` of it, or an insert over lane 0, 1 or 2 of it).
 fn reads_alpha_lane(cx: &SelectCx<'_>, param: u32) -> bool {
-    use crate::air::ir::{Const, InstKind};
-    let lane = |idx: Value| match idx {
-        Value::Const(c) => match cx.entry.module.consts().get(c).map(|c| &c.value) {
-            Some(Const::Int(i)) => u32::try_from(*i).ok(),
-            _ => None,
-        },
-        _ => None,
-    };
+    use crate::air::ir::InstKind;
+    let lane = |idx: Value| u32::try_from(cx.entry.module.int(idx)?).ok();
     let mut carriers = vec![Value::Arg(ArgIdx::new(param))];
     let mut next = 0;
     while let Some(&v) = carriers.get(next) {
@@ -574,10 +575,7 @@ fn pushed_alpha(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, color: u32) -
     let p = fb.access_chain(base, &[element])?;
     let img = fb.load(p, MemAccess::default())?;
     let coord = super::fetch::pixel(cx, fb, false)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
     let ops = ImageOperands {
         lod: Some(fb.module().const_value(zero)?),
@@ -621,9 +619,9 @@ pub(crate) fn input_texel<'c>(
 
 /// The texel of color `color` read through the sampled-texture array's element the consumer pushes
 /// for it (`PushField::FetchedColor`), an element of `class`: a fetch at level 0 of the integer
-/// part of the invocation's `FragCoord`, its own pixel, at layer 0 of an arrayed element, and at
-/// its `SampleId` for a per-sample function, a signed-integer texel's bits as `uint`s. The element
-/// is uniform over the draw.
+/// part of the invocation's `FragCoord`, its own pixel, at its own `Layer` of an arrayed element, and
+/// at its `SampleId` for a per-sample function, a signed-integer texel's bits as `uint`s. The
+/// element is uniform over the draw.
 fn pushed_texel(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -647,10 +645,7 @@ fn pushed_texel(
             ..ImageOperands::default()
         },
         None => {
-            let u32_ = fb.module().ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
+            let u32_ = fb.uint_ty(32)?;
             let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
             ImageOperands {
                 lod: Some(fb.module().const_value(zero)?),
@@ -662,10 +657,7 @@ fn pushed_texel(
     if class.sampled_type != SampledType::Sint {
         return Ok(texel);
     }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
     fb.convert(ConvOp::Bitcast, texel, uvec4)
 }

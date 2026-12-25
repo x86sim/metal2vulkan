@@ -7,7 +7,7 @@
 //!
 //! - On every committed profile, a fragment function compiled for a pipeline with such an
 //!   attachment (`rt6_fill_rgba32float`, `rt6_fill_rgba16float`) records the attachment
-//!   (`StageIo::extended_range_colors`), keeps its interface variable's Metal type, declares the
+//!   (`ColorForm::Raw`), keeps its interface variable's Metal type, declares the
 //!   output variable as the raw format's unsigned components, and links: the attachment takes
 //!   the raw format, a write of every raw component
 //!   under a full mask and of none under an empty one, no blend, and both modules pass L3.
@@ -22,7 +22,7 @@
 //!   or bfloat one's too.
 //! - Refused, typed: a blended attachment the function writes, a fetch of the attachment
 //!   (`NotImplemented(Format)`, on every device), a mask of some of the codes one word holds
-//!   (`NotImplemented(FramebufferFetch)`, on every device: their merge over an ordered read of the
+//!   (`FormatCause::ExtendedRangeMask`, on every device: their merge over an ordered read of the
 //!   attachment is not built, `blended_pipelines`), an
 //!   integer or a `float` output (Metal's pipeline errors, `ColorAttachment`), a fragment compiled
 //!   without the pipeline's attachments (`NeedsInput(ColorWrites)`).
@@ -35,7 +35,10 @@ use crate::pipeline::link::{link, LinkInputs, RenderLinkInputs};
 use crate::pipeline::lower_inputs::ExtendedRangeColor;
 use crate::pipeline::relocate::relocate;
 use crate::pipeline::stage_io::{IoNumeric, IoRole};
-use crate::pipeline::testing::{compile, compile_with, engine_dir, fragment_inputs};
+use crate::pipeline::sym::PushField;
+use crate::pipeline::testing::{
+    compile, compile_with, description, engine_dir, fragment_inputs, llvm_assemble, spirv_insts,
+};
 use crate::spirv::testing::{check_words_valid, spirv_dis};
 use crate::vk;
 
@@ -60,15 +63,8 @@ const FORMATS: [(PixelFormat, ExtendedRange); 2] = [
     ),
 ];
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("rt6_samples.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected rt6_samples.ll: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("rt6_samples.ll"))
 }
 
 fn venue(stem: &str) -> crate::device::profile::DeviceProfile {
@@ -108,9 +104,7 @@ fn is_format_refusal(e: &Error) -> bool {
 /// module docs).
 #[test]
 fn fragment_outputs_to_extended_range_targets_write_raw_texels() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     for stem in VENUES {
         let p = venue(stem);
         let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
@@ -143,8 +137,8 @@ fn fragment_outputs_to_extended_range_targets_write_raw_texels() {
                     }
                     let l = linked.unwrap_or_else(|e| panic!("{what}: link: {e}"));
                     assert_eq!(
-                        f.interface.io.extended_range_colors,
-                        BTreeMap::from([(0, ExtendedRangeColor::new(form, false))]),
+                        f.interface.io.held(0).raw(),
+                        Some(ExtendedRangeColor::new(form, false)),
                         "{what}"
                     );
                     let color = f
@@ -212,9 +206,8 @@ fn fragment_outputs_to_extended_range_targets_write_raw_texels() {
 fn xr_srgb_blends_only_read_written_channels_and_used_factors() {
     use crate::device::requirements::VkFeature;
     use crate::metal::{BlendFactor as F, BlendOperation as O, ColorWriteMask as M};
-    use crate::pipeline::sym::PushField;
     use crate::pipeline::PrecisionNote;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let mut p = venue("moltenvk-m3");
     p.edit(|x| {
         x.fragment.dual_src_blend = false;
@@ -279,8 +272,7 @@ fn xr_srgb_blends_only_read_written_channels_and_used_factors() {
 #[test]
 fn xr_srgb_alpha_to_one_affects_only_the_first_attachment() {
     use crate::metal::BlendFactor as F;
-    use crate::pipeline::sym::PushField;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let p = venue("moltenvk-m3");
     let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
     let mut r = pipeline_of(PixelFormat::BGR10XRSRGB, ColorWriteMask::RED, true);
@@ -292,7 +284,7 @@ fn xr_srgb_alpha_to_one_affects_only_the_first_attachment() {
         r.alpha_to_one = enabled;
         let inputs = fragment_inputs(&r, &p);
         for i in [0, 1] {
-            let b = inputs.extended_unorm_colors[&i].blend.unwrap();
+            let b = inputs.held(i).unorm().unwrap().blend.unwrap();
             let factors = if enabled && i == 0 {
                 (F::One, F::Zero)
             } else {
@@ -331,9 +323,9 @@ fn alpha_to_one_is_the_functions_where_the_image_does_not_hold_metal_s_alpha() {
     use crate::device::VkFeature;
     use crate::metal::BlendFactor as F;
     use PixelFormat as P;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     for feature in [true, false] {
-        let mut desc = crate::pipeline::testing::description("lavapipe").unwrap();
+        let mut desc = description("lavapipe").unwrap();
         if !feature {
             assert!(desc.features.remove(&VkFeature::AlphaToOne));
         }
@@ -363,7 +355,14 @@ fn alpha_to_one_is_the_functions_where_the_image_does_not_hold_metal_s_alpha() {
                 let f = compile_with(&bc, "rt6_fill_rgba32float", p, &inputs)
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert!(f.interface.io.opaque_color, "{what}");
-                assert!(f.interface.io.rotated_factors.is_empty(), "{what}");
+                assert!(
+                    f.interface
+                        .io
+                        .held_colors
+                        .values()
+                        .all(|h| h.factors.is_none()),
+                    "{what}"
+                );
                 let l = link(&[&v, &f], &render(&r), p).unwrap_or_else(|e| panic!("{what}: {e}"));
                 let g = l.graphics.as_ref().unwrap();
                 assert!(!g.alpha_to_one, "{what}");
@@ -410,9 +409,8 @@ fn alpha_to_one_is_the_functions_where_the_image_does_not_hold_metal_s_alpha() {
 #[test]
 fn xr_srgb_distinguishes_source_only_blends_and_unsupported_factors() {
     use crate::metal::BlendFactor as F;
-    use crate::pipeline::sym::PushField;
     use crate::pipeline::PrecisionNote;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let p = venue("lavapipe");
     let mut r = pipeline_of(PixelFormat::BGR10XRSRGB, ColorWriteMask::ALL, true);
     for (src, dst, supported) in [
@@ -466,16 +464,14 @@ fn xr_srgb_distinguishes_source_only_blends_and_unsupported_factors() {
 fn xr_srgb_blends_clamp_source_and_destination_in_linear_light() {
     use crate::metal::format::extended_srgb::SRGB_DECODE_STEPS;
     use crate::metal::BlendFactor as F;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     // Whether `words` hold a one-word `OpConstant` (43) of the bits of `value`.
     let holds = |words: &[u32], value: f32| {
-        let mut at = 5;
-        while at < words.len() {
-            let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
-            if op == 43 && count == 4 && words.get(at + 3) == Some(&value.to_bits()) {
+        for inst in spirv_insts(words) {
+            let op = inst[0] & 0xFFFF;
+            if op == 43 && inst.len() == 4 && inst.get(3) == Some(&value.to_bits()) {
                 return true;
             }
-            at += count.max(1);
         }
         false
     };
@@ -514,7 +510,7 @@ fn xr_srgb_blends_clamp_source_and_destination_in_linear_light() {
 
 /// The fixture's `float4` and `half4` fills compile for both `BGR10_XR` formats, `BGRA10_XR` and an
 /// `RGB10A8_2P_XR10` attachment on every venue: the function records the attachment
-/// (`StageIo::extended_unorm_colors`, with `RGB10A8_2P_XR10`'s alpha plane at Vulkan's color
+/// (`ColorForm::Unorm`, with `RGB10A8_2P_XR10`'s alpha plane at Vulkan's color
 /// attachment 1), keeps its interface variable's Metal type, declares four `float`s, and links with
 /// the UNORM image's format, Metal's mask on its channels (single-plane XR exchanges red and blue,
 /// `BGR10_XR`'s and the color plane's alpha bits written with its codes) and no blend, both modules
@@ -535,9 +531,7 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
     use crate::pipeline::PrecisionNote;
     use vk::BlendFactor as V;
     use vk::ColorComponentFlags as C;
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let masks = [
         ColorWriteMask::ALL,
         ColorWriteMask::NONE,
@@ -571,8 +565,8 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
                     let f = compile_with(&bc, entry, &p, &inputs)
                         .unwrap_or_else(|e| panic!("{what}: {e}"));
                     assert_eq!(
-                        f.interface.io.extended_unorm_colors,
-                        BTreeMap::from([(0, recorded(ExtendedUnormColor::new(pf)))]),
+                        f.interface.io.held(0).unorm(),
+                        Some(recorded(ExtendedUnormColor::new(pf))),
                         "{what}"
                     );
                     assert!(
@@ -661,11 +655,8 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
                     );
                     let blend = ExtendedUnormBlend::of(r.color_attachments[0].as_ref().unwrap());
                     assert_eq!(
-                        f.interface.io.extended_unorm_colors,
-                        BTreeMap::from([(
-                            0,
-                            recorded(ExtendedUnormColor::new(pf).with_blend(blend))
-                        )]),
+                        f.interface.io.held(0).unorm(),
+                        Some(recorded(ExtendedUnormColor::new(pf).with_blend(blend))),
                         "{what}"
                     );
                     let l = link(&[&v, &f], &render(&r), &p)
@@ -682,7 +673,7 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
                             f.precision.contains(&PrecisionNote::ExtendedRangeBlend),
                             "{what}"
                         );
-                        assert!(!f.interface.io.rotated_factors.contains_key(&0));
+                        assert!(f.interface.io.held(0).factors.is_none());
                         let words = relocate(&f, &l.table).expect("relocate");
                         check_words_valid(&words, &f.requirements, &p)
                             .unwrap_or_else(|e| panic!("{what}: L3: {e}"));
@@ -718,11 +709,7 @@ fn fragment_outputs_to_unorm_targets_write_codes() {
                     let mask = C::R | C::G | C::B | C::A;
                     assert_eq!(b.dst_color, dst, "{what}");
                     assert_eq!(a.write_mask, mask, "{what}");
-                    assert_eq!(
-                        f.interface.io.rotated_factors.get(&0).copied(),
-                        lanes,
-                        "{what}"
-                    );
+                    assert_eq!(f.interface.io.held(0).factors, lanes, "{what}");
                     for s in [&*v, &*f] {
                         let w = relocate(s, &l.table).expect("relocate");
                         check_words_valid(&w, &s.requirements, &p)
@@ -749,14 +736,7 @@ fn bgr10_xr_alpha_destination_blends_take_one_output_in_every_shape() {
     use crate::pipeline::artifact::PrecisionNote;
     use vk::BlendFactor as V;
     use vk::ColorComponentFlags as C;
-    let groups = match llvm_assemble(&engine_dir().join("color_groups.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected color_groups.ll: {why}"),
-    };
+    let groups = llvm_assemble(&engine_dir().join("color_groups.ll"));
     let blended = |src: F, dst: F, op: O| {
         let mut a = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
         a.blending_enabled = true;
@@ -816,7 +796,11 @@ fn bgr10_xr_alpha_destination_blends_take_one_output_in_every_shape() {
                 let f = compile_with(&groups, "cg_five", &p, &inputs)
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert!(
-                    f.interface.io.rotated_factors.is_empty(),
+                    f.interface
+                        .io
+                        .held_colors
+                        .values()
+                        .all(|h| h.factors.is_none()),
                     "{what}: a second output's lanes"
                 );
                 assert!(
@@ -879,9 +863,7 @@ fn bgr10_xr_alpha_destination_blends_take_one_output_in_every_shape() {
 /// fragment function too.
 #[test]
 fn fragment_outputs_to_bfloat_targets_write_raw_codes() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     use crate::metal::TextureWriteRoundingMode as Mode;
     let forms = [
         (PixelFormat::R16Bfloat, ExtendedRange::R16Bfloat),
@@ -905,7 +887,7 @@ fn fragment_outputs_to_bfloat_targets_write_raw_codes() {
                         r.texture_write_rounding_mode = mode;
                         let f = compile_with(&bc, entry, &p, &fragment_inputs(&r, &p))
                             .unwrap_or_else(|e| panic!("{what}: {e}"));
-                        let write = f.interface.io.extended_range_colors.get(&0).copied();
+                        let write = f.interface.io.held(0).raw();
                         assert_eq!(
                             write,
                             Some(ExtendedRangeColor::new(form, false).with_rounding(mode)),
@@ -998,9 +980,7 @@ fn fragment_outputs_to_bfloat_targets_write_raw_codes() {
 /// leaves an unwritten attachment, where link's format table refused the blend before.
 #[test]
 fn padded_targets_write_the_words_their_mask_keeps() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     use vk::ColorComponentFlags as C;
     for stem in VENUES {
         let p = venue(stem);
@@ -1059,9 +1039,7 @@ fn padded_targets_write_the_words_their_mask_keeps() {
 /// What the module docs list as refused is refused, typed.
 #[test]
 fn unmodelled_extended_range_targets_are_refused() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     for stem in ["lavapipe", "moltenvk-m3"] {
         let p = venue(stem);
         let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
@@ -1117,8 +1095,12 @@ fn unmodelled_extended_range_targets_are_refused() {
                     // Their merge over an ordered read of the attachment is not built.
                     match linked.expect_err(&what) {
                         Error::Unsupported(u) => assert_eq!(
-                            (u.feature, u.needs),
-                            (Feature::FramebufferFetch, Needs::NotImplemented),
+                            (u.feature, u.needs, u.cause),
+                            (
+                                Feature::Format,
+                                Needs::NotImplemented,
+                                Some(Cause::Format(FormatCause::ExtendedRangeMask))
+                            ),
                             "{what} red mask"
                         ),
                         e => panic!("{what} red mask: {e}"),
@@ -1176,9 +1158,7 @@ fn unmodelled_extended_range_targets_are_refused() {
     // and writes color 0 unblended), on lavapipe, which reads it through a pushed texture
     // (`lower::fragment::color`): refused, as on every device; compiled without the pipeline's
     // attachments, link refuses the attachment's format the same way.
-    let Ok(fetch) = llvm_assemble(&engine_dir().join("exf_fetch_blend.ll")) else {
-        return;
-    };
+    let fetch = llvm_assemble(&engine_dir().join("exf_fetch_blend.ll"));
     let p = venue("lavapipe");
     let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
     for (pf, _) in FORMATS {
@@ -1215,14 +1195,7 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
     use crate::pipeline::lower_inputs::{ExtendedUnormBlend, ExtendedUnormColor};
     use vk::BlendFactor as V;
     use vk::ColorComponentFlags as C;
-    let groups = match llvm_assemble(&engine_dir().join("color_groups.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected color_groups.ll: {why}"),
-    };
+    let groups = llvm_assemble(&engine_dir().join("color_groups.ll"));
     let two = PixelFormat::RGB10A82PXR10;
     // Blended by `factors`, source and destination, in both terms.
     let blended = |factors: [F; 2]| {
@@ -1256,7 +1229,9 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
             .unwrap_or_else(|e| panic!("{stem}: {e}"));
         let io = &f.interface.io;
         assert_eq!(
-            io.extended_unorm_colors,
+            (io.held_colors.iter())
+                .filter_map(|(&color, held)| Some((color, held.unorm()?)))
+                .collect::<BTreeMap<_, _>>(),
             BTreeMap::from([
                 (
                     0,
@@ -1450,14 +1425,7 @@ fn two_plane_multiplies_keep_their_spare_lane_and_the_alpha_equation() {
     use std::collections::BTreeSet;
     use vk::BlendFactor as V;
     use vk::ColorComponentFlags as C;
-    let groups = match llvm_assemble(&engine_dir().join("color_groups.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected color_groups.ll: {why}"),
-    };
+    let groups = llvm_assemble(&engine_dir().join("color_groups.ll"));
     let two = PixelFormat::RGB10A82PXR10;
     let rgba = C::R | C::G | C::B | C::A;
     // A multiply of the color, its alpha by `alpha`, source and destination, under `mask`.
@@ -1598,7 +1566,7 @@ fn r32_description(
     feedback: bool,
 ) -> crate::device::DeviceDescription {
     use crate::device::VkFeature;
-    let mut desc = crate::pipeline::testing::description("lavapipe").unwrap();
+    let mut desc = description("lavapipe").unwrap();
     if !feedback {
         desc.features
             .remove(&VkFeature::AttachmentFeedbackLoopLayout);
@@ -1623,7 +1591,7 @@ fn r32_description(
 #[test]
 fn ordered_r32_add_reads_the_input_only_without_native_blend() {
     use crate::device::VkFeature;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let r = pipeline_of(PixelFormat::R32Float, ColorWriteMask::RED, true);
     for (native, ordered) in [(false, false), (false, true), (true, false), (true, true)] {
         let dev = r32_device(native, ordered, false);
@@ -1687,10 +1655,7 @@ fn ordered_r32_add_is_limited_to_red_addition_and_the_input_slots() {
     let p = device.profile();
     let r = pipeline_of(PixelFormat::R32Float, ColorWriteMask::ALL, true);
     let writes = |r: &RenderLinkInputs, slot: u32, p: &crate::device::DeviceProfile| {
-        fragment_inputs(r, p)
-            .color_writes
-            .get(&slot)
-            .is_some_and(|w| w[0].is_some_and(|c| c.is_float_blend()))
+        fragment_inputs(r, p).held(slot).rules[0].is_some_and(|c| c.is_float_blend())
     };
     assert!(writes(&r, 0, p));
     assert!(!writes(&r, 0, r32_device(false, true, true).profile()));
@@ -1713,7 +1678,7 @@ fn ordered_r32_add_requires_a_single_sample_float_input() {
     use crate::device::VkFeature;
     use crate::error::Capability;
     use crate::pipeline::sym::SampledType;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let device = r32_device(false, true, false);
     let p = device.profile();
     let r = pipeline_of(PixelFormat::R32Float, ColorWriteMask::RED, true);
@@ -1786,7 +1751,7 @@ fn float_32_bit_targets_compile_and_link_shader_blend_without_native_blend() {
     use vk::{Format as VkF, FormatFeatureFlags2 as FF};
     use {PixelFormat as P, RuntimeInput as RI};
 
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (ro, ti) = (
         VF::RasterizationOrderColorAttachmentAccess,
         VF::ShaderTileImageColorReadAccess,
@@ -1801,7 +1766,7 @@ fn float_32_bit_targets_compile_and_link_shader_blend_without_native_blend() {
         (P::R32Float, v_r, f16_, sa, omsa, O::Add),
         (P::RGBA32Float, v_rgba, f32_, sa, da, O::Subtract),
     ];
-    let mut base = crate::pipeline::testing::description("lavapipe").unwrap();
+    let mut base = description("lavapipe").unwrap();
     base.features.remove(&VF::AttachmentFeedbackLoopLayout);
     base.features.insert(VF::AlphaToOne);
     base.extensions.extend([ERo, ETi]);
@@ -2024,7 +1989,7 @@ define <4 x float> @cov_f4(i32 %0, i32 %1) {
 !5 = !{i32 2, i32 8, i32 0}
 !6 = !{!"Metal", i32 3, i32 2, i32 0}
 "#;
-    let cov_bc = crate::pipeline::testing::llvm_assemble_text(COV_F4).unwrap();
+    let cov_bc = crate::pipeline::testing::llvm_assemble_text(COV_F4);
     let f_cov = compile_with(&cov_bc, "cov_f4", tp, &inp_4x).unwrap();
     let cl_att = CoverageLoopRefusal::Attachments;
     let ref_att = CoverageLoop::Refused(cl_att);
@@ -2044,262 +2009,7 @@ define <4 x float> @cov_f4(i32 %0, i32 %1) {
     check_ok(&f_c01, &lnk(&[&tv, &f_c01], &r_c01, tp).unwrap().table, tp);
 }
 
-/// The blends of the three linear extended-range formats Vulkan's blend of the codes does not
-/// cover, which the function computes ([`crate::pipeline::extended_blend::takes_shader_blend`]).
-/// Without the attachment feedback loop it reads the destination in place, and
-/// `RGB10A8_2P_XR10`'s alpha, where the equation takes it, from the alpha plane's own input:
-/// ordered within a draw where the device has
-/// `rasterizationOrderColorAttachmentAccess`, which the module then requires, and noted
-/// `UnorderedFetchWithinDraw` elsewhere. The pipeline blends no such color itself, and blends the
-/// alpha plane by its own state. With no input attachment to read (a pass of the no inputs form)
-/// the function names the input it needs, and a color or an alpha plane past the input attachments
-/// is refused for the loop. With the loop no input is needed.
-#[test]
-fn uncovered_extended_range_blends_read_their_destination_in_place() {
-    use crate::device::requirements::{VkExtension, VkFeature};
-    use crate::error::RuntimeInput;
-    use crate::metal::{BlendFactor as F, BlendOperation as O};
-    use crate::pipeline::artifact::PrecisionNote;
-    use crate::pipeline::color_writes::input_attachments;
-    use crate::pipeline::sym::ResourceKind;
-    use vk::BlendFactor as V;
-    let Some(bc) = fixture() else { return };
-    let ordering = VkFeature::RasterizationOrderColorAttachmentAccess;
-    let device = |looped: bool, ordered: bool| {
-        let mut d = crate::pipeline::testing::description("lavapipe").expect("profile");
-        if !looped {
-            d.extensions
-                .remove(&VkExtension::ExtAttachmentFeedbackLoopLayout);
-            d.features.remove(&VkFeature::AttachmentFeedbackLoopLayout);
-        }
-        if !ordered {
-            d.features.remove(&ordering);
-        }
-        let device = crate::device::Device::from_queries(d).expect("device");
-        device.profile().clone()
-    };
-    // Each blend with whether its color equation reads the destination's alpha, and the state of
-    // an alpha plane under it.
-    let add = vk::BlendOp::ADD;
-    let cases = [
-        (
-            "source-in",
-            (F::DestinationAlpha, F::Zero, O::Add),
-            true,
-            (V::DST_COLOR, V::ZERO, add),
-        ),
-        (
-            "destination-over",
-            (F::OneMinusDestinationAlpha, F::One, O::Add),
-            true,
-            (V::ONE_MINUS_DST_COLOR, V::ONE, add),
-        ),
-        (
-            "source-atop",
-            (F::DestinationAlpha, F::OneMinusSourceAlpha, O::Add),
-            true,
-            (V::DST_COLOR, V::ONE_MINUS_SRC_COLOR, add),
-        ),
-        (
-            "saturated",
-            (F::SourceAlphaSaturated, F::One, O::Add),
-            true,
-            (V::ONE, V::ONE, add),
-        ),
-        (
-            "reverse",
-            (F::One, F::One, O::ReverseSubtract),
-            false,
-            (V::ONE, V::ONE, vk::BlendOp::REVERSE_SUBTRACT),
-        ),
-    ];
-    let blended = |pf, (src, dst, op)| {
-        let mut c = ColorAttachmentDescriptor::new(pf);
-        c.blending_enabled = true;
-        (c.source_rgb_blend_factor, c.source_alpha_blend_factor) = (src, src);
-        (
-            c.destination_rgb_blend_factor,
-            c.destination_alpha_blend_factor,
-        ) = (dst, dst);
-        (c.rgb_blend_operation, c.alpha_blend_operation) = (op, op);
-        c
-    };
-    let two = PixelFormat::RGB10A82PXR10;
-    let entry = "rt6_fill_rgba32float";
-    for (looped, ordered) in [(false, true), (false, false), (true, false)] {
-        let p = device(looped, ordered);
-        let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
-        for pf in [PixelFormat::BGR10XR, PixelFormat::BGRA10XR, two] {
-            for (name, equation, of_alpha, plane) in cases {
-                for samples in [1u32, 4] {
-                    // The alpha plane is an image of one sample.
-                    if pf == two && samples > 1 {
-                        continue;
-                    }
-                    // `BGR10_XR` reads the destination's alpha as one: Vulkan's blend covers some.
-                    let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(&blended(
-                        pf, equation,
-                    ));
-                    let taken = crate::pipeline::extended_blend::takes_shader_blend(pf, &b, &p);
-                    if taken != Some(crate::pipeline::extended_blend::ShaderBlend::Fetch) {
-                        assert_eq!(pf, PixelFormat::BGR10XR, "{name}");
-                        continue;
-                    }
-                    let what = format!("{pf:?} {name} x{samples} loop {looped} ordered {ordered}");
-                    let mut r = RenderLinkInputs::new();
-                    r.raster_sample_count = samples;
-                    r.color_attachments[0] = Some(blended(pf, equation));
-                    let mut bare = fragment_inputs(&r, &p);
-                    bare.multisampled = samples > 1;
-                    let mut inputs = bare.clone();
-                    if !looped {
-                        let e = compile_with(&bc, entry, &p, &bare).expect_err(&what);
-                        assert_eq!(
-                            e,
-                            Error::NeedsInput(RuntimeInput::OrderedColorInput),
-                            "{what}"
-                        );
-                        inputs.input_attachments =
-                            input_attachments(&r.color_attachments, false, &p);
-                    }
-                    let f = compile_with(&bc, entry, &p, &inputs)
-                        .unwrap_or_else(|e| panic!("{what}: {e}"));
-                    let has = |slot| {
-                        (f.interface.descriptors.iter())
-                            .any(|d| d.slot.kind == ResourceKind::InputAttachment(slot))
-                    };
-                    assert_eq!(has(0), !looped, "{what}: the color's input");
-                    let of_plane = pf == two && of_alpha;
-                    assert_eq!(has(1), !looped && of_plane, "{what}: the plane's input");
-                    let unordered = PrecisionNote::UnorderedFetchWithinDraw;
-                    assert_eq!(f.precision.contains(&unordered), !ordered, "{what}");
-                    let required = f.requirements.features.contains(&ordering);
-                    assert_eq!(required, ordered, "{what}: the ordering");
-                    let l = link(&[&v, &f], &render(&r), &p)
-                        .unwrap_or_else(|e| panic!("{what}: link: {e}"));
-                    let states = &l.graphics.as_ref().expect("graphics").color_attachments;
-                    assert!(states[0].expect("the color").blend.is_none(), "{what}");
-                    if pf == two {
-                        let of = states[1]
-                            .expect("the alpha plane")
-                            .blend
-                            .expect("its blend");
-                        assert_eq!((of.src_color, of.dst_color, of.color_op), plane, "{what}");
-                    }
-                    for s in [&*v, &*f] {
-                        let w = relocate(s, &l.table).expect("relocate");
-                        check_words_valid(&w, &s.requirements, &p)
-                            .unwrap_or_else(|e| panic!("{what}: {e}"));
-                    }
-                }
-            }
-        }
-        if looped {
-            continue;
-        }
-        // The multiply is Vulkan's own, but the function's where the device orders its read.
-        let mut r = RenderLinkInputs::new();
-        r.color_attachments[0] = Some(blended(two, (F::DestinationColor, F::Zero, O::Add)));
-        let mut inputs = fragment_inputs(&r, &p);
-        for given in [false, true] {
-            if given {
-                inputs.input_attachments = input_attachments(&r.color_attachments, false, &p);
-            }
-            let f = compile_with(&bc, entry, &p, &inputs).expect("multiply");
-            let l = link(&[&v, &f], &render(&r), &p).expect("multiply link");
-            let color = l.graphics.as_ref().expect("graphics").color_attachments[0];
-            let factors = color
-                .expect("the color")
-                .blend
-                .map(|b| (b.src_color, b.dst_color));
-            let vulkans = Some((V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR));
-            let want = if ordered && given { None } else { vulkans };
-            assert_eq!(factors, want, "multiply, ordered {ordered}, input {given}");
-        }
-        // Three more colors move the alpha plane past the input attachments.
-        let mut far = RenderLinkInputs::new();
-        far.color_attachments[0] = Some(blended(two, cases[0].1));
-        for c in &mut far.color_attachments[1..4] {
-            *c = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        }
-        let mut inputs = fragment_inputs(&far, &p);
-        inputs.input_attachments = input_attachments(&far.color_attachments, false, &p);
-        let e = compile_with(&bc, entry, &p, &inputs).expect_err("a plane past the inputs");
-        assert!(
-            matches!(&e, Error::Unsupported(u) if u.feature == Feature::FramebufferFetch),
-            "{e}"
-        );
-    }
-}
-
-/// On an unordered device (`moltenvk-m3`), a function that fetches its `RGB10A8_2P_XR10` target
-/// itself (`exf_fetch_blend` reads `float4 [[color(0)]]`) under two-plane multiply
-/// (`DestinationColor` and `Zero`, added) keeps lowering's fixed-function window blend
-/// (`pipeline::extended_blend::fixed_plane_multiply`): its own in-place read of the target does not
-/// make link drop the Vulkan blend its output, the mask's complement and XR black, is written for.
-#[test]
-fn unordered_two_plane_multiply_keeps_its_fixed_blend_under_a_fetch() {
-    use crate::device::requirements::VkFeature;
-    use crate::metal::BlendFactor as F;
-    use crate::pipeline::artifact::PrecisionNote;
-    use vk::BlendFactor as V;
-    let Some(bc) = fixture() else {
-        return;
-    };
-    let fetch = match llvm_assemble(&engine_dir().join("exf_fetch_blend.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected exf_fetch_blend.ll: {why}"),
-    };
-    let unordered = venue("moltenvk-m3");
-    assert!(!unordered
-        .fields()
-        .enabled
-        .features
-        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
-    let v = compile(&bc, "rt6_fill_vertex", &unordered).expect("vertex");
-    let mut r = pipeline_of(PixelFormat::RGB10A82PXR10, ColorWriteMask::ALL, true);
-    let c = r.color_attachments[0].as_mut().unwrap();
-    c.source_rgb_blend_factor = F::DestinationColor;
-    c.destination_rgb_blend_factor = F::Zero;
-    c.source_alpha_blend_factor = F::DestinationColor;
-    c.destination_alpha_blend_factor = F::Zero;
-    let mut inputs = fragment_inputs(&r, &unordered);
-    inputs.input_attachments =
-        crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, &unordered);
-    let f = compile_with(&fetch, "exf_fetch_blend", &unordered, &inputs)
-        .unwrap_or_else(|e| panic!("fetching multiply: {e}"));
-    assert_eq!(
-        f.interface.in_place_colors,
-        [0u32],
-        "the fetch reads color 0 in place"
-    );
-    assert!(f
-        .precision
-        .contains(&PrecisionNote::ExtendedRangeBlendWindow));
-    let l = link(&[&v, &f], &render(&r), &unordered).expect("link");
-    let states = &l.graphics.as_ref().expect("graphics").color_attachments;
-    let rgb = states[0]
-        .expect("color 0")
-        .blend
-        .expect("fixed-function multiply keeps its blend");
-    assert_eq!(
-        (rgb.src_color, rgb.dst_color, rgb.color_op),
-        (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD)
-    );
-    assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
-    let alpha = states[1].expect("alpha plane").blend.expect("alpha blend");
-    assert_eq!((alpha.src_color, alpha.dst_color), (V::DST_COLOR, V::ZERO));
-    for s in [&*v, &*f] {
-        let w = relocate(s, &l.table).expect("relocate");
-        check_words_valid(&w, &s.requirements, &unordered).expect("L3");
-    }
-}
-
-/// A caller's own `LoweringInputs::color_writes` may name a 32-bit float blend the function does not
+/// A caller's own `HeldColor::rules` may name a 32-bit float blend the function does not
 /// compute: a factor of the blend color or of a second output, or no operation. Each is refused
 /// `NotImplemented(Format)` before the function is lowered; a minimum, which weighs no term, takes
 /// any factor.
@@ -2307,7 +2017,7 @@ fn unordered_two_plane_multiply_keeps_its_fixed_blend_under_a_fetch() {
 fn a_float_blend_rule_the_function_does_not_compute_is_refused() {
     use crate::metal::{BlendFactor as F, BlendOperation as O};
     use crate::pipeline::lower_inputs::ChannelWrite;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let device = r32_device(false, true, false);
     let p = device.profile();
     let r = pipeline_of(PixelFormat::R32Float, ColorWriteMask::RED, true);
@@ -2315,20 +2025,17 @@ fn a_float_blend_rule_the_function_does_not_compute_is_refused() {
     inputs.input_attachments =
         crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
     let mut blend = |source, destination, operation| {
-        inputs.color_writes.insert(
-            0,
-            [
-                Some(ChannelWrite::FloatBlend {
-                    source,
-                    destination,
-                    operation,
-                    has_alpha: false,
-                }),
-                None,
-                None,
-                None,
-            ],
-        );
+        inputs.held_colors.entry(0).or_default().rules = [
+            Some(ChannelWrite::FloatBlend {
+                source,
+                destination,
+                operation,
+                has_alpha: false,
+            }),
+            None,
+            None,
+            None,
+        ];
         compile_with(&bc, "rt6_fill_r32float", p, &inputs)
     };
     for (source, destination, operation) in [
@@ -2357,7 +2064,7 @@ fn a_float_blend_rule_the_function_does_not_compute_is_refused() {
 fn a_float_blend_notes_the_arithmetic_it_computes() {
     use crate::metal::{BlendFactor as F, BlendOperation as O};
     use crate::pipeline::artifact::PrecisionNote as N;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let kept = [
         N::DeviceDenormals,
         N::NativeNanEncoding,
@@ -2416,7 +2123,7 @@ fn a_float_blend_notes_the_arithmetic_it_computes() {
 fn a_float_blend_keeps_infinities_and_nans() {
     use crate::metal::BlendOperation as O;
     use crate::pipeline::artifact::PrecisionNote as N;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     for (native, mode, op) in [
         (false, true, O::Add),
         (false, true, O::Min),
@@ -2450,7 +2157,7 @@ fn a_float_blend_keeps_infinities_and_nans() {
 /// rasterization-order colour reads each kept or removed.
 fn xr_device(dual: bool, feedback: bool, ordered: bool) -> crate::device::Device {
     use crate::device::VkFeature;
-    let mut desc = crate::pipeline::testing::description("lavapipe").unwrap();
+    let mut desc = description("lavapipe").unwrap();
     for (kept, feature) in [
         (dual, VkFeature::DualSrcBlend),
         (feedback, VkFeature::AttachmentFeedbackLoopLayout),
@@ -2473,7 +2180,7 @@ fn bgra10_xr_shader_blends_observe_the_mask_and_sample_count() {
     use crate::metal::{BlendFactor as F, ColorWriteMask as M};
     use crate::pipeline::PrecisionNote as Note;
     use vk::ColorComponentFlags as C;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     for feedback in [false, true] {
         let device = xr_device(false, feedback, true);
         let p = device.profile();
@@ -2507,7 +2214,12 @@ fn bgra10_xr_shader_blends_observe_the_mask_and_sample_count() {
                     let l = link(&[&v, &f], &render(&draw), p).expect("link");
                     let a = l.graphics.as_ref().unwrap().color_attachments[0].unwrap();
                     assert_eq!((a.write_mask, a.blend), (fields, None));
-                    assert!(f.interface.io.rotated_factors.is_empty());
+                    assert!(f
+                        .interface
+                        .io
+                        .held_colors
+                        .values()
+                        .all(|h| h.factors.is_none()));
                     assert!(!f.requirements.features.contains(&VkFeature::DualSrcBlend));
                     assert_eq!(
                         f.requirements
@@ -2582,7 +2294,7 @@ const SOURCE_COLOR_BLENDS: [(
 
 /// The fragment function `entry` of `bc` and its link with `v` into one `BGR10_XR` attachment
 /// under the blend `(src, dst, op)` on `p`, given the colour's input attachment where `input`.
-fn source_color_pipeline(
+fn bgr_pipeline(
     bc: &[u8],
     (entry, v): (&str, &crate::library::FunctionArtifact),
     (src, dst, op): (
@@ -2592,6 +2304,7 @@ fn source_color_pipeline(
     ),
     p: &crate::device::DeviceProfile,
     input: bool,
+    samples: u32,
 ) -> Result<
     (
         std::sync::Arc<crate::library::FunctionArtifact>,
@@ -2604,7 +2317,9 @@ fn source_color_pipeline(
     c.source_rgb_blend_factor = src;
     c.destination_rgb_blend_factor = dst;
     c.rgb_blend_operation = op;
+    r.raster_sample_count = samples;
     let mut inputs = fragment_inputs(&r, p);
+    inputs.multisampled = samples > 1;
     if input {
         inputs.input_attachments =
             crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
@@ -2618,13 +2333,91 @@ fn source_color_pipeline(
     Ok((f, l))
 }
 
+/// A destination colour factor needs a decoded channel even with dual-source blending.
+/// With destination alpha one, a zero destination term in a reverse subtraction needs no read.
+#[test]
+fn bgr10_xr_decoded_blends_read_only_the_destination_they_use() {
+    use crate::device::VkFeature;
+    use crate::metal::{BlendFactor as F, BlendOperation as O};
+    use crate::pipeline::PrecisionNote as N;
+
+    let bc = fixture();
+    for dual in [false, true] {
+        for (feedback, ordered) in [(true, false), (false, true), (false, false)] {
+            let device = xr_device(dual, feedback, ordered);
+            let p = device.profile();
+            let v = compile(&bc, "rt6_fill_vertex", p).unwrap();
+            for (src, dst, op, read) in [
+                (F::DestinationColor, F::Zero, O::Add, true),
+                (
+                    F::One,
+                    F::OneMinusDestinationColor,
+                    O::ReverseSubtract,
+                    true,
+                ),
+                (F::One, F::SourceAlphaSaturated, O::Subtract, false),
+                (
+                    F::One,
+                    F::OneMinusDestinationAlpha,
+                    O::ReverseSubtract,
+                    false,
+                ),
+            ] {
+                let input = read && !feedback && ordered;
+                for samples in [1, 4] {
+                    let made = bgr_pipeline(
+                        &bc,
+                        ("rt6_fill_rgba16float", &v),
+                        (src, dst, op),
+                        p,
+                        input,
+                        samples,
+                    );
+                    if read && !feedback && !ordered {
+                        assert!(
+                            matches!(made, Err(Error::Unsupported(u)) if u.feature == Feature::FramebufferFetch)
+                        );
+                        continue;
+                    }
+                    let (f, l) = made.expect("single-plane blend");
+                    assert!(l.graphics.as_ref().unwrap().color_attachments[0]
+                        .unwrap()
+                        .blend
+                        .is_none());
+                    assert!(f
+                        .interface
+                        .io
+                        .held_colors
+                        .values()
+                        .all(|h| h.factors.is_none()));
+                    assert!(f.precision.contains(&N::ExtendedRangeBlend));
+                    assert!(!f.precision.contains(&N::ExtendedRangeBlendWindow));
+                    assert_eq!(f.precision.contains(&N::ExtendedRangeFetch), read);
+                    assert_eq!(
+                        f.precision.contains(&N::UnorderedFetchWithinDraw),
+                        read && feedback
+                    );
+                    assert_eq!(
+                        f.requirements
+                            .features
+                            .contains(&VkFeature::RasterizationOrderColorAttachmentAccess),
+                        input
+                    );
+                    assert!(!f.requirements.features.contains(&VkFeature::DualSrcBlend));
+                    assert_eq!(f.interface.in_place_colors.contains(&0), input);
+                }
+            }
+        }
+    }
+}
+
 /// `BGR10_XR` under a blend whose color's destination factor is the source's color or one minus it
 /// takes one of two forms, chosen by the device's `dualSrcBlend` alone:
 ///
 /// - With `dualSrcBlend`, whatever else the device has (the attachment feedback loop, ordered
 ///   colour reads, both or neither: MoltenVK's committed M3 profile has neither), Vulkan's blend of
 ///   the codes as before: the function reads no destination (no `PushField::FetchedColor`), writes
-///   the second output whose lanes `rotated_factors` names, and link gives the attachment Vulkan's
+///   the second output whose lanes `HeldColor::factors` names, and link gives the attachment Vulkan's
 ///   source factor one and its destination factor read from the second output (`SRC1_COLOR` or its
 ///   complement), whose pipeline needs `dualSrcBlend`, with `ExtendedRangeBlend` and no
 ///   `ExtendedRangeFetch`.
@@ -2644,7 +2437,7 @@ fn bgr10_xr_source_color_blends_are_dual_source_or_the_functions() {
     use crate::metal::BlendFactor as F;
     use crate::pipeline::artifact::PrecisionNote;
     use vk::ColorComponentFlags as C;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let mut devices: Vec<(String, crate::device::DeviceProfile)> = Vec::new();
     for dual in [true, false] {
         for feedback in [true, false] {
@@ -2673,7 +2466,7 @@ fn bgr10_xr_source_color_blends_are_dual_source_or_the_functions() {
         for (name, src, dst, op) in SOURCE_COLOR_BLENDS {
             for entry in ["rt6_fill_rgba32float", "rt6_fill_rgba16float"] {
                 let what = format!("{device} {name} {entry}");
-                let made = source_color_pipeline(&bc, (entry, &*v), (src, dst, op), p, false);
+                let made = bgr_pipeline(&bc, (entry, &*v), (src, dst, op), p, false, 1);
                 if dual {
                     let (f, l) = made.unwrap_or_else(|e| panic!("{what}: {e}"));
                     assert!(
@@ -2685,7 +2478,7 @@ fn bgr10_xr_source_color_blends_are_dual_source_or_the_functions() {
                         "{what}: a fetch of the destination"
                     );
                     assert!(
-                        f.interface.io.rotated_factors.contains_key(&0),
+                        f.interface.io.held(0).factors.is_some(),
                         "{what}: the second output's lanes"
                     );
                     assert!(
@@ -2726,7 +2519,7 @@ fn bgr10_xr_source_color_blends_are_dual_source_or_the_functions() {
                             "{what}: {:?}",
                             made.map(|_| ())
                         );
-                        source_color_pipeline(&bc, (entry, &*v), (src, dst, op), p, true)
+                        bgr_pipeline(&bc, (entry, &*v), (src, dst, op), p, true, 1)
                             .unwrap_or_else(|e| panic!("{what}: with the input: {e}"))
                     }
                 };
@@ -2739,7 +2532,11 @@ fn bgr10_xr_source_color_blends_are_dual_source_or_the_functions() {
                     "{what}: the destination's fetch"
                 );
                 assert!(
-                    f.interface.io.rotated_factors.is_empty(),
+                    f.interface
+                        .io
+                        .held_colors
+                        .values()
+                        .all(|h| h.factors.is_none()),
                     "{what}: a second output's lanes"
                 );
                 assert!(
@@ -2815,7 +2612,7 @@ fn bgr10_xr_source_color_blends_in_the_function_follow_the_pipeline_state() {
     use crate::error::Capability;
     use crate::metal::{BlendFactor as F, ColorWriteMask as M};
     use crate::pipeline::artifact::PrecisionNote;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let state = |mask: M, color: usize| {
         let mut r = pipeline_of(PixelFormat::BGR10XR, mask, true);
         let c = r.color_attachments[0].as_mut().expect("attachment");
@@ -2831,7 +2628,7 @@ fn bgr10_xr_source_color_blends_in_the_function_follow_the_pipeline_state() {
         for mask in [M::NONE, M::ALPHA] {
             let r = state(mask, 0);
             let inputs = fragment_inputs(&r, p);
-            let kept = inputs.extended_unorm_colors[&0].blend.is_some();
+            let kept = inputs.held(0).unorm().unwrap().blend.is_some();
             assert_eq!(kept, dual, "{mask:?}");
             let f = compile_with(&bc, "rt6_fill_rgba32float", p, &inputs).expect("fragment");
             assert_eq!(
@@ -2849,7 +2646,7 @@ fn bgr10_xr_source_color_blends_in_the_function_follow_the_pipeline_state() {
         r.alpha_to_one = true;
         let inputs = fragment_inputs(&r, p);
         for (color, source) in [(0, F::Zero), (1, F::OneMinusSourceAlpha)] {
-            let b = inputs.extended_unorm_colors[&color].blend.expect("blend");
+            let b = inputs.held(color).unorm().unwrap().blend.expect("blend");
             assert_eq!(
                 (b.source_rgb, b.destination_rgb),
                 (source, F::SourceColor),
@@ -2864,7 +2661,7 @@ fn bgr10_xr_source_color_blends_in_the_function_follow_the_pipeline_state() {
     let zero = "!25 = !{!\"air.render_target\", i32 0,";
     assert_eq!(text.matches(zero).count(), 1, "the float4 output's color");
     let text = text.replace(zero, &zero.replace("i32 0", &format!("i32 {past}")));
-    let bc = metal2vulkan_devtools::llvm_assemble_text(&text).expect("the edited fixture");
+    let bc = metal2vulkan_devtools::llvm_assemble_text(&text);
     let r = state(M::ALL, past as usize);
     let e = compile_with(&bc, "rt6_fill_rgba32float", p, &fragment_inputs(&r, p)).unwrap_err();
     let looped = Capability::Feature(VkFeature::AttachmentFeedbackLoopLayout);

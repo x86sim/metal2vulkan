@@ -33,7 +33,7 @@
 //! disagrees with the pass's attachment, or omit it where the pass has one, and compare our typed
 //! error against Metal's, with Metal's own API validation beside it where it also refuses. Nobody
 //! has written it. Until somebody does, those two fields are held by construction alone, by
-//! `tests::the_runtime_side_forwards_every_field_of_a_pipeline_spec`.
+//! `tests::the_runtime_side_states_each_field_as_itself`.
 
 pub mod alpha_coverage_pairs;
 pub mod alpha_to_one_formats;
@@ -47,6 +47,7 @@ pub mod bicubic_texel_classes;
 pub mod binary_archives;
 pub mod blend_interactions;
 pub mod blend_sweeps;
+pub mod blit_draw_commands;
 pub mod blit_encoder_commands;
 pub mod blit_indirect_commands;
 pub mod block_writes_only;
@@ -54,6 +55,7 @@ pub mod border_swizzles;
 pub mod buffer_bind_off_alignment;
 pub mod buffer_blits;
 pub mod buffer_depth_samples;
+pub mod buffer_sibling_reads;
 pub mod buffer_tails;
 pub mod buffer_target_clears;
 pub mod buffer_texture_blits;
@@ -71,20 +73,28 @@ pub mod compressed_small_levels;
 pub mod compressed_views;
 pub mod compute_encoder_commands;
 pub mod compute_heap_residency;
+pub mod compute_orders;
 pub mod compute_pipeline_descriptors;
 pub mod compute_render_chains;
 pub mod compute_threadgroups;
 pub mod copy_out_strides;
+pub mod debug_info_library;
 pub mod denormal_word_fetches;
+pub mod depth_clear_codes;
 pub mod depth_colour_reads;
+pub mod depth_past_range;
+pub mod depth_qualifiers;
 pub mod depth_resolve_pairs;
 pub mod depth_stencil_copies;
 pub mod depth_stencil_space;
 pub mod depth_texel_reads;
 pub mod device_queries;
 pub mod discard_hoist;
+pub mod draw_facts;
 pub mod draw_state_changes;
+pub mod drawn_words;
 pub mod dynamic_libraries;
+pub mod edge_functions;
 pub mod empty_command_buffers;
 pub mod etc_textures;
 pub mod event_orders;
@@ -99,6 +109,7 @@ pub mod extended_range_targets;
 pub mod extended_range_two_planes;
 pub mod extended_swizzles;
 pub mod fence_orders;
+pub mod fetch_commands;
 pub mod fetch_ordered;
 pub mod format_copies;
 pub mod format_footprints;
@@ -106,8 +117,10 @@ pub mod fragment_imageblock_reflection;
 pub mod frame_chains;
 pub mod fresh_contents;
 pub mod function_bindings;
+pub mod function_constant_setters;
 pub mod function_constants_half3;
 pub mod function_facts;
+pub mod half_derivatives;
 pub mod half_output_blends;
 pub mod half_read_nans;
 pub mod half_storage_writes;
@@ -119,6 +132,8 @@ pub mod heap_metal_sizes;
 pub mod heap_plane_targets;
 pub mod host_detach;
 pub mod host_page_writes;
+pub mod host_writes;
+pub mod imageblock_cells;
 pub mod imageblock_sizes;
 pub mod imageblock_slice_past_grid;
 pub mod indirect_command_depth;
@@ -126,23 +141,39 @@ pub mod indirect_commands;
 pub mod indirect_private_types;
 pub mod indirect_ranges;
 pub mod int_attributes;
+pub mod integer_color_outputs;
+pub mod integer_storage_writes;
+pub mod kernel_words;
 pub mod layered_attachment_reads;
 pub mod layered_targets;
 pub mod level_sizes;
 pub mod library_facts;
 pub mod line_multisample_coverage;
+pub mod linked_functions;
 pub mod managed_naming;
 pub mod math_routines;
 pub mod mesh_barriers;
+pub mod mesh_clip_distances;
 pub mod mesh_commands;
+pub mod mesh_depth_bias;
 pub mod mesh_draws;
+pub mod mesh_ids_and_indices;
+pub mod mesh_lines;
+pub mod mesh_members;
+pub mod mesh_narrower_inputs;
 pub mod mesh_partial_barriers;
 pub mod mesh_pipeline_descriptors;
 pub mod mesh_pipeline_reflection;
+pub mod mesh_point_sizes;
+pub mod mesh_resources;
+pub mod mesh_simd_groups;
 pub mod nan_integer_conversions;
 pub mod nearest_positions;
 pub mod norm_storage_writes;
 pub mod one_level_filters;
+pub mod opencl_arguments;
+pub mod opencl_functions;
+pub mod opencl_types;
 pub mod padded_blends;
 pub mod padded_plane_handles;
 pub mod pass_attachment_pairs;
@@ -161,10 +192,14 @@ pub mod pipeline_option_reflection;
 pub mod pipeline_options;
 pub mod pixel_downscales;
 pub mod pixel_samplers;
+pub mod primitive_places;
 pub mod primitive_type_crossings;
+pub mod private_render_state;
 pub mod pvrtc_cpu_order;
 pub mod pvrtc_rows;
 pub mod quad_helpers;
+pub mod queue_orders;
+pub mod rate_map_decoders;
 pub mod rate_map_degenerate_forms;
 pub mod rate_map_sweeps;
 pub mod rate_maps;
@@ -175,8 +210,10 @@ pub mod render_chains;
 pub mod render_depth_stencil_state;
 pub mod render_draw_forms;
 pub mod render_pass_descriptors;
+pub mod render_passes;
 pub mod render_residency;
 pub mod render_state;
+pub mod resolve_one_aspect;
 pub mod resolve_read_only;
 pub mod resolve_then_load;
 pub mod resource_facts;
@@ -184,13 +221,17 @@ pub mod rgb10a2_srgb;
 pub mod rotated_planes;
 pub mod rotated_targets;
 pub mod sample_fills;
+pub mod sample_interpolants;
 pub mod sample_position_reads;
 pub mod sample_positions;
 pub mod sampler_bind_clamps;
 pub mod sampler_crossings;
 pub mod sampler_filtering;
 pub mod scheduled_handlers;
+pub mod shader_calls;
+pub mod shader_handles;
 pub mod shader_stencil;
+pub mod shader_words;
 pub mod shared_creator_formats;
 pub mod shared_events;
 pub mod shared_exponent_draws;
@@ -209,6 +250,7 @@ pub mod srgb_storage_fragment_writes;
 pub mod srgb_storage_writes;
 pub mod stage_in_regions;
 pub mod stage_in_unread;
+pub mod stage_words;
 pub mod stencil_beside_depth_samples;
 pub mod stencil_resolve_pairs;
 pub mod stencil_resolved_sample;
@@ -226,6 +268,9 @@ pub mod texture_buffer_fills;
 pub mod texture_buffer_tails;
 pub mod texture_descriptor_pairs;
 pub mod texture_fills;
+pub mod texture_programs;
+pub mod texture_routes;
+pub mod texture_uses;
 pub mod texture_view_casts;
 pub mod texture_views;
 pub mod textures;
@@ -241,18 +286,21 @@ pub mod two_plane_samples;
 pub mod two_plane_usages;
 pub mod unmatched_varyings;
 pub mod usage_flags;
+pub mod ushort_grid;
 pub mod vector_word_phases;
 pub mod vertex_attachment_reads;
 pub mod vertex_attribute_strides;
 pub mod vertex_constant_step;
 pub mod vertex_fetch_reach;
 pub mod vertex_formats;
+pub mod vertex_offset_misaligned;
 pub mod vertex_step_rate;
 pub mod vertex_stride_binds;
 pub mod viewport_cuts;
 pub mod viewport_maps;
 pub mod visibility;
 pub mod visibility_fetches;
+pub mod visibility_targets;
 pub mod visible_tables;
 pub mod wide_int_attributes;
 pub mod wide_points;
@@ -270,501 +318,312 @@ use crate::case::Case;
 
 /// Every case of the suite, in the order the report lists them.
 pub fn all() -> Vec<Box<dyn Case>> {
-    let mut cases: Vec<Box<dyn Case>> = Vec::new();
-    for case in pass_bytes::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(indirect_private_types::private_type_getters()));
-    cases.extend(indirect_command_depth::boxed());
-    cases.extend(indirect_commands::boxed());
-    cases.extend(indirect_ranges::boxed());
-    for case in math_routines::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(signed_remainders::case()));
-    cases.push(Box::new(stage_in_regions::stage_in_region_clamps()));
-    for case in compressed_decode::all() {
-        cases.push(Box::new(case));
-    }
-    for case in etc_textures::all() {
-        cases.push(Box::new(case));
-    }
-    for case in astc_textures::all() {
-        cases.push(Box::new(case));
-    }
-    cases.extend(compressed_render_targets::all());
-    for case in argument_encoders::all() {
-        cases.push(Box::new(case));
-    }
-    for case in argument_encoder_crossings::all() {
-        cases.push(Box::new(case));
-    }
-    for case in function_bindings::all() {
-        cases.push(Box::new(case));
-    }
-    for case in function_facts::all() {
-        cases.push(Box::new(case));
-    }
-    for case in library_facts::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pipeline_facts::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pipeline_options::all() {
-        cases.push(Box::new(case));
-    }
-    for case in visible_tables::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pipeline_functions::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pipeline_descriptors::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pipeline_handlers::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pipeline_option_reflection::all() {
-        cases.push(Box::new(case));
-    }
-    for case in binary_archives::all() {
-        cases.push(Box::new(case));
-    }
-    for case in dynamic_libraries::all() {
-        cases.push(Box::new(case));
-    }
-    for case in compute_pipeline_descriptors::all() {
-        cases.push(Box::new(case));
-    }
-    for case in tile_pipeline_descriptors::all() {
-        cases.push(Box::new(case));
-    }
-    for case in mesh_pipeline_descriptors::all() {
-        cases.push(Box::new(case));
-    }
-    for case in tile_pipeline_reflection::all() {
-        cases.push(Box::new(case));
-    }
-    for case in fragment_imageblock_reflection::all() {
-        cases.push(Box::new(case));
-    }
-    for case in mesh_pipeline_reflection::all() {
-        cases.push(Box::new(case));
-    }
-    for case in render_pass_descriptors::all() {
-        cases.push(Box::new(case));
-    }
-    for case in compressed_blits::all() {
-        cases.push(Box::new(case));
-    }
-    for case in compressed_moves::all() {
-        cases.push(Box::new(case));
-    }
-    for case in compressed_small_levels::all() {
-        cases.push(Box::new(case));
-    }
-    for case in compressed_views::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pvrtc_rows::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pvrtc_cpu_order::all() {
-        cases.push(Box::new(case));
-    }
-    for case in level_sizes::all() {
-        cases.push(Box::new(case));
-    }
-    for case in border_swizzles::all() {
-        cases.push(Box::new(case));
-    }
-    for case in format_copies::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(depth_stencil_copies::DepthStencilCopies));
-    cases.push(Box::new(copy_out_strides::CopyOutStrides));
-    for case in nearest_positions::all() {
-        cases.push(Box::new(case));
-    }
-    for case in wide_points::all() {
-        cases.push(Box::new(case));
-    }
-    for case in discard_hoist::all() {
-        cases.push(Box::new(case));
-    }
-    for case in reconvergence::all() {
-        cases.push(Box::new(case));
-    }
-    for case in quad_helpers::all() {
-        cases.push(Box::new(case));
-    }
-    for case in int_attributes::all() {
-        cases.push(Box::new(case));
-    }
-    for case in wide_int_attributes::all() {
-        cases.push(Box::new(case));
-    }
-    for case in unmatched_varyings::all() {
-        cases.push(Box::new(case));
-    }
-    for case in layered_attachment_reads::all() {
-        cases.push(Box::new(case));
-    }
-    for case in vertex_formats::all() {
-        cases.push(Box::new(case));
-    }
-    cases.extend(tessellation_sweeps::boxed());
-    cases.extend(tessellation_crossings::boxed());
-    for case in tessellation_rendered::all() {
-        cases.push(Box::new(case));
-    }
-    for case in attribute_formats::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(attribute_formats::ClassCrossings));
-    for case in extended_range_planes::all() {
-        cases.push(Box::new(case));
-    }
-    for case in depth_texel_reads::all() {
-        cases.push(Box::new(case));
-    }
-    for case in depth_colour_reads::all() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_two_planes::all() {
-        cases.push(Box::new(case));
-    }
-    for case in two_plane_samples::all() {
-        cases.push(Box::new(case));
-    }
-    for case in rgb10a2_srgb::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pixel_samplers::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pixel_samplers::subnormals() {
-        cases.push(Box::new(case));
-    }
-    for case in pixel_downscales::all() {
-        cases.push(Box::new(case));
-    }
-    for case in half_write_nans::all() {
-        cases.push(Box::new(case));
-    }
-    for case in half_read_nans::all() {
-        cases.push(Box::new(case));
-    }
-    for case in read_through::all() {
-        cases.push(Box::new(case));
-    }
-    for case in half_texel_nans::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(denormal_word_fetches::all().remove(0)));
-    for case in half_storage_writes::all() {
-        cases.push(Box::new(case));
-    }
-    for case in half_output_blends::all() {
-        cases.push(Box::new(case));
-    }
-    cases.extend(extended_range_targets::all());
-    for case in extended_range_blends::all() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_blends::raw_masked() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_multiply::all() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_plane_pair::all() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_gamut::draws() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_gamut::unwritten() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_gamut::masked() {
-        cases.push(Box::new(case));
-    }
-    for case in alpha_to_one_formats::all() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_gradients::draws() {
-        cases.push(Box::new(case));
-    }
-    for case in padded_blends::all() {
-        cases.push(Box::new(case));
-    }
-    for case in extended_range_fetch::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(texture_buffer_fills::streams()));
-    cases.push(Box::new(texture_buffer_fills::groups()));
-    cases.push(Box::new(texture_buffer_fills::long_fills()));
-    cases.push(Box::new(two_plane_heap_blits::heap_blits()));
-    cases.push(Box::new(heap_plane_targets::HeapPlaneTargets));
-    cases.push(Box::new(two_plane_copies::row_blits()));
-    cases.push(Box::new(two_plane_copies::announced_row_blits()));
-    cases.push(Box::new(two_plane_copies::pad_fills()));
-    for case in texture_fills::all() {
-        cases.push(Box::new(case));
-    }
-    for case in texture_fills::heap_fill_runs() {
-        cases.push(Box::new(case));
-    }
-    for case in sample_fills::all() {
-        cases.push(Box::new(case));
-    }
-    for case in mesh_draws::all() {
-        cases.push(Box::new(case));
-    }
-    for case in mesh_barriers::all() {
-        cases.push(Box::new(case));
-    }
-    for case in mesh_partial_barriers::all() {
-        cases.push(Box::new(case));
-    }
-    for case in pipeline_limits::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(mesh_commands::own_state_commands()));
-    cases.push(Box::new(mesh_commands::unordered_draws()));
-    cases.push(Box::new(surface_fills::over_planes_and_buffers()));
-    cases.extend(surface_textures::all());
-    cases.extend(texture_view_casts::all());
-    for case in rate_maps::all() {
-        cases.push(Box::new(case));
-    }
-    for case in rate_map_sweeps::all() {
-        cases.push(Box::new(case));
-    }
-    for case in rate_map_sweeps::parameter_data() {
-        cases.push(Box::new(case));
-    }
-    for case in rate_map_degenerate_forms::all() {
-        cases.push(Box::new(case));
-    }
-    for case in tile_threadgroups::all() {
-        cases.push(Box::new(case));
-    }
-    for case in format_footprints::all() {
-        cases.push(Box::new(case));
-    }
-    for case in heap_metal_sizes::all() {
-        cases.push(Box::new(case));
-    }
-    for case in heap_facts::all() {
-        cases.push(Box::new(case));
-    }
-    cases.extend(texture_descriptor_pairs::all());
-    for case in resource_facts::all() {
-        cases.push(Box::new(case));
-    }
-    for case in texture_views::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(command_queues::queue_slots()));
-    for case in device_queries::all() {
-        cases.push(Box::new(case));
-    }
-    for case in texture_accesses::all() {
-        cases.push(Box::new(case));
-    }
-    for case in snorm_tile_store::all() {
-        cases.push(Box::new(case));
-    }
-    for case in color_write_masks::all() {
-        cases.push(Box::new(case));
-    }
-    for case in topology_classes::all() {
-        cases.push(Box::new(case));
-    }
-    for case in alpha_coverage_pairs::all() {
-        cases.push(Box::new(case));
-    }
-    for case in blend_sweeps::all() {
-        cases.push(Box::new(case));
-    }
-    for case in blend_interactions::all() {
-        cases.push(Box::new(case));
-    }
-    for case in visibility::all() {
-        cases.push(Box::new(case));
-    }
-    for case in visibility_fetches::all() {
-        cases.push(Box::new(case));
-    }
-    for case in textures::all() {
-        cases.push(Box::new(case));
-    }
-    for case in handler_waits::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(shared_events::rising_value()));
-    cases.push(Box::new(shared_events::handle_round_trip()));
-    cases.extend(
-        event_orders::all()
-            .into_iter()
-            .map(|case| Box::new(case) as Box<dyn Case>),
-    );
-    cases.extend(
-        fence_orders::all()
-            .into_iter()
-            .map(|case| Box::new(case) as Box<dyn Case>),
-    );
-    cases.push(Box::new(scheduled_handlers::handler_order()));
-    cases.extend(chroma_pairs::all());
-    cases.extend(ycbcr_textures::all());
-    for case in two_plane_usages::all() {
-        cases.push(Box::new(case));
-    }
-    for case in ycbcr_minify::all() {
-        cases.push(Box::new(case));
-    }
-    cases.extend(ycbcr_gathers::all());
-    cases.extend(ycbcr_plane_samples::all());
-    cases.extend(ycbcr_plane_targets::all());
-    cases.extend(ycbcr_ten_bit_codes::all());
-    cases.extend(ycbcr_converted_targets::all());
-    cases.extend(xr10_surface_planes::all());
-    cases.extend(compute_threadgroups::all());
-    cases.extend(buffer_blits::all());
-    cases.extend(blit_encoder_commands::all());
-    cases.extend(compute_encoder_commands::all());
-    cases.extend(attribute_strides::all());
-    cases.extend(vertex_attribute_strides::all());
-    cases.extend(vertex_stride_binds::all());
-    cases.extend(vertex_fetch_reach::all());
-    cases.extend(vertex_constant_step::all());
-    cases.extend(vertex_step_rate::all());
-    cases.extend(stage_in_unread::all());
-    cases.extend(blit_indirect_commands::all());
-    cases.push(Box::new(compute_heap_residency::heap_residency()));
-    cases.extend(buffer_texture_blits::all());
-    cases.extend(buffer_tails::all());
-    cases.push(Box::new(texture_buffer_tails::TextureBufferTails));
-    cases.extend(buffer_textures::all());
-    cases.extend(buffer_target_clears::all());
-    cases.push(Box::new(host_detach::detach_in_a_completed_handler()));
-    cases.extend(host_page_writes::all());
-    cases.extend(buffer_depth_samples::all());
-    cases.extend(simdgroup_lockstep::all());
-    for case in sparse_tiles::all() {
-        cases.push(Box::new(case));
-    }
-    for case in sparse_heaps::all() {
-        cases.push(Box::new(case));
-    }
-    cases.extend(sparse_mappings::all());
-    cases.extend(command_buffer_facts::all());
-    cases.extend(command_buffer_errors::all());
-    cases.extend(empty_command_buffers::all());
-    cases.extend(managed_naming::all());
-    cases.extend(tiled_textures::all());
-    cases.extend(fresh_contents::all());
-    cases.extend(sample_positions::all());
-    cases.extend(sample_position_reads::all());
-    cases.extend(
-        fetch_ordered::all()
-            .into_iter()
-            .map(|case| Box::new(case) as Box<dyn Case>),
-    );
-    cases.extend(
-        srgb_fetch::all()
-            .into_iter()
-            .map(|case| Box::new(case) as Box<dyn Case>),
-    );
-    cases.extend(
-        shader_stencil::all()
-            .into_iter()
-            .map(|case| Box::new(case) as Box<dyn Case>),
-    );
-    cases.push(Box::new(shader_stencil::counted()));
+    let families: Vec<Vec<Box<dyn Case>>> = vec![
+        boxed(pass_bytes::all()),
+        boxed([indirect_private_types::private_type_getters()]),
+        indirect_command_depth::boxed(),
+        indirect_commands::boxed(),
+        indirect_ranges::boxed(),
+        boxed(math_routines::all()),
+        boxed([signed_remainders::case()]),
+        boxed(kernel_words::all()),
+        boxed(stage_words::all()),
+        boxed([rate_map_decoders::RateMapDecoder]),
+        boxed([imageblock_cells::ImageblockCells]),
+        boxed([mesh_members::MeshMembers]),
+        boxed([ushort_grid::case()]),
+        boxed([half_derivatives::case()]),
+        boxed([stage_in_regions::stage_in_region_clamps()]),
+        boxed(compressed_decode::all()),
+        boxed(etc_textures::all()),
+        boxed(astc_textures::all()),
+        compressed_render_targets::all(),
+        boxed(argument_encoders::all()),
+        boxed(argument_encoder_crossings::all()),
+        boxed(function_bindings::all()),
+        boxed(opencl_arguments::all()),
+        boxed(opencl_functions::all()),
+        boxed(opencl_types::all()),
+        boxed(function_facts::all()),
+        boxed(library_facts::all()),
+        boxed(pipeline_facts::all()),
+        boxed(pipeline_options::all()),
+        boxed(visible_tables::all()),
+        boxed(pipeline_functions::all()),
+        boxed(pipeline_descriptors::all()),
+        boxed(pipeline_handlers::all()),
+        boxed(pipeline_option_reflection::all()),
+        boxed(binary_archives::all()),
+        boxed(dynamic_libraries::all()),
+        boxed(compute_pipeline_descriptors::all()),
+        boxed(tile_pipeline_descriptors::all()),
+        boxed(mesh_pipeline_descriptors::all()),
+        boxed(tile_pipeline_reflection::all()),
+        boxed(fragment_imageblock_reflection::all()),
+        boxed(mesh_pipeline_reflection::all()),
+        boxed(render_pass_descriptors::all()),
+        boxed(compressed_blits::all()),
+        boxed(compressed_moves::all()),
+        boxed(compressed_small_levels::all()),
+        boxed(compressed_views::all()),
+        boxed(pvrtc_rows::all()),
+        boxed(pvrtc_cpu_order::all()),
+        boxed(level_sizes::all()),
+        boxed(border_swizzles::all()),
+        boxed(format_copies::all()),
+        boxed([depth_stencil_copies::DepthStencilCopies]),
+        boxed([copy_out_strides::CopyOutStrides]),
+        boxed(nearest_positions::all()),
+        boxed(wide_points::all()),
+        boxed(primitive_places::all()),
+        boxed([depth_clear_codes::DepthClearCodes]),
+        boxed(depth_past_range::all()),
+        boxed([sample_interpolants::SampleInterpolants]),
+        boxed(depth_qualifiers::all()),
+        boxed(discard_hoist::all()),
+        boxed(reconvergence::all()),
+        boxed(quad_helpers::all()),
+        boxed(int_attributes::all()),
+        boxed(wide_int_attributes::all()),
+        boxed(unmatched_varyings::all()),
+        boxed(layered_attachment_reads::all()),
+        boxed(vertex_formats::all()),
+        tessellation_sweeps::boxed(),
+        tessellation_crossings::boxed(),
+        boxed(tessellation_rendered::all()),
+        boxed(attribute_formats::all()),
+        boxed([attribute_formats::ClassCrossings]),
+        boxed(extended_range_planes::all()),
+        boxed(depth_texel_reads::all()),
+        boxed(depth_colour_reads::all()),
+        boxed(extended_range_two_planes::all()),
+        boxed(two_plane_samples::all()),
+        boxed(rgb10a2_srgb::all()),
+        boxed(pixel_samplers::all()),
+        boxed(pixel_samplers::subnormals()),
+        boxed(pixel_downscales::all()),
+        boxed(half_write_nans::all()),
+        boxed(half_read_nans::all()),
+        boxed(read_through::all()),
+        boxed(half_texel_nans::all()),
+        boxed([denormal_word_fetches::all().remove(0)]),
+        boxed(half_storage_writes::all()),
+        boxed(integer_storage_writes::all()),
+        boxed(integer_color_outputs::all()),
+        boxed(half_output_blends::all()),
+        extended_range_targets::all(),
+        boxed(extended_range_blends::all()),
+        boxed(extended_range_blends::raw_masked()),
+        boxed(extended_range_multiply::all()),
+        boxed(extended_range_plane_pair::all()),
+        boxed(extended_range_gamut::draws()),
+        boxed(extended_range_gamut::unwritten()),
+        boxed(extended_range_gamut::masked()),
+        boxed(alpha_to_one_formats::all()),
+        boxed(extended_range_gradients::draws()),
+        boxed(padded_blends::all()),
+        boxed(extended_range_fetch::all()),
+        boxed([texture_buffer_fills::streams()]),
+        boxed([texture_buffer_fills::groups()]),
+        boxed([texture_buffer_fills::long_fills()]),
+        boxed([two_plane_heap_blits::heap_blits()]),
+        boxed([heap_plane_targets::HeapPlaneTargets]),
+        boxed([two_plane_copies::row_blits()]),
+        boxed([two_plane_copies::announced_row_blits()]),
+        boxed([two_plane_copies::pad_fills()]),
+        boxed(texture_fills::all()),
+        boxed(texture_fills::heap_fill_runs()),
+        boxed(sample_fills::all()),
+        boxed(mesh_draws::all()),
+        boxed([mesh_lines::MeshLines]),
+        boxed([mesh_depth_bias::MeshDepthBias]),
+        boxed([mesh_point_sizes::MeshPointSizes]),
+        boxed([mesh_resources::MeshResources]),
+        boxed([mesh_simd_groups::MeshSimdGroups]),
+        boxed([mesh_clip_distances::MeshClipDistances]),
+        boxed([mesh_ids_and_indices::MeshIdsAndIndices]),
+        boxed([mesh_narrower_inputs::MeshNarrowerInputs]),
+        boxed(mesh_barriers::all()),
+        boxed(mesh_partial_barriers::all()),
+        boxed(pipeline_limits::all()),
+        boxed([mesh_commands::own_state_commands()]),
+        boxed([mesh_commands::unordered_draws()]),
+        boxed([surface_fills::over_planes_and_buffers()]),
+        surface_textures::all(),
+        texture_view_casts::all(),
+        boxed(rate_maps::all()),
+        boxed(rate_map_sweeps::all()),
+        boxed(rate_map_sweeps::parameter_data()),
+        boxed(rate_map_degenerate_forms::all()),
+        boxed(tile_threadgroups::all()),
+        boxed(format_footprints::all()),
+        boxed(heap_metal_sizes::all()),
+        boxed(heap_facts::all()),
+        texture_descriptor_pairs::all(),
+        boxed(resource_facts::all()),
+        boxed(texture_views::all()),
+        boxed([command_queues::queue_slots()]),
+        boxed(device_queries::all()),
+        boxed(texture_accesses::all()),
+        boxed(snorm_tile_store::all()),
+        boxed(color_write_masks::all()),
+        boxed(topology_classes::all()),
+        boxed(alpha_coverage_pairs::all()),
+        boxed(blend_sweeps::all()),
+        boxed(blend_interactions::all()),
+        boxed(visibility::all()),
+        boxed(visibility_fetches::all()),
+        boxed(visibility_targets::all()),
+        boxed(textures::all()),
+        boxed(handler_waits::all()),
+        boxed([shared_events::rising_value()]),
+        boxed([shared_events::handle_round_trip()]),
+        boxed(event_orders::all()),
+        boxed([host_writes::HostWritesBehindAWait]),
+        boxed(fence_orders::all()),
+        boxed([scheduled_handlers::handler_order()]),
+        boxed([scheduled_handlers::WithAnEncoderOpen]),
+        chroma_pairs::all(),
+        ycbcr_textures::all(),
+        boxed(two_plane_usages::all()),
+        boxed(ycbcr_minify::all()),
+        ycbcr_gathers::all(),
+        ycbcr_plane_samples::all(),
+        ycbcr_plane_targets::all(),
+        ycbcr_ten_bit_codes::all(),
+        ycbcr_converted_targets::all(),
+        xr10_surface_planes::all(),
+        compute_threadgroups::all(),
+        buffer_blits::all(),
+        blit_encoder_commands::all(),
+        texture_programs::all(),
+        texture_routes::all(),
+        texture_uses::all(),
+        compute_encoder_commands::all(),
+        boxed(compute_orders::all()),
+        boxed(linked_functions::all()),
+        boxed([debug_info_library::DebugInfoLibrary]),
+        boxed(queue_orders::all()),
+        attribute_strides::all(),
+        vertex_attribute_strides::all(),
+        vertex_stride_binds::all(),
+        boxed([vertex_offset_misaligned::VertexOffsetMisaligned]),
+        vertex_fetch_reach::all(),
+        vertex_constant_step::all(),
+        vertex_step_rate::all(),
+        private_render_state::all(),
+        render_passes::all(),
+        draw_facts::all(),
+        stage_in_unread::all(),
+        blit_indirect_commands::all(),
+        boxed([blit_draw_commands::BlitDrawCommands]),
+        boxed([compute_heap_residency::heap_residency()]),
+        buffer_texture_blits::all(),
+        buffer_tails::all(),
+        boxed([texture_buffer_tails::TextureBufferTails]),
+        buffer_textures::all(),
+        buffer_sibling_reads::all(),
+        buffer_target_clears::all(),
+        boxed([host_detach::detach_in_a_completed_handler()]),
+        host_page_writes::all(),
+        buffer_depth_samples::all(),
+        simdgroup_lockstep::all(),
+        boxed(sparse_tiles::all()),
+        boxed(sparse_heaps::all()),
+        sparse_mappings::all(),
+        command_buffer_facts::all(),
+        command_buffer_errors::all(),
+        empty_command_buffers::all(),
+        managed_naming::all(),
+        tiled_textures::all(),
+        fresh_contents::all(),
+        sample_positions::all(),
+        sample_position_reads::all(),
+        boxed(fetch_ordered::all()),
+        boxed([fetch_commands::FetchCommands]),
+        boxed(srgb_fetch::all()),
+        boxed(shader_handles::all()),
+        boxed(shader_words::all()),
+        boxed(shader_calls::all()),
+        boxed(drawn_words::all()),
+        boxed([drawn_words::PackedPipelines]),
+        boxed(shader_stencil::all()),
+        boxed([shader_stencil::counted()]),
+        boxed(extended_swizzles::all()),
+        boxed(shared_exponent_storage::all()),
+        boxed(shared_exponent_draws::all()),
+        boxed([srgb_storage_writes::SrgbStorageWrites]),
+        boxed([block_writes_only::BlockWritesOnlyWrites]),
+        boxed([sparse_status::SparseStatusPlain]),
+        boxed([sparse_read_through::SparseReadThrough]),
+        boxed([srgb_storage_fragment_writes::SrgbStorageFragmentWrites]),
+        boxed([storage_alias_writes::StorageAliasWrites]),
+        norm_storage_writes::NormStorageWrites::all(),
+        texel_swizzles::all(),
+        texel_views::all(),
+        boxed(swizzled_storage::all()),
+        rotated_targets::all(),
+        rotated_planes::all(),
+        boxed(sampler_filtering::all()),
+        sampler_bind_clamps::all(),
+        sampler_crossings::boxed(),
+        one_level_filters::all(),
+        slot_argument_samplers::all(),
+        padded_plane_handles::all(),
+        render_chains::boxed(),
+        compute_render_chains::boxed(),
+        draw_state_changes::boxed(),
+        render_state::all(),
+        render_draw_forms::all(),
+        primitive_type_crossings::boxed(),
+        line_multisample_coverage::all(),
+        render_depth_stencil_state::all(),
+        depth_stencil_space::all(),
+        depth_resolve_pairs::all(),
+        stencil_resolve_pairs::all(),
+        stencil_beside_depth_samples::all(),
+        stencil_resolved_sample::all(),
+        boxed([resolve_one_aspect::ResolveOneAspect]),
+        layered_targets::all(),
+        pass_attachment_pairs::all(),
+        pass_bound_pairs::all(),
+        pass_sequence_actions::all(),
+        boxed(resolve_read_only::all()),
+        resolve_then_load::all(),
+        pass_start_reads::all(),
+        attached_depth_reads::all(),
+        vertex_attachment_reads::all(),
+        usage_flags::all(),
+        write_after_read::all(),
+        boxed([pass_unattached_colors::PassUnattachedColor]),
+        boxed([pass_unattached_between::PassUnattachedBetween]),
+        render_residency::all(),
+        frame_chains::boxed(),
+        shared_creator_formats::all(),
+        read_write_tiers::all(),
+        boxed(vector_word_phases::all()),
+        boxed([buffer_bind_off_alignment::BufferBindOffAlignment]),
+        boxed([threadgroup_start::ThreadgroupStart]),
+        boxed([imageblock_sizes::ImageblockSizes]),
+        boxed([imageblock_slice_past_grid::ImageblockSlicePastGrid]),
+        boxed([nan_integer_conversions::NanIntegerConversions]),
+        boxed([function_constants_half3::FunctionConstantsHalf3]),
+        boxed(function_constant_setters::all()),
+        boxed(edge_functions::all()),
+        boxed([bicubic_texel_classes::BicubicTexelClasses]),
+        viewport_cuts::all(),
+        viewport_maps::all(),
+    ];
+    families.into_iter().flatten().collect()
+}
 
-    for case in extended_swizzles::all() {
-        cases.push(Box::new(case));
+/// `cases` as the suite holds them.
+fn boxed<C: Case + 'static>(cases: impl IntoIterator<Item = C>) -> Vec<Box<dyn Case>> {
+    let mut held: Vec<Box<dyn Case>> = Vec::new();
+    for case in cases {
+        held.push(Box::new(case));
     }
-    for case in shared_exponent_storage::all() {
-        cases.push(Box::new(case));
-    }
-    for case in shared_exponent_draws::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(srgb_storage_writes::SrgbStorageWrites));
-    cases.push(Box::new(block_writes_only::BlockWritesOnlyWrites));
-    cases.push(Box::new(sparse_status::SparseStatusPlain));
-    cases.push(Box::new(sparse_read_through::SparseReadThrough));
-    cases.push(Box::new(
-        srgb_storage_fragment_writes::SrgbStorageFragmentWrites,
-    ));
-    cases.push(Box::new(storage_alias_writes::StorageAliasWrites));
-    cases.extend(norm_storage_writes::NormStorageWrites::all());
-    cases.extend(texel_swizzles::all());
-    cases.extend(texel_views::all());
-    for case in swizzled_storage::all() {
-        cases.push(Box::new(case));
-    }
-    cases.extend(rotated_targets::all());
-    cases.extend(rotated_planes::all());
-    for case in sampler_filtering::all() {
-        cases.push(Box::new(case));
-    }
-    cases.extend(sampler_bind_clamps::all());
-    cases.extend(sampler_crossings::boxed());
-    cases.extend(one_level_filters::all());
-    cases.extend(slot_argument_samplers::all());
-    cases.extend(padded_plane_handles::all());
-    cases.extend(render_chains::boxed());
-    cases.extend(compute_render_chains::boxed());
-    cases.extend(draw_state_changes::boxed());
-    cases.extend(render_state::all());
-    cases.extend(render_draw_forms::all());
-    cases.extend(primitive_type_crossings::boxed());
-    cases.extend(line_multisample_coverage::all());
-    cases.extend(render_depth_stencil_state::all());
-    cases.extend(depth_stencil_space::all());
-    cases.extend(depth_resolve_pairs::all());
-    cases.extend(stencil_resolve_pairs::all());
-    cases.extend(stencil_beside_depth_samples::all());
-    cases.extend(stencil_resolved_sample::all());
-    cases.extend(layered_targets::all());
-    cases.extend(pass_attachment_pairs::all());
-    cases.extend(pass_bound_pairs::all());
-    cases.extend(pass_sequence_actions::all());
-    cases.push(Box::new(resolve_read_only::ResolveReadOnly));
-    cases.extend(resolve_then_load::all());
-    cases.extend(pass_start_reads::all());
-    cases.extend(attached_depth_reads::all());
-    cases.extend(vertex_attachment_reads::all());
-    cases.extend(usage_flags::all());
-    cases.extend(write_after_read::all());
-    cases.push(Box::new(pass_unattached_colors::PassUnattachedColor));
-    cases.push(Box::new(pass_unattached_between::PassUnattachedBetween));
-    cases.extend(render_residency::all());
-    cases.extend(frame_chains::boxed());
-    cases.extend(shared_creator_formats::all());
-    cases.extend(read_write_tiers::all());
-    for case in vector_word_phases::all() {
-        cases.push(Box::new(case));
-    }
-    cases.push(Box::new(buffer_bind_off_alignment::BufferBindOffAlignment));
-    cases.push(Box::new(threadgroup_start::ThreadgroupStart));
-    cases.push(Box::new(imageblock_sizes::ImageblockSizes));
-    cases.push(Box::new(
-        imageblock_slice_past_grid::ImageblockSlicePastGrid,
-    ));
-    cases.push(Box::new(nan_integer_conversions::NanIntegerConversions));
-    cases.push(Box::new(function_constants_half3::FunctionConstantsHalf3));
-    cases.push(Box::new(bicubic_texel_classes::BicubicTexelClasses));
-    cases.extend(viewport_cuts::all());
-    cases.extend(viewport_maps::all());
-    cases
+    held
 }
 
 /// The case named `name`, where the suite holds one.

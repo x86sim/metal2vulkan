@@ -40,14 +40,12 @@
 //!   twin (on a device whose textures have their twins); with the device dropped every render content is gone (the
 //!   gauges' settle in `each_device`). It prints the translation time of the float fragment
 //!   writer's state and of its variant.
-//!
-//! `llvm-as` assembles the fixture; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::draw::on_device::{storing, vertex_stores, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::draw::on_device::{fixture, storing, texels_of, vertex_stores, Buffers};
+    use crate::tests::skips::skipped;
     use crate::texture::TextureObject;
     use crate::{
         Buffer, ColorAttachmentDescriptor, ComputePipelineDescriptor, ComputePipelineState, Device,
@@ -57,7 +55,7 @@ pub(crate) mod on_device {
         TextureDescriptor, TextureType, TextureUsage,
     };
     use ash::vk;
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text};
 
     /// The textures' width, a multiple of 16.
     pub(crate) const WIDTH: u32 = 64;
@@ -69,21 +67,9 @@ pub(crate) mod on_device {
         (PixelFormat::BGRA8UnormSRGB, [2, 1, 0, 3]),
     ];
 
-    /// The kernels' fixture's library, or None where `llvm-as` is missing.
-    fn library() -> Option<Library> {
+    /// The kernels' fixture's library.
+    fn library() -> Library {
         fixture("fpv_srgb_storage")
-    }
-
-    /// The library of the owned fixture `name`, or None where `llvm-as` is missing.
-    pub(crate) fn fixture(name: &str) -> Option<Library> {
-        match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{name}.ll: {error:?}"),
-        }
     }
 
     /// The kernel `kernel`'s state.
@@ -201,29 +187,24 @@ pub(crate) mod on_device {
         encoder.set_buffer(Some(width), 0, 1).expect("a buffer");
         let dispatched = encoder.dispatch_threadgroups([WIDTH / 16, 1, 1], [16, 1, 1]);
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished("sRGB twins", &command_buffer);
-        assert_eq!(command_buffer.error(), None);
+        ran("sRGB twins", &command_buffer);
         dispatched
     }
 
     #[test]
     fn every_device_writes_an_8_bit_srgb_texture_through_its_unorm_twin_encoded() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SrgbTwins, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             // A slot read and written is written through the alias as well, so its state notes
             // the encode from its creation as a write-only slot's does.
-            if let Some(scout) = fixture("format_scout") {
-                assert!(
-                    (state(&device, &scout, "scout_read_write_f").precision_notes())
-                        .contains(&PrecisionNote::DevicePackConversion),
-                    "{name}: scout_read_write_f: the note"
-                );
-            }
+            let scout = fixture("format_scout");
+            assert!(
+                (state(&device, &scout, "scout_read_write_f").precision_notes())
+                    .contains(&PrecisionNote::DevicePackConversion),
+                "{name}: scout_read_write_f: the note"
+            );
             let mut buffers = Buffers::new(&device);
             let width = buffers.of(&device, &WIDTH.to_le_bytes());
             let mut off = 0.0f64;
@@ -265,14 +246,7 @@ pub(crate) mod on_device {
                             panic!("{name}: {format:?}: {kernel}, a twin {encodes}: {other:?}")
                         }
                     }
-                    let mut stored = vec![0; WIDTH as usize * 4];
-                    let region = Region {
-                        origin: [0; 3],
-                        size: [WIDTH, 1, 1],
-                    };
-                    let pitch = u64::from(WIDTH) * 4;
-                    (texture.get_bytes(&mut stored, pitch, pitch, region, 0, 0))
-                        .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
+                    let stored = texels_of(&texture, 0, 0, WIDTH as usize * 4);
                     for (i, value) in taken.iter().enumerate() {
                         for (channel, &byte) in order.iter().enumerate() {
                             let want = code(value[channel], channel == 3);
@@ -296,16 +270,14 @@ pub(crate) mod on_device {
 
     #[test]
     fn every_device_keeps_a_kernels_srgb_variant_in_the_bounded_map_of_contents() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::SrgbVariants, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 3))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let [rgba, bgra] =
                 [0, 1].map(|at| texture(name, &device, FORMATS[at].0, 1 + at as u32));
             if !(rgba.alias().is_some() && bgra.alias().is_some()) {
-                println!("{name}: a texture without its twin; nothing to keep");
+                skipped(name, "a texture without its twin");
                 return;
             }
             let unorm = texture(name, &device, PixelFormat::RGBA8Unorm, 3);
@@ -462,18 +434,14 @@ pub(crate) mod on_device {
             }
         };
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished("sRGB draws", &command_buffer);
-        assert_eq!(command_buffer.error(), None);
+        ran("sRGB draws", &command_buffer);
         drawn
     }
 
     #[test]
     fn every_device_draws_an_8_bit_srgb_texture_through_its_unorm_twin_encoded() {
-        let Some(library) = fixture("fpv_srgb_draw_storage") else {
-            return;
-        };
-        each_device(Label::SrgbDraws, |name, _, device| {
+        let library = fixture("fpv_srgb_draw_storage");
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 3))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let textures: Vec<Texture> = (FORMATS.iter().enumerate())
@@ -536,14 +504,7 @@ pub(crate) mod on_device {
                             panic!("{name}: {format:?}: {writer}, a twin {alias:?}: {other:?}")
                         }
                     }
-                    let mut stored = vec![0; WIDTH as usize * 4];
-                    let region = Region {
-                        origin: [0; 3],
-                        size: [WIDTH, 1, 1],
-                    };
-                    let pitch = u64::from(WIDTH) * 4;
-                    (texture.get_bytes(&mut stored, pitch, pitch, region, 0, 0))
-                        .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
+                    let stored = texels_of(texture, 0, 0, WIDTH as usize * 4);
                     for (i, value) in taken.iter().enumerate() {
                         for (channel, &byte) in order.iter().enumerate() {
                             let want = code(value[channel], channel == 3);
@@ -588,8 +549,8 @@ pub(crate) mod on_device {
     }
 
     /// The draw fixture's library with its vertex writer returning the cover's position beside its
-    /// write, or None where `llvm-as` is missing.
-    fn covering_writer() -> Option<Library> {
+    /// write.
+    fn covering_writer() -> Library {
         let path = engine_dir().join("fpv_srgb_draw_storage.ll");
         let mut text = std::fs::read_to_string(path).expect("the fixture");
         for (from, to) in [
@@ -620,14 +581,7 @@ pub(crate) mod on_device {
             assert_eq!(text.matches(from).count(), 1, "{from}");
             text = text.replace(from, to);
         }
-        match llvm_assemble_text(&text) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the covering writer: {error:?}"),
-        }
+        Library::from_air(&llvm_assemble_text(&text)).expect("the library")
     }
 
     /// A draw whose vertex function writes a texture held through its storage alias, and whose
@@ -636,16 +590,14 @@ pub(crate) mod on_device {
     /// hold the encode of their values, and the fragments', of an `RGBA8Unorm` texture, theirs.
     #[test]
     fn every_device_draws_a_vertex_write_of_a_twin_before_a_fragment_function_that_pushes() {
-        let Some(library) = covering_writer() else {
-            return;
-        };
-        each_device(Label::SrgbDrawPushes, |name, _, device| {
+        let library = covering_writer();
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let srgb = texture(name, &device, PixelFormat::RGBA8UnormSRGB, 1);
             let unorm = texture(name, &device, PixelFormat::RGBA8Unorm, 2);
             if srgb.alias().is_none() {
-                println!("SKIPPED: srgb_draw_pushes: {name}: a texture without its twin");
+                skipped(name, "a texture without its twin");
                 return;
             }
             let writers = ("fpv_srgb_vertex_write", Some("fpv_srgb_fragment_write"));
@@ -677,9 +629,7 @@ pub(crate) mod on_device {
             ok(encoder.set_fragment_buffer(Some(&width), 0, 1));
             ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             for (texture, texels, encoded) in [(&srgb, 3, true), (&unorm, WIDTH as usize, false)] {
                 let mut stored = vec![0; WIDTH as usize * 4];
                 let region = Region {
@@ -706,16 +656,14 @@ pub(crate) mod on_device {
 
     #[test]
     fn every_device_keeps_a_render_states_srgb_variant_in_the_bounded_map_of_contents() {
-        let Some(library) = fixture("fpv_srgb_draw_storage") else {
-            return;
-        };
-        each_device(Label::SrgbDrawVariants, |name, _, device| {
+        let library = fixture("fpv_srgb_draw_storage");
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 3))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let [rgba, bgra] =
                 [0, 1].map(|at| texture(name, &device, FORMATS[at].0, 1 + at as u32));
             if !(rgba.alias().is_some() && bgra.alias().is_some()) {
-                println!("{name}: a texture without its twin; nothing to keep");
+                skipped(name, "a texture without its twin");
                 return;
             }
             let unorm = texture(name, &device, PixelFormat::RGBA8Unorm, 3);

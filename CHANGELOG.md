@@ -4,6 +4,8 @@
 
 A full rewrite: nothing of 0.1.0's API or command line remains.
 
+- **Compute**: Emulated SIMD groups exchange values through a kernel's own static threadgroup
+  array, and restore its contents, where the array leaves no room for their scratch.
 - **Translator** (`metal2vulkan`): Metal AIR (a metallib or AIR bitcode) to Vulkan SPIR-V through
   a Metal-shaped API. It compiles compute, render, tessellation, tile and mesh pipelines for a
   described Vulkan device: SPIR-V per stage, one pipeline layout, fixed-function state, and binding
@@ -17,15 +19,16 @@ A full rewrite: nothing of 0.1.0's API or command line remains.
 - **Runtime** (`metal2vulkan-runtime`): the Metal API on Vulkan. Devices, command queues and
   buffers, the encoders, buffers, textures, heaps, pipeline states, events and indirect command
   buffers run on a Vulkan device through `ash`. Consecutive render passes reading a mipmapped
-  attachment through a shadow can keep unchanged levels across views of part or all of
-  the mip chain. A draw may read one level or slice of a colour image that its pass renders at
-  several, as a layered attachment or as separate ones; without the attachment feedback loop,
-  through a view of one level and slice. A texture view can be one slice of a 2D multisample
-  array. A render pass into an `RGB8_444_2P` or `RGB8_420_2P` texture over a surface's two planes
-  renders through an image of 16-bit floats. An explicit converted YCbCr render target can store
-  through a copy when a plane's linear tiling lacks storage. A texture of `RGB10_420_2P` over
-  `x420` or `xf20` supports reads, samples and gathers of its 10-bit codes. Render passes into it
-  are refused.
+  attachment through a shadow can keep unchanged levels across views of part or all of the mip
+  chain. A draw may read one level or slice of a colour image that its pass renders at several, as
+  a layered attachment or as separate ones; without the attachment feedback loop, through a view
+  of one level and slice. A fragment function's `[[color(n)]]` input reads the layer it renders in
+  a pass that renders several layers of a 2D array texture. A texture view can be one slice of a
+  2D multisample array. A render pass into an `RGB8_444_2P` or `RGB8_420_2P` texture over a
+  surface's two planes renders through an image of 16-bit floats. An explicit converted YCbCr
+  render target can store through a copy when a plane's linear tiling lacks storage. A texture of
+  `RGB10_420_2P` over `x420` or `xf20` supports reads, samples and gathers of its 10-bit codes.
+  Render passes into it are refused.
   Where `floor::Capabilities::raster_order` holds (or coherent tile-image reads hold), a colour
   input attachment sees writes by earlier primitives of the same draw at the fragment's pixel.
   With that ordering, 32-bit float targets (`R32Float`, `RG32Float`, `RGBA32Float`) that lack
@@ -38,6 +41,8 @@ A full rewrite: nothing of 0.1.0's API or command line remains.
   A `BGRA10_XR` attachment can blend in the fragment function when dual-source blending
   is unavailable or the equation needs decoded values, including destination alpha.
   A destination read uses the attachment feedback loop or an ordered colour input.
+  A `BGR10_XR` blend with a destination colour factor or reverse subtraction uses
+  decoded values in the fragment function, with destination alpha one.
   Without the attachment feedback loop, a fragment function can read an `RGB10A8_2P_XR10`
   colour and its alpha where the subpass takes both planes as inputs below index 4.
   With the loop, a fragment function reads both of a surface's planes as its own attachment.

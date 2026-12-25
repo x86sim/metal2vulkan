@@ -11,8 +11,7 @@
 //! every word must be the reference's ([`reference`], the reading the Metal probes matched). A
 //! threadgroup of 40 runs the emulated-simdgroups variant, as the runtime runs a dispatch with a
 //! partial simdgroup: a subgroup tier's module requires whole subgroups
-//! (`lower::simd::partly_live`). `llvm-as` assembles the fixtures; without it the tests skip
-//! visibly.
+//! (`lower::simd::partly_live`).
 
 use std::collections::BTreeMap;
 
@@ -20,11 +19,10 @@ use crate::budget::SPIRV_WORDS;
 use crate::library::FunctionConstantValues;
 use crate::lower::select::Plan;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    engine_dir, link_and_validate, llvm_assemble, meter, profile, typed_module_with, AssembleError,
+    engine_fixture, link_and_validate, meter, profile, typed_module_with,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::{AtomicOp, Inst, TypedModule};
@@ -78,9 +76,7 @@ fn sized_copies_are_metals_on_lavapipe() {
 /// the copy through byte pointers does.
 #[test]
 fn a_sized_copy_through_word_pointers_moves_whole_words() {
-    let Some(bc) = bitcode(SIZED.name) else {
-        return;
-    };
+    let bc = engine_fixture(SIZED.name);
     // The first of a sub-word store's two atomics.
     let pair = |i: &Inst| {
         matches!(
@@ -124,17 +120,6 @@ const SIZED: Fixture = Fixture {
     kernels: &[("1", 1), ("2", 2), ("4", 4), ("words", 4)],
     events: false,
 };
-
-fn bitcode(fixture: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{fixture}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{fixture}: {why}"),
-    }
-}
 
 struct Kernel {
     what: String,
@@ -196,20 +181,7 @@ impl Kernel {
 fn resources(plan: &Plan, threads: u32, init: &[Vec<u8>]) -> Resources {
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([threads, 1, 1]));
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        assert!(
-            super::identity_harness::fills(f.field)
-                || matches!(
-                    (f.field, f.loc),
-                    (
-                        PushField::SlotBindOffset(_) | PushField::DispatchRegion,
-                        PushLoc::Push { .. }
-                    )
-                ),
-            "unexpected push field {f:?}"
-        );
-    }
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     let buffers = init
         .iter()
         .zip(0u32..)
@@ -306,9 +278,7 @@ fn reference(p: &Params, size: usize, simdgroups: usize, events: bool) -> Vec<u3
 /// Every configuration's threadgroup memory and events are Metal's on `profile`, for each element
 /// size, in whole and partial simdgroups.
 fn copies_are_metals(fixture: &Fixture, (stem, widths): (&str, &[SubgroupSize])) {
-    let Some(bc) = bitcode(fixture.name) else {
-        return;
-    };
+    let bc = engine_fixture(fixture.name);
     let src: Vec<u8> = (0..SRC_BYTES).map(src_byte).collect();
     for &(suffix, size) in fixture.kernels {
         let entry = format!("{}_{suffix}", fixture.name);

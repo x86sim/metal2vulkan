@@ -7,13 +7,14 @@
 //!
 //! Each kernel stores one word to buffer 0 (the skeleton's static-root store). Canonicalization
 //! folds integer arithmetic on constants but never float arithmetic, so each kernel makes its
-//! inputs opaque as `fadd <constant>, -0.0` (exact for every non-NaN input) and a bitcast to
-//! an integer where it needs one. `llvm-as` assembles the generated module; without it the test
-//! skips visibly.
+//! inputs opaque as `fadd <constant>, -0.0` (exact for every non-NaN input) and a bitcast to an
+//! integer where it needs one.
 //!
 //! Every profile here takes Metal's `half` rounding and NaN, whose answers these
 //! tests check; the maths functions are the device's on every device but MoltenVK
 //! (`engine_native_maths`).
+
+use std::collections::BTreeSet;
 
 use crate::air::{self, SpecRequest};
 use crate::device::profile::DeviceProfile;
@@ -24,12 +25,12 @@ use crate::error::{Capability, Error, Feature, LowerFamily, Needs};
 use crate::lower::emit::emit_module;
 use crate::lower::select::{select, LowerInputs};
 use crate::lower::simd::WidestPin;
-use crate::memory::static_root::analyze_memory;
+use crate::memory::plan::analyze_memory;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, count_op, description, link_and_validate, llvm_assemble, meter, profile,
-    AssembleError, Scratch,
+    compile, count_op, description, link_and_validate, llvm_assemble, llvm_assemble_text, meter,
+    profile, spirv_insts,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 
@@ -1240,23 +1241,6 @@ fn module(ks: &[Kernel]) -> String {
     s
 }
 
-/// Assemble `text`, or `None` (skipped visibly) without `llvm-as`.
-fn assemble(tag: &str, text: &str) -> Option<Vec<u8>> {
-    let scratch = Scratch::new(&format!("m2v-arith-{tag}"));
-    let dir = scratch.path();
-    let ll = dir.join("arith.ll");
-    std::fs::write(&ll, text).expect("write");
-    let assembled = llvm_assemble(&ll);
-    match assembled {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the arith module: {e}"),
-    }
-}
-
 /// Four scalar and one two-lane 64-bit division.
 const WIDE_DIVISIONS: &str = "wide_divisions_share_their_routine";
 
@@ -1310,9 +1294,7 @@ fn fp8_widenings_are_the_integer_decode_on_every_device() {
         needs: &[],
         note: None,
     });
-    let Some(bitcode) = assemble("fp8-widenings", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     let float8 =
         crate::device::requirements::SpirvCapability::of(crate::spv::Capability::Float8EXT);
     for stem in ["nvidia-rtx50-linux", "lavapipe"] {
@@ -1353,11 +1335,12 @@ fn interpret(bitcode: &[u8], entry: &str, p: &DeviceProfile) -> u32 {
         &spec,
         &memory,
         p,
-        (&LowerInputs::new(), WidestPin::Weighed),
+        (&LowerInputs::new(), &BTreeSet::new(), WidestPin::Weighed),
         &mut m,
     )
     .expect("select");
-    let module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    let mut module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    module.rederive().expect("the module's records");
     let res = Resources {
         buffers: vec![Buffer {
             slot: Some(ResourceSlot {
@@ -1381,9 +1364,7 @@ fn interpret(bitcode: &[u8], entry: &str, p: &DeviceProfile) -> u32 {
 #[test]
 fn arith_kernels_validate_and_compute_on_every_profile() {
     let ks = kernels();
-    let Some(bitcode) = assemble("kernels", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     // Every need is both met (and computed) and refused on some profile.
     let (mut met, mut refused) = (Vec::new(), Vec::new());
     let mut computed = 0;
@@ -1456,9 +1437,7 @@ fn arith_kernels_validate_and_compute_on_every_profile() {
 #[test]
 fn no_module_holds_a_signed_remainder_opcode() {
     let ks = signed_remainder_kernels();
-    let Some(bitcode) = assemble("srem", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -1500,9 +1479,7 @@ fn a_funnel_shift_by_a_constant_shifts_by_constants() {
     const TWIN: &str = "funnel_twin";
     let twin = format!("{}{}  %r = xor i32 %a, %b\n", oi("a", a), oi("b", b));
     let kernels = [k(NAME, body, want), k(TWIN, twin, a ^ b)];
-    let Some(bitcode) = assemble("funnel", &module(&kernels)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&kernels));
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         let art = compile(&bitcode, NAME, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
@@ -1522,7 +1499,7 @@ fn a_funnel_shift_by_a_constant_shifts_by_constants() {
 
 /// `float` and `half` fused multiply-adds (`air.fma`, `llvm.fma`, `llvm.fmuladd`) take the
 /// profile's route, inline: the device's `Fma` on every profile (moltenvk-m3, lavapipe,
-/// vk12-floor), noted `NativeFma`. A1 case 52343cc4's lane (`a = 1 +
+/// runtime-floor), noted `NativeFma`. A1 case 52343cc4's lane (`a = 1 +
 /// 2^-23`, `b = 1 - 2^-24`, `c = -RN(a * b)`), on one lane and on a vector's first, gives the
 /// product's rounding error, which an unfused `Fma` loses (the interpreter's `Fma` rounds once); a
 /// `half` triple whose `float` sum is a `half` midpoint gives the once-rounded `half` as the
@@ -1552,9 +1529,7 @@ fn fused_multiply_adds_take_the_profiles_route() {
         note: None,
     };
     let ks = [float_kernel, half_fma_kernel()];
-    let Some(bitcode) = assemble("fma-routes", &fma_module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&fma_module(&ks));
     // Every route is the device's `Fma`.
     for stem in ["moltenvk-m3", "lavapipe", "runtime-floor"] {
         let p = profile(stem).expect("profile");
@@ -1632,20 +1607,17 @@ fn fma16_and_marks(words: &[u32]) -> (usize, usize) {
     const GLSL_FMA: u32 = 50;
     const NO_CONTRACTION: u32 = 42;
     let (mut half, mut fmas, mut marks) = (std::collections::BTreeSet::new(), 0, 0);
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         let op = |o: crate::spv::Op| opcode == o as u32;
-        let float16 = op(crate::spv::Op::TypeFloat) && words[i + 2] == 16;
-        if float16 || (op(crate::spv::Op::TypeVector) && half.contains(&words[i + 2])) {
-            half.insert(words[i + 1]);
-        } else if op(crate::spv::Op::ExtInst) && words[i + 4] == GLSL_FMA {
-            fmas += usize::from(half.contains(&words[i + 1]));
-        } else if op(crate::spv::Op::Decorate) && words[i + 2] == NO_CONTRACTION {
+        let float16 = op(crate::spv::Op::TypeFloat) && inst[2] == 16;
+        if float16 || (op(crate::spv::Op::TypeVector) && half.contains(&inst[2])) {
+            half.insert(inst[1]);
+        } else if op(crate::spv::Op::ExtInst) && inst[4] == GLSL_FMA {
+            fmas += usize::from(half.contains(&inst[1]));
+        } else if op(crate::spv::Op::Decorate) && inst[2] == NO_CONTRACTION {
             marks += 1;
         }
-        i += len;
     }
     (fmas, marks)
 }
@@ -1662,9 +1634,7 @@ fn a_half_fused_multiply_add_is_the_devices_16_bit_fma_on_from_queries() {
     use crate::lower::arith::fma::{half_route, Route};
     use crate::lower::arith::narrow::half_in_16_bits;
     let ks = [half_fma_kernel()];
-    let Some(bitcode) = assemble("fma-from-queries", &fma_module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&fma_module(&ks));
     let mut sixteen = Vec::new();
     for stem in [
         "amd-780m-radv",
@@ -1836,9 +1806,7 @@ fn dot_is_the_devices_op_dot_on_every_profile() {
         .chain(["declare half @air.dot.v16f16(<16 x half>, <16 x half>)\n".to_owned()])
         .collect();
     let text = module(&ks).replace(DECLS, &format!("{DECLS}{decls}"));
-    let Some(bitcode) = assemble("dot-native", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     let fma = |words: &[u32]| {
         count_ops(words, |w| {
             w[0] & 0xFFFF == crate::spv::Op::ExtInst as u32
@@ -1875,7 +1843,7 @@ fn dot_is_the_devices_op_dot_on_every_profile() {
 }
 
 /// `air.fast_fmod` on `float` is Metal's `fma(-trunc(x / y), y, x)` (MSL Table 8.2), of the
-/// device's quotient `OpFDiv(x, y)`, on the device's `Fma` (moltenvk-m3, lavapipe, vk12-floor),
+/// device's quotient `OpFDiv(x, y)`, on the device's `Fma` (moltenvk-m3, lavapipe, runtime-floor),
 /// inline, the entry the module's one function. A1 case dd3b3b99's `fmod(1e10, 3)` is Metal's `-512` (its fast quotient one ulp above
 /// the correctly rounded one); on the interpreter's correctly rounded quotient, `3333333248`, the
 /// fused expression gives `256`. The module notes `DeviceArithmetic` (the quotient's rounding).
@@ -1898,9 +1866,7 @@ fn fast_fmod_is_metals_composition() {
         DECLS,
         &format!("{DECLS}declare float @air.fast_fmod.f32(float, float)\n"),
     );
-    let Some(bitcode) = assemble("fast-fmod", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     for stem in ["moltenvk-m3", "lavapipe", "runtime-floor"] {
         let p = profile(stem).expect("profile");
         let kk = &ks[0];
@@ -1952,9 +1918,7 @@ fn an_ordered_not_equal_is_the_negated_unordered_equal() {
         0b10_1010,
     );
     let ks = [kernel];
-    let Some(bitcode) = assemble("ordered-not-equal", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in ["moltenvk-m3", "lavapipe", "runtime-floor"] {
         let p = profile(stem).expect("profile");
         let kk = &ks[0];
@@ -1976,9 +1940,9 @@ fn an_ordered_not_equal_is_the_negated_unordered_equal() {
     }
 }
 
-/// Metal divides `float` under `arcp` as `x` times its fast reciprocal of `y` (a probe cases
-/// 9496749c and 3921d3e2, every flag set with `arcp`, every lane): the probe's lane 0, `0x42aa3a21
-/// / 0x44c80075`, is `0x3d59e381` under `arcp` (`x` times `1 / y` rounded). The module takes the
+/// Metal divides `float` under `arcp` as `x` times its fast reciprocal of `y` (cases 9496749c and
+/// 3921d3e2, every flag set with `arcp`, every lane): the probe's lane 0, `0x42aa3a21 /
+/// 0x44c80075`, is `0x3d59e381` under `arcp` (`x` times `1 / y` rounded). The module takes the
 /// device's `OpFDiv(x, y)` on every profile, with no `OpFmaKHR` and its note: here the
 /// interpreter's correctly rounded quotient, `0x3d59e382`, as without a flag
 /// ([`a_division_without_arcp_is_the_devices_quotient`]), and `6 / 3` is `2`.
@@ -2018,9 +1982,7 @@ fn an_arcp_division_is_the_devices_quotient() {
             0x4000_0000,
         ),
     ];
-    let Some(bitcode) = assemble("fast-divide", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in ["moltenvk-m3", "lavapipe", "runtime-floor"] {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -2049,8 +2011,7 @@ fn an_arcp_division_is_the_devices_quotient() {
 
 /// Every committed profile's stem (`validation/profiles`), sorted.
 fn every_profile() -> Vec<String> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out: Vec<String> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.expect("profile directory entry").path())
@@ -2063,12 +2024,12 @@ fn every_profile() -> Vec<String> {
 
 /// Metal's fast division answers `0x7FC00000` for a NaN divisor of either sign, a NaN numerator,
 /// `0 / 0` and `inf / inf`; the module leaves that NaN to the device's `OpFDiv` on every profile
-/// (RADV answered `0xffc00000` for a negative NaN divisor, a probe cases 9496749c and 3921d3e2),
-/// selecting none, and records `PrecisionNote::NativeNanEncoding`. Its
-/// `f32` denormals are the device's on every committed profile. The operands are integer bits, so
-/// the division is the kernel's only float operation, and it records the device's arithmetic, its
-/// division and its denormals, and never `DeviceNanEncoding`. The interpreter answers a NaN, its
-/// bits the device's, and `6 / 3` exactly.
+/// (RADV answered `0xffc00000` for a negative NaN divisor, cases 9496749c and 3921d3e2), selecting
+/// none, and records `PrecisionNote::NativeNanEncoding`. Its `f32` denormals are the device's on
+/// every committed profile. The operands are integer bits, so the division is the kernel's only
+/// float operation, and it records the device's arithmetic, its division and its denormals, and
+/// never `DeviceNanEncoding`. The interpreter answers a NaN, its bits the device's, and `6 / 3`
+/// exactly.
 #[test]
 fn a_fast_division_leaves_its_nans_to_the_device() {
     let bits = |name: &str, b: u32| {
@@ -2103,9 +2064,7 @@ fn a_fast_division_leaves_its_nans_to_the_device() {
             Some(0x4000_0000),
         ),
     ];
-    let Some(bitcode) = assemble("fast-divide-specials", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     nans_are_the_device_s(&bitcode, &ks, false, &[], &|_| true);
     for stem in every_profile() {
         let p = profile(&stem).expect("profile");
@@ -2201,9 +2160,7 @@ fn a_division_without_arcp_is_the_devices_quotient() {
             Some(half_q),
         ),
     ];
-    let Some(bitcode) = assemble("precise-divide", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in ["moltenvk-m3", "lavapipe", "runtime-floor"] {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -2279,9 +2236,7 @@ fn fast_sincos_is_the_devices_sine_and_cosine() {
         DECLS,
         &format!("{DECLS}declare float @air.fast_sincos.f32(float, ptr)\n"),
     );
-    let Some(bitcode) = assemble("fast-sincos", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     for stem in ["moltenvk-m3", "lavapipe", "runtime-floor"] {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -2335,9 +2290,7 @@ fn device_float_environment_notes_follow_the_operations() {
         DECLS,
         &format!("{DECLS}declare float @air.sign.f32(float)\ndeclare float @air.fma.f32(float, float, float)\ndeclare float @air.fast_atan2.f32(float, float)\n"),
     );
-    let Some(bitcode) = assemble("float-environment", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     for stem in ["moltenvk-m3", "lavapipe"] {
         let p = profile(stem).expect("profile");
         for (kk, want) in ks.iter().zip(notes) {
@@ -2389,9 +2342,7 @@ fn a_float_remainder_is_the_devices_without_every_flag() {
             )
         },
     ];
-    let Some(bitcode) = assemble("frem", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -2425,15 +2376,86 @@ fn a_float_remainder_is_the_devices_without_every_flag() {
     }
 }
 
+/// A store to a buffer's `rg11b10f<T>` or `rgb9e5<T>` (MSL 2.7: `air.pack.unorm.rg11b10f` and
+/// `.rgb9e5`) is its word on every profile, of `float3` and of `half3`, computed on the bits: a
+/// channel of the first rounded to nearest even, below zero 0 and past the largest held there, an
+/// infinity kept (Metal's words on an Apple M3 Max: `packed_float_stores_are_metals`), and the
+/// second's mantissas rounded half up under the largest channel's exponent,
+/// which moves up where that one's reaches 512 (8.7.5). No precision note of the device's packing.
+#[test]
+fn packed_float_stores_are_computed_on_their_bits() {
+    let tie = 1.0 + 3.0 * 2f32.powi(-7);
+    let below = 1.0 - 2f32.powi(-11);
+    let stores: [(&str, &str, [f32; 3], u32); 5] = [
+        (
+            "ties",
+            "rg11b10f",
+            [1.0, tie, 1.0 + 2f32.powi(-6)],
+            0x781e_13c0,
+        ),
+        (
+            "ends",
+            "rg11b10f",
+            [f32::INFINITY, -1.0, 65504.0],
+            0xf7c0_07c0,
+        ),
+        (
+            "denormal",
+            "rg11b10f",
+            [2f32.powi(-20), 0.0, 2f32.powi(-19)],
+            0x0040_0001,
+        ),
+        ("halves", "rgb9e5", [1.0, 0.5, 2f32.powi(-9)], 0x8005_0100),
+        ("carry", "rgb9e5", [below; 3], 0x8402_0100),
+    ];
+    let mut ks = Vec::new();
+    let mut decls = String::new();
+    for half in [false, true] {
+        let (ty, suffix) = if half {
+            ("half", "f16")
+        } else {
+            ("float", "f32")
+        };
+        for format in ["rg11b10f", "rgb9e5"] {
+            decls += &format!("declare i32 @air.pack.unorm.{format}.v3{suffix}(<3 x {ty}>)\n");
+        }
+        // The `half` the kernel makes of a denormal is the device's rounding.
+        let made = |s: &(&str, &str, [f32; 3], u32)| !half || s.0 != "denormal";
+        for (name, format, rgb, want) in stores.into_iter().filter(made) {
+            let call = format!("@air.pack.unorm.{format}.v3{suffix}(<3 x {ty}> %v)");
+            let body = format!("{}  %r = call i32 {call}\n", opaque_vector("v", half, &rgb));
+            let name = format!("pack_{format}_{name}_{suffix}");
+            ks.push(k(Box::leak(name.into_boxed_str()), body, want));
+        }
+    }
+    let text = module(&ks).replace(DECLS, &format!("{DECLS}{decls}"));
+    let bitcode = llvm_assemble_text(&text);
+    for stem in PROFILES {
+        let p = profile(stem).expect("profile");
+        for kk in &ks {
+            let what = format!("{} on {stem}", kk.name);
+            let a = compile(&bitcode, kk.name, &p).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            let got = interpret(&bitcode, kk.name, &p);
+            assert_eq!(Some(got), kk.want, "{what}: {got:#x}");
+            assert!(
+                !a.precision.contains(&PrecisionNote::DevicePackConversion),
+                "{what}: {:?}",
+                a.precision
+            );
+        }
+    }
+}
+
 /// Everything the arithmetic family leaves unlowered is a typed, located `NotImplemented` refusal
 /// of the arith family, never an internal error or wrong output.
 #[test]
 fn unlowered_arithmetic_refuses_as_not_implemented() {
     let cases = [
         k(
-            "pack_to_a_packed_float",
+            "a_bfloat_as_a_bool",
             format!(
-                "{}  %v = insertelement <3 x float> zeroinitializer, float %a, i32 0\n  %r = call i32 @air.pack.unorm.rg11b10f.v3f32(<3 x float> %v)\n",
+                "{}  %h = fptrunc float %a to bfloat\n  %b = call i1 @air.convert.u.i1.f.bf16(bfloat %h)\n  %r = zext i1 %b to i32\n",
                 of("a", 1.0)
             ),
             0,
@@ -2441,11 +2463,9 @@ fn unlowered_arithmetic_refuses_as_not_implemented() {
     ];
     let text = module(&cases).replace(
         DECLS,
-        &format!("{DECLS}declare i32 @air.pack.unorm.rg11b10f.v3f32(<3 x float>)\n"),
+        &format!("{DECLS}declare i1 @air.convert.u.i1.f.bf16(bfloat)\n"),
     );
-    let Some(bitcode) = assemble("refusals", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     let p = profile("moltenvk-m3").expect("profile");
     for kk in &cases {
         match compile(&bitcode, kk.name, &p) {
@@ -2470,19 +2490,16 @@ fn unlowered_arithmetic_refuses_as_not_implemented() {
 /// The result ids of every `op` instruction in `words`, and the ids decorated `NoContraction`.
 fn results_and_no_contraction(words: &[u32], op: crate::spv::Op) -> (Vec<u32>, Vec<u32>) {
     let (mut results, mut decorated) = (Vec::new(), Vec::new());
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         if opcode == crate::spv::Op::Decorate as u32
-            && words[i + 2] == crate::spv::Decoration::NoContraction as u32
+            && inst[2] == crate::spv::Decoration::NoContraction as u32
         {
-            decorated.push(words[i + 1]);
+            decorated.push(inst[1]);
         }
         if opcode == op as u32 {
-            results.push(words[i + 2]);
+            results.push(inst[2]);
         }
-        i += len;
     }
     (results, decorated)
 }
@@ -2491,20 +2508,17 @@ fn results_and_no_contraction(words: &[u32], op: crate::spv::Op) -> (Vec<u32>, V
 fn glsl_fma_results(words: &[u32]) -> Vec<u32> {
     const GLSL_FMA: u32 = 50;
     let (mut results, mut negative_zeros) = (Vec::new(), Vec::new());
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
-        if opcode == crate::spv::Op::Constant as u32 && len == 4 && words[i + 3] == 0x8000_0000 {
-            negative_zeros.push(words[i + 2]);
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
+        if opcode == crate::spv::Op::Constant as u32 && inst.len() == 4 && inst[3] == 0x8000_0000 {
+            negative_zeros.push(inst[2]);
         }
         if opcode == crate::spv::Op::ExtInst as u32
-            && words[i + 4] == GLSL_FMA
-            && negative_zeros.contains(&words[i + 7])
+            && inst[4] == GLSL_FMA
+            && negative_zeros.contains(&inst[7])
         {
-            results.push(words[i + 2]);
+            results.push(inst[2]);
         }
-        i += len;
     }
     results
 }
@@ -2549,9 +2563,7 @@ fn float_ops_without_contract_and_reassoc_are_no_contraction() {
         kernel("mul_add_fast", "fast ", "fast "),
         kernel("mul_strict_add_fast", "", "reassoc contract "),
     ];
-    let Some(bitcode) = assemble("contract", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -2594,14 +2606,11 @@ fn float_ops_without_contract_and_reassoc_are_no_contraction() {
 fn opcodes_without_names(words: &[u32]) -> Vec<u32> {
     const DEBUG: [u32; 9] = [2, 3, 4, 5, 6, 7, 8, 317, 330];
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         if !DEBUG.contains(&opcode) {
             out.push(opcode);
         }
-        i += len;
     }
     out
 }
@@ -2716,9 +2725,7 @@ fn mad_is_its_multiply_and_its_addition() {
             false,
         ));
     }
-    let Some(bitcode) = assemble("mad", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for pair in ks.chunks(2) {
@@ -2823,9 +2830,7 @@ fn arithmetic_the_air_lets_a_compiler_rewrite_notes_fast_math_rewrites() {
     ];
     let noting = noted.len();
     let ks: Vec<Kernel> = noted.into_iter().chain(quiet).collect();
-    let Some(bitcode) = assemble("rewrites", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for (i, kk) in ks.iter().enumerate() {
@@ -2880,9 +2885,7 @@ fn narrow_float_module_growth_is_bounded() {
         kernel("chain_half", "half"),
         kernel("chain_bfloat", "bfloat"),
     ];
-    let Some(bitcode) = assemble("growth", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in PROFILES {
         let words_on = |kk: &Kernel| {
             let p = profile(stem).expect("profile");
@@ -2957,9 +2960,7 @@ fn half_rounding_follows_the_operation() {
         note: None,
     };
     let ks = [kernel("strict_chain", false), kernel("fast_chain", true)];
-    let Some(bitcode) = assemble("half-rounding", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -3093,9 +3094,7 @@ fn a_half_rounding_without_float16_is_the_quantize_alone() {
             "{DECLS}declare half @air.exp.f16(half)\ndeclare half @air.log.f16(half)\ndeclare half @air.ldexp.f16(half, i32)\ndeclare half @air.sqrt.f16(half)\ndeclare half @air.fract.f16(half)\ndeclare half @air.mix.f16(half, half, half)\ndeclare half @llvm.fmuladd.f16(half, half, half)\n"
         ),
     );
-    let Some(bitcode) = assemble("half-exact-below-normal", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for (kk, &(_, _, quantizes)) in ks.iter().zip(&cases) {
@@ -3130,30 +3129,23 @@ fn a_half_rounding_without_float16_is_the_quantize_alone() {
 /// declaration order.
 fn rounds_even_at(words: &[u32]) -> Vec<u32> {
     let mut widths = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         if opcode == crate::spv::Op::ExecutionMode as u32
-            && len == 4
-            && words[i + 2] == crate::spv::ExecutionMode::RoundingModeRTE as u32
+            && inst.len() == 4
+            && inst[2] == crate::spv::ExecutionMode::RoundingModeRTE as u32
         {
-            widths.push(words[i + 3]);
+            widths.push(inst[3]);
         }
-        i += len;
     }
     widths
 }
 
 /// The instructions of `words` (a module) for which `pick` holds of their words.
 fn count_ops(words: &[u32], pick: impl Fn(&[u32]) -> bool) -> usize {
-    let mut i = 5;
     let mut n = 0;
-    while i < words.len() {
-        let len = (words[i] >> 16) as usize;
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
-        n += usize::from(pick(&words[i..i + len]));
-        i += len;
+    for inst in spirv_insts(words) {
+        n += usize::from(pick(inst));
     }
     n
 }
@@ -3169,11 +3161,9 @@ fn barred_roundings(words: &[u32]) -> (usize, usize) {
     let mut no_contraction = BTreeSet::new();
     let mut fadd = BTreeMap::new(); // result -> second operand
     let mut fconvert = Vec::new(); // (result type, result, operand)
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
-        let w = &words[i..i + len];
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
+        let w = inst;
         match opcode {
             o if o == crate::spv::Op::TypeFloat as u32 => {
                 widths.insert(w[1], w[2]);
@@ -3183,7 +3173,7 @@ fn barred_roundings(words: &[u32]) -> (usize, usize) {
                     widths.insert(w[1], width);
                 }
             }
-            o if o == crate::spv::Op::Constant as u32 && len == 4 && w[3] == 0x8000_0000 => {
+            o if o == crate::spv::Op::Constant as u32 && inst.len() == 4 && w[3] == 0x8000_0000 => {
                 minus_zero.insert(w[2]);
             }
             o if o == crate::spv::Op::ConstantComposite as u32
@@ -3202,7 +3192,6 @@ fn barred_roundings(words: &[u32]) -> (usize, usize) {
             o if o == crate::spv::Op::FConvert as u32 => fconvert.push((w[1], w[2], w[3])),
             _ => {}
         }
-        i += len;
     }
     let narrowed: BTreeMap<u32, u32> = fconvert
         .iter()
@@ -3225,18 +3214,15 @@ fn barred_roundings(words: &[u32]) -> (usize, usize) {
 
 /// Whether `words` declares `OpExecutionMode <entry> SignedZeroInfNanPreserve <width>`.
 pub(super) fn declares_signed_zero_inf_nan(words: &[u32], width: u32) -> bool {
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         if opcode == crate::spv::Op::ExecutionMode as u32
-            && len == 4
-            && words[i + 2] == crate::spv::ExecutionMode::SignedZeroInfNanPreserve as u32
-            && words[i + 3] == width
+            && inst.len() == 4
+            && inst[2] == crate::spv::ExecutionMode::SignedZeroInfNanPreserve as u32
+            && inst[3] == width
         {
             return true;
         }
-        i += len;
     }
     false
 }
@@ -3271,9 +3257,7 @@ fn float_ops_without_fast_flags_preserve_signed_zero_inf_nan() {
                 .to_owned(),
         ),
     ];
-    let Some(bitcode) = assemble("fpenv", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     let (mut declared, mut noted) = (0, 0);
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
@@ -3344,9 +3328,7 @@ fn fused_multiply_adds_keep_no_zero_signs() {
             "{DECLS}declare float @llvm.fma.f32(float, float, float)\ndeclare half @llvm.fma.f16(half, half, half)\n"
         ),
     );
-    let Some(bitcode) = assemble("fma-zero-signs", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     for (stem, p) in committed_profiles().expect("profiles") {
         for kk in &ks {
             let what = format!("{} on {stem}", kk.name);
@@ -3384,9 +3366,7 @@ fn a_convert_tells_a_nan_by_its_bits_where_the_entry_may_assume_none() {
         float("strict_nan_convert", ""),
         float("fast_nan_convert", "fast "),
     ];
-    let Some(bitcode) = assemble("nanconvert", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     let mut bits = 0;
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
@@ -3446,9 +3426,7 @@ fn a_fast_division_is_the_device_s_quotient() {
     ];
     // Whether each kernel's entry is compiled with fast math.
     let fast_math = [true, true, false, false];
-    let Some(bitcode) = assemble("fast-quotient", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     let p = profile("moltenvk-m3").expect("profile");
     for (kk, fast_math) in ks.iter().zip(fast_math) {
         {
@@ -3493,20 +3471,17 @@ fn ob(name: &str, b: u32) -> String {
 /// compares integers so (a precise division's).
 fn entry_bits_tests(words: &[u32]) -> usize {
     let (mut entry, mut inside, mut n) = (None, false, 0);
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         if opcode == crate::spv::Op::EntryPoint as u32 {
-            entry = Some(words[i + 2]);
+            entry = Some(inst[2]);
         } else if opcode == crate::spv::Op::Function as u32 {
-            inside = Some(words[i + 2]) == entry;
+            inside = Some(inst[2]) == entry;
         } else if opcode == crate::spv::Op::FunctionEnd as u32 {
             inside = false;
         } else if inside && opcode == crate::spv::Op::UGreaterThan as u32 {
             n += 1;
         }
-        i += len;
     }
     n
 }
@@ -3549,8 +3524,8 @@ fn stores_nan(bits: u32, half: bool) -> bool {
 /// Kernels `ks` of `bitcode` (each storing a NaN's bits, `half` ones zero-extended where `half`)
 /// on `lavapipe` and `moltenvk-m3`: the module selects no NaN; it records
 /// `PrecisionNote::NativeNanEncoding` exactly where `noted(kernel)` or it reads a `half` from its
-/// bits by the device's widening or encodes one by its narrowing (`narrow::widens_bits`,
-/// `narrow::encodes_bits`: both profiles have `shaderFloat16`), and never `DeviceNanEncoding`; and
+/// bits by the device's widening or encodes one by its narrowing (`HalfUse::widens`,
+/// `HalfUse::encodes`: both profiles have `shaderFloat16`), and never `DeviceNanEncoding`; and
 /// the interpreter's answer is the kernel's `want`, or a NaN, its bits the device's, where it has
 /// none, but for the kernels `unread` names, whose device instruction the interpreter does not
 /// evaluate.
@@ -3570,11 +3545,9 @@ fn nans_are_the_device_s(
                 link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
                 let (_, m) = crate::pipeline::testing::typed_module(bitcode, kk.name, &p)
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-                let widens = crate::lower::arith::narrow::widens_bits(&m, &mut meter())
-                    .and_then(|w| {
-                        Ok(w || crate::lower::arith::narrow::encodes_bits(&m, &mut meter())?)
-                    })
+                let halves = crate::lower::arith::narrow::HalfUse::of(&m, &mut meter())
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let widens = halves.widens || halves.encodes;
                 assert_eq!(
                     a.precision.contains(&PrecisionNote::NativeNanEncoding),
                     noted(kk.name) || widens,
@@ -3619,9 +3592,7 @@ fn a_float_nan_is_the_device_s_on_every_profile() {
             None,
         ),
     ];
-    let Some(bitcode) = assemble("nan-fact", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     nans_are_the_device_s(&bitcode, &ks, false, &[], &|_| true);
 }
 
@@ -3754,9 +3725,7 @@ fn float_denormals_are_the_devices_and_noted() {
         DECLS,
         &format!("{DECLS}declare float @air.floor.f32(float)\ndeclare float @air.ceil.f32(float)\ndeclare float @air.sqrt.f32(float)\ndeclare float @air.ldexp.f32(float, i32)\n"),
     );
-    let Some(bitcode) = assemble("denormal-fact", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     for stem in ["moltenvk-m3", "lavapipe"] {
         let p = profile(stem).expect("profile");
         for (kk, device) in ks.iter().zip(&devices) {
@@ -3797,9 +3766,7 @@ fn sincos_answers_the_device_s_nan() {
         kernel("sincos_nan_sine", "%t"),
         kernel("sincos_nan_cosine", "%cv"),
     ];
-    let Some(bitcode) = assemble("sincos-nan", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     let unread = ["sincos_nan_sine", "sincos_nan_cosine"];
     nans_are_the_device_s(&bitcode, &ks, false, &unread, &|_| true);
 }
@@ -3863,9 +3830,7 @@ fn a_nan_test_no_float_mode_folds() {
         DECLS,
         &format!("{DECLS}{NAN_DECLS}declare float @air.fabs.f32(float)\ndeclare float @air.fast_fabs.f32(float)\n"),
     );
-    let Some(bitcode) = assemble("nan-test", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     let (mut bits_tested, mut is_nan_tested) = (0, 0);
     for stem in PROFILES.into_iter().chain(["lavapipe"]) {
         let p = profile(stem).expect("profile");
@@ -3907,17 +3872,9 @@ fn a_nan_test_no_float_mode_folds() {
         bits_tested > 0 && is_nan_tested > 0,
         "{bits_tested} {is_nan_tested}"
     );
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/fixtures/public/engine");
+    let dir = metal2vulkan_devtools::engine_dir();
     for entry in ["nan_arith_fast", "nan_functions_fast", "nan_functions"] {
-        let bitcode = match llvm_assemble(&dir.join(format!("{entry}.ll"))) {
-            Ok(b) => b,
-            Err(AssembleError::Missing(t)) => {
-                eprintln!("SKIPPED: {t}");
-                return;
-            }
-            Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected {entry}: {e}"),
-        };
+        let bitcode = llvm_assemble(&dir.join(format!("{entry}.ll")));
         for stem in PROFILES.into_iter().chain(["lavapipe"]) {
             let p = profile(stem).expect("profile");
             let what = format!("{entry} on {stem}");
@@ -4005,9 +3962,7 @@ fn half_nans_answer_the_device_s_nan() {
         DECLS,
         &format!("{DECLS}declare half @air.fma.f16(half, half, half)\ndeclare <4 x half> @air.convert.f.v4f16.f.v4f32(<4 x float>)\n"),
     );
-    let Some(bitcode) = assemble("nan-half", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     nans_are_the_device_s(&bitcode, &ks, true, &[], &|_| true);
 }
 
@@ -4044,9 +3999,7 @@ fn a_widened_half_nan_keeps_its_payload_on_every_profile() {
         DECLS,
         &format!("{DECLS}declare <4 x float> @air.convert.f.v4f32.f.v4f16(<4 x half>)\n"),
     );
-    let Some(bitcode) = assemble("nan-widen", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     nans_are_the_device_s(&bitcode, &ks, false, &[], &|_| true);
 }
 
@@ -4088,9 +4041,7 @@ fn half_sign_operations_keep_a_nan_s_payload_on_every_profile() {
         ),
     ];
     let text = module(&ks).replace(DECLS, &format!("{DECLS}declare half @air.fabs.f16(half)\n"));
-    let Some(bitcode) = assemble("nan-half-sign", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     nans_are_the_device_s(&bitcode, &ks, true, &[], &|name| name != "half_kept");
 }
 
@@ -4166,9 +4117,7 @@ fn half_moves_are_the_devices_bits() {
             None,
         ),
     ];
-    let Some(bitcode) = assemble("nan-half-moves", &module(&ks)) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&module(&ks));
     for stem in ["lavapipe", "moltenvk-m3"] {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -4177,8 +4126,9 @@ fn half_moves_are_the_devices_bits() {
             link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
             let (_, m) = crate::pipeline::testing::typed_module(&bitcode, kk.name, &p)
                 .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-            let widens = crate::lower::arith::narrow::widens_bits(&m, &mut meter())
-                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let widens = crate::lower::arith::narrow::HalfUse::of(&m, &mut meter())
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+                .widens;
             // A `half` stored as itself is never widened, out of a struct too; each select reads
             // it by the widening.
             assert_eq!(widens, !matches!(kk.name, "kept" | "member_kept"), "{what}");
@@ -4326,9 +4276,7 @@ fn pack_conversions_are_the_devices() {
         }
     }
     let text = module(&ks).replace(DECLS, &format!("{DECLS}{decls}"));
-    let Some(bitcode) = assemble("pack-conversions", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     for stem in ["lavapipe", "moltenvk-m3"] {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -4419,9 +4367,7 @@ fn float_sign_operations_are_the_devices_on_every_profile() {
         DECLS,
         &format!("{DECLS}declare float @air.fabs.f32(float)\ndeclare float @air.fast_fabs.f32(float)\ndeclare float @llvm.fabs.f32(float)\n"),
     );
-    let Some(bitcode) = assemble("nan-float-sign", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     let fabs = |words: &[u32]| {
         count_ops(words, |w| {
             w[0] & 0xFFFF == crate::spv::Op::ExtInst as u32
@@ -4592,9 +4538,7 @@ fn float_min_max_are_the_device_s_on_every_profile() {
             "{DECLS}declare float @air.fmin.f32(float, float)\ndeclare float @air.fmax.f32(float, float)\ndeclare float @air.fast_fmin.f32(float, float)\ndeclare float @llvm.minnum.f32(float, float)\ndeclare float @llvm.maxnum.f32(float, float)\ndeclare float @air.fast_fmin3.f32(float, float, float)\ndeclare float @air.fmax3.f32(float, float, float)\n"
         ),
     );
-    let Some(bitcode) = assemble("nan-float-min-max", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     let device_pick = |words: &[u32]| {
         count_ops(words, |w| {
             w[0] & 0xFFFF == crate::spv::Op::ExtInst as u32
@@ -4696,9 +4640,7 @@ fn half_fmod_is_its_float_remainder_on_every_profile() {
             "{DECLS}declare half @air.fmod.f16(half, half)\ndeclare float @air.fmod.f32(float, float)\n"
         ),
     );
-    let Some(bitcode) = assemble("nan-half-fmod", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     for stem in PROFILES.iter().copied().chain(["lavapipe"]) {
         let p = profile(stem).expect("profile");
         for kk in &ks {
@@ -4775,9 +4717,7 @@ fn mix_is_the_devices_fmix_on_every_profile() {
             "{DECLS}declare float @air.mix.f32(float, float, float)\ndeclare half @air.mix.f16(half, half, half)\n"
         ),
     );
-    let Some(bitcode) = assemble("mix-fused", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     let blend = |words: &[u32]| {
         count_ops(words, |w| {
             w[0] & 0xFFFF == crate::spv::Op::ExtInst as u32
@@ -4875,8 +4815,6 @@ fn half_functions_answer_the_device_s_nan() {
             "{DECLS}declare half @llvm.fmuladd.f16(half, half, half)\ndeclare half @air.ldexp.f16(half, i32)\ndeclare half @air.sqrt.f16(half)\ndeclare half @air.round.f16(half)\ndeclare half @air.fract.f16(half)\ndeclare half @air.asin.f16(half)\n"
         ),
     );
-    let Some(bitcode) = assemble("nan-half-functions", &text) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&text);
     nans_are_the_device_s(&bitcode, &ks, true, &["half_asin"], &|_| true);
 }

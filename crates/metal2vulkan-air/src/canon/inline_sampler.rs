@@ -139,6 +139,7 @@ pub(super) fn globalize(
         let Some(body) = f.body.as_mut() else {
             continue;
         };
+        let body = std::sync::Arc::make_mut(body);
         for inst in body.insts.values_mut() {
             m.tick(1)?;
             if let InstKind::Call(call) = &mut inst.kind {

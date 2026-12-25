@@ -2,7 +2,7 @@
 
 use super::args::Cx;
 use super::md::{
-    abi_error, diag, kept_bytes, kept_diag, node_ops, saw, saw_str, tok, Ops, Site, Tok,
+    abi_error, diag, kept_bytes, kept_diag, node_ops, saw, saw_str, tok, EntryHead, Ops, Site, Tok,
 };
 use super::sampler::decode_global;
 use super::structs::Structs;
@@ -33,6 +33,7 @@ enum Named {
     GlobalBindings,
     VisibleFunctionReferences,
     Visible,
+    Intersection,
     CoreImage,
     Signature,
     SourceFileName,
@@ -61,6 +62,7 @@ const NAMED: &[(&str, Named)] = &[
         Named::VisibleFunctionReferences,
     ),
     ("air.visible", Named::Visible),
+    (super::intersection::LIST, Named::Intersection),
     (super::core_image::LIST, Named::CoreImage),
     ("air.signature", Named::Signature),
     ("air.source_file_name", Named::SourceFileName),
@@ -108,6 +110,7 @@ pub(super) fn decode(
         global_bindings: Vec::new(),
         visible_function_refs: Vec::new(),
         visible_functions: Vec::new(),
+        intersection_functions: Vec::new(),
         core_image_kernels: Vec::new(),
         linkage_signature: None,
         structs: Vec::new(),
@@ -251,6 +254,14 @@ pub(super) fn decode(
                 for &id in ops {
                     abi.visible_functions
                         .push(super::visible::function(m, id, cx.meter)?);
+                }
+            }
+            Named::Intersection => {
+                cx.meter
+                    .reserve(&mut abi.intersection_functions, ops.len())?;
+                for &id in ops {
+                    abi.intersection_functions
+                        .push(super::intersection::function(m, id, cx.meter)?);
                 }
             }
             Named::CoreImage => {
@@ -564,27 +575,16 @@ fn entry(
     id: MdId,
     mismatched: bool,
 ) -> Result<EntryPoint, Error> {
-    cx.meter.tick(1)?;
     let m = cx.m;
-    let module_site = Site::module();
     let list = NAMED.iter().find(|(_, k)| *k == stage).map(|&(s, _)| s);
-    let mut n = Ops::node(m, id, module_site.clone())?;
-    let func = match n.next(list)? {
-        Tok::Func(f) => f,
-        _ => return Err(module_site.err(AbiError::BadValue, list)),
-    };
-    let name = m
-        .func(func)
-        .and_then(|f| m.symbols().get(f.name))
-        .ok_or_else(|| module_site.err(AbiError::BadValue, list))?;
-    let name = kept_diag(name, cx.meter)?;
-    let site = Site {
-        entry: Some(name.clone()),
-        arg: None,
-    };
-    n.site = site.clone();
-    let outputs_node = n.child(None)?;
-    let inputs_node = n.child(None)?;
+    let EntryHead {
+        func,
+        name,
+        site,
+        outputs: output_ids,
+        inputs: input_ids,
+        rest: mut n,
+    } = EntryHead::read(m, id, (list, None), cx.meter)?;
     let mut stage = match stage {
         Named::Kernel => Stage::Kernel {
             max_total_threads: None,
@@ -601,14 +601,15 @@ fn entry(
         Named::Mesh => Stage::Mesh {
             max_total_threads: None,
         },
-        _ => return Err(module_site.err(AbiError::BadValue, list)),
+        _ => return Err(Site::module().err(AbiError::BadValue, list)),
     };
     let mut user_annotation = None;
+    let mut hints = KernelHints::default();
     while !n.is_done() {
-        stage_attribute(m, &mut n, &mut stage, &mut user_annotation, &site, cx.meter)?;
+        if !kernel_hint(m, &mut n, &stage, &mut hints, &site)? {
+            stage_attribute(m, &mut n, &mut stage, &mut user_annotation, &site, cx.meter)?;
+        }
     }
-    let output_ids = node_ops(m, outputs_node).ok_or_else(|| site.err(AbiError::BadValue, None))?;
-    let input_ids = node_ops(m, inputs_node).ok_or_else(|| site.err(AbiError::BadValue, None))?;
     // Kernels, object and mesh functions return nothing: a mesh function's outputs are its
     // `air.mesh` argument.
     if matches!(
@@ -619,7 +620,7 @@ fn entry(
         return Err(site.err(AbiError::SignatureMismatch, None));
     }
     let mut outputs = Vec::new();
-    cx.meter.reserve(&mut outputs, output_ids.len())?;
+    cx.meter.reserve_exact(&mut outputs, output_ids.len())?;
     for (field, &op) in output_ids.iter().enumerate() {
         let op = op.ok_or_else(|| site.err(AbiError::BadValue, None))?;
         let field = u32::try_from(field).map_err(|_| site.err(AbiError::BadValue, None))?;
@@ -632,7 +633,7 @@ fn entry(
         _ => &[],
     };
     let mut params = Vec::new();
-    cx.meter.reserve(&mut params, input_ids.len())?;
+    cx.meter.reserve_exact(&mut params, input_ids.len())?;
     for &op in input_ids {
         let op = op.ok_or_else(|| site.err(AbiError::BadValue, None))?;
         params.push(cx.param(op, &name, &stage, types, func)?);
@@ -661,6 +662,58 @@ fn entry(
         mismatched_component_counts: mismatched
             && matches!(stage, Stage::Vertex { .. } | Stage::Mesh { .. }),
     })
+}
+
+/// The OpenCL C hints a kernel stated, each at most once.
+#[derive(Default)]
+struct KernelHints {
+    size: bool,
+    vector: bool,
+}
+
+/// Reads the next trailing entry attribute where it is one of a kernel's OpenCL C hints, and
+/// answers whether it was: `!{"air.work_group_size_hint", i32 X, i32 Y, i32 Z}`
+/// (`work_group_size_hint(X, Y, Z)`) or `!{"air.vec_type_hint", !"float4"}`
+/// (`vec_type_hint(float4)`), as Apple's OpenCL compiler writes them. OpenCL C defines both as
+/// hints to the compiler, which change nothing the kernel computes, and Metal's pipeline answers the
+/// same with them as without (its reflection, `maxTotalThreadsPerThreadgroup` and
+/// `threadExecutionWidth`, on an M3 Max: the conformance crate's probe `opencl_kernel_forms`), so
+/// nothing keeps them. A hint of another shape is refused, and one stated twice is `BadValue`.
+fn kernel_hint(
+    m: &Module,
+    n: &mut Ops<'_>,
+    stage: &Stage,
+    hints: &mut KernelHints,
+    site: &Site,
+) -> Result<bool, Error> {
+    let Some(Tok::Node(id)) = n.peek().filter(|_| matches!(stage, Stage::Kernel { .. })) else {
+        return Ok(false);
+    };
+    let named = (node_ops(m, id).and_then(|ops| ops.first().copied())).and_then(|op| tok(m, op));
+    let (key, stated) = match named {
+        Some(Tok::Str(b"air.work_group_size_hint")) => {
+            (Some("air.work_group_size_hint"), &mut hints.size)
+        }
+        Some(Tok::Str(b"air.vec_type_hint")) => (Some("air.vec_type_hint"), &mut hints.vector),
+        _ => return Ok(false),
+    };
+    n.next(None)?;
+    let mut a = Ops::node(m, id, site.clone())?;
+    a.string(key)?;
+    if key == Some("air.vec_type_hint") {
+        if a.string(key)?.is_empty() {
+            return Err(site.err(AbiError::BadValue, key));
+        }
+    } else {
+        for _ in 0..3 {
+            a.u32(key)?;
+        }
+    }
+    a.finish()?;
+    if std::mem::replace(stated, true) {
+        return Err(site.err(AbiError::BadValue, key));
+    }
+    Ok(true)
 }
 
 /// One trailing entry attribute: `!{"air.max_work_group_size", i32 N}` (kernel, object, mesh),

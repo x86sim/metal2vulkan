@@ -7,23 +7,26 @@
 //!
 //! Two kernels, one for each way the translator holds threadgroup memory: three arrays in one
 //! arena, the kernel's own and two regions the encoder sizes (`[[threadgroup(0)]]` and
-//! `[[threadgroup(1)]]`), where a load past the end reads 0; and two arrays of the kernel's own,
-//! each a variable of its own type.
+//! `[[threadgroup(1)]]`), where a load past the end reads 0 or a word its own threadgroup stored
+//! past it; and two arrays of the kernel's own,
+//! each a variable of its own type. The arena's kernel runs a second time with its distance masked,
+//! so the translator knows the most it is, past every length the encoder sets: the clamp the
+//! pipeline's making would drop for a region that long stays.
 //!
 //! An access that escaped would reach memory another threadgroup uses. The nearest distances lie
 //! within one kernel's threadgroup memory of the end, where such a neighbour is.
 //!
-//! The kernels are LLVM text written here (`llvm-as`); without it the test skips visibly.
+//! The kernels are LLVM text written here (`llvm-as`).
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{run, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::Buffers;
     use crate::{
         ComputePipelineDescriptor, DispatchType, Error, FunctionDescriptor, Library, StageSource,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The threads of a threadgroup, and the words of each region and of the array.
     const WORDS: u32 = 64;
@@ -149,33 +152,41 @@ declare void @air.wg.barrier(i32, i32)
 
     #[test]
     fn every_device_keeps_a_store_past_threadgroup_memory_from_every_other_word() {
-        let descriptor = |text: &str| match llvm_assemble_text(text) {
-            Ok(bitcode) => {
-                let library = Library::from_air(&bitcode).expect("the library");
-                let function = library.function("past").expect("the kernel");
-                Some(ComputePipelineDescriptor::new(StageSource::Function(
-                    FunctionDescriptor::new(function),
-                )))
-            }
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("past: {error:?}"),
+        let descriptor = |text: &str| {
+            let bitcode = llvm_assemble_text(text);
+            let library = Library::from_air(&bitcode).expect("the library");
+            let function = library.function("past").expect("the kernel");
+            Some(ComputePipelineDescriptor::new(StageSource::Function(
+                FunctionDescriptor::new(function),
+            )))
         };
-        let (Some(arena), Some(typed)) = (descriptor(ARENA), descriptor(TYPED)) else {
+        // A distance of 256 to 8,447 words, for any the encoder gives.
+        let far = "%far = add i32 %end, %p\n";
+        assert!(ARENA.contains(far), "the kernel's distance");
+        let masked = ARENA.replace(
+            far,
+            "%most = and i32 %p, 8191\n  %least = or i32 %most, 256\n  \
+             %far = add i32 %end, %least\n",
+        );
+        let (Some(arena), Some(masked), Some(typed)) =
+            (descriptor(ARENA), descriptor(&masked), descriptor(TYPED))
+        else {
             return;
         };
-        each_device(Label::ThreadgroupPast, |name, _, device| {
+        each_device(|name, _, device| {
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let made = |descriptor| {
                 (device.new_compute_pipeline_state(descriptor, crate::tests::no_constexpr_samplers))
                     .unwrap_or_else(|error| panic!("{name}: {error}"))
             };
-            // Each kernel, whether the encoder sizes its regions, and the words thread `g` writes.
+            // Each kernel, whether the encoder sizes its regions, and the words thread `g` writes,
+            // 0 for the arena's load past its end.
             type Words = fn(u32) -> [u32; 4];
-            let kernels: [(&str, _, bool, Words); 2] = [
+            let kernels: [(&str, _, bool, Words); 3] = [
                 ("an arena", made(&arena), true, |g| {
+                    [3 * g + 1, 5 * g + 2, 7 * g + 3, 0]
+                }),
+                ("an arena at a masked distance", made(&masked), true, |g| {
                     [3 * g + 1, 5 * g + 2, 7 * g + 3, 0]
                 }),
                 ("typed arrays", made(&typed), false, |g| {
@@ -207,11 +218,15 @@ declare void @air.wg.barrier(i32, i32)
                 ok(encoder.set_bytes(&past.to_le_bytes(), 1));
                 ok(encoder.dispatch_threads([threads, 1, 1], [WORDS, 1, 1]));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let answers = contents.cast::<[u32; 4]>();
                 for g in 0..threads {
                     // SAFETY: the buffer holds 16 bytes a thread, and its work completed.
-                    let got = unsafe { answers.as_ptr().add(g as usize).read_volatile() };
+                    let mut got = unsafe { answers.as_ptr().add(g as usize).read_volatile() };
+                    // The word every store past an end writes.
+                    if *sized && got[3] == 0xDEAD_BEEF {
+                        got[3] = 0;
+                    }
                     assert_eq!(
                         got,
                         words(g),

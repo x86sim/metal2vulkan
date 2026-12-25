@@ -38,16 +38,19 @@
 //! format's linear tiling's features (Vulkan's "Image View Format Features"), so it lies in place
 //! only where the linear tiling of its word's format holds the colour attachment that format's
 //! optimal tiling has; else it is the counted copy for `LinearFeatures`
-//! (`Metrics::over_copies_linear_features`), which `Buffer::texture_copy_cause` answers before
+//! (`OverCause::LinearFeatures`), which `Buffer::texture_copy_cause` answers before
 //! the make. It runs once in the device's own form and once under the device tests' stand-in for
-//! a device whose linear tiling renders no format (`Core`'s `linear_attachments_dropped`), where
+//! a device whose linear tiling renders no format (`Stands::linear_attachments_dropped`), where
 //! it is the copy. A pass clears both colours, and a second loads both and draws `rt6_samples`'
 //! `float4` fill into colour 0 alone (colour 1's write mask none): the buffer holds the word of
 //! Metal's clear, then each output's word, and colour 1 keeps its clear. Each device prints the
 //! form and the copies counted.
 //!
-//! The 8-bit codes of a clear's sRGB transfer are checked on the host against codes computed
-//! apart. `llvm-as` assembles the fixtures; without it the device tests skip visibly.
+//! Each test runs every format the device's queries hold as a word, and is a skip on a device that
+//! holds none; which formats each committed profile holds is the translator's test
+//! (`tests::engine_word_attachments`).
+//!
+//! The 8-bit codes of a clear's sRGB transfer are checked on the host against codes computed apart.
 
 use crate::pass::{srgb_code, word_clear};
 use crate::ClearColor;
@@ -99,11 +102,12 @@ mod on_device {
     use crate::pass::srgb_code;
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, read, run, state, Buffers, BLUE, SIDE,
+        descriptor, examples, floats, library, read, state, Buffers, BLUE, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::tests::linear_view_atomics::on_device::lacks;
+    use crate::tests::skips::skipped;
     use crate::texture::{linear_losses, TextureObject};
     use crate::{
         BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue,
@@ -198,6 +202,19 @@ mod on_device {
             "{name}: targets the word's form serves are refused:\n{}",
             refused.join("\n")
         );
+    }
+
+    /// The rows of [`FORMATS`] `device`'s format queries hold as words, each with its word: every one
+    /// a row a test here runs, or reports refused ([`refused`]). None of them is the test's skip.
+    fn held_as_words(name: &str, device: &Device) -> Vec<(PixelFormat, usize, WordAttachment)> {
+        let profile = device.core().translator.profile();
+        let rows: Vec<_> = (FORMATS.into_iter())
+            .filter_map(|(pf, unit)| Some((pf, unit, WordAttachment::of(pf, profile)?)))
+            .collect();
+        if rows.is_empty() {
+            skipped(name, "holds no format as a word");
+        }
+        rows
     }
 
     /// A 2D target of `pf`, `SIDE` a side, of `TARGET` usage and Shared storage, at texture index
@@ -419,7 +436,7 @@ mod on_device {
         step(encoder.set_buffer(Some(&at), 0, 1));
         step(encoder.dispatch_threads([texels as u32, 1, 1], [SIDE, 1, 1]));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         let contents = out.contents().expect("a Shared buffer");
         // SAFETY: the buffer holds a `float4` for each texel, which the completed dispatch wrote.
         let floats =
@@ -432,24 +449,26 @@ mod on_device {
     /// the texture answers (the module docs).
     #[test]
     fn every_device_renders_word_targets_as_metal_stores_them() {
-        let Some(fills) = library(&engine_dir().join("rt6_samples.ll")) else {
-            return;
-        };
-        let Some(reads) = library(&engine_dir().join("fpv_swizzled_reads.ll")) else {
-            return;
-        };
+        let fills = library(&engine_dir().join("rt6_samples.ll"));
+        let reads = library(&engine_dir().join("fpv_swizzled_reads.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 fills.function(name).expect("the function"),
             ))
         };
-        each_device(Label::WordTargets, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let queue = device.new_command_queue(4).expect("a queue");
-            let mut words_rendered = 0;
-            for (pf, unit) in FORMATS {
-                let Some((target, Some(word))) = target(name, &device, pf, 1) else {
+            let held = held_as_words(name, &device);
+            for (pf, _) in FORMATS {
+                // Its own form or its gap, which `target` holds to the format query and prints.
+                if !held.iter().any(|row| row.0 == pf) {
+                    target(name, &device, pf, 1);
+                }
+            }
+            for (pf, unit, word) in held {
+                let Some((target, _)) = target(name, &device, pf, 1) else {
                     continue;
                 };
                 let what = format!("{name}: {pf:?}");
@@ -471,7 +490,7 @@ mod on_device {
                         .render_command_encoder(&pass(&target, Some(clear))))
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                     encoder.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                     let color = clear.map(|c| c as f32);
                     let want = (word.output_word(color))
                         .unwrap_or_else(|| word.pack(color.map(srgb_code)));
@@ -509,7 +528,7 @@ mod on_device {
                     draw(encoder.set_fragment_buffer(Some(&shape), 0, 1));
                     draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                     encoder.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                     stored = words(&read(&target, unit), unit);
                     for (i, (&o, &w)) in outputs.iter().zip(&stored).enumerate() {
                         assert!(
@@ -527,13 +546,11 @@ mod on_device {
                         decoded(word, w)
                     );
                 }
-                words_rendered += 1;
                 println!(
                     "word targets: {what}: clears, draws and reads through the texture are \
                      Metal's"
                 );
             }
-            println!("word targets: {name}: {words_rendered} formats through their words");
         });
         served("word targets");
     }
@@ -543,12 +560,10 @@ mod on_device {
     /// plus blue (the module docs).
     #[test]
     fn a_draw_reads_its_word_target_through_the_loop_or_its_shadow() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         const CLEAR: [f64; 4] = [0.25, 0.5, 0.125, 0.5];
-        each_device(Label::WordTargetReads, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let mut buffers = Buffers::new(&device);
@@ -557,8 +572,8 @@ mod on_device {
             let colors = buffers.of(&device, &floats(&[BLUE; 3].concat()));
             let queue = device.new_command_queue(4).expect("a queue");
             let counters = device.counters();
-            for (pf, unit) in FORMATS {
-                let Some((target, Some(word))) = target(name, &device, pf, 1) else {
+            for (pf, unit, word) in held_as_words(name, &device) {
+                let Some((target, _)) = target(name, &device, pf, 1) else {
                     continue;
                 };
                 let what = format!("{name}: {pf:?}");
@@ -580,7 +595,7 @@ mod on_device {
                 draw(encoder.set_render_pipeline_state(&reading));
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let after = counters.metrics();
                 let loop_reads = after.attachment_loop_reads - before.attachment_loop_reads;
                 let copies = after.attachment_read_copies - before.attachment_read_copies;
@@ -617,20 +632,14 @@ mod on_device {
     /// format is its gap.
     #[test]
     fn word_targets_refuse_blends_partial_masks_and_samples() {
-        let Some(fills) = library(&engine_dir().join("rt6_samples.ll")) else {
-            return;
-        };
+        let fills = library(&engine_dir().join("rt6_samples.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 fills.function(name).expect("the function"),
             ))
         };
-        each_device(Label::WordTargetRefusals, |name, _, device| {
-            let profile = device.core().translator.profile();
-            for (pf, _) in FORMATS {
-                let Some(word) = WordAttachment::of(pf, profile) else {
-                    continue;
-                };
+        each_device(|name, _, device| {
+            for (pf, _, word) in held_as_words(name, &device) {
                 let what = format!("{name}: {pf:?}");
                 let channels = word.fields().iter().flatten().count();
                 let mut cases = vec![("blended", true, ColorWriteMask::ALL)];
@@ -700,7 +709,7 @@ mod on_device {
         ))
         .unwrap_or_else(|e| panic!("{name}: {e}"));
         blit.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         let contents = out.contents().expect("a Shared buffer");
         // SAFETY: the buffer holds the bytes, and its command buffer completed.
         unsafe { std::slice::from_raw_parts(contents.as_ptr(), row * SIDE as usize) }.to_vec()
@@ -711,13 +720,9 @@ mod on_device {
     #[test]
     fn every_device_places_a_word_target_by_its_heap_answer() {
         const CLEAR: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
-        each_device(Label::WordHeapTargets, |name, _, device| {
-            let profile = device.core().translator.profile();
+        each_device(|name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
-            for (pf, unit) in FORMATS {
-                let Some(word) = WordAttachment::of(pf, profile) else {
-                    continue;
-                };
+            for (pf, unit, word) in held_as_words(name, &device) {
                 let what = format!("{name}: {pf:?}");
                 let mut d = TextureDescriptor::new(TextureType::Type2D, pf, SIDE, SIDE);
                 d.usage = TextureUsage::RENDER_TARGET;
@@ -769,7 +774,7 @@ mod on_device {
                 let encoder = (command_buffer.render_command_encoder(&p))
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let color = CLEAR.map(|c| c as f32);
                 let want =
                     (word.output_word(color)).unwrap_or_else(|| word.pack(color.map(srgb_code)));
@@ -801,23 +806,18 @@ mod on_device {
 
     /// A word target is made, and a pass clears it to the word of Metal's clear, where the
     /// device's image format query refuses an image of extended usage with the colour attachment
-    /// usage its own format lacks (the device tests' stand-in, `Core`'s
-    /// `extended_attachment_refused`): its image is of the word's format, which holds that usage.
+    /// usage its own format lacks (the device tests' stand-in,
+    /// `Stands::extended_attachment_refused`): its image is of the word's format, which holds that usage.
     #[test]
     fn every_device_makes_a_word_target_where_the_extended_attachment_image_is_refused() {
         const CLEAR: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
-        let label = Label::WordTargetsWithoutTheExtendedImage;
-        each_device(label, |name, _, device| {
-            (device.core().extended_attachment_refused)
+        each_device(|name, _, device| {
+            (device.core().stands.extended_attachment_refused)
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
-            let profile = device.core().translator.profile();
             let queue = device.new_command_queue(4).expect("a queue");
-            for (pf, unit) in FORMATS {
-                let Some(word) = WordAttachment::of(pf, profile) else {
-                    continue;
-                };
+            for (pf, unit, word) in held_as_words(name, &device) {
                 let what = format!("{name}: {pf:?}");
                 let Some((texture, made)) = target(name, &device, pf, 1) else {
                     continue;
@@ -827,7 +827,7 @@ mod on_device {
                 let encoder = (command_buffer.render_command_encoder(&pass(&texture, Some(CLEAR))))
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let color = CLEAR.map(|c| c as f32);
                 let want =
                     (word.output_word(color)).unwrap_or_else(|| word.pack(color.map(srgb_code)));
@@ -836,10 +836,10 @@ mod on_device {
                     got.iter().all(|&w| w == want),
                     "{what}: the clear: {got:x?}, Metal's {want:#x}"
                 );
-                println!("{label}: {what}: made through {word:?}, cleared to Metal's word");
+                println!("{what}: made through {word:?}, cleared to Metal's word");
             }
         });
-        served(label.name());
+        served("word_targets_without_the_extended_image");
     }
 
     /// The bytes of the `SIDE` by `SIDE` texture of `unit` bytes a texel that `buffer` holds from
@@ -868,18 +868,15 @@ mod on_device {
         // The buffer's offset in its block, a multiple of every linear image's memory alignment,
         // and the room past its rows for a linear image's own padding.
         const AT: u64 = 65_536;
-        let Some(fills) = library(&engine_dir().join("rt6_samples.ll")) else {
-            return;
-        };
+        let fills = library(&engine_dir().join("rt6_samples.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 fills.function(name).expect("the function"),
             ))
         };
-        let label = Label::WordTargetsOverABuffer;
-        each_device(label, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
-            let profile = core.translator.profile();
+            let rows = held_as_words(name, &device);
             let queue = device.new_command_queue(4).expect("a queue");
             let counters = device.counters();
             // The target's index, and the optimal colour's.
@@ -890,15 +887,12 @@ mod on_device {
             n.usage = TextureUsage::RENDER_TARGET;
             n.storage_mode = StorageMode::Private;
             for dropped in [false, true] {
-                (core.linear_attachments_dropped).store(dropped, Relaxed);
+                (core.stands.linear_attachments_dropped).store(dropped, Relaxed);
                 let tiling = match dropped {
                     true => "the stand-in's linear tiling",
                     false => "its own linear tiling",
                 };
-                for (pf, unit) in FORMATS {
-                    let Some(word) = WordAttachment::of(pf, profile) else {
-                        continue;
-                    };
+                for &(pf, unit, word) in &rows {
                     let what = format!("{name}: {pf:?}, {tiling}");
                     let word_format: ash::vk::Format = word.word_format().into();
                     let (linear, optimal) = core.format_features(word_format);
@@ -965,7 +959,7 @@ mod on_device {
                     }
                     let neighbour = (device.new_texture(&n, Some(2)))
                         .unwrap_or_else(|e| panic!("{what}: the optimal colour: {e}"));
-                    let before = counters.metrics().over_copies_linear_features;
+                    let before = counters.metrics().over(OverCause::LinearFeatures).copies;
                     // The clears.
                     let mut p = pass(&target, Some(CLEAR));
                     let c = &mut p.color_attachments[1];
@@ -976,7 +970,7 @@ mod on_device {
                     let encoder = (command_buffer.render_command_encoder(&p))
                         .unwrap_or_else(|e| panic!("{what}: the clears: {e}"));
                     encoder.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                     let color = CLEAR.map(|c| c as f32);
                     let want = (word.output_word(color))
                         .unwrap_or_else(|| word.pack(color.map(srgb_code)));
@@ -1012,7 +1006,7 @@ mod on_device {
                     draw(encoder.set_fragment_buffer(Some(&shape), 0, 1));
                     draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                     encoder.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                     let stored = words(&held(&buffer, unit, pitch), unit);
                     for (i, (&o, &w)) in outputs.iter().zip(&stored).enumerate() {
                         assert!(
@@ -1026,7 +1020,7 @@ mod on_device {
                         bytes.as_chunks::<4>().0.iter().all(|t| *t == MAGENTA),
                         "{what}: the optimal colour's clear"
                     );
-                    let copies = counters.metrics().over_copies_linear_features - before;
+                    let copies = counters.metrics().over(OverCause::LinearFeatures).copies - before;
                     let form = match cause {
                         None => "in place".to_string(),
                         Some(cause) => format!("copied for {cause:?}, {copies} copies counted"),
@@ -1038,7 +1032,7 @@ mod on_device {
                         );
                     }
                     println!(
-                        "{label}: {what}: word {:?}, {form}; cleared and drawn as Metal stores \
+                        "{what}: word {:?}, {form}; cleared and drawn as Metal stores \
                          them beside an optimal colour, which keeps its clear",
                         word.word_format()
                     );
@@ -1046,8 +1040,8 @@ mod on_device {
                     (device.release_block(block)).unwrap_or_else(|e| panic!("{what}: {e}"));
                 }
             }
-            (core.linear_attachments_dropped).store(false, Relaxed);
+            (core.stands.linear_attachments_dropped).store(false, Relaxed);
         });
-        served(label.name());
+        served("word_targets_over_a_buffer");
     }
 }

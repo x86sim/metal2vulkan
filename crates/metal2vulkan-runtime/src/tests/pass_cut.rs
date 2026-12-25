@@ -25,40 +25,35 @@
 //! - Inline bytes bound before a cut, in a chunk of the ring and in a block of their own, are read
 //!   after the first command buffer completed and dropped and every chunk of the ring was written
 //!   again, and also where the first command buffer drops uncommitted; 200 cuts leave the ring no
-//!   larger than 100 did.
-//! - A Managed buffer bound before a cut and not again has its named range taken by each piece's
-//!   commit.
+//!   larger than 100 did. So are those of two passes that go on in one command buffer.
 //! - `reads_unbound` and `writes_unbound` answer for each command buffer's own draws, and
 //!   `wrote_block` for what was declared before the cut in both.
 //! - A heap declared before a cut lives until the second piece retires.
 //! - The user-space instructions of one cut stay within a bar.
-//!
-//! `llvm-as` assembles the fixtures; without it a device test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::{
         behind_busy, each_device, each_device_and_without, each_device_in_both_forms, finished,
-        on_each_device, within, Without,
+        on_each_device, ran, within, Without,
     };
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, readable, run, state, target, texels,
+        descriptor, examples, floats, library, pass, read, readable, state, target, texels,
         vertices, Buffers, BLUE, GREEN, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::tests::managed::on_device::new_managed;
     use crate::texture::TextureObject;
     use crate::{
         Buffer, ClearColor, ColorAttachmentDescriptor, CommandBuffer, CommandBufferError,
         CommandBufferStatus, CommandQueue, CompareFunction, CullMode, DepthStencilDescriptor,
         DepthStencilState, Device, DeviceOptions, DispatchType, Error, FunctionDescriptor,
-        HostBytes, IndexBuffer, IndexClass, IndexType, KeptWhole, LoadAction, MemoryClass, PassCut,
-        PixelFormat, PrimitiveType, Refusal, Region, RenderCommandEncoder, RenderPassDescriptor,
-        RenderPipelineDescriptor, RenderPipelineState, Resource, ResourceUsage, SamplerDescriptor,
-        SamplerState, ScissorRect, StageSource, StencilOperation, StorageMode, StoreAction,
-        Texture, TextureDescriptor, TextureType, TextureUsage, Viewport, VisibilityResultMode,
-        Winding, YCbCrMatrix, YCbCrRange,
+        HostBytes, IndexBuffer, IndexClass, IndexType, Instance, KeptWhole, LoadAction,
+        MemoryClass, PassCut, PixelFormat, PrimitiveType, Refusal, Region, RenderCommandEncoder,
+        RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState, Resource,
+        ResourceUsage, SamplerDescriptor, SamplerState, ScissorRect, StageSource, StencilOperation,
+        StorageMode, StoreAction, Texture, TextureDescriptor, TextureType, TextureUsage, Viewport,
+        VisibilityResultMode, Winding, YCbCrMatrix, YCbCrRange,
     };
     use metal2vulkan::metal::BlendFactor;
     use metal2vulkan_devtools::fixtures_dir;
@@ -291,7 +286,7 @@ mod on_device {
             1 => {
                 let earlier = queue.command_buffer().expect("a command buffer");
                 ok(name, earlier.render_command_encoder(&clear(&into))).end_encoding();
-                run(name, &earlier);
+                ran(name, &earlier);
                 let mut p = pass(&into, None);
                 p.color_attachments[0].load_action = LoadAction::Load;
                 p
@@ -342,7 +337,7 @@ mod on_device {
             }
         }
         encoder.end_encoding();
-        run(name, &held);
+        ran(name, &held);
         for command_buffer in &before {
             finished(name, command_buffer);
             assert_eq!(command_buffer.error(), None, "{name}: a piece");
@@ -389,35 +384,29 @@ mod on_device {
 
     #[test]
     fn every_device_draws_a_cut_pass_as_the_uncut_one() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptors(&library, 1);
-        each_device(Label::PassCut, |name, _, device| {
+        each_device(|name, _, device| {
             cuts_draw_the_same(name, &device, &d);
         });
     }
 
     #[test]
     fn every_device_resolves_a_cut_pass_as_the_uncut_one() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptors(&library, 4);
-        each_device(Label::PassCutResolved, |name, _, device| {
+        each_device(|name, _, device| {
             cuts_draw_the_same(name, &device, &d);
         });
     }
 
     #[test]
     fn every_device_cuts_a_pass_until_a_draw_reads_its_attachment() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let reading = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
         let without = Without::FeedbackLoop;
-        each_device_and_without(Label::PassCutReads, without, |name, _, device| {
+        each_device_and_without(without, |name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let (plain, reading) = (state(name, &device, &plain), state(name, &device, &reading));
@@ -429,7 +418,7 @@ mod on_device {
                 .collect();
             let colors = buffers.of(&device, &floats(&colors));
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            let in_place = !device.core().feedback_loop && color.takes_input();
+            let in_place = !device.core().capabilities.feedback_loop && color.takes_input();
             let queue = device.new_command_queue(4).expect("a queue");
             let mut texels = Vec::new();
             for cuts in [false, true] {
@@ -455,7 +444,7 @@ mod on_device {
                     let next = queue.command_buffer().expect("a command buffer");
                     let whole = PassCut::Whole(KeptWhole::AttachmentRead);
                     assert_eq!(ok(name, encoder.continue_in(&next)), whole, "{name}");
-                    run(name, &next);
+                    ran(name, &next);
                 }
                 ok(name, encoder.memory_barrier());
                 ok(
@@ -463,7 +452,7 @@ mod on_device {
                     encoder.draw_primitives(TRIANGLE, WHITE as u32, 3, 1, 0),
                 );
                 encoder.end_encoding();
-                run(name, &held);
+                ran(name, &held);
                 texels.push(read(&color, 4));
             }
             assert_eq!(texels[1], texels[0], "{name}: the texels of the cut pass");
@@ -472,13 +461,11 @@ mod on_device {
 
     #[test]
     fn every_device_draws_on_in_a_pass_kept_whole() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let mut two = plain.clone();
         two.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::PassKeptWhole, |name, instance, device| {
+        each_device(|name, instance, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let (plain, two) = (state(name, &device, &plain), state(name, &device, &two));
@@ -537,7 +524,7 @@ mod on_device {
                 let next = queue.command_buffer().expect("a command buffer");
                 assert_eq!(encoder.pass_kept_whole(), Some(why), "{name}");
                 kept(encoder, &next, why);
-                run(name, &next);
+                ran(name, &next);
             };
             let refused = |encoder: &mut RenderCommandEncoder, next: &CommandBuffer, want: &str| {
                 assert_eq!(encoder.pass_kept_whole(), None, "{name}: {want}");
@@ -556,7 +543,7 @@ mod on_device {
             let command_buffer = encoded(&with, &two, &|encoder| {
                 whole(encoder, KeptWhole::Memoryless);
             });
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             assert_eq!(
                 read(&color, 4),
                 want,
@@ -577,7 +564,7 @@ mod on_device {
                 );
                 whole(encoder, KeptWhole::Visibility);
             });
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             assert_eq!(read(&color, 4), want, "{name}: with a mode set");
             assert_eq!(words(&counts)[0], 96, "{name}: the samples counted");
 
@@ -587,11 +574,11 @@ mod on_device {
                         let next = other_queue.command_buffer().expect("a command buffer");
                         assert_eq!(encoder.pass_kept_whole(), None, "{name}");
                         kept(encoder, &next, KeptWhole::OtherQueue);
-                        run(name, &next);
+                        ran(name, &next);
                     }
                     1 => {
                         let next = queue.command_buffer().expect("a command buffer");
-                        run(name, &next);
+                        ran(name, &next);
                         refused(encoder, &next, "Committed");
                     }
                     2 => {
@@ -599,15 +586,15 @@ mod on_device {
                         let blit = ok(name, next.blit_command_encoder());
                         refused(encoder, &next, "EncoderOpen");
                         blit.end_encoding();
-                        run(name, &next);
+                        ran(name, &next);
                     }
                     _ => {
                         let next = foreign_queue.command_buffer().expect("a command buffer");
                         refused(encoder, &next, "OtherDevice");
-                        run(name, &next);
+                        ran(name, &next);
                     }
                 });
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 assert_eq!(read(&color, 4), want, "{name}: case {case}");
             }
 
@@ -642,7 +629,7 @@ mod on_device {
             );
             whole(&mut encoder, KeptWhole::Planes);
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             drop((planes, surface, block));
             drop((foreign_queue, other));
         });
@@ -658,11 +645,9 @@ mod on_device {
 
     #[test]
     fn every_device_keeps_a_visibility_offset_taken_across_a_cut() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::PassCutVisibility, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = vertices(&device, &mut buffers);
@@ -708,7 +693,7 @@ mod on_device {
             cut(name, &queue, &mut encoder, &mut held);
             ok(name, encoder.draw_primitives(TRIANGLE, TOP as u32, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &held);
+            ran(name, &held);
             finished(name, &first);
             assert_eq!(words(&counts), [64, 32], "{name}: each piece's samples");
         });
@@ -716,7 +701,7 @@ mod on_device {
 
     #[test]
     fn every_device_waits_on_a_cut_pass_s_fence_until_its_last_piece() {
-        each_device(Label::PassCutFences, |name, _, device| {
+        each_device(|name, _, device| {
             let color = target(
                 &device,
                 PixelFormat::RGBA8Unorm,
@@ -793,6 +778,68 @@ mod on_device {
         });
     }
 
+    /// Two passes of command buffers of their own go on in one third, one after the other, each
+    /// drawing there with inline bytes bound before its cut. The two first ones run and drop, and
+    /// every chunk of the ring is written again, before the third commits. 100 more of them leave
+    /// the ring no larger than 100 did.
+    #[test]
+    fn every_device_reads_the_inline_bytes_of_two_passes_that_go_on_in_one_buffer() {
+        let library = examples();
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device(|name, _, device| {
+            let state = state(name, &device, &d);
+            let color = [(); 3].map(|()| {
+                target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                )
+            });
+            let whole = floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let two = |rewrites: bool| {
+                let third = queue.command_buffer().expect("a command buffer");
+                for (at, to) in [BLUE, GREEN].into_iter().enumerate() {
+                    let first = queue.command_buffer().expect("a command buffer");
+                    let mut encoder =
+                        ok(name, first.render_command_encoder(&pass(&color[at], None)));
+                    ok(name, encoder.set_render_pipeline_state(&state));
+                    ok(name, encoder.set_vertex_bytes(&whole, 0));
+                    ok(
+                        name,
+                        encoder.set_vertex_bytes(&floats(&[to; 3].concat()), 1),
+                    );
+                    assert_eq!(ok(name, encoder.continue_in(&third)), PassCut::Cut);
+                    ok(name, encoder.draw_primitives(TRIANGLE, 0, 3, 1, 0));
+                    encoder.end_encoding();
+                    ran(name, &first);
+                }
+                if rewrites {
+                    write_the_ring(name, &device, &color[2]);
+                }
+                ran(name, &third);
+            };
+            two(true);
+            for (at, to) in [BLUE, GREEN].into_iter().enumerate() {
+                assert_eq!(
+                    read(&color[at], 4),
+                    texels(|_, _| to),
+                    "{name}: the pass {at} that went on"
+                );
+            }
+            let mut held = 0;
+            for turn in 0..200 {
+                two(false);
+                let blocks = device.counters().gauges().ring_blocks;
+                match turn {
+                    100 => held = blocks,
+                    199 => assert!(blocks <= held, "{name}: {held} ring blocks, then {blocks}"),
+                    _ => {}
+                }
+            }
+        });
+    }
+
     /// Writes every chunk the device's ring holds, in command buffers that complete, with bytes
     /// that draw nothing.
     fn write_the_ring(name: &str, device: &Device, color: &Texture) {
@@ -808,16 +855,14 @@ mod on_device {
             ok(name, encoder.set_vertex_bytes(&chunk, 0));
         }
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
     }
 
     #[test]
     fn every_device_reads_inline_bytes_after_the_first_piece_went() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::PassCutBytes, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let color = target(
                 &device,
@@ -851,7 +896,7 @@ mod on_device {
                             let next = queue.command_buffer().expect("a command buffer");
                             assert_eq!(ok(name, encoder.continue_in(&next)), PassCut::Cut);
                             if commits {
-                                run(name, &held);
+                                ran(name, &held);
                             }
                             // The piece before is dropped here.
                             held = next;
@@ -859,7 +904,7 @@ mod on_device {
                         }
                         ok(name, encoder.draw_primitives(TRIANGLE, 0, 3, 1, 0));
                         encoder.end_encoding();
-                        run(name, &held);
+                        ran(name, &held);
                         assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: the texels");
                     }
                 }
@@ -873,8 +918,8 @@ mod on_device {
                 ok(name, encoder.set_vertex_bytes(&whole, 0));
                 assert_eq!(ok(name, encoder.continue_in(&next)), PassCut::Cut);
                 encoder.end_encoding();
-                run(name, &first);
-                run(name, &next);
+                ran(name, &first);
+                ran(name, &next);
                 let blocks = device.counters().gauges().ring_blocks;
                 match turn {
                     100 => held = blocks,
@@ -887,11 +932,9 @@ mod on_device {
 
     #[test]
     fn every_device_takes_a_managed_range_at_each_piece_s_commit() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device_in_both_forms(Label::PassCutManaged, |name, _, device| {
+        each_device_in_both_forms(|name, _, device| {
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let (positions, _) = vertices(&device, &mut buffers);
@@ -930,7 +973,7 @@ mod on_device {
             write(GREEN);
             ok(name, encoder.draw_primitives(TRIANGLE, TOP as u32, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &held);
+            ran(name, &held);
             let want = texels(|_, y| match y {
                 0..4 => GREEN,
                 _ => BLUE,
@@ -942,12 +985,8 @@ mod on_device {
 
     #[test]
     fn every_device_answers_each_piece_s_reach_past_its_slots() {
-        let Some(examples) = examples() else {
-            return;
-        };
-        let Some(heap) = library(&fixtures_dir().join("examples/heap_draws.ll")) else {
-            return;
-        };
+        let examples = examples();
+        let heap = library(&fixtures_dir().join("examples/heap_draws.ll"));
         let plain = descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
@@ -958,7 +997,7 @@ mod on_device {
         reading.fragment = Some(function("read_argument_fragment"));
         reading.color_attachments[0] =
             Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::PassCutReach, |name, _, device| {
+        each_device(|name, _, device| {
             let (plain, reading) = (state(name, &device, &plain), state(name, &device, &reading));
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = vertices(&device, &mut buffers);
@@ -996,8 +1035,8 @@ mod on_device {
                     );
                     assert!(piece.wrote_block(block.id), "{name}: the write declared");
                 }
-                run(name, &first);
-                run(name, &next);
+                ran(name, &first);
+                ran(name, &next);
             }
             // A heap declared before the cut lives until the second piece retires.
             let heap = (device.take_block(MemoryClass::Shared, 256)).expect("a block");
@@ -1010,9 +1049,9 @@ mod on_device {
             encoder.end_encoding();
             ok(name, device.release_block(heap));
             assert_eq!(memory.strong_count(), 2, "{name}: each piece's");
-            run(name, &first);
+            ran(name, &first);
             within(name, || memory.strong_count() == 1);
-            run(name, &next);
+            ran(name, &next);
             within(name, || memory.strong_count() == 0);
             drop((written, block));
         });
@@ -1021,85 +1060,145 @@ mod on_device {
     /// The most user-space instructions a cut may retire on the encoding thread, with a pipeline
     /// state, two vertex buffers, a fragment buffer, a texture, a sampler state and 64 inline
     /// bytes bound: the end of the first piece and the start of the second, on a device opened
-    /// without the validation layer, in an optimised build: lavapipe's 6 632 in the lavapipe image
+    /// without the validation layer, in an optimised build: lavapipe's 6 428 in the lavapipe image
     /// (llvmpipe, LLVM 23.1.1, 128 bits, on an AMD Zen 4), plus a tenth, rounded up. No card
     /// measured it, so it holds where the device's type is a CPU's (lavapipe's) alone.
-    const CUT_INSTRUCTIONS: u64 = 7_296;
+    const CUT_INSTRUCTIONS: u64 = 7_071;
 
-    /// The user-space instructions [`RenderCommandEncoder::continue_in`] retires, the mean of 64
-    /// cuts, 64 before them warming every list and pool, at most [`CUT_INSTRUCTIONS`]. The bar is
-    /// lavapipe's and holds where the device's type is a CPU's; on a GPU the test prints its count
-    /// and holds none. Printed, and held, in an optimised build where the kernel offers the counter
-    /// (Linux; `crate::tests::budget`).
+    /// The cuts [`cut_child`] counts, after as many that warm every list and pool.
+    const CUTS: usize = 64;
+    /// How far above its process's least cut a cut may lie, in user-space instructions, before it
+    /// is far out: in 48 processes of 64 cuts, on lavapipe on a Core Ultra 9 275HX, the furthest lay
+    /// 771 above.
+    const FAR_CUT: u64 = 1_000;
+    /// The most far-out cuts ([`FAR_CUT`]) of [`CUTS`] in one process: fewer than a cost in every
+    /// tenth cut makes, which the least cut alone would hide.
+    const FAR_CUTS: usize = 3;
+    /// The variable that names the device a [`cut_child`] measures on.
+    const CUT_DEVICE: &str = "M2V_TEST_DEVICE";
+
+    /// Whether the cut's bars hold on `device` of `instance`: where its type is a CPU's
+    /// (lavapipe's).
+    fn holds_the_bars(instance: &Instance, device: &Device) -> bool {
+        let (_, vk_instance) = instance.raw();
+        // SAFETY: the device's physical device is one of the instance's.
+        let properties =
+            unsafe { vk_instance.get_physical_device_properties(device.core().physical) };
+        properties.device_type == ash::vk::PhysicalDeviceType::CPU
+    }
+
+    /// The user-space instructions [`RenderCommandEncoder::continue_in`] retires, at most
+    /// [`CUT_INSTRUCTIONS`]: the least of [`cut_child`]'s counts in
+    /// [`CHILDREN`](crate::tests::budget::CHILDREN) processes of their own
+    /// (`crate::tests::budget::counts_in_children`), since the count moves from process to process
+    /// and hardly within one. The bar is lavapipe's and holds where the device's type is a CPU's;
+    /// on a GPU the test prints its counts and holds none. Printed, and held, in an optimised build
+    /// where the kernel offers the counter (Linux; `crate::tests::budget`).
     #[test]
     fn every_device_cuts_a_pass_within_the_instruction_budget() {
-        const CUTS: u32 = 64;
-        let Some(library) = examples() else {
-            return;
-        };
-        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        let test = Label::PassCutInstructions;
-        let instance = crate::tests::validation::unlayered(test.name());
-        on_each_device(test, &instance, |name, _, device| {
-            let Some(mut counter) = crate::tests::budget::counter(name) else {
+        let instance = crate::tests::validation::unlayered();
+        on_each_device(&instance, |name, instance, device| {
+            if crate::tests::budget::counter(name).is_none() {
                 return;
-            };
-            for (class, first) in [(IndexClass::Texture, 4096), (IndexClass::Sampler, 1)] {
-                (device.grant_indices(class, first, 1))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
             }
-            let state = state(name, &device, &d);
-            let mut buffers = Buffers::new(&device);
-            let (positions, colors) = vertices(&device, &mut buffers);
-            let uniforms = buffers.of(&device, &[0; 16]);
-            let texture = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            let sampler = ok(name, device.new_sampler_state(&SamplerDescriptor::new(), 1));
-            let color = target(
-                &device,
-                PixelFormat::RGBA8Unorm,
-                TextureUsage::RENDER_TARGET,
-            );
-            let queue = device.new_command_queue(4).expect("a queue");
-            let mut counted = 0;
-            for turn in 0..2 * CUTS {
-                let first = queue.command_buffer().expect("a command buffer");
-                let next = queue.command_buffer().expect("a command buffer");
-                let mut encoder = ok(name, first.render_command_encoder(&pass(&color, None)));
-                ok(name, encoder.set_render_pipeline_state(&state));
-                ok(name, encoder.set_vertex_buffer(Some(&positions), 0, 0));
-                ok(name, encoder.set_vertex_buffer(Some(&colors), 0, 1));
-                ok(name, encoder.set_vertex_bytes(&[0; 64], 2));
-                ok(name, encoder.set_fragment_buffer(Some(&uniforms), 0, 0));
-                ok(name, encoder.set_fragment_texture(Some(&texture), 0));
-                ok(name, encoder.set_fragment_sampler_state(Some(&sampler), 0));
-                ok(name, encoder.draw_primitives(TRIANGLE, 0, 3, 1, 0));
-                let (cut, retired) =
-                    (counter.measure(|| encoder.continue_in(&next))).expect("a count");
-                assert_eq!(ok(name, cut), PassCut::Cut, "{name}");
-                ok(name, encoder.draw_primitives(TRIANGLE, 0, 3, 1, 0));
-                encoder.end_encoding();
-                run(name, &first);
-                run(name, &next);
-                if turn >= CUTS {
-                    counted += retired;
-                }
-            }
-            let cut = counted / u64::from(CUTS);
-            let (_, vk_instance) = instance.raw();
-            // SAFETY: the device's physical device is one of the instance's.
-            let properties =
-                unsafe { vk_instance.get_physical_device_properties(device.core().physical) };
-            let held = properties.device_type == ash::vk::PhysicalDeviceType::CPU;
+            let counts = crate::tests::budget::counts_in_children(
+                "tests::pass_cut::on_device::cut_child",
+                &[(CUT_DEVICE, name)],
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let cut = counts.into_iter().min().unwrap_or(u64::MAX);
+            let held = holds_the_bars(instance, &device);
             println!(
                 "{name}: user-space instructions a cut of a pass: {cut} (the bar \
-                 {CUT_INSTRUCTIONS}){}",
+                 {CUT_INSTRUCTIONS}), the least of {} processes' {counts:?}, each the least of \
+                 {CUTS} cuts{}",
+                crate::tests::budget::CHILDREN,
                 if held { "" } else { "; no bar on this device" }
             );
-            crate::tests::budget::measured(test.name(), name);
+            crate::tests::budget::measured(name);
             assert!(
                 !held || cut <= CUT_INSTRUCTIONS,
                 "{name}: a cut {cut} instructions, over {CUT_INSTRUCTIONS}"
             );
         });
+    }
+
+    /// Run only by [`every_device_cuts_a_pass_within_the_instruction_budget`], in a process of its
+    /// own: on the device [`CUT_DEVICE`] names, the user-space instructions the least of [`CUTS`]
+    /// cuts retires on the encoding thread, reported (`crate::tests::budget::report`) after a line
+    /// of their range, their mean and how many are past the bar or far out ([`FAR_CUT`]). Where the
+    /// bars hold, at most [`FAR_CUTS`] are.
+    #[test]
+    #[ignore = "a child of every_device_cuts_a_pass_within_the_instruction_budget"]
+    fn cut_child() {
+        let wanted = std::env::var(CUT_DEVICE).expect("the device");
+        let library = examples();
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let instance = crate::tests::validation::unlayered();
+        let devices = devices_of_the_cfgs_kind(&instance);
+        let (name, physical) = (devices.iter())
+            .find(|(name, _)| *name == wanted)
+            .expect("the calling test's device");
+        let name = name.as_str();
+        let device = Device::new(physical, DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let Some(mut counter) = crate::tests::budget::counter(name) else {
+            return;
+        };
+        for (class, first) in [(IndexClass::Texture, 4096), (IndexClass::Sampler, 1)] {
+            (device.grant_indices(class, first, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        let state = state(name, &device, &d);
+        let mut buffers = Buffers::new(&device);
+        let (positions, colors) = vertices(&device, &mut buffers);
+        let uniforms = buffers.of(&device, &[0; 16]);
+        let texture = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+        let sampler = ok(name, device.new_sampler_state(&SamplerDescriptor::new(), 1));
+        let color = target(
+            &device,
+            PixelFormat::RGBA8Unorm,
+            TextureUsage::RENDER_TARGET,
+        );
+        let queue = device.new_command_queue(4).expect("a queue");
+        let mut counts = Vec::with_capacity(CUTS);
+        for turn in 0..2 * CUTS {
+            let first = queue.command_buffer().expect("a command buffer");
+            let next = queue.command_buffer().expect("a command buffer");
+            let mut encoder = ok(name, first.render_command_encoder(&pass(&color, None)));
+            ok(name, encoder.set_render_pipeline_state(&state));
+            ok(name, encoder.set_vertex_buffer(Some(&positions), 0, 0));
+            ok(name, encoder.set_vertex_buffer(Some(&colors), 0, 1));
+            ok(name, encoder.set_vertex_bytes(&[0; 64], 2));
+            ok(name, encoder.set_fragment_buffer(Some(&uniforms), 0, 0));
+            ok(name, encoder.set_fragment_texture(Some(&texture), 0));
+            ok(name, encoder.set_fragment_sampler_state(Some(&sampler), 0));
+            ok(name, encoder.draw_primitives(TRIANGLE, 0, 3, 1, 0));
+            let (cut, retired) = (counter.measure(|| encoder.continue_in(&next))).expect("a count");
+            assert_eq!(ok(name, cut), PassCut::Cut, "{name}");
+            ok(name, encoder.draw_primitives(TRIANGLE, 0, 3, 1, 0));
+            encoder.end_encoding();
+            ran(name, &first);
+            ran(name, &next);
+            if turn >= CUTS {
+                counts.push(retired);
+            }
+        }
+        let mean = counts.iter().sum::<u64>() / counts.len() as u64;
+        let (least, most) = counts
+            .iter()
+            .fold((u64::MAX, 0), |(low, high), &c| (low.min(c), high.max(c)));
+        let over = |bar| counts.iter().filter(|&&count| count > bar).count();
+        let (past, far) = (over(CUT_INSTRUCTIONS), over(least + FAR_CUT));
+        println!(
+            "{name}: a cut in this process: {least} to {most}, the mean {mean}; {past} of {CUTS} \
+             past the bar, {far} more than {FAR_CUT} over the least"
+        );
+        assert!(
+            !holds_the_bars(&instance, &device) || far <= FAR_CUTS,
+            "{name}: {far} of {CUTS} cuts, more than {FAR_CUTS}, lie more than {FAR_CUT} \
+             instructions over the least: {counts:?}"
+        );
+        crate::tests::budget::report(least);
     }
 }

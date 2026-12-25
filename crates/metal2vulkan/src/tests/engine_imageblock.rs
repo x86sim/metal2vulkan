@@ -9,9 +9,6 @@
 //! inputs, in both scheduling orders; the interpreter traps any read of threadgroup memory nobody
 //! wrote and any access outside an image.
 //!
-//! - `kernel_imageblock_staging` (owned, `engine/`): neighbour reads across the imageblock
-//!   barrier and the extent queries; an imageblock after a `[[threadgroup(0)]]` region; a sized
-//!   two-lane slice at a nonzero field offset.
 //! - The authored compute-imageblock fixtures (`validation/fixtures/public/`): one cell; a tile
 //!   twice the threadgroup; texture-array slices at a layer, the second plane at a nonzero field.
 //!   `kernel_imageblock_full_tile_planes` and `kernel_imageblock_tile_to_texture_array` stage a
@@ -20,12 +17,7 @@
 //!   are discarded, so they are exercised by the authored GPU cases instead.
 //! - An integer slice names no signedness: its class is the numeric type of the format bound at
 //!   the slot, the slot's storage-format input on every profile, which a formatless choice keeps
-//!   and the binder then keys; with a signed format, it is written signed.
-//! - The binder specializes the extent, refuses an unset or unanswerable one, charges the
-//!   imageblock to `maxComputeSharedMemorySize` after the threadgroup regions, and plans a narrow
-//!   slice against any bound format: its texel is the element's lanes and zeros.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
+//!   and the consumer then keys; with a signed format, it is written signed.
 
 use std::collections::BTreeMap;
 
@@ -38,34 +30,25 @@ use crate::metal::PixelFormat;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::lower_inputs::StorageImageClass;
-use crate::pipeline::sym::{
-    PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
-};
+use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SpecKey, Stage};
 use crate::pipeline::testing::{
-    engine_dir, fixtures_dir, llvm_assemble, typed_module, typed_module_with, AssembleError,
-    Scratch,
+    engine_dir, fixtures_dir, le_words, llvm_assemble, texture_ref, texture_slot, typed_module,
+    typed_module_with, Scratch,
 };
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::{committed_profiles, refuses_threadgroup_memory};
 use crate::tests::identity_harness;
 
-fn assemble(path: std::path::PathBuf) -> Option<Vec<u8>> {
-    match llvm_assemble(&path) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {}: {why}", path.display()),
-    }
+fn assemble(path: std::path::PathBuf) -> Vec<u8> {
+    llvm_assemble(&path)
 }
 
-fn owned() -> Option<Vec<u8>> {
+fn owned() -> Vec<u8> {
     assemble(engine_dir().join("kernel_imageblock_staging.ll"))
 }
 
-fn authored(stem: &str) -> Option<Vec<u8>> {
+fn authored(stem: &str) -> Vec<u8> {
     assemble(fixtures_dir().join(format!("{stem}.ll")))
 }
 
@@ -77,16 +60,6 @@ fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan
         Err(Error::NeedsInput(_)) => None,
         Err(e) if refuses_threadgroup_memory(&e, p) => None,
         Err(e) => panic!("{stem}: {entry}: {e}"),
-    }
-}
-
-/// The placeholder slot of an image of texture slot `index`, which `run` places as the plan
-/// reaches the slot.
-fn texture(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: crate::spirv::testing::heap_image(),
-        index,
     }
 }
 
@@ -182,15 +155,6 @@ fn run_over(
     outs.swap_remove(0)
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 pub(super) fn fl(x: f32) -> u32 {
     x.to_bits()
 }
@@ -199,7 +163,7 @@ pub(super) fn fl(x: f32) -> u32 {
 pub(super) const POISON: [u32; 4] = [0xDEAD_0001, 0xDEAD_0002, 0xDEAD_0003, 0xDEAD_0004];
 
 pub(super) fn poisoned(slot: u32, extent: [u32; 2], layers: u32) -> Image {
-    let mut img = Image::new(texture(slot), [extent[0], extent[1], 1], layers, 1, 1);
+    let mut img = Image::new(texture_slot(slot), [extent[0], extent[1], 1], layers, 1, 1);
     img.texels.fill(POISON);
     img
 }
@@ -212,7 +176,7 @@ pub(super) fn texel(img: &Image, layer: u32, x: u32, y: u32) -> [u32; 4] {
 /// imageblock.
 #[test]
 fn imageblock_cells_are_shared_across_the_threadgroup() {
-    let Some(bc) = owned() else { return };
+    let bc = owned();
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "imageblock_neighbours", &stem, &p) else {
@@ -226,7 +190,7 @@ fn imageblock_cells_are_shared_across_the_threadgroup() {
             threadgroup: &[],
         };
         let (bufs, _) = run(&plan, &m, &d, &[]);
-        let out = words(&bufs[0]);
+        let out = le_words(&bufs[0]);
         for y in 0..h {
             for x in 0..w {
                 let i = (y * w + x) as usize;
@@ -243,7 +207,7 @@ fn imageblock_cells_are_shared_across_the_threadgroup() {
 /// The imageblock follows the `[[threadgroup(0)]]` region: neither overwrites the other.
 #[test]
 fn imageblock_follows_the_threadgroup_regions() {
-    let Some(bc) = owned() else { return };
+    let bc = owned();
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "imageblock_after_threadgroup", &stem, &p) else {
@@ -258,7 +222,7 @@ fn imageblock_follows_the_threadgroup_regions() {
             threadgroup: &[(0, u64::from(n) * 4)],
         };
         let (bufs, _) = run(&plan, &m, &d, &[]);
-        let out = words(&bufs[0]);
+        let out = le_words(&bufs[0]);
         for i in 0..n {
             let j = (i + 1) % n;
             assert_eq!(out[i as usize], 3 * j + 1 + 1000 * j, "{stem} thread {i}");
@@ -272,7 +236,7 @@ fn imageblock_follows_the_threadgroup_regions() {
 /// carry the plane, the others 0, and every texel outside the block keeps its poison.
 #[test]
 fn a_sized_two_lane_slice_walks_the_cell_stride() {
-    let Some(bc) = owned() else { return };
+    let bc = owned();
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "imageblock_sized_slice", &stem, &p) else {
@@ -304,9 +268,7 @@ fn a_sized_two_lane_slice_walks_the_cell_stride() {
 /// `kernel_imageblock_word`: one thread stores 42 in its cell and reads it back.
 #[test]
 fn one_cell_reads_back_its_store() {
-    let Some(bc) = authored("kernel_imageblock_word") else {
-        return;
-    };
+    let bc = authored("kernel_imageblock_word");
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "imageblock_word", &stem, &p) else {
@@ -319,7 +281,7 @@ fn one_cell_reads_back_its_store() {
             threadgroup: &[],
         };
         let (bufs, _) = run(&plan, &m, &d, &[]);
-        assert_eq!(words(&bufs[0]), [42], "{stem}");
+        assert_eq!(le_words(&bufs[0]), [42], "{stem}");
         ran += 1;
     }
     assert!(ran > 0);
@@ -389,7 +351,7 @@ fn parameter_value_kernel() -> String {
 }
 
 /// Assemble `text` through a scratch file named after `name`, removed after.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
+fn assemble_text(name: &str, text: &str) -> Vec<u8> {
     let scratch = Scratch::new(&format!("m2v-imageblock-{name}"));
     let dir = scratch.path();
     let path = dir.join(format!("{name}.ll"));
@@ -404,12 +366,10 @@ fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
 /// stride.
 #[test]
 fn a_cell_stride_is_rounded_up_to_the_alignment() {
-    let (Some(odd), Some(even)) = (
+    let (odd, even) = (
         assemble_text("odd", &odd_stride_kernel(6)),
         assemble_text("even", &odd_stride_kernel(8)),
-    ) else {
-        return;
-    };
+    );
     let (w, h) = (4u32, 3u32);
     let n = (w * h) as usize;
     let expected: Vec<u32> = (0..h)
@@ -435,7 +395,7 @@ fn a_cell_stride_is_rounded_up_to_the_alignment() {
                 threadgroup: &[],
             };
             let (bufs, _) = run(&plan, &m, &d, &[]);
-            assert_eq!(words(&bufs[0]), expected, "{stem}");
+            assert_eq!(le_words(&bufs[0]), expected, "{stem}");
             ran += 1;
         }
     }
@@ -446,9 +406,7 @@ fn a_cell_stride_is_rounded_up_to_the_alignment() {
 /// `extractvalue` reading it is refused there, naming `ImageblockCause::ParameterValue`.
 #[test]
 fn the_imageblock_parameter_value_is_refused_where_it_is_read() {
-    let Some(bc) = assemble_text("value", &parameter_value_kernel()) else {
-        return;
-    };
+    let bc = assemble_text("value", &parameter_value_kernel());
     for (stem, p) in committed_profiles().expect("profiles") {
         match typed_module(&bc, "odd_stride", &p) {
             Err(Error::Unsupported(u)) => {
@@ -541,9 +499,7 @@ fn each_imageblock_refusal_names_its_cause() {
             &odd_stride_kernel(8),
             "{name}: the variant's edit applies"
         );
-        let Some(bc) = assemble_text(name, text) else {
-            return;
-        };
+        let bc = assemble_text(name, text);
         for (stem, p) in committed_profiles().expect("profiles") {
             let r = typed_module(&bc, "odd_stride", &p);
             assert_eq!(
@@ -555,9 +511,7 @@ fn each_imageblock_refusal_names_its_cause() {
             checked += 1;
         }
     }
-    let Some(fragments) = assemble(engine_dir().join("ibs_sample_imageblocks.ll")) else {
-        return;
-    };
+    let fragments = assemble(engine_dir().join("ibs_sample_imageblocks.ll"));
     for entry in ["ibs_write", "ibs_add", "ibs_read", "ibs_write_masked"] {
         for (stem, p) in committed_profiles().expect("profiles") {
             let r = typed_module(&fragments, entry, &p);
@@ -594,9 +548,7 @@ const FIRST_CELL: &str =
 
 /// Each committed profile refuses `text`'s `odd_stride` naming `want` in its cause field.
 fn refused_with_cause(name: &str, text: &str, want: ImageblockCause) {
-    let Some(bc) = assemble_text(name, text) else {
-        return;
-    };
+    let bc = assemble_text(name, text);
     let mut checked = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let r = typed_module(&bc, "odd_stride", &p);
@@ -696,15 +648,14 @@ fn a_cell_pointer_not_made_by_imageblock_data_is_refused_naming_it() {
 }
 
 /// The front end refuses four undecoded imageblock operations by feature, the multisample ones
-/// (`air::intrinsics::UNDECODED_FEATURES`), and the translator names each
+/// (`air::intrinsics::UNDECODED`), and the translator names each
 /// `ImageblockCause::MultisampleOperation`. Any other undecoded name is an unknown intrinsic,
 /// a refusal of its own that names no imageblock cause.
 #[test]
 fn the_front_end_s_imageblock_refusals_are_the_multisample_operations() {
-    use crate::air::error::Feature as Air;
-    let names: Vec<&str> = (crate::air::intrinsics::UNDECODED_FEATURES.iter())
-        .filter(|(_, feature)| *feature == Air::Imageblocks)
-        .map(|(name, _)| *name)
+    let names: Vec<&str> = (crate::air::intrinsics::UNDECODED.iter())
+        .filter(|(.., feature)| *feature == Some(Feature::Imageblocks))
+        .map(|(name, ..)| *name)
         .collect();
     assert_eq!(
         names,
@@ -736,9 +687,7 @@ fn the_front_end_s_imageblock_refusals_are_the_multisample_operations() {
     let mut checked = 0;
     for (i, (call, declaration)) in calls.iter().enumerate() {
         let text = odd_stride_with("  ret void\n", call) + declaration;
-        let Some(bc) = assemble_text(&format!("multisample-{i}"), &text) else {
-            return;
-        };
+        let bc = assemble_text(&format!("multisample-{i}"), &text);
         for (stem, p) in committed_profiles().expect("profiles") {
             let r = typed_module(&bc, "odd_stride", &p);
             let Err(Error::Unsupported(u)) = &r else {
@@ -757,9 +706,7 @@ fn the_front_end_s_imageblock_refusals_are_the_multisample_operations() {
     }
     let (call, declaration) = read("air.get_imageblock_coverage");
     let text = odd_stride_with("  ret void\n", &call) + &declaration;
-    let Some(bc) = assemble_text("multisample-unknown", &text) else {
-        return;
-    };
+    let bc = assemble_text("multisample-unknown", &text);
     for (stem, p) in committed_profiles().expect("profiles") {
         let r = typed_module(&bc, "odd_stride", &p);
         let Err(Error::Unsupported(u)) = &r else {
@@ -780,9 +727,7 @@ fn the_front_end_s_imageblock_refusals_are_the_multisample_operations() {
 /// one-lane plane, whose texel is the value and three zeros.
 #[test]
 fn an_implicit_slice_copies_the_whole_imageblock() {
-    let Some(bc) = authored("kernel_imageblock_scaled_tile") else {
-        return;
-    };
+    let bc = authored("kernel_imageblock_scaled_tile");
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "kernel_imageblock_scaled_tile", &stem, &p) else {
@@ -824,7 +769,7 @@ fn an_implicit_slice_copies_the_whole_imageblock() {
 #[test]
 fn array_slices_land_at_their_layer() {
     for (fixture, local, layers) in [("kernel_imageblock_float_tile_to_array", 16u32, [2u32, 0])] {
-        let Some(bc) = authored(fixture) else { return };
+        let bc = authored(fixture);
         let mut ran = 0;
         for (stem, p) in committed_profiles().expect("profiles") {
             let Some((plan, m)) = module(&bc, fixture, &stem, &p) else {
@@ -864,22 +809,14 @@ fn array_slices_land_at_their_layer() {
     }
 }
 
-/// The storage-image choices the binder makes for an entry's bound pixel formats on `p`.
+/// The storage-image choices the consumer makes for an entry's bound pixel formats on `p`.
 fn choices(p: &DeviceProfile, slots: &[(u32, PixelFormat)]) -> Option<LowerInputs> {
     let mut inputs = LowerInputs::new();
     for &(index, pf) in slots {
         let choice = storage_image_choice(pf, p).ok()?;
-        inputs.storage_images.insert(kernel_texture(index), choice);
+        inputs.storage_images.insert(texture_ref(index), choice);
     }
     Some(inputs)
-}
-
-fn kernel_texture(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Texture,
-        index,
-    }
 }
 
 /// A kernel whose 4x4 threads each store their cell `(x, y, 7, 9)`, then, after the imageblock
@@ -937,8 +874,8 @@ pub(super) const ORIGIN_GUARD: &str = "  %o = or i16 %x, %y\n  %g = icmp eq i16 
 /// Run `shared_slice` (one threadgroup of 4x4 threads, a 4x4 imageblock) on every profile that
 /// compiles it without inputs: whether its slice is shared (`TexturePlan::cooperative`), and the
 /// texture every invocation of both scheduling orders leaves, each texel the cell's `(x, y, 7, 9)`.
-fn run_shared_slice(name: &str, between: &str, guard: &str) -> Option<Vec<bool>> {
-    let bc = assemble_text(name, &shared_slice_kernel(between, guard))?;
+fn run_shared_slice(name: &str, between: &str, guard: &str) -> Vec<bool> {
+    let bc = assemble_text(name, &shared_slice_kernel(between, guard));
     let mut shared = Vec::new();
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "shared_slice", &stem, &p) else {
@@ -963,7 +900,7 @@ fn run_shared_slice(name: &str, between: &str, guard: &str) -> Option<Vec<bool>>
         shared.push(!plan.families.texture.cooperative.is_empty());
     }
     assert!(!shared.is_empty(), "{name}: no profile compiled it");
-    Some(shared)
+    shared
 }
 
 /// A slice write right after the imageblock barrier, under a guard that holds at local id 0, with
@@ -972,9 +909,7 @@ fn run_shared_slice(name: &str, between: &str, guard: &str) -> Option<Vec<bool>>
 /// and the texture holds every cell exactly as the one writing invocation leaves it.
 #[test]
 fn a_slice_written_by_local_id_zero_after_the_barrier_is_shared() {
-    let Some(shared) = run_shared_slice("shared", "", ORIGIN_GUARD) else {
-        return;
-    };
+    let shared = run_shared_slice("shared", "", ORIGIN_GUARD);
     assert!(shared.iter().all(|s| *s), "{shared:?}");
 }
 
@@ -990,9 +925,7 @@ fn a_slice_outside_the_shared_shape_keeps_its_writer() {
         ("late_store", late_store, ORIGIN_GUARD),
         ("loaded_guard", "", loaded),
     ] {
-        let Some(shared) = run_shared_slice(name, between, guard) else {
-            return;
-        };
+        let shared = run_shared_slice(name, between, guard);
         assert!(shared.iter().all(|s| !*s), "{name}: {shared:?}");
     }
 }
@@ -1059,7 +992,7 @@ const HALF_PATTERNS: [u16; 20] = [
 /// NaN for each NaN, whose stored bits are the device's conversion's.
 #[test]
 fn a_half_slice_hands_the_device_the_cells_halves() {
-    use crate::lower::arith::narrow::f32_of_half_bits;
+    use crate::float16::f16_bits_to_f32;
     let lane = |i: usize, l: usize| HALF_PATTERNS[(i * 4 + l) % HALF_PATTERNS.len()];
     let mut src = Vec::new();
     for i in 0..16 {
@@ -1072,14 +1005,12 @@ fn a_half_slice_hands_the_device_the_cells_halves() {
         ("shared", ORIGIN_GUARD),
         ("writer", "  %g = icmp eq i16 %x, 1\n"),
     ] {
-        let Some(bc) = assemble_text(name, &half_slice_kernel(guard)) else {
-            return;
-        };
+        let bc = assemble_text(name, &half_slice_kernel(guard));
         for (stem, p) in committed_profiles().expect("profiles") {
             let Some(inputs) = choices(&p, &[(0, PixelFormat::RGBA16Float)]) else {
                 continue;
             };
-            let class = inputs.storage_images[&kernel_texture(0)].class;
+            let class = inputs.storage_images[&texture_ref(0)].class;
             assert_eq!(class, StorageImageClass::Identity, "{name} {stem}");
             let (plan, m) = match typed_module_with(&bc, "half_slice", &p, &inputs) {
                 Ok(x) => x,
@@ -1108,7 +1039,7 @@ fn a_half_slice_hands_the_device_the_cells_halves() {
                         if h & 0x7C00 == 0x7C00 && h & 0x3FF != 0 {
                             assert!(f32::from_bits(t).is_nan(), "{what}");
                         } else {
-                            assert_eq!(t, f32_of_half_bits(u32::from(h)), "{what}");
+                            assert_eq!(t, f16_bits_to_f32(h).to_bits(), "{what}");
                         }
                     }
                 }
@@ -1127,9 +1058,7 @@ fn a_half_slice_hands_the_device_the_cells_halves() {
 /// Metal on the M3 writes for both kernels (its imageblock is 8 bytes a pixel for either).
 #[test]
 fn a_cell_holds_the_widest_access_through_its_pointer() {
-    let Some(bc) = assemble(engine_dir().join("kernel_imageblock_wide_access.ll")) else {
-        return;
-    };
+    let bc = assemble(engine_dir().join("kernel_imageblock_wide_access.ll"));
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         for entry in ["ib_half_cell", "ib_half2_cell"] {
@@ -1201,9 +1130,7 @@ fn an_integer_slice_saturates_to_its_channels() {
             (PixelFormat::RGBA8Uint, ("u", "uint")),
             (PixelFormat::RGBA32Sint, ("s", "int")),
         ] {
-            let Some(bc) = assemble_text(name, &kernel(guard, ty)) else {
-                return;
-            };
+            let bc = assemble_text(name, &kernel(guard, ty));
             for (stem, p) in committed_profiles().expect("profiles") {
                 let what = format!("{name} {stem} {format:?}");
                 let (plan, m) = match typed_module(&bc, "shared_slice", &p) {

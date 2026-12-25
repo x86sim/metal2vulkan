@@ -16,14 +16,14 @@
 //!   (`Unsupported{Imageblocks, NotImplemented}`, `ImageblockCause::FragmentData`).
 //! - **Sample count** (`get_num_samples`): Metal's header spells `get_num_samples()` as the call
 //!   with operand 0, the pipeline's rasterization sample count. It reads the `SpecKey::SampleCount`
-//!   specialization constant (`RuntimeFact::SampleCount`, default 1), which the binder sets to the
+//!   specialization constant (default 1), which the consumer sets to the
 //!   pipeline's `rasterizationSamples`. A call with another operand is refused: no other operand's
 //!   meaning is established.
 //! - **Sample positions** (`get_sample_position`): Vulkan has no instruction that reads where a
-//!   sample lies, so the function reads the sample's sixteenths from the words the binder pushes
-//!   (`PushField::SamplePositions`, `RuntimeFact::SamplePositions`). An index past the pass's
-//!   samples, undefined in Metal, reads one of the eight samples the words hold. Metal's header
-//!   spells the call with second operand 0; another is refused, as the count's is.
+//!   sample lies, so the function reads the sample's sixteenths from the words the consumer pushes
+//!   (`PushField::SamplePositions`). An index past the pass's samples, undefined in Metal, reads
+//!   one of the eight samples the words hold. Metal's header spells the call with second operand 0;
+//!   another is refused, as the count's is.
 //! - **Stencil output**: a `[[stencil]]` output is `FragStencilRefEXT` where the device has
 //!   `VK_EXT_shader_stencil_export` (`stage_io`). Without it the function stores no reference and
 //!   keeps a fragment only where its output holds the bit the draw pushes, and the consumer draws
@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, Fragment};
-use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Value, ValueId};
+use crate::air::ir::{Callee, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::error::{Attachment, Error, Feature, ImageblockCause, LowerFamily, Unsupported};
 use crate::lower::arith::legal::{form_on, FloatFmt, Form, Held};
@@ -73,14 +73,13 @@ use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::stage_io;
 use crate::lower::strategy::FamilyStrategy;
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::{PushField, SpecKey, Stage};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, KillForm};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{FuncId, GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, ExecMode, IoDir, MemAccess, QuadDirection, StorageClass,
+    BinOp, ConstBits, ConvOp, ExecMode, IoDir, MemAccess, QuadDirection, StorageClass,
     Type as SType, UnOp,
 };
 
@@ -174,6 +173,9 @@ pub struct FragmentPlan {
     pub terminate_invocation: bool,
     /// The function asks whether its thread is a helper (`IsHelperThread`).
     pub helper_queries: bool,
+    /// An atomic of the function is a compare-and-swap loop, which a helper skips (`access::atomic`):
+    /// the values atomics answer a helper are undefined, so its exit need never hold there.
+    pub helper_loops: bool,
     /// The interpolation reads at a constant sample or offset where some of the quad may have
     /// left (`FragmentStrategy::Hoisted`), by instruction: [`emit_entry`] makes each in the
     /// function's first block, where every invocation of the quad runs, and holds its value.
@@ -192,7 +194,7 @@ pub struct FragmentPlan {
     /// The colors of `texture_fetches` the function reads in place through their input
     /// attachments where bit 31 of the pushed word is set (`LoweringInputs::input_attachments`,
     /// `color`), each with whether its image holds an `A8Unorm` attachment's alpha in red
-    /// (`LoweringInputs::alpha_in_red_colors`), which the read moves to alpha itself, as the
+    /// (`ColorForm::Rotated::alpha_in_red`), which the read moves to alpha itself, as the
     /// element's view's components do.
     pub in_place_colors: BTreeMap<u32, bool>,
     /// Every input attachment the function declares, by color, with its image's numeric class:
@@ -215,6 +217,11 @@ pub struct FragmentPlan {
     /// The stage interface's `FragCoord` object, which gives the pixel a color read through a
     /// pushed texture fetches (`texture_fetches`).
     pub fetch_coord: Option<usize>,
+    /// The stage interface's `Layer` object, the layer the invocation renders, at which the
+    /// function reads each color it fetches through an arrayed element
+    /// (`LoweringInputs::arrayed_fetches`); `None` where it fetches none so, or where the profile
+    /// cannot declare it, and each such read is at layer 0, the one layer a pass there renders.
+    pub fetch_layer: Option<usize>,
     /// The stage interface's `SampleId` object, at which a function compiled for a multisampled
     /// pipeline (`LoweringInputs::multisampled`) reads each color it fetches: Metal runs such a
     /// function once per covered sample and reads its own sample.
@@ -222,7 +229,7 @@ pub struct FragmentPlan {
     /// The function reads `[[sample_mask]]` and runs once per covered sample on Metal: its loop
     /// over the covered samples, or why it has none (`coverage`).
     pub coverage: Option<CoveragePlan>,
-    /// The function returns a `[[depth(...)]]` output (`StageIoPlan::depth_clamp`). Inside an
+    /// The function returns a `[[depth(...)]]` output (`StageIoPlan::depth`). Inside an
     /// interlocked body each return records a positive NaN depth as discarded.
     pub depth_output: bool,
     /// Each return runs the pipeline's private alpha test (`StageIoPlan::alpha_test`). Inside an
@@ -243,10 +250,15 @@ impl FragmentPlan {
     }
 
     /// The function reads the `HelperInvocation` input: before a whole-quad exit of predicated
-    /// sites, or for a helper query where no site demotes.
+    /// sites, or to tell a helper where no site demotes.
     fn reads_helper_input(&self) -> bool {
         (self.predicated() && !self.quad_exits.is_empty())
-            || (self.helper_queries && !self.demotes())
+            || (self.tells_helpers() && !self.demotes())
+    }
+
+    /// The function tells its helpers from its other invocations ([`is_helper`]).
+    fn tells_helpers(&self) -> bool {
+        self.helper_queries || self.helper_loops
     }
 
     /// The function declares `discarded`: a predicated site, or inside an interlocked body a
@@ -371,10 +383,7 @@ pub fn declare(
     }
     if fp.records_discards() {
         let bool_ = mb.ty(SType::Bool)?;
-        let no = mb.constant(Constant::Scalar {
-            ty: bool_,
-            bits: ConstBits(0),
-        })?;
+        let no = mb.scalar_const(bool_, 0)?;
         d.discarded = Some(mb.plain_global(StorageClass::Private, bool_, Some(no))?);
     }
     if fp.reads_helper_input() {
@@ -383,14 +392,8 @@ pub fn declare(
     }
     d.loop_sample = coverage::declare(mb, plan)?;
     if wraps_body(fp) && sample_mask_input(plan).is_some() {
-        let u32_ = mb.ty(SType::Int {
-            width: 32,
-            signed: false,
-        })?;
-        let zero = mb.constant(Constant::Scalar {
-            ty: u32_,
-            bits: ConstBits(0),
-        })?;
+        let u32_ = mb.uint_ty(32)?;
+        let zero = mb.scalar_const(u32_, 0)?;
         d.coverage_copy = Some(mb.plain_global(StorageClass::Private, u32_, Some(zero))?);
     }
     Ok(d)
@@ -442,14 +445,12 @@ pub(super) fn load_coverage(
         return Ok(None);
     };
     let Some(g) = decls.stage_io.globals.get(i).copied() else {
-        return Err(Error::Internal(crate::error::InternalError::new(
-            crate::error::InternalKind::Invariant,
+        return Err(crate::error::invariant(
             "the coverage input without its variable",
-        )));
+        ));
     };
     let base = fb.module().global_value(g)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
+    let zero = fb.u32_value(0)?;
     let word = fb.access_chain(base, &[zero])?;
     let covered = fb.load(word, MemAccess::default())?;
     if let Some(copy) = decls.fragment.coverage_copy {
@@ -493,10 +494,8 @@ pub(crate) fn loops(plan: &Plan) -> bool {
     plan.families.fragment.coverage.is_some_and(|c| c.looped)
 }
 
-/// The work before the body, in the function's first block: place the fragment's tile in the
-/// pass's tile memory.
+/// The work before the body, in the function's first block: the reads hoisted there.
 pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
-    crate::lower::access::tile_memory::emit_entry(cx, fb)?;
     // The reads where some of the quad may have left, made here, where every invocation of the
     // quad runs, before any instruction of the body.
     let hoisted: Vec<_> = cx
@@ -559,11 +558,7 @@ pub fn param_value(
 /// A bool constant.
 fn bool_const(fb: &mut FunctionBuilder<'_>, v: bool) -> BResult<SValue> {
     let ty = fb.module().ty(SType::Bool)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v)),
-    })?;
-    fb.module().const_value(c)
+    fb.scalar_value(ty, u64::from(v))
 }
 
 /// `if c { kill }` in the open block, which stays open after the construct.
@@ -626,9 +621,9 @@ pub fn emit_quad_exit(
 /// input, or'd with a predicated discard's `discarded` (a predicated invocation is no Vulkan
 /// helper, and Metal's discarded thread is one). A terminating discard leaves no invocation to ask.
 /// No thread of another stage is a helper (measured).
-fn is_helper(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+pub fn is_helper(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
     let fp = &cx.plan.families.fragment;
-    if !fp.helper_queries {
+    if !fp.tells_helpers() {
         return bool_const(fb, false);
     }
     if fp.demotes() {
@@ -696,10 +691,9 @@ pub fn wrap_entry(
         (None, false) => return Ok(body),
         (None, true) => return coverage::wrap(mb, plan, decls, body),
         (Some(_), true) => {
-            return Err(Error::Internal(crate::error::InternalError::new(
-                crate::error::InternalKind::Invariant,
+            return Err(crate::error::invariant(
                 "an interlocked function looping over its covered samples",
-            )))
+            ))
         }
         (Some(_), false) => {}
     }
@@ -707,10 +701,9 @@ pub fn wrap_entry(
         (true, Some(g)) => Some(g),
         (false, _) => None,
         (true, None) => {
-            return Err(Error::Internal(crate::error::InternalError::new(
-                crate::error::InternalKind::Invariant,
+            return Err(crate::error::invariant(
                 "an interlocked discard without its predicate",
-            )))
+            ))
         }
     };
     let kill = fp.kill_form();
@@ -769,7 +762,7 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
             let &[index, zero] = &call.args[..] else {
                 return Err(cx.invariant("get_sample_position takes two operands"));
             };
-            if !is_zero(cx, zero) {
+            if cx.entry.module.int(zero) != Some(0) {
                 return Err(not_lowered());
             }
             let ty = cx
@@ -778,7 +771,6 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
             cx.lowered_repr(index, ty)?;
             let index =
                 (cx.values.id(index)).ok_or_else(|| cx.invariant("a sample index out of range"))?;
-            cx.facts.insert(RuntimeFact::SamplePositions);
             cx.push.insert(PushField::SamplePositions);
             Ok(FragmentStrategy::SamplePosition(index))
         }
@@ -792,17 +784,6 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<Fragment
     }
 }
 
-/// Whether `operand` is the constant 0.
-fn is_zero(cx: &SelectCx<'_>, operand: Value) -> bool {
-    let Value::Const(c) = operand else {
-        return false;
-    };
-    matches!(
-        cx.entry.module.consts().get(c).map(|k| &k.value),
-        Some(Const::Int(0) | Const::Null)
-    )
-}
-
 /// `get_num_samples()`: the call with operand 0, as Metal's header spells it, or with none, as it
 /// did up to Metal 2.0, is the pipeline's rasterization sample count, read from the
 /// `SpecKey::SampleCount` constant. Another operand has no established meaning and is refused.
@@ -813,7 +794,7 @@ fn num_samples(
 ) -> Result<FragmentStrategy, Error> {
     let read = match args {
         [] => true,
-        [operand] => is_zero(cx, *operand),
+        [operand] => cx.entry.module.int(*operand) == Some(0),
         _ => false,
     };
     if !read {
@@ -823,7 +804,6 @@ fn num_samples(
     if !form.is_int() || form.lanes != 1 {
         return Err(cx.invariant("get_num_samples does not return a scalar integer"));
     }
-    cx.facts.insert(RuntimeFact::SampleCount);
     Ok(FragmentStrategy::NumSamples(form))
 }
 
@@ -835,8 +815,8 @@ fn sample_position(
     fb: &mut FunctionBuilder<'_>,
     index: SValue,
 ) -> BResult<SValue> {
-    let k = |fb: &mut FunctionBuilder<'_>, n: u32| crate::memory::leaf::k32(fb, n);
-    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let k = |fb: &mut FunctionBuilder<'_>, n: u32| fb.u32_value(n);
+    let f32_ = fb.f32_ty()?;
     let words = cx.push_field(fb, PushField::SamplePositions)?;
     let words = fb.composite_extract(words, &[0])?;
     let (one, three, seven) = (k(fb, 1)?, k(fb, 3)?, k(fb, 7)?);
@@ -903,10 +883,7 @@ pub fn emit(
             let Some(result) = cx.plan.values.inst(at) else {
                 return Err(cx.fail(format!("{at:?} is out of range")));
             };
-            let u32_ = fb.module().ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?;
+            let u32_ = fb.uint_ty(32)?;
             let c = fb.module().spec(SpecKey::SampleCount, u32_, ConstBits(1))?;
             let x = fb.module().const_value(c)?;
             let x = ops::mask(fb, *form, x)?;

@@ -59,20 +59,13 @@ impl Block {
         Block { claim }
     }
 
-    /// Whether this block is a non-coherent host-pointer import mapped for `Coherence` cache
-    /// maintenance (`Own::Import { vk_mapped: true, .. }`): consumers that expose its GPU address
-    /// without binding it must declare the block (e.g. via `use_heap`) on commits that may reach
-    /// it.
+    /// No Metal counterpart: whether this block is a host-pointer import the runtime maps for
+    /// cache maintenance, which a consumer that hands out its GPU address without binding it
+    /// declares on the commits that may reach it. Always false: every host-pointer import takes a
+    /// host-coherent memory type ([`Device::import_host_memory`](crate::Device::import_host_memory)).
+    /// Kept for iDroid's reims-vgpu, which asks it.
     pub fn is_non_coherent_import(&self) -> bool {
-        self.claim.block().is_some_and(|block| {
-            matches!(
-                block.memory.own,
-                Some(crate::memory::Own::Import {
-                    vk_mapped: true,
-                    ..
-                })
-            )
-        })
+        false
     }
 
     /// No Metal counterpart: what

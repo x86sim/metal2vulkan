@@ -7,16 +7,13 @@
 //! and passes L3 (`spirv-val` and requirements within the profile) on every committed profile
 //! with `tessellationShader`; the artifact states the evaluation interface the pipeline's control
 //! stage must meet, and every attribute it reads is pulled from its source buffer. No GPU is used.
-//!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::budget::{Budget, SPIRV_WORDS};
 use crate::device::requirements::{VkFeature, VkProperty};
-use crate::device::{Device, DeviceDescription, DeviceProfile};
+use crate::device::{Device, DeviceProfile};
 use crate::error::{
     Capability, Cause, DescriptorError, Error, Feature, Needs, RuntimeInput, TessellationCause,
 };
@@ -31,7 +28,6 @@ use crate::pipeline::descriptor::{
     FunctionDescriptor, RenderPipelineDescriptor, StageSource, TessellationDescriptor,
     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{PatchDomain, TessellationStage};
 use crate::pipeline::link::tessellation::patch_fetch_projection;
 use crate::pipeline::link::{link, LinkInputs};
@@ -39,47 +35,14 @@ use crate::pipeline::lower_inputs::{LoweringInputs, VertexFetch, VertexFetchProj
 use crate::pipeline::stage_io::IoNumeric;
 use crate::pipeline::sym::{PushField, Stage};
 use crate::pipeline::testing::{
-    engine_dir, link_and_validate, llvm_assemble, meter, profile, AssembleError,
+    description, engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text, meter, profile,
+    spirv_insts,
 };
 use crate::spirv::testing::{check_words_valid, committed_profiles};
 use crate::vk;
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("tessellation.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected tessellation.ll: {why}"),
-    }
-}
-
-/// Bitcode of AIR text `text`, assembled in a scratch directory the call removes.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-tessellation-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("t.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
-fn prof(stem: &str) -> DeviceProfile {
-    profile(stem).expect("committed profile")
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("tessellation.ll"))
 }
 
 fn compile(
@@ -156,16 +119,10 @@ const NO_TESSELLATION: &str = "runtime-floor without tessellationShader";
 /// The operands of every instruction of opcode `op` in `words` (after the header).
 fn instructions(words: &[u32], op: crate::spv::Op) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let count = (words[at] >> 16) as usize;
-        if count == 0 {
-            break;
+    for inst in spirv_insts(words) {
+        if inst[0] & 0xffff == op as u32 {
+            out.push(inst[1..].to_vec());
         }
-        if words[at] & 0xffff == op as u32 {
-            out.push(words[at + 1..at + count].to_vec());
-        }
-        at += count;
     }
     out
 }
@@ -204,7 +161,7 @@ pub(super) fn assert_evaluation(words: &[u32], mode: crate::spv::ExecutionMode, 
 /// module needs `tessellationShader`; on a profile without it the function is refused, naming it.
 #[test]
 fn a_quad_patch_is_an_evaluation_shader_on_every_profile_with_tessellation() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (with, without) = profiles();
     assert!(!with.is_empty() && !without.is_empty());
     for (stem, p) in &with {
@@ -252,8 +209,8 @@ fn a_quad_patch_is_an_evaluation_shader_on_every_profile_with_tessellation() {
 /// control-point attribute needs the vertex descriptor.
 #[test]
 fn patch_attributes_need_the_vertex_descriptor() {
-    let Some(bc) = fixture() else { return };
-    let p = prof("moltenvk-m3");
+    let bc = fixture();
+    let p = profile("moltenvk-m3").expect("profile");
     for entry in ["tess_triangle_points", "tess_dynamic_point"] {
         match compile(&bc, entry, &p, None) {
             Err(Error::NeedsInput(RuntimeInput::VertexDescriptor { attribute: 5 }))
@@ -279,7 +236,7 @@ fn patch_attributes_need_the_vertex_descriptor() {
 /// (`color`) is not fetched.
 #[test]
 fn control_points_and_patch_inputs_are_pulled() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (with, _) = profiles();
     for (stem, p) in &with {
         let a = compile(&bc, "tess_triangle_points", p, Some(projection()))
@@ -299,9 +256,6 @@ fn control_points_and_patch_inputs_are_pulled() {
                     .any(|f| f.field == PushField::VertexBufferStride(buffer)),
                 "{stem}: the stride of buffer {buffer}"
             );
-            assert!(a
-                .facts
-                .contains(&RuntimeFact::VertexBufferStride { layout: buffer }));
         }
         let (_, words) = link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert_evaluation(
@@ -330,7 +284,7 @@ fn control_points_and_patch_inputs_are_pulled() {
 #[test]
 fn a_patch_input_of_a_narrow_integer_format_converts_into_a_float() {
     use crate::spv::Op;
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let classes = BTreeMap::from([
         (0, IoNumeric::Float),
         (1, IoNumeric::Float),
@@ -367,9 +321,7 @@ fn a_patch_input_of_a_narrow_integer_format_converts_into_a_float() {
         assert_eq!(of(attribute, VertexFormat::UInt), refused, "UInt");
     }
     // Through a linked pipeline, whose vertex input state projects the descriptor again.
-    let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
-        return;
-    };
+    let fragments = llvm_assemble_text(FRAGMENTS);
     let mut d = tessellation_pipeline(
         &bc,
         &fragments,
@@ -408,7 +360,7 @@ fn a_patch_input_of_a_narrow_integer_format_converts_into_a_float() {
 /// of buffer 2 (none is pushed or depended on), and passes L3.
 #[test]
 fn a_control_point_attribute_on_a_constant_layout_reads_its_one_element() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let mut d = descriptor();
     d.attributes
         .insert(1, VertexAttributeDescriptor::new(VertexFormat::Half2, 4, 2));
@@ -430,18 +382,11 @@ fn a_control_point_attribute_on_a_constant_layout_reads_its_one_element() {
         let pulled: Vec<u32> = a.interface.io.pulled.iter().map(|x| x.index).collect();
         assert_eq!(pulled, [0, 1, 5], "{stem}");
         let strides = |buffer| {
-            (
-                a.interface
-                    .push
-                    .fields
-                    .iter()
-                    .any(|f| f.field == PushField::VertexBufferStride(buffer)),
-                a.facts
-                    .contains(&RuntimeFact::VertexBufferStride { layout: buffer }),
-            )
+            (a.interface.push.fields.iter())
+                .any(|f| f.field == PushField::VertexBufferStride(buffer))
         };
-        assert_eq!(strides(0), (true, true), "{stem}: buffer 0");
-        assert_eq!(strides(2), (false, false), "{stem}: buffer 2");
+        assert!(strides(0), "{stem}: buffer 0");
+        assert!(!strides(2), "{stem}: buffer 2");
         link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: {e}"));
     }
 }
@@ -452,7 +397,7 @@ fn a_control_point_attribute_on_a_constant_layout_reads_its_one_element() {
 /// stepping per instance at a rate of 2, `InstanceStepRate`.
 #[test]
 fn a_patch_attribute_s_step_its_input_does_not_take_names_its_cause() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let classes = BTreeMap::from([
         (0, IoNumeric::Float),
         (1, IoNumeric::Float),
@@ -511,7 +456,7 @@ fn a_patch_attribute_s_step_its_input_does_not_take_names_its_cause() {
 /// neither.
 #[test]
 fn a_patch_attribute_s_decode_records_the_vertex_fetch_s_notes() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (with, _) = profiles();
     let classes = BTreeMap::from([
         (0, IoNumeric::Float),
@@ -556,7 +501,7 @@ fn a_patch_attribute_s_decode_records_the_vertex_fetch_s_notes() {
 /// `tessellation.control_point.psb`, checked in the shader.
 #[test]
 fn a_control_point_read_is_named_by_the_memory_it_reaches() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (with, _) = profiles();
     let mut checked = 0;
     for (stem, p) in &with {
@@ -594,7 +539,7 @@ fn a_control_point_read_is_named_by_the_memory_it_reaches() {
 /// attribute is fetched.
 #[test]
 fn a_control_point_used_whole_fetches_its_used_fields() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (with, _) = profiles();
     for (stem, p) in &with {
         let a = compile(&bc, "tess_whole_point", p, Some(projection()))
@@ -614,18 +559,9 @@ fn a_control_point_used_whole_fetches_its_used_fields() {
 /// pipeline link makes of it.
 #[test]
 fn a_control_point_fetch_reaches_only_its_stage_in_buffers() {
-    let Some(tessellation) = fixture() else {
-        return;
-    };
-    let ob3 = match llvm_assemble(&engine_dir().join("ob3_control_point.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected ob3_control_point: {why}"),
-    };
-    let p = prof("lavapipe");
+    let tessellation = fixture();
+    let ob3 = llvm_assemble(&engine_dir().join("ob3_control_point.ll"));
+    let p = profile("lavapipe").expect("profile");
     for (bc, entry, proj) in [
         (&tessellation, "tess_triangle_points", projection()),
         (&tessellation, "tess_dynamic_point", projection()),
@@ -711,16 +647,14 @@ fn a_control_point_fetch_beside_a_loaded_address_stays_wide() {
          %sum = add i32 %7, %read\n  \
          store i32 %sum, ptr addrspace(1) %10, align 4\n"
     );
-    let p = prof("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     for (name, shape, want) in [
         ("stored", stored, (false, true, false, true)),
         ("read", read, (true, false, false, true)),
     ] {
         let text =
             (text.replace(store, &shape)).replace(param, "ptr addrspace(1) noundef captures(none)");
-        let Some(bc) = assemble_text(name, &text) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&text);
         let facts = unbound_facts(&bc, "ob3_control_point", &p, ob3_projection());
         assert_eq!(facts, want, "{name}");
     }
@@ -740,9 +674,7 @@ fn an_unused_field_of_a_control_point_used_whole_is_unfetched() {
         "  %cnd = icmp eq i32 %3, 7\n  %sel = select i1 %cnd, {ty} %9, {ty} %14\n  \
          %19 = extractvalue {ty} %sel, 1\n"
     );
-    let Some(bc) = assemble_text("select", &text.replace(&read, &whole)) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&text.replace(&read, &whole));
     let mut d = descriptor();
     d.attributes.remove(&2);
     let classes = BTreeMap::from([
@@ -782,9 +714,7 @@ fn a_gated_off_control_point_field_reads_zero_unfetched() {
         let global =
             format!("@has_uv = internal addrspace(2) global i8 {gate}, align 1\n\n{first}");
         let edited = text.replacen(first, &global, 1).replace(node, gated);
-        let Some(bc) = assemble_text("gated", &edited) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&edited);
         let mut d = descriptor();
         let mut classes = BTreeMap::from([
             (0, IoNumeric::Float),
@@ -811,7 +741,7 @@ fn a_gated_off_control_point_field_reads_zero_unfetched() {
 /// zero-extended: each load of the input is cleared past them, by `OpBitwiseAnd` with `0xffff`.
 #[test]
 fn ushort_patch_and_instance_indices_are_masked() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (with, _) = profiles();
     for (stem, p) in &with {
         let a = compile(&bc, "tess_short_ids", p, None).unwrap_or_else(|e| panic!("{stem}: {e}"));
@@ -865,7 +795,7 @@ fn ushort_patch_and_instance_indices_are_masked() {
 /// stage, the Vulkan stage its module is, not the vertex stage of its Metal argument tables.
 #[test]
 fn an_evaluation_stage_layout_names_the_evaluation_stage() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (with, _) = profiles();
     let evaluation = vk::ShaderStage::TESSELLATION_EVALUATION.flags();
     for (stem, p) in &with {
@@ -902,7 +832,7 @@ fn an_evaluation_stage_layout_names_the_evaluation_stage() {
 /// tessellation, its position still written.
 #[test]
 fn a_point_size_output_is_dropped() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let (with, _) = profiles();
     assert!(!with.is_empty());
     for (stem, p) in &with {
@@ -1010,11 +940,7 @@ attributes #1 = { mustprogress nofree nosync nounwind willreturn memory(none) }
 fn device(stem: &str) -> Device {
     let below = stem == NO_TESSELLATION;
     let file = if below { "runtime-floor" } else { stem };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{file}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let mut desc = description(file).expect("description");
     if below {
         for f in [
             VkFeature::TessellationShader,
@@ -1066,10 +992,8 @@ fn modes(words: &[u32]) -> Vec<Vec<u32>> {
 /// triangle case is refused (`IndexedPatchFactors`, pinned in `pipeline::link::tessellation`).
 #[test]
 fn a_tessellation_pipeline_links_four_stages_on_every_profile_with_tessellation() {
-    let Some(bc) = fixture() else { return };
-    let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
-        return;
-    };
+    let bc = fixture();
+    let fragments = llvm_assemble_text(FRAGMENTS);
     let (with, without) = profiles();
     let quad = TessellationDescriptor::default();
     let triangle = TessellationDescriptor {
@@ -1231,10 +1155,8 @@ fn a_tessellation_pipeline_links_four_stages_on_every_profile_with_tessellation(
 /// (MoltenVK's profile; RADV's has it and the pipeline requires it).
 #[test]
 fn what_the_control_stage_cannot_do_is_refused_typed() {
-    let Some(bc) = fixture() else { return };
-    let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
-        return;
-    };
+    let bc = fixture();
+    let fragments = llvm_assemble_text(FRAGMENTS);
     let dev = device("moltenvk-m3");
     let budget = Budget::standard();
     let compile = |d: &RenderPipelineDescriptor| dev.compile_render_pipeline(d, &budget);
@@ -1291,10 +1213,8 @@ fn what_the_control_stage_cannot_do_is_refused_typed() {
 /// `PrimitiveId`, and every module passes L3.
 #[test]
 fn a_fragment_primitive_id_behind_tessellation_is_the_patch_position_varying() {
-    let Some(bc) = fixture() else { return };
-    let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
-        return;
-    };
+    let bc = fixture();
+    let fragments = llvm_assemble_text(FRAGMENTS);
     let budget = Budget::standard();
     let d = tessellation_pipeline(
         &bc,
@@ -1351,10 +1271,8 @@ fn a_fragment_primitive_id_behind_tessellation_is_the_patch_position_varying() {
 /// tessellation state: the state is its pipeline's control stage's, not the function's.
 #[test]
 fn the_tessellation_state_keys_no_vertex_function() {
-    let Some(bc) = fixture() else { return };
-    let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
-        return;
-    };
+    let bc = fixture();
+    let fragments = llvm_assemble_text(FRAGMENTS);
     let other = TessellationDescriptor {
         partition_mode: TessellationPartitionMode::FractionalOdd,
         max_tessellation_factor: 32,
@@ -1394,10 +1312,8 @@ fn the_tessellation_state_keys_no_vertex_function() {
 fn under_the_identity_domains_the_control_stage_reads_the_factors_by_address() {
     use crate::pipeline::interface::PushLoc;
     use crate::pipeline::sym::{SlotClass, SlotRef};
-    let Some(bc) = fixture() else { return };
-    let Some(fragments) = assemble_text("fragments", FRAGMENTS) else {
-        return;
-    };
+    let bc = fixture();
+    let fragments = llvm_assemble_text(FRAGMENTS);
     let streamed = TessellationDescriptor {
         partition_mode: TessellationPartitionMode::FractionalOdd,
         max_tessellation_factor: 64,
@@ -1422,7 +1338,7 @@ fn under_the_identity_domains_the_control_stage_reads_the_factors_by_address() {
         {
             continue;
         }
-        let desc = crate::pipeline::testing::description(&stem).unwrap_or_else(|e| panic!("{e}"));
+        let desc = description(&stem).unwrap_or_else(|e| panic!("{e}"));
         let dev = Device::from_queries(desc).unwrap_or_else(|e| panic!("{stem}: {e}"));
         tried += 1;
         for t in [streamed, TessellationDescriptor::default(), indexed, wide] {
@@ -1538,17 +1454,8 @@ fn under_the_identity_domains_the_control_stage_reads_the_factors_by_address() {
 /// vertex stage, so the two vertex stages differ.
 #[test]
 fn post_tessellation_simdgroup_functions_are_not_implemented_whatever_the_stages_subgroups() {
-    let Some(patches) = assemble_text("simd_patches", SIMD_PATCHES) else {
-        return;
-    };
-    let vertex = match llvm_assemble(&engine_dir().join("rvc_simd_vertex.ll")) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected rvc_simd_vertex.ll: {why}"),
-    };
+    let patches = llvm_assemble_text(SIMD_PATCHES);
+    let vertex = llvm_assemble(&engine_dir().join("rvc_simd_vertex.ll"));
     let vertex_subgroups = without_subgroups_in(vk::ShaderStageFlags::TESSELLATION_EVALUATION);
     let evaluation_subgroups = without_subgroups_in(vk::ShaderStageFlags::VERTEX);
     let simd = "simd_functions_in_a_vertex_function";
@@ -1591,8 +1498,7 @@ fn post_tessellation_simdgroup_functions_are_not_implemented_whatever_the_stages
 /// The Iris Xe (RPL-P) description, whose subgroups are in every graphics and compute stage, with
 /// `stage` taken out of `subgroupSupportedStages`.
 fn without_subgroups_in(stage: vk::ShaderStageFlags) -> DeviceProfile {
-    let mut desc =
-        crate::pipeline::testing::description("intel-irisxe-rplp-anv").expect("description");
+    let mut desc = description("intel-irisxe-rplp-anv").expect("description");
     let all = desc.subgroup.supported_stages;
     assert!(
         all.contains(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::TESSELLATION_EVALUATION)

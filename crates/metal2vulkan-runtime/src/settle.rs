@@ -12,9 +12,9 @@
 //! after that. Neither `vkFreeMemory`, nor `vkDeviceWaitIdle`, nor a `vkQueueSubmit2` with no
 //! command buffer waits for the import there, and nor does a submission that has returned and not
 //! completed. A completed one with a command buffer does, whether or not it uses the import (one
-//! barrier in it is enough: no loss in 14,712 imports, where a completed submission with no
-//! command buffer lost the device in 9 runs of 10; job 110591). No Vulkan query tells such a
-//! driver from another, so every device keeps the one rule, and no clock is in it.
+//! barrier in it is enough: no loss in 14,712 imports, where a completed submission with no command
+//! buffer lost the device in 9 runs of 10). No Vulkan query tells such a driver from another, so
+//! every device keeps the one rule, and no clock is in it.
 //!
 //! So each making of such an import has a number, and each submission that is the first to follow
 //! a making is a step that settles every making before it, once it completes. An import a command
@@ -23,17 +23,27 @@
 //! submission of the runtime's own, of one command buffer that holds one barrier
 //! ([`Metrics::import_settles`](crate::Metrics::import_settles)), made as the block-maker thread
 //! first meets the import given back; imports given back together share it. The thread waits for
-//! neither: it looks again each millisecond (`crate::memory::run`).
+//! neither: it looks again each millisecond (`crate::memory::run`), and submits again then where
+//! the submission failed for want of memory.
+//!
+//! The same submission asks a device that has completed nothing for a while whether it is lost
+//! ([`Settle::ask`]), from the completion thread.
 
 use ash::vk;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, TryLockError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::command::DeviceLoss;
 use crate::counters::Metric;
 use crate::device::{lock, Core};
 use crate::error::Error;
+use crate::submit::{at_all, queue_submit2, short_of_memory, Info};
+
+/// The submissions of the runtime's own that a wait with no deadline, the teardown's, makes where
+/// each fails for want of memory, a millisecond apart.
+const TRIES: u32 = 100;
 
 /// The makings of host memory's imports, and the submissions that settle them.
 #[derive(Default)]
@@ -129,7 +139,8 @@ impl Settle {
     /// Whether the import whose making had the number `made` is settled, or never will be: a
     /// device that is lost, or that takes no submission of the runtime's own, gives the pages back
     /// at once. Where no submission followed the making, one of the runtime's own does now, or, where
-    /// another thread is submitting, as the caller asks again. Waits for nothing.
+    /// another thread is submitting or it fails for want of memory, as the caller asks again. Waits
+    /// for nothing.
     pub(crate) fn over(&self, core: &Core, made: u64) -> bool {
         {
             let mut steps = lock(&self.steps);
@@ -150,32 +161,80 @@ impl Settle {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return false,
         };
-        self.submit(core, *queue).is_err()
+        (self.submit(core, *queue, Metric::ImportSettles)).is_err_and(|error| !short(&error))
     }
 
     /// As [`over`](Self::over), waiting on the calling thread until it is, up to `deadline`: for
-    /// the imports left as the device stops or goes. False at the deadline.
+    /// the imports left as the device stops or goes. False at the deadline; with none, true too
+    /// once [`TRIES`] submissions failed for want of memory.
     pub(crate) fn now(&self, core: &Core, made: u64, deadline: Option<Instant>) -> bool {
-        if self.over(core, made) {
-            return true;
+        let mut tries = 0;
+        loop {
+            if self.over(core, made) {
+                return true;
+            }
+            let step = match self.step(core, made) {
+                Some(step) => Ok(step),
+                None => self.submit(core, *lock(&core.queue), Metric::ImportSettles),
+            };
+            match step {
+                Ok((timeline, value)) => return core.wait_timeline(timeline, value, deadline),
+                Err(error) if !short(&error) => return true,
+                Err(_) => tries += 1,
+            }
+            match deadline {
+                Some(deadline) if Instant::now() >= deadline => return false,
+                None if tries == TRIES => return true,
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
         }
-        let step = {
-            let steps = lock(&self.steps);
-            let own = steps.own.as_ref().map(|own| own.timeline);
-            let after = steps.pending.iter().find(|(makings, _)| *makings >= made);
-            after.and_then(|&(_, step)| match step {
-                Step::Work(value) => Some((core.done.progress, value)),
-                Step::Own(value) => own.map(|timeline| (timeline, value)),
-            })
+    }
+
+    /// The step submitted that settles the making numbered `made`, as the timeline and the value
+    /// that complete with it.
+    fn step(&self, core: &Core, made: u64) -> Option<(vk::Semaphore, u64)> {
+        let steps = lock(&self.steps);
+        let after = steps.pending.iter().find(|(makings, _)| *makings >= made);
+        match after?.1 {
+            Step::Work(value) => Some((core.done.progress, value)),
+            Step::Own(value) => steps.own.as_ref().map(|own| (own.timeline, value)),
+        }
+    }
+
+    /// Asks a device that has completed nothing for a while whether it is lost, by the runtime's own
+    /// submission ([`Metrics::loss_asks`](crate::Metrics::loss_asks)), one command buffer that does
+    /// no work: the loss its call answers. A submission with none might not ask: every loss seen of
+    /// a driver that tells it to a later submission alone came at one with a command buffer. Where another thread holds the queue, that one's call asks. Waits for nothing.
+    pub(crate) fn ask(&self, core: &Core) -> Option<DeviceLoss> {
+        let queue = match core.queue.try_lock() {
+            Ok(queue) => queue,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
         };
-        let step = step.or_else(|| self.submit(core, *lock(&core.queue)).ok());
-        // Refused, it has nothing to wait for.
-        step.is_none_or(|(timeline, value)| core.wait_timeline(timeline, value, deadline))
+        // For the device tests: the loss a driver tells this call alone (`Stands::lose_asks`).
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if core.stands.lose_asks.load(Ordering::Relaxed) {
+            return Some(DeviceLoss::of("vkQueueSubmit2")(
+                vk::Result::ERROR_DEVICE_LOST,
+            ));
+        }
+        match self.submit(core, *queue, Metric::LossAsks) {
+            Err(Error::Vulkan { call, result }) if result == vk::Result::ERROR_DEVICE_LOST => {
+                Some(DeviceLoss::of(call)(result))
+            }
+            _ => None,
+        }
     }
 
     /// Submits the runtime's own command buffer to the queue, which the caller holds, a step that
-    /// follows every making so far: the timeline and the value it signals as it completes.
-    fn submit(&self, core: &Core, queue: vk::Queue) -> Result<(vk::Semaphore, u64), Error> {
+    /// follows every making so far, counted as `cause`: the timeline and the value it signals as it
+    /// completes.
+    fn submit(
+        &self,
+        core: &Core,
+        queue: vk::Queue,
+        cause: Metric,
+    ) -> Result<(vk::Semaphore, u64), Error> {
         let mut steps = lock(&self.steps);
         let makings = self.makings();
         if steps.own.is_none() {
@@ -186,20 +245,16 @@ impl Settle {
         };
         let (timeline, value) = (own.timeline, own.last + 1);
         // Never empty: a completed `vkQueueSubmit2` with no command buffer settles nothing on the
-        // driver the module names (job 110591).
-        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(own.command)];
-        let signals = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(timeline)
-            .value(value)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let info = vk::SubmitInfo2::default()
-            .command_buffer_infos(&commands)
-            .signal_semaphore_infos(&signals);
+        // driver the module names.
+        let info = Info {
+            waits: &[],
+            commands: vec![vk::CommandBufferSubmitInfo::default().command_buffer(own.command)],
+            signals: &[at_all(timeline, value)],
+        };
         // SAFETY: the queue is held; the command buffer is executable and made for simultaneous
         // use; the value is above every value the timeline was given, all under this lock.
-        unsafe { crate::submit::queue_submit2(core, queue, &[info], vk::Fence::null()) }
-            .map_err(Error::vulkan("vkQueueSubmit2"))?;
-        core.counters.count(Metric::ImportSettles);
+        unsafe { queue_submit2(core, queue, &[info]) }.map_err(Error::vulkan("vkQueueSubmit2"))?;
+        core.counters.count(cause);
         own.last = value;
         steps.pending.push_back((makings, Step::Own(value)));
         self.followed.store(makings, Ordering::Relaxed);
@@ -217,6 +272,11 @@ impl Settle {
             }
         }
     }
+}
+
+/// Whether the runtime's own submission, or what it takes, failed for want of memory.
+fn short(error: &Error) -> bool {
+    matches!(error, Error::Vulkan { result, .. } if short_of_memory(*result))
 }
 
 impl Steps {
@@ -250,8 +310,8 @@ impl Own {
         // SAFETY: the device is live.
         let pool = unsafe { device.create_command_pool(&info, None) }
             .map_err(Error::vulkan("vkCreateCommandPool"))?;
-        let made =
-            record(device, pool).and_then(|command| Ok((command, crate::event::timeline(device)?)));
+        let made = record(device, pool)
+            .and_then(|command| Ok((command, crate::complete::timeline(device)?)));
         match made {
             Ok((command, timeline)) => Ok(Own {
                 pool,

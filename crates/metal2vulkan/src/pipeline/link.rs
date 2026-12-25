@@ -38,7 +38,6 @@
 //!   fragment stage exactly when it rasterizes; its `GraphicsState` is a render pipeline's with the
 //!   mesh stage in the vertex stage's place, and it has no vertex input.
 
-pub mod band;
 pub mod contract;
 pub mod graphics;
 pub mod mesh;
@@ -49,20 +48,17 @@ pub mod vertex;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::budget::Meter;
 use crate::cache::VariantKey;
 use crate::device::requirements::{Requirements, VkLimit};
 use crate::device::DeviceProfile;
-use crate::error::{
-    Capability, DescriptorError, Error, Feature, IdentityCause, InternalError, InternalKind,
-    Unsupported,
-};
+use crate::error::{DescriptorError, Error, Feature, IdentityCause, Unsupported};
 use crate::library::FunctionArtifact;
 use crate::metal;
 use crate::pipeline::artifact::{
-    PrecisionNote, Reconvergence, SpecConstant, SpecializationLayout, StageModule, StrategyCensus,
+    PrecisionNote, SpecConstant, SpecializationLayout, StageModule, StrategyCensus,
 };
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, MeshPipelineDescriptor, RenderPipelineDescriptor,
@@ -79,12 +75,11 @@ use crate::pipeline::sym::{
 };
 use crate::pipeline::sym::{Symbol, VaryingKey};
 use crate::pipeline::vertex::VertexInputState;
-use crate::spirv::builder::FunctionBuilder;
-use crate::spirv::error::BResult;
-use crate::spirv::ids::Value;
-use crate::spirv::ir::{ConstBits, Constant, Type, TypedModule};
+use crate::spirv::ir::TypedModule;
 use crate::spirv::serialize::{SymbolTable, ENTRY_NAME};
 use crate::vk;
+
+use tessellation::control::Control;
 
 /// What link assigned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -139,16 +134,12 @@ impl LinkInputs {
     }
 
     /// A render pipeline of `desc`'s fixed-function state under `variant`. Every attribute is
-    /// pulled under the de-indexed and private list forms, under
-    /// [`VariantKey::pulled_attributes`] and for a descriptor made for indirect command buffers
+    /// pulled under [`VariantKey::pulled_attributes`] and for a descriptor made for indirect command
+    /// buffers
     /// (`supportIndirectCommandBuffers`), as their vertex stage is compiled.
     pub fn render_variant(desc: &RenderPipelineDescriptor, variant: &VariantKey) -> LinkInputs {
         let mut r = RenderLinkInputs::from(desc);
-        r.pull_every = variant.primitive_id_indices.is_some()
-            || variant.private_list
-            || variant.pulled_attributes
-            || desc.support_indirect_command_buffers;
-        r.line_band = variant.line_band;
+        r.pull_every = variant.pulled_attributes || desc.support_indirect_command_buffers;
         LinkInputs::Render(Box::new(r))
     }
 
@@ -173,9 +164,7 @@ pub struct RenderLinkInputs {
     pub rasterization_enabled: bool,
     pub input_primitive_topology: metal::PrimitiveTopologyClass,
     /// The variant pulls every attribute (`vertex::vertex_fetch_projection_for`'s `pull_every`):
-    /// the de-indexed and private list forms (`VariantKey::primitive_id_indices`,
-    /// `VariantKey::private_list`), `VariantKey::pulled_attributes` and a pipeline made for
-    /// indirect command buffers
+    /// `VariantKey::pulled_attributes` and a pipeline made for indirect command buffers
     /// (`RenderPipelineDescriptor::support_indirect_command_buffers`), whose vertex stage is
     /// compiled so.
     pub pull_every: bool,
@@ -186,10 +175,6 @@ pub struct RenderLinkInputs {
     pub tessellation: Option<TessellationDescriptor>,
     /// `textureWriteRoundingMode`: the color writes the fragment stage rounds by.
     pub texture_write_rounding_mode: metal::TextureWriteRoundingMode,
-    /// The variant draws its lines, or its triangles' edges, as bands through synthesized
-    /// tessellation stages (`VariantKey::line_band`, [`band`]), each patch one primitive of this
-    /// kind; `None` for every other variant.
-    pub line_band: Option<crate::pipeline::BandPrimitive>,
 }
 
 impl RenderLinkInputs {
@@ -209,7 +194,6 @@ impl RenderLinkInputs {
             max_vertex_amplification_count: 1,
             tessellation: None,
             texture_write_rounding_mode: metal::TextureWriteRoundingMode::TowardZero,
-            line_band: None,
         }
     }
 
@@ -254,7 +238,6 @@ impl From<&RenderPipelineDescriptor> for RenderLinkInputs {
             max_vertex_amplification_count: d.max_vertex_amplification_count,
             tessellation: d.tessellation,
             texture_write_rounding_mode: d.texture_write_rounding_mode,
-            line_band: None,
         }
     }
 }
@@ -303,10 +286,7 @@ pub struct Linked {
     pub specialization: Vec<(Stage, SpecializationLayout)>,
     /// The synthesized control stage of a tessellation pipeline, with its push fields placed: the
     /// compile API builds its vertex and control stages from it.
-    pub control: Option<tessellation::control::Control>,
-    /// The synthesized control and evaluation stages of a render pipeline variant that draws its
-    /// lines as bands ([`band`]), with their push range placed: the compile API builds them.
-    pub band: Option<band::LineBand>,
+    pub control: Option<Control>,
     /// The launcher task stage of a mesh render pipeline without an object function
     /// ([`mesh::Launcher`]), with its push field placed: the compile API builds it.
     pub launcher: Option<mesh::Launcher>,
@@ -369,31 +349,16 @@ pub fn link(
         }
         _ => None,
     };
-    // A variant that draws its lines, or its triangles' edges, as bands draws them through
-    // synthesized tessellation stages.
-    let band = match inputs {
-        LinkInputs::Render(r) => match r.line_band {
-            Some(primitive) => Some(band::plan(
-                &ifaces,
-                primitive,
-                r.max_vertex_amplification_count,
-                p,
-            )?),
-            None => None,
-        },
-        _ => None,
-    };
     // A mesh function reads its payload within its object function's.
     if let LinkInputs::Mesh(_) = inputs {
         mesh::payload(&ifaces)?;
     }
     let mut table = LinkTable::default();
     let mut layout = layout(&ifaces, &mut table, p)?;
-    count_variables(&mut layout, stages, &table);
     let control = match plan {
-        Some(plan) => {
-            let (bytes, align) = plan.push_bytes();
-            let offset = tessellation::push_offset(
+        Some(mut control) => {
+            let (bytes, align) = control.push_bytes();
+            control.push_offset = tessellation::push_offset(
                 &layout.push_constants,
                 (bytes, align),
                 Feature::Tessellation,
@@ -401,27 +366,10 @@ pub fn link(
             )?;
             layout.push_constants.push(PushConstantRange {
                 stages: vk::ShaderStageFlags::TESSELLATION_CONTROL,
-                offset,
+                offset: control.push_offset,
                 size: bytes,
             });
-            Some((plan, offset))
-        }
-        None => None,
-    };
-    let band = match band {
-        Some(mut b) => {
-            b.push_offset = tessellation::push_offset(
-                &layout.push_constants,
-                (band::LineBand::PUSH_BYTES, band::LineBand::PUSH_BYTES),
-                Feature::WideLines,
-                p,
-            )?;
-            layout.push_constants.push(PushConstantRange {
-                stages: vk::ShaderStageFlags::TESSELLATION_EVALUATION,
-                offset: b.push_offset,
-                size: band::LineBand::PUSH_BYTES,
-            });
-            Some(b)
+            Some(control)
         }
         None => None,
     };
@@ -434,9 +382,8 @@ pub fn link(
     table.locations = varyings::assign(stages, p)?;
     let mut interface = pipeline_interface(&ifaces);
     // The address form's control stage states its push fields as the vertex stage's.
-    if let Some((plan, offset)) = control {
-        let placement = plan.placement(offset);
-        interface.push.push(placement);
+    if let Some(control) = &control {
+        interface.push.push(control.placement());
     }
     // The launcher states its field as the object stage's, first.
     if let Some(l) = &launcher {
@@ -461,28 +408,12 @@ pub fn link(
                     vi
                 }
             };
-            let ts = control.map(|(plan, offset)| plan.state(offset));
+            let ts = control.as_ref().map(Control::state);
             let fragment = stages.get(1).copied();
             let opaque = r.opaque(p);
             let (r, opaque) = (opaque.as_ref().unwrap_or(r), opaque.is_some());
-            let mut gs = render_state((r, opaque), vs, fragment, &vi, ts, p)?;
+            let gs = render_state((r, opaque), vs, fragment, &vi, ts, p)?;
             fragment_notes = conversion_notes(r, fragment, p);
-            // A band variant draws each primitive as a patch of its vertices, which no draw
-            // changes.
-            if let Some(b) = &band {
-                gs.topology = vk::PrimitiveTopology::PATCH_LIST;
-                gs.dynamic_states.retain(|d| {
-                    !matches!(
-                        *d,
-                        vk::DynamicState::PRIMITIVE_TOPOLOGY
-                            | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
-                    )
-                });
-                gs.line_band = Some(crate::pipeline::graphics::LineBandState {
-                    push_offset: b.push_offset,
-                    primitive: b.primitive,
-                });
-            }
             (vi, Some(gs))
         }
         // The mesh stage stands in the vertex stage's place; the fragment stage follows it.
@@ -495,7 +426,8 @@ pub fn link(
             let fragment = stages.get(at + 1).copied();
             let opaque = r.opaque(p);
             let (r, opaque) = (opaque.as_ref().unwrap_or(r), opaque.is_some());
-            let gs = render_state((r, opaque), ifaces[at], fragment, &vi, None, p)?;
+            let mut gs = render_state((r, opaque), ifaces[at], fragment, &vi, None, p)?;
+            gs.topology = graphics::mesh_topology(&stages[at].module.words);
             fragment_notes = conversion_notes(r, fragment, p);
             (vi, Some(gs))
         }
@@ -514,9 +446,8 @@ pub fn link(
             .iter()
             .find(|(s, _)| table.resolve(s).is_none())
         {
-            return Err(Error::Internal(InternalError::new(
-                InternalKind::Invariant,
-                format!("link table misses {sym:?}"),
+            return Err(crate::error::invariant(format!(
+                "link table misses {sym:?}"
             )));
         }
     }
@@ -529,8 +460,7 @@ pub fn link(
         interface,
         graphics,
         specialization,
-        control: control.map(|(plan, offset)| plan.control(offset)),
-        band,
+        control,
         launcher,
     })
 }
@@ -593,10 +523,7 @@ fn color_outputs(fs: Option<&StageInterface>) -> Result<u32, Error> {
         1u32.checked_shl(color)
             .map(|bit| mask | bit)
             .ok_or_else(|| {
-                Error::Internal(InternalError::new(
-                    InternalKind::Invariant,
-                    "a color output past the 32 attachments a mask holds",
-                ))
+                crate::error::invariant("a color output past the 32 attachments a mask holds")
             })
     })
 }
@@ -696,88 +623,12 @@ fn binding_source(slot: ResourceSlot) -> BindingSource {
     match slot.kind {
         ResourceKind::Buffer => BindingSource::Buffer(metal(SlotClass::Buffer)),
         ResourceKind::Heap(_) => BindingSource::IdentityArray,
-        ResourceKind::Synthetic(binding) => BindingSource::Synthetic {
-            stage: slot.stage,
-            binding,
-        },
         ResourceKind::AccelerationStructure(level) => BindingSource::AccelerationStructure {
             slot: metal(SlotClass::Buffer),
             level,
         },
-        ResourceKind::TileAttachment(color) => BindingSource::TileAttachment(color),
         ResourceKind::InputAttachment(color) => BindingSource::InputAttachment(color),
     }
-}
-
-/// Set each binding's `variables` (`DescriptorBinding::variables`): the most variables one of
-/// `stages`' entry points uses at it. A module's variables are its `Binding` relocations' targets
-/// (the decoration's word two before the relocated literal), which `table` resolves to their
-/// bindings; those its entry point uses are those its `OpEntryPoint` lists, where a module lists
-/// every global variable its entry point's call tree references: from SPIR-V 1.4 on ("the
-/// interface's storage classes are all storage classes used in declaring all global variables
-/// referenced by the entry point's call tree"). The serializer writes 1.5 (`SPIRV_VERSION`); a
-/// module of an earlier version, whose interface lists its inputs and outputs alone, counts each
-/// variable it declares.
-fn count_variables(layout: &mut PipelineLayout, stages: &[&FunctionArtifact], table: &LinkTable) {
-    for a in stages {
-        let used = used_variables(&a.module.words, &a.module.relocs, table);
-        for set in &mut layout.sets {
-            for b in &mut set.bindings {
-                if let Some(&n) = used.get(&(set.set, b.binding)) {
-                    b.variables = b.variables.max(n);
-                }
-            }
-        }
-    }
-}
-
-/// The variables the entry point of module `words` uses at each `(set, binding)`, its `Binding`
-/// relocations `relocs` resolved through `table` ([`count_variables`]): every variable a module
-/// before SPIR-V 1.4 declares there.
-fn used_variables(
-    words: &[u32],
-    relocs: &[(Symbol, u32)],
-    table: &LinkTable,
-) -> BTreeMap<(u32, u32), u32> {
-    let listed = words.get(1).is_some_and(|&version| version >= 0x0001_0400);
-    let interface = entry_interface(words);
-    let mut used = BTreeMap::new();
-    for (sym, at) in relocs {
-        let Symbol::Binding(slot) = sym else {
-            continue;
-        };
-        let id = (*at as usize).checked_sub(2).and_then(|i| words.get(i));
-        if let (Some(&binding), Some(id)) = (table.bindings.get(slot), id) {
-            if !listed || interface.contains(id) {
-                *used.entry(binding).or_default() += 1;
-            }
-        }
-    }
-    used
-}
-
-/// The interface of the first `OpEntryPoint` of module `words`: the ids after its execution model,
-/// its function and its name (a string of words, the last holding its NUL byte).
-fn entry_interface(words: &[u32]) -> BTreeSet<u32> {
-    let entry_point = crate::spv::Op::EntryPoint as u32;
-    let mut at = 5;
-    while let Some(&word) = words.get(at) {
-        let len = (word >> 16) as usize;
-        let Some(inst) = words.get(at..at + len).filter(|_| len > 0) else {
-            break;
-        };
-        if word & 0xFFFF == entry_point {
-            let name = inst
-                .iter()
-                .skip(3)
-                .position(|w| w.to_le_bytes().contains(&0));
-            return name
-                .map(|end| inst[3 + end + 1..].iter().copied().collect())
-                .unwrap_or_default();
-        }
-        at += len;
-    }
-    BTreeSet::new()
 }
 
 /// One heap class's descriptor type and the slots that declare it.
@@ -801,9 +652,9 @@ fn layout(
     for i in ifaces {
         for d in &i.descriptors {
             if d.slot.stage != i.stage {
-                return Err(Error::Internal(InternalError::new(
-                    InternalKind::Invariant,
-                    format!("{:?} declares a binding of {:?}", i.stage, d.slot.stage),
+                return Err(crate::error::invariant(format!(
+                    "{:?} declares a binding of {:?}",
+                    i.stage, d.slot.stage
                 )));
             }
             if let ResourceKind::Heap(class) = d.slot.kind {
@@ -811,9 +662,9 @@ fn layout(
                 // one storage buffer descriptor (count 1).
                 let expected = u32::from(class == HandleClass::Occupancy);
                 if d.count != expected {
-                    return Err(Error::Internal(InternalError::new(
-                        InternalKind::Invariant,
-                        format!("heap binding {:?} with count {}", d.slot, d.count),
+                    return Err(crate::error::invariant(format!(
+                        "heap binding {:?} with count {}",
+                        d.slot, d.count
                     )));
                 }
                 let e = heap.entry(class).or_insert(HeapDecl {
@@ -821,9 +672,9 @@ fn layout(
                     slots: Vec::new(),
                 });
                 if e.ty != d.ty || e.slots.contains(&d.slot) {
-                    return Err(Error::Internal(InternalError::new(
-                        InternalKind::Invariant,
-                        format!("heap binding {:?} declared twice or as {:?}", d.slot, d.ty),
+                    return Err(crate::error::invariant(format!(
+                        "heap binding {:?} declared twice or as {:?}",
+                        d.slot, d.ty
                     )));
                 }
                 e.slots.push(d.slot);
@@ -832,12 +683,9 @@ fn layout(
             if let ResourceKind::InputAttachment(color) = d.slot.kind {
                 let one = d.ty == vk::DescriptorType::INPUT_ATTACHMENT && d.count == 1;
                 if !one || i.stage != Stage::Fragment || inputs.insert(color, d.slot).is_some() {
-                    return Err(Error::Internal(InternalError::new(
-                        InternalKind::Invariant,
-                        format!(
-                            "input attachment {:?} declared twice or as {:?}",
-                            d.slot, d.ty
-                        ),
+                    return Err(crate::error::invariant(format!(
+                        "input attachment {:?} declared twice or as {:?}",
+                        d.slot, d.ty
                     )));
                 }
                 continue;
@@ -845,9 +693,9 @@ fn layout(
             let stage = i.vk_stage().flags();
             match decls.get_mut(&d.slot) {
                 Some(_) => {
-                    return Err(Error::Internal(InternalError::new(
-                        InternalKind::Invariant,
-                        format!("binding {:?} declared twice", d.slot),
+                    return Err(crate::error::invariant(format!(
+                        "binding {:?} declared twice",
+                        d.slot
                     )))
                 }
                 None => {
@@ -879,7 +727,6 @@ fn layout(
             stages,
             source: binding_source(slot),
             flags: vk::DescriptorBindingFlags::empty(),
-            variables: 0,
         });
     }
     check_set_limits(&bindings, p)?;
@@ -889,10 +736,9 @@ fn layout(
         false => Some(identity_set(&heap, table, p)?),
     };
     if planes_set.is_some() && heap_set.is_none() {
-        return Err(Error::Internal(InternalError::new(
-            InternalKind::Invariant,
+        return Err(crate::error::invariant(
             "a second-plane array without set 1's arrays".to_owned(),
-        )));
+        ));
     }
     let input_set = input_attachment_set(&inputs, table);
     let limits = &p.fields().limits;
@@ -903,24 +749,19 @@ fn layout(
         true => INPUT_ATTACHMENT_SET + 1,
         false => 1 + u32::from(heap_set.is_some()) + u32::from(planes_set.is_some()),
     };
-    if sets > limits.max_bound_descriptor_sets {
-        return Err(limit_error(
-            VkLimit::MaxBoundDescriptorSets,
-            u64::from(sets),
-            u64::from(limits.max_bound_descriptor_sets),
-        ));
-    }
+    p.within(
+        Feature::DescriptorCount,
+        VkLimit::MaxBoundDescriptorSets,
+        u64::from(sets),
+    )?;
     let mut push_constants = Vec::new();
     for i in ifaces {
         if let Some((offset, size)) = i.push.push_range {
             let end = u64::from(offset) + u64::from(size);
             if size == 0 || end > u64::from(limits.max_push_constants_size) {
-                return Err(Error::Internal(InternalError::new(
-                    InternalKind::Invariant,
-                    format!(
-                        "{:?} push range [{offset}, {end}) outside the device's push-constant range",
-                        i.stage
-                    ),
+                return Err(crate::error::invariant(format!(
+                    "{:?} push range [{offset}, {end}) outside the device's push-constant range",
+                    i.stage
                 )));
             }
             push_constants.push(PushConstantRange {
@@ -1045,7 +886,6 @@ fn input_attachment_set(
                 stages: vk::ShaderStageFlags::FRAGMENT,
                 source: BindingSource::InputAttachment(color),
                 flags: vk::DescriptorBindingFlags::PARTIALLY_BOUND,
-                variables: 0,
             }
         })
         .collect();
@@ -1138,7 +978,6 @@ fn identity_set(
         stages: vk::ShaderStageFlags::ALL,
         source: BindingSource::IdentityArray,
         flags,
-        variables: 0,
     };
     let mut bindings = vec![
         array(0, vk::DescriptorType::SAMPLED_IMAGE, IDENTITY_TEXTURES),
@@ -1165,7 +1004,6 @@ fn identity_set(
             stages: vk::ShaderStageFlags::ALL,
             source: BindingSource::IdentityArray,
             flags: vk::DescriptorBindingFlags::empty(),
-            variables: 0,
         });
     }
     Ok(DescriptorSetLayout {
@@ -1218,7 +1056,6 @@ fn second_plane_set(
             flags: vk::DescriptorBindingFlags::PARTIALLY_BOUND
                 | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
                 | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING,
-            variables: 0,
         }],
         flags: vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
     }))
@@ -1240,12 +1077,11 @@ fn synthesized(
     Ok((
         StageModule {
             stage,
-            entry_point: ENTRY_NAME.to_owned(),
+            entry_point: ENTRY_NAME,
             spirv: words.into(),
             specialization: SpecializationLayout::default(),
             required_subgroup_size: None,
             stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
-            reconvergence: Reconvergence::Guaranteed,
             precision_notes: Vec::new(),
             strategies: StrategyCensus::default(),
             rounded_colors: Vec::new(),
@@ -1253,20 +1089,11 @@ fn synthesized(
             in_place_colors: Vec::new(),
             in_place_textures: Vec::new(),
             private_bytes: 0,
+            constant_data: None,
             stats,
         },
         module.requirements,
     ))
-}
-
-/// A `float` constant.
-fn kf(fb: &mut FunctionBuilder<'_>, v: f32) -> BResult<Value> {
-    let ty = fb.module().ty(Type::Float { width: 32 })?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v.to_bits())),
-    })?;
-    fb.module().const_value(c)
 }
 
 /// Whether set 1's heap arrays are `UPDATE_UNUSED_WHILE_PENDING` on `p`: where the profile has
@@ -1277,111 +1104,30 @@ pub fn heap_unused_while_pending(p: &DeviceProfile) -> bool {
     p.fields().descriptors.update_unused_while_pending
 }
 
-fn limit_error(limit: VkLimit, required: u64, available: u64) -> Error {
-    Unsupported::needs(
-        Feature::DescriptorCount,
-        Capability::Limit {
-            limit,
-            required,
-            available,
-        },
-    )
-    .into()
-}
-
-const SAMPLERS: usize = 0;
-const UNIFORM: usize = 1;
-const STORAGE: usize = 2;
-const SAMPLED: usize = 3;
-const IMAGES: usize = 4;
-
-/// The descriptors of `bindings` per kind (samplers, uniform buffers, storage buffers, sampled
-/// images, storage images), counted as Vulkan counts them: uniform texel buffers as sampled images,
-/// storage texel buffers as storage images.
-fn kind_counts<'a>(
-    bindings: impl Iterator<Item = &'a DescriptorBinding>,
-) -> Result<[u64; 5], Error> {
-    let mut n = [0u64; 5];
-    for b in bindings {
-        let c = u64::from(b.count);
-        let kinds: &[usize] = match b.ty {
-            vk::DescriptorType::SAMPLER => &[SAMPLERS],
-            vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
-                &[SAMPLED]
-            }
-            vk::DescriptorType::STORAGE_IMAGE | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
-                &[IMAGES]
-            }
-            vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC => {
-                &[UNIFORM]
-            }
-            vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => {
-                &[STORAGE]
-            }
-            // Counted by their own limits ([`check_set_limits`]), none of these.
-            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => &[],
-            other => {
-                return Err(Error::Internal(InternalError::new(
-                    InternalKind::Invariant,
-                    format!("descriptor type {other:?} outside the link contract"),
-                )))
-            }
-        };
-        for k in kinds {
-            n[*k] = n[*k].saturating_add(c);
-        }
-    }
-    Ok(n)
-}
-
-/// The `maxDescriptorSet*` sums of one set ([`kind_counts`], and the acceleration structures).
+/// The `maxDescriptorSet*` sums of set 0, whose bindings are the buffers and acceleration
+/// structures bound at buffer slots: every texture and sampler is in set 1's arrays.
 fn check_set_limits(bindings: &[DescriptorBinding], p: &DeviceProfile) -> Result<(), Error> {
-    let l = &p.fields().limits;
-    let n = kind_counts(bindings.iter())?;
-    let accel: u64 = bindings
-        .iter()
-        .filter(|b| b.ty == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-        .map(|b| u64::from(b.count))
-        .sum();
-    let checks = [
+    for (limit, ty) in [
         (
             VkLimit::MaxDescriptorSetAccelerationStructures,
-            accel,
-            l.max_descriptor_set_acceleration_structures,
-        ),
-        (
-            VkLimit::MaxDescriptorSetSamplers,
-            n[SAMPLERS],
-            l.max_descriptor_set_samplers,
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
         ),
         (
             VkLimit::MaxDescriptorSetUniformBuffers,
-            n[UNIFORM],
-            l.max_descriptor_set_uniform_buffers,
+            vk::DescriptorType::UNIFORM_BUFFER,
         ),
         (
             VkLimit::MaxDescriptorSetStorageBuffers,
-            n[STORAGE],
-            l.max_descriptor_set_storage_buffers,
+            vk::DescriptorType::STORAGE_BUFFER,
         ),
-        (
-            VkLimit::MaxDescriptorSetSampledImages,
-            n[SAMPLED],
-            l.max_descriptor_set_sampled_images,
-        ),
-        (
-            VkLimit::MaxDescriptorSetStorageImages,
-            n[IMAGES],
-            l.max_descriptor_set_storage_images,
-        ),
-    ];
-    match checks
-        .into_iter()
-        .find(|(_, need, max)| *need > u64::from(*max))
-    {
-        Some((limit, need, max)) => Err(limit_error(limit, need, u64::from(max))),
-        None => Ok(()),
+    ] {
+        let need: u64 = (bindings.iter())
+            .filter(|b| b.ty == ty)
+            .map(|b| u64::from(b.count))
+            .sum();
+        p.within(Feature::DescriptorCount, limit, need)?;
     }
+    Ok(())
 }
 
 /// Number every specialization key densely over the pipeline and give each stage its layout.
@@ -1429,22 +1175,18 @@ fn specialize(
 /// The union of the stages' interfaces.
 fn pipeline_interface(ifaces: &[&StageInterface]) -> PipelineInterface {
     let mut out = PipelineInterface::default();
-    let mut seen = BTreeSet::new();
     for i in ifaces {
         for (slot, s) in &i.slots {
             out.slots.insert(*slot, *s);
         }
-        for t in &i.threadgroup {
-            if seen.insert((t.stage, t.index)) {
-                out.threadgroup.push(*t);
-            }
-        }
         out.reaches_command_buffers |= i.reaches_command_buffers;
-        out.command_writes = out.command_writes.union(i.command_writes);
         if i.writes_textures {
             out.texture_writing_stages.push(i.stage);
         }
         out.reads_unbound_resources |= i.reads_unbound_resources;
+        if i.reads_unbound_resources {
+            out.unbound_reading_stages.push(i.stage);
+        }
         out.writes_unbound_resources |= i.writes_unbound_resources;
         out.unbound_storage_textures |= i.unbound_storage_textures;
         out.reaches_unbound_handles |= i.reaches_unbound_handles;
@@ -1455,7 +1197,6 @@ fn pipeline_interface(ifaces: &[&StageInterface]) -> PipelineInterface {
         out.stage_in.extend(i.io.stage_in.iter().map(|s| s.fetch));
         out.handle_float_images |= i.handle_float_images;
         out.handle_float_writes |= i.handle_float_writes;
-        out.handle_image_writes |= i.handle_image_writes;
     }
     out
 }

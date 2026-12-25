@@ -12,7 +12,8 @@
 //! ([`vector_word_phases`]), the dispatches and answer of the threadgroup-memory fixture the
 //! runtime's device test and the conformance suite both hold ([`threadgroup_start`]), the `half`
 //! simdgroup sums and products and Metal's answers to them, which the product's interpreter tests
-//! and the runtime's device test both run ([`half_simd_reductions`]), and the
+//! and the runtime's device test both run ([`half_simd_reductions`]), an OpenCL kernel of any
+//! number of arguments and what it computes ([`opencl_arguments`]), and the
 //! counter of a thread's user-space instructions the matrix's
 //! instructions-per-draw records are measured with ([`instructions`]).
 //!
@@ -40,6 +41,9 @@ pub mod linked_signatures;
 pub mod litmus;
 pub mod loop_kernels;
 pub mod metallib;
+pub mod opencl_arguments;
+pub mod opencl_functions;
+pub mod opencl_maths;
 pub mod scratch;
 pub mod spirv;
 pub mod stitched;
@@ -50,6 +54,9 @@ pub mod xr_bicubic;
 
 #[cfg(test)]
 mod tests;
+
+/// A 32 KiB threadgroup array live across two masked half4 sums.
+pub const FULL_ARENA: &str = include_str!("full_arena.ll");
 
 /// The workspace's root (read-only), as the test runner names it as a test runs: two levels above
 /// the manifest directory it names (`cargo test` and `cargo nextest` name the test's crate,
@@ -88,6 +95,11 @@ pub fn validation_dir() -> PathBuf {
     workspace_dir().join(VALIDATION)
 }
 
+/// The committed device profiles under [`validation_dir`] (read-only).
+pub fn profiles_dir() -> PathBuf {
+    validation_dir().join("profiles")
+}
+
 /// The validation crate's `fixtures/public` under [`validation_dir`] (read-only).
 pub fn fixtures_dir() -> PathBuf {
     validation_dir().join(FIXTURES)
@@ -101,10 +113,27 @@ pub fn engine_dir() -> PathBuf {
 /// Why an external tool could not assemble a fixture or compile a module.
 #[derive(Debug)]
 pub enum AssembleError {
-    /// The tool is not installed (a test skips visibly).
+    /// The tool is not installed: a test skips visibly where it is one Linux hosts lack, and a
+    /// test whose `llvm-as` it is fails ([`llvm_assemble`], [`AssembleError::rejection`]).
     Missing(String),
     /// The tool ran and rejected the input (a test fails).
     Rejected(String),
+}
+
+impl AssembleError {
+    /// Why the tool rejected its input, for a test that takes texts its assembler may reject.
+    ///
+    /// # Panics
+    ///
+    /// Where the tool is missing, naming it: a test that counted every text as rejected would pass
+    /// having tested nothing.
+    #[track_caller]
+    pub fn rejection(self) -> String {
+        match self {
+            AssembleError::Missing(why) => panic!("{why}"),
+            AssembleError::Rejected(why) => why,
+        }
+    }
 }
 
 /// The bitcode `cmd` (after `pre`) assembles from the text on `input`: a function of the text and
@@ -122,10 +151,10 @@ fn assemble(cmd: &str, pre: &[&OsStr], input: Stdio) -> Result<Vec<u8>, Assemble
     args.extend(["-", "-o", "-"].map(OsStr::new));
     match tools::run_with_stdin(cmd, &args, input) {
         Ok((bitcode, _)) => Ok(bitcode),
-        Err(tools::ToolError::Launch { executable, .. }) => Err(AssembleError::Missing(format!(
-            "{cmd} not found ({})",
-            executable.display()
-        ))),
+        Err(tools::ToolError::Launch { executable, .. }) => {
+            let why = format!("{cmd} not found ({})", executable.display());
+            Err(AssembleError::Missing(why))
+        }
         Err(e) => Err(AssembleError::Rejected(e.to_string())),
     }
 }
@@ -138,13 +167,42 @@ fn assemble_file(cmd: &str, pre: &[&OsStr], input: &Path) -> Result<Vec<u8>, Ass
 }
 
 /// Opaque-pointer bitcode of an `.ll` fixture (`llvm-as`).
-pub fn llvm_assemble(ll: &Path) -> Result<Vec<u8>, AssembleError> {
+///
+/// # Panics
+///
+/// Where `llvm-as` is missing or rejects the text, naming the tool or the fixture: every host that
+/// runs these tests has it.
+#[track_caller]
+pub fn llvm_assemble(ll: &Path) -> Vec<u8> {
+    match try_llvm_assemble(ll) {
+        Ok(bitcode) => bitcode,
+        Err(error) => panic!("{}: {}", ll.display(), error.rejection()),
+    }
+}
+
+/// [`llvm_assemble`] for a fixture `llvm-as` may reject, and for a tool that reports a missing
+/// assembler itself.
+pub fn try_llvm_assemble(ll: &Path) -> Result<Vec<u8>, AssembleError> {
     assemble_file("llvm-as", &[], ll)
 }
 
 /// Opaque-pointer bitcode of the LLVM text `text` (`llvm-as`), which a test generates rather than
 /// reads from a fixture: the same bitcode [`llvm_assemble`] makes of that text in a file.
-pub fn llvm_assemble_text(text: &str) -> Result<Vec<u8>, AssembleError> {
+///
+/// # Panics
+///
+/// As [`llvm_assemble`].
+#[track_caller]
+pub fn llvm_assemble_text(text: &str) -> Vec<u8> {
+    match try_llvm_assemble_text(text) {
+        Ok(bitcode) => bitcode,
+        Err(error) => panic!("{}", error.rejection()),
+    }
+}
+
+/// [`llvm_assemble_text`] for a text `llvm-as` may reject, and for a tool that reports a missing
+/// assembler itself.
+pub fn try_llvm_assemble_text(text: &str) -> Result<Vec<u8>, AssembleError> {
     let (input, mut feed) =
         std::io::pipe().map_err(|e| AssembleError::Rejected(format!("pipe: {e}")))?;
     std::thread::scope(|scope| {
@@ -204,12 +262,3 @@ pub fn tool_version(cmd: &str) -> Result<String, AssembleError> {
         Err(e) => Err(AssembleError::Rejected(e.to_string())),
     }
 }
-
-/// The pipeline creation the product tests' `pipeline::testing::moltenvk_msl_args` reproduces:
-/// MoltenVK 1.4.1 (the Homebrew bottle, built with Xcode 26.2) on an Apple M3 Max under macOS 26,
-/// the device of the committed `moltenvk-m3` profile.
-pub const MOLTENVK_MSL_TARGET: &str = "MoltenVK 1.4.1 on Apple M3 Max, macOS 26: MSL 4.0";
-
-/// The SPIRV-Cross commit MoltenVK 1.4.1 links (its `ExternalRevisions/SPIRV-Cross_repo_revision`).
-/// A `spirv-cross` built from another commit converts as that commit does.
-pub const MOLTENVK_SPIRV_CROSS_REVISION: &str = "adec7acbf41a988713cdb85f93f26c8ca5ea863e";

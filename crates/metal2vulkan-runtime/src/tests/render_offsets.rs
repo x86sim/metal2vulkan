@@ -21,15 +21,28 @@ fn indexes_offset_uses_by_stage_and_slot() {
             binding,
             index,
             stride: BindingStride::Static(16),
+            mask: u64::from(binding) & 3,
+            end: 16,
+            per_vertex: true,
         }),
         &[(FRAGMENT, 3, Access::Read), (VERTEX, 4, Access::Write)],
     );
-    assert!(matches!(layout.uses(VERTEX, 4), [OffsetUse::Vertex(0)]));
+    assert!(matches!(
+        layout.uses(VERTEX, 4),
+        [OffsetUse::Vertex {
+            binding: 0,
+            mask: 3
+        }]
+    ));
     let vertex = layout.uses(VERTEX, 3);
     assert_eq!(vertex.len(), 2);
-    assert!(vertex
-        .iter()
-        .any(|used| matches!(used, OffsetUse::Vertex(1))));
+    assert!(vertex.iter().any(|used| matches!(
+        used,
+        OffsetUse::Vertex {
+            binding: 1,
+            mask: 1
+        }
+    )));
     assert!(vertex
         .iter()
         .any(|used| matches!(used, OffsetUse::Bounds(12))));
@@ -60,10 +73,10 @@ mod on_device {
     use super::super::{fill_push, RenderCommandEncoder};
     use crate::buffer::BufferObject;
     use crate::tests::command::on_device::each_device_in_both_forms;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, library, pass, run, state, target, Buffers,
+        descriptor, examples, library, pass, state, target, Buffers,
     };
-    use crate::tests::labels::Label;
     use crate::{
         Buffer, BufferLayout, CommandBuffer, ComputePipelineDescriptor, Device, DispatchType,
         Error, IndexBuffer, IndexClass, MemoryClass, Refusal, TextureDescriptor, TexturePlace,
@@ -152,14 +165,12 @@ mod on_device {
 
     #[test]
     fn draws_from_the_same_buffers_with_new_offsets() {
-        let (Some(examples), Some(colors), Some(attributes)) = (
+        let (examples, colors, attributes) = (
             examples(),
             library(&engine_dir().join("a2c_coverage.ll")),
             library(&engine_dir().join("fca_vertex_unread_attribute.ll")),
-        ) else {
-            return;
-        };
-        each_device_in_both_forms(Label::DrawOffsets, |name, _, device| {
+        );
+        each_device_in_both_forms(|name, _, device| {
             let exercise = || -> Result<(), Box<dyn std::error::Error>> {
                 let format = PixelFormat::RGBA8Unorm;
                 let mut desc = descriptor(&examples, "colored_fragment", format);
@@ -290,7 +301,7 @@ mod on_device {
                 draw(&mut encoder, 3)?;
                 compare_full_push(&encoder);
                 encoder.end_encoding();
-                run(name, &commands);
+                ran(name, &commands);
                 Ok(())
             };
             let result = exercise();
@@ -407,7 +418,7 @@ mod on_device {
         draw(&mut encoder, 3)?;
         println!("draw_managed_indices: {name}: fast path for index and slot, one copy back");
         encoder.end_encoding();
-        run(name, &commands);
+        ran(name, &commands);
         Ok(())
     }
 }

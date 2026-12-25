@@ -27,12 +27,16 @@
 //!
 //! Two variables that reach one memory must both be `Aliased` where the module writes it: without
 //! it a consumer may assume the write reaches nothing the other variable reads (SPIR-V 2.18.2), and
-//! take a read after a texture atomic for an equal one before it. A Metal buffer's views say so
-//! where they are declared. Of set 1's arrays, those of one shape and numeric type may hold one
-//! texture at an element (`lower::texture::slot`): a texture atomic's `R32ui` or `R32i` array, the
-//! `R32ui` one of the texture buffers held as words, and the formatless array the same textures are
-//! read and written through. The others hold, at any element, a texture no access of these may
-//! reach, and stay undecorated.
+//! take a read after a texture atomic for an equal one before it. A Metal buffer's views are
+//! `Aliased`, since two slots may be bound to one memory, but for the only view of a binding the
+//! lowering states to be reached through no other (`ModuleBuilder::unaliased_buffer`): a store to
+//! another buffer leaves what it holds, so a consumer may keep a value it read before the store.
+//! Of set 1's arrays, those of one shape and numeric type may hold one
+//! texture at an element (`lower::texture::slot`): a texture atomic's `R32ui` or `R32i` array and
+//! the formatless array the same textures are read and written through. The others hold, at any
+//! element, a texture no access of these may reach, and stay undecorated, as an array does that the
+//! lowering states to be reached apart (`ModuleBuilder::apart`): the `R32ui` one of the texture
+//! buffers held as words, where no texture atomic shares it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,7 +47,7 @@ use crate::pipeline::sym::{
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{GlobalId, TypeId, Value};
 use crate::spirv::ir::{
-    ExecModel, GlobalKind, ImageUsage, Inst, RayQueryInst, StorageClass, Type, TypedModule,
+    ExecModel, GlobalKind, ImageUsage, Inst, MemoryWrite, StorageClass, Type, TypedModule,
     ValueOrigin,
 };
 
@@ -61,7 +65,8 @@ pub(super) struct Decorated {
     /// bindings nothing writes; of a compute module, the variables of its unwritten buffer bindings
     /// that nothing writes.
     pub(super) read_only: BTreeSet<GlobalId>,
-    /// `Aliased`: the storage image arrays, two or more, that may hold one texture the module
+    /// `Aliased`: the storage views of a Metal buffer, the only view of an unaliased binding
+    /// excepted, and the storage image arrays, two or more, that may hold one texture the module
     /// writes through one of them.
     pub(super) aliased: BTreeSet<GlobalId>,
 }
@@ -114,6 +119,8 @@ pub(super) fn decorated(m: &TypedModule) -> BResult<Decorated> {
     let mut resources: Vec<(GlobalId, Kind, ResourceSlot)> = Vec::new();
     // The storage images by the textures they may hold.
     let mut images: BTreeMap<ResourceSlot, Vec<GlobalId>> = BTreeMap::new();
+    // The storage views of each Metal buffer.
+    let mut buffers: BTreeMap<ResourceSlot, Vec<GlobalId>> = BTreeMap::new();
     let mut asked = false;
     for (i, g) in m.globals.iter().enumerate() {
         let GlobalKind::Resource(slot) = g.kind else {
@@ -128,9 +135,17 @@ pub(super) fn decorated(m: &TypedModule) -> BResult<Decorated> {
             let g = GlobalId::new(i);
             resources.push((g, kind, slot));
             asked |= !compute || m.unwritten_buffers.contains(&slot);
-            if kind == Kind::Image {
+            if slot.kind == ResourceKind::Buffer && kind == Kind::Buffer {
+                buffers.entry(slot).or_default().push(g);
+            }
+            if kind == Kind::Image && !m.apart.contains(&g) {
                 images.entry(textures(kind, slot)).or_default().push(g);
             }
+        }
+    }
+    for (slot, views) in buffers {
+        if views.len() > 1 || !m.unaliased_buffers.contains(&slot) {
+            out.aliased.extend(views);
         }
     }
     images.retain(|_, held| held.len() > 1);
@@ -225,13 +240,13 @@ impl Writes {
         };
         for b in &m.blocks {
             for node in &b.insts {
-                match memory_write(&node.inst) {
-                    Some(Write::Pointer(ptr)) => match pointer_class(m, ptr)? {
-                        Some(StorageClass::StorageBuffer) => write(ptr, Kind::Buffer)?,
-                        Some(StorageClass::Image) => write(ptr, Kind::Image)?,
+                match node.inst.memory_write() {
+                    Some(MemoryWrite::Pointer(ptr)) => match m.pointer(ptr)?.0 {
+                        StorageClass::StorageBuffer => write(ptr, Kind::Buffer)?,
+                        StorageClass::Image => write(ptr, Kind::Image)?,
                         _ => {}
                     },
-                    Some(Write::Image(image)) => write(image, Kind::Image)?,
+                    Some(MemoryWrite::Image(image)) => write(image, Kind::Image)?,
                     None => {}
                 }
             }
@@ -240,94 +255,12 @@ impl Writes {
     }
 }
 
-/// The memory an instruction writes.
-enum Write {
-    /// Through a pointer (a store, memory copy destination, or atomic).
-    Pointer(Value),
-    /// Through an image value (`OpImageWrite`).
-    Image(Value),
-}
-
-/// What `inst` writes, if anything. The match is exhaustive on purpose: a new instruction must
-/// be classified here, so a write can never be mistaken for a read and its variable decorated
-/// `NonWritable`. A call writes nothing itself; the callee's own writes are seen through its
-/// parameters, which never trace to a variable.
-fn memory_write(inst: &Inst) -> Option<Write> {
-    match inst {
-        Inst::Store { ptr, .. }
-        | Inst::AtomicStore { ptr, .. }
-        | Inst::Atomic { ptr, .. }
-        | Inst::AtomicCompareExchange { ptr, .. } => Some(Write::Pointer(*ptr)),
-        Inst::ImageWrite { image, .. } => Some(Write::Image(*image)),
-        // Initializing, proceeding, and confirming update the query's own state.
-        Inst::RayQuery(
-            RayQueryInst::Initialize { query, .. }
-            | RayQueryInst::Proceed { query }
-            | RayQueryInst::Confirm { query },
-        ) => Some(Write::Pointer(*query)),
-        Inst::RayQuery(RayQueryInst::Get { .. }) => None,
-        Inst::Load { .. }
-        | Inst::Unary { .. }
-        | Inst::Binary { .. }
-        | Inst::Select { .. }
-        | Inst::BitFieldInsert { .. }
-        | Inst::BitFieldExtract { .. }
-        | Inst::Convert { .. }
-        | Inst::CompositeConstruct { .. }
-        | Inst::CompositeExtract { .. }
-        | Inst::CompositeInsert { .. }
-        | Inst::VectorExtractDynamic { .. }
-        | Inst::VectorInsertDynamic { .. }
-        | Inst::VectorShuffle { .. }
-        | Inst::Undef
-        | Inst::AccessChain { .. }
-        | Inst::ArrayLength { .. }
-        | Inst::Call { .. }
-        | Inst::AtomicLoad { .. }
-        | Inst::ImageTexelPointer { .. }
-        | Inst::ControlBarrier { .. }
-        | Inst::MemoryBarrier { .. }
-        | Inst::SampledImage { .. }
-        | Inst::Image(_)
-        | Inst::ImageSample { .. }
-        | Inst::ColorAttachmentRead { .. }
-        | Inst::ImageFetch { .. }
-        | Inst::ImageGather { .. }
-        | Inst::ImageDrefGather { .. }
-        | Inst::ImageRead { .. }
-        | Inst::ImageQuery { .. }
-        | Inst::ImageQueryLod { .. }
-        | Inst::Derivative { .. }
-        | Inst::Group { .. }
-        | Inst::Glsl { .. }
-        | Inst::BeginInterlock
-        | Inst::EndInterlock
-        | Inst::DemoteToHelperInvocation
-        | Inst::IsHelperInvocation
-        | Inst::SetMeshOutputs { .. } => None,
-    }
-}
-
-/// The storage class of pointer value `v` (`None` for a non-pointer).
-fn pointer_class(m: &TypedModule, v: Value) -> BResult<Option<StorageClass>> {
-    Ok(match m.types.get(m.value(v)?.ty)? {
-        Type::Pointer { class, .. } => Some(*class),
-        _ => None,
-    })
-}
-
 fn is_image(m: &TypedModule, t: TypeId) -> BResult<bool> {
     Ok(matches!(m.types.get(t)?, Type::Image(_)))
 }
 
 /// Whether `t` is a storage image (or storage texel buffer), or an array of them.
 fn storage_image(m: &TypedModule, t: TypeId) -> BResult<bool> {
-    let mut t = t;
-    loop {
-        match m.types.get(t)? {
-            Type::Array { elem, .. } | Type::RuntimeArray { elem, .. } => t = *elem,
-            Type::Image(i) => return Ok(i.usage == ImageUsage::Storage),
-            _ => return Ok(false),
-        }
-    }
+    let held = m.types.get(m.types.inside_arrays(t)?)?;
+    Ok(matches!(held, Type::Image(i) if i.usage == ImageUsage::Storage))
 }

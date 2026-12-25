@@ -53,10 +53,7 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
         Fact("it matters only to multiview, which refuse() refuses"),
     ),
     ("tessellation", Applied),
-    (
-        "vertex_writes_memory",
-        Fact("the runtime records each draw once, in no rate-mapped pass"),
-    ),
+    ("vertex_writes_memory", Applied),
     (
         "writes_viewport_index",
         Fact(
@@ -64,16 +61,9 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
              module stores no ViewportIndex",
         ),
     ),
-    ("line_band", Applied),
     ("writes_point_size", Applied),
-    (
-        "writes_depth",
-        Fact("it matters only in depth clamp mode, which the encoder refuses"),
-    ),
-    (
-        "reads_barycentric_coord",
-        Fact("the runtime draws every primitive's vertices in the guest's order"),
-    ),
+    ("reads_barycentric_coord", Applied),
+    ("reads_flat_input", Applied),
     (
         "reads_primitive_id",
         Fact("the runtime draws each Metal primitive as one Vulkan primitive"),
@@ -123,10 +113,6 @@ const RENDER_PIPELINE: &[(&str, Verdict)] = &[
     ("dependencies", Applied),
     ("interface", Applied),
     ("requirements", Applied),
-    (
-        "variant_bits",
-        Fact("the runtime specializes each stage by its own specialization layout"),
-    ),
 ];
 
 const STAGE_MODULE: &[(&str, Verdict)] = &[
@@ -136,10 +122,6 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
     ("specialization", Applied),
     ("required_subgroup_size", Applied),
     ("stage_flags", Applied),
-    (
-        "reconvergence",
-        Fact("the stage's precision notes carry it (DeviceReconvergence)"),
-    ),
     ("precision_notes", Applied),
     ("strategies", Fact("a census of the lowering, for coverage")),
     (
@@ -153,6 +135,7 @@ const STAGE_MODULE: &[(&str, Verdict)] = &[
         "private_bytes",
         Fact("the bytes FunctionStorageAssumed's announcement may name"),
     ),
+    ("constant_data", Applied),
     ("stats", Applied),
 ];
 
@@ -173,10 +156,6 @@ const COMPUTE_PIPELINE: &[(&str, Verdict)] = &[
     (
         "requirements",
         Fact("the translator's profile is the set device creation enables"),
-    ),
-    (
-        "variant_bits",
-        Fact("the runtime specializes the kernel by its own specialization layout"),
     ),
 ];
 

@@ -3,8 +3,8 @@
 //! exact on any device but the ALU workload's, whose `float` chains are held to a tolerance.
 
 use crate::plan::{
-    seeded_words as words, Binding, BufferPlan, Constant, Dispatch, Expect, Filter, Grid, Plan,
-    SamplerPlan, Scaled, Source, TextureExpect, TexturePlan, TextureSource, Values,
+    seeded_words as words, Binding, BufferPlan, Constant, Dispatch, Expect, Grid, Plan, Scaled,
+    Source, TextureExpect, TexturePlan, TextureSource, Values,
 };
 use crate::{Result, Storage};
 use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
@@ -21,7 +21,7 @@ pub struct Workload {
 }
 
 /// The authored workloads.
-pub const WORKLOADS: [Workload; 66] = [
+pub const WORKLOADS: [Workload; 67] = [
     Workload {
         name: "bandwidth",
         plan: bandwidth,
@@ -247,6 +247,10 @@ pub const WORKLOADS: [Workload; 66] = [
         plan: bind_2000,
     },
     Workload {
+        name: "pass_chain",
+        plan: pass_chain,
+    },
+    Workload {
         name: "texel_buffer_r8_write",
         plan: texel_buffer_r8_write,
     },
@@ -288,7 +292,7 @@ pub const WORKLOADS: [Workload; 66] = [
     },
 ];
 
-/// A creation workload: objects of one kind made and released in turn (`Session::create`).
+/// A creation workload: objects of one kind made and released in turn (`run::Harness::create`).
 #[derive(Clone, Copy, Debug)]
 pub struct Create {
     /// Its name in reports and in `--only`.
@@ -343,9 +347,9 @@ pub struct Own {
 
 /// What a row of one runtime's own runs: calls with no Metal counterpart, of what the runtime
 /// does beside a program's Metal calls ([`crate::Device::own_row`]). Each runs on a device of its
-/// own on the session's GPU, so that nothing another workload left runs beside it, and checks
-/// what it measured before it reports. A runtime without the row answers none, and the command
-/// names it as not compared there.
+/// own on the harness's GPU, so that nothing another workload left runs beside it, and checks what
+/// it measured before it reports. A runtime without the row answers none, and the command names it
+/// as not compared there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnRow {
     /// Idle memory freed once the device is quiet: four Shared blocks of
@@ -589,7 +593,7 @@ pub fn icb_library_air() -> Result<Vec<u8>> {
 /// The public fixture at `file`, LLVM text, assembled by `llvm-as`.
 fn assemble(file: &str) -> Result<Vec<u8>> {
     let ll = metal2vulkan_devtools::fixtures_dir().join(file);
-    metal2vulkan_devtools::llvm_assemble(&ll)
+    metal2vulkan_devtools::try_llvm_assemble(&ll)
         .map_err(|why| format!("llvm-as {}: {why:?}", ll.display()).into())
 }
 
@@ -657,6 +661,55 @@ fn bind_2000() -> Plan {
     plan
 }
 
+/// The barriers between passes, timed: 64 passes in one command buffer, each a triangle over the
+/// whole of a 512 by 512 target whose fragment function (`own_pixel_fragment`) adds a flat colour
+/// to its pixel's texel of the pass before's target, as a chain of blurs or a composite reads the
+/// one before. The first reads a source texture, the ones between draw into two textures by turns,
+/// of `ShaderRead` and `RenderTarget` usage, and the last into the texture the row checks. Every
+/// sum is of sixteenths below 64, exact in `half`, so a pass that read a texel before the pass
+/// before had written it leaves another one.
+fn pass_chain() -> Plan {
+    const PASSES: usize = 64;
+    const COLOR: [f32; 4] = [0.0625, 0.125, 0.25, 0.5];
+    let mut plan = draws("pass_chain", 512, 1);
+    plan.buffers[1] = private(float_bytes(&[COLOR; 3].concat()));
+    let source = sixteenths(23, 512);
+    let end = (source.chunks(4))
+        .flat_map(|texel| (0..4).map(|c| texel[c] + PASSES as f32 * COLOR[c]))
+        .collect();
+    let mut between = TexturePlan::rgba16_float(512, 512, None);
+    between.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+    // Texture 0 is the last pass's target, 1 the source, 2 and 3 the ones between.
+    (plan.textures).push(TexturePlan::rgba16_float(512, 512, Some(source)));
+    plan.textures.extend([between.clone(), between]);
+    let step = plan.dispatches[0].clone();
+    plan.dispatches = (0..PASSES)
+        .map(|pass| {
+            let mut step = step.clone();
+            let read = match pass {
+                0 => 1,
+                _ => 2 + (pass - 1) % 2,
+            };
+            step.bindings.push(texture(0, read));
+            step.grid = Grid::Draw {
+                fragment: "own_pixel_fragment",
+                target: match pass + 1 == PASSES {
+                    true => 0,
+                    false => 2 + pass % 2,
+                },
+                resolve: None,
+                vertex_count: 3,
+            };
+            step
+        })
+        .collect();
+    plan.expect_textures[0].values = Values::Floats {
+        values: end,
+        tolerance: 0.0,
+    };
+    plan
+}
+
 /// `count` draws in one pass into a `side` by `side` `RGBA16Float` target, each of
 /// `colored_vertex` and `colored_fragment` of the render library over one triangle that covers
 /// the target, flat green: the target's every texel is green after the first run. The first
@@ -670,9 +723,7 @@ fn draws(name: &str, side: u32, count: usize) -> Plan {
     let mut target = TexturePlan::rgba16_float(side, side, None);
     target.usage |= TextureUsage::RENDER_TARGET;
     let draw = |bindings| Dispatch {
-        blits: Vec::new(),
         function: "colored_vertex".to_owned(),
-        linked: Vec::new(),
         constants: Vec::new(),
         bindings,
         grid: Grid::Draw {
@@ -702,7 +753,6 @@ fn draws(name: &str, side: u32, count: usize) -> Plan {
                 tolerance: 0.0,
             },
         }],
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -724,9 +774,7 @@ fn bandwidth() -> Plan {
         library: Source::Authored,
         buffers: vec![private(float_bytes(&input)), unset(16 * VECTORS)],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "scale_offset".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![
                 buffer(0, 0),
@@ -741,7 +789,6 @@ fn bandwidth() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -785,9 +832,7 @@ fn long_stream_of(name: &str, function: &str, offsets: &[u64]) -> Plan {
         library: Source::Authored,
         buffers: vec![private(word_bytes(&input)), unset(BYTES)],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: function.to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![
                 buffer(0, 0),
@@ -802,7 +847,6 @@ fn long_stream_of(name: &str, function: &str, offsets: &[u64]) -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -828,9 +872,7 @@ fn long2_float_stream() -> Plan {
         library: Source::Authored,
         buffers: vec![private(word_bytes(&input)), unset(BYTES)],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "long2_as_float4".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![
                 buffer(0, 0),
@@ -849,7 +891,6 @@ fn long2_float_stream() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -907,9 +948,7 @@ fn fma_chains(name: &str, rounds: u32, command_buffers: usize) -> Plan {
         })
         .collect();
     let dispatch = Dispatch {
-        blits: Vec::new(),
         function: "fma_chains".to_owned(),
-        linked: Vec::new(),
         constants: Vec::new(),
         bindings: vec![buffer(0, 0), bytes(1, rounds.to_le_bytes().to_vec())],
         grid: Grid::groups_of_256(THREADS as u64 / 256),
@@ -928,7 +967,6 @@ fn fma_chains(name: &str, rounds: u32, command_buffers: usize) -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: (command_buffers > 1).then_some(1),
         per_encoder: None,
         commit_to_complete: false,
@@ -955,9 +993,7 @@ fn threadgroup_scan() -> Plan {
         library: Source::Authored,
         buffers: vec![private(word_bytes(&input)), unset(4 * WORDS as u64)],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "block_scan".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![buffer(0, 0), buffer(1, 1)],
             grid: Grid::groups_of_256(WORDS as u64 / 256),
@@ -968,7 +1004,6 @@ fn threadgroup_scan() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1003,17 +1038,13 @@ fn simd_reduce() -> Plan {
         ],
         dispatches: vec![
             Dispatch {
-                blits: Vec::new(),
                 function: "reduce_sum".to_owned(),
-                linked: Vec::new(),
                 constants: Vec::new(),
                 bindings: vec![buffer(0, 0), buffer(1, 1), bytes(2, shape(WORDS, CHUNK))],
                 grid: Grid::groups_of_256(GROUPS as u64),
             },
             Dispatch {
-                blits: Vec::new(),
                 function: "reduce_sum".to_owned(),
-                linked: Vec::new(),
                 constants: Vec::new(),
                 bindings: vec![buffer(0, 1), buffer(1, 2), bytes(2, shape(GROUPS, GROUPS))],
                 grid: Grid::groups_of_256(1),
@@ -1031,7 +1062,6 @@ fn simd_reduce() -> Plan {
         ],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1061,9 +1091,7 @@ fn simd_float_plan(name: &str, function: &str, input: &[f32], output: Vec<u32>) 
         library: Source::Authored,
         buffers: vec![private(float_bytes(input)), unset(4 * output.len() as u64)],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: function.to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![buffer(0, 0), buffer(1, 1)],
             grid: Grid::groups_of_256((SIMD_FLOAT_THREADS / 256) as u64),
@@ -1074,7 +1102,6 @@ fn simd_float_plan(name: &str, function: &str, input: &[f32], output: Vec<u32>) 
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1163,9 +1190,7 @@ fn image_filter() -> Plan {
         library: Source::Authored,
         buffers: vec![private(float_bytes(&input)), unset(4 * input.len() as u64)],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "binomial3x3".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![buffer(0, 0), buffer(1, 1), bytes(2, size)],
             grid: Grid::Threads {
@@ -1179,7 +1204,6 @@ fn image_filter() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1205,9 +1229,7 @@ fn row_cells() -> Plan {
     let width = word_bytes(&[WIDTH as u32]);
     let height = word_bytes(&[HEIGHT as u32]);
     let dispatch = |per_group: [u64; 3]| Dispatch {
-        blits: Vec::new(),
         function: "row_cells".to_owned(),
-        linked: Vec::new(),
         constants: Vec::new(),
         bindings: vec![
             buffer(0, 0),
@@ -1238,7 +1260,6 @@ fn row_cells() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1265,9 +1286,7 @@ fn dispatch_chain() -> Plan {
         .map(|step| {
             let set_bytes = bytes(1, increment(step).to_le_bytes().to_vec());
             Dispatch {
-                blits: Vec::new(),
                 function: "lcg_step".to_owned(),
-                linked: Vec::new(),
                 constants: Vec::new(),
                 bindings: match step {
                     0 => vec![buffer(0, 0), set_bytes],
@@ -1288,7 +1307,6 @@ fn dispatch_chain() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1402,9 +1420,7 @@ fn lcg_frame(
         })
         .collect();
     let dispatch = Dispatch {
-        blits: Vec::new(),
         function: "lcg_step".to_owned(),
-        linked: Vec::new(),
         constants: Vec::new(),
         bindings: vec![buffer(0, 0), buffer(1, 1)],
         grid: Grid::groups_of_256(1),
@@ -1428,7 +1444,6 @@ fn lcg_frame(
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: Some(per),
         per_encoder,
         commit_to_complete: false,
@@ -1457,9 +1472,7 @@ fn wide_bindings() -> Plan {
     let mut buffers: Vec<BufferPlan> = inputs.iter().map(|w| private(word_bytes(w))).collect();
     buffers.push(unset(4 * WORDS as u64));
     let dispatch = Dispatch {
-        blits: Vec::new(),
         function: "wide_bindings".to_owned(),
-        linked: Vec::new(),
         constants: Vec::new(),
         bindings: (0..=INPUTS).map(|k| buffer(k as u32, k)).collect(),
         grid: Grid::groups_of_256(1),
@@ -1475,7 +1488,6 @@ fn wide_bindings() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1502,9 +1514,7 @@ fn waves() -> Plan {
         library: Source::Authored,
         buffers: vec![unset(4 * THREADS), private(word_bytes(&[BASE, 0, 0, 0]))],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "wave_store".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![buffer(0, 0), buffer(1, 1)],
             grid: Grid::Threadgroups {
@@ -1518,7 +1528,6 @@ fn waves() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1553,9 +1562,7 @@ fn vote_loop() -> Plan {
         library: Source::Authored,
         buffers: vec![private(word_bytes(&steps)), unset(8 * u64::from(THREADS))],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "vote_loop".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![buffer(0, 0), buffer(1, 1)],
             grid: Grid::Threadgroups {
@@ -1569,7 +1576,6 @@ fn vote_loop() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1662,9 +1668,7 @@ fn row_tail(name: &str, w: u32, storage: Storage, scale: u32) -> Plan {
             },
         ],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "row_tail".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![
                 buffer(0, 0),
@@ -1682,7 +1686,6 @@ fn row_tail(name: &str, w: u32, storage: Storage, scale: u32) -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1735,9 +1738,7 @@ fn constant_reads(name: &str, storage: Storage, modified: Option<Range<u64>>) ->
             unset(4 * u64::from(THREADS)),
         ],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "constant_reads".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![buffer(0, 0), buffer(1, 1)],
             grid: Grid::Threadgroups {
@@ -1751,7 +1752,6 @@ fn constant_reads(name: &str, storage: Storage, modified: Option<Range<u64>>) ->
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1786,9 +1786,7 @@ fn narrow_ints() -> Plan {
         library: Source::Authored,
         buffers: vec![unset(4 * u64::from(THREADS))],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "narrow_mix".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![buffer(0, 0), bytes(1, ROUNDS.to_le_bytes().to_vec())],
             grid: Grid::groups_of_256(u64::from(THREADS) / 256),
@@ -1799,7 +1797,6 @@ fn narrow_ints() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1841,9 +1838,7 @@ fn zero_products() -> Plan {
         library: Source::Authored,
         buffers: vec![unset(16 * u64::from(THREADS))],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "signed_zero_products".to_owned(),
-            linked: Vec::new(),
             constants: vec![float(0, 0.0), float(1, -0.0)],
             bindings: vec![buffer(0, 0), bytes(1, ROUNDS.to_le_bytes().to_vec())],
             grid: Grid::groups_of_256(u64::from(THREADS) / 256),
@@ -1859,7 +1854,6 @@ fn zero_products() -> Plan {
         }],
         textures: Vec::new(),
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1917,19 +1911,17 @@ fn texel_grid(side: u32) -> Grid {
 }
 
 /// A sampling workload's plan: `function` from a `from`-sided texture of `source` texels into a
-/// `to`-sided one, which must then hold `expected`.
+/// `to`-sided one, which must then hold `expected`; `sampler` where it reads through a sampler
+/// state.
 fn sampling_plan(
     name: &str,
     function: &str,
     (from, source): (u32, Vec<f32>),
     (to, expected): (u32, Vec<f32>),
-    sampler: Option<Filter>,
+    sampler: bool,
 ) -> Plan {
     let mut bindings = vec![texture(0, 0), texture(1, 1)];
-    bindings.extend(sampler.map(|filter| Binding::Sampler {
-        index: 0,
-        sampler: SamplerPlan::clamped(filter),
-    }));
+    bindings.extend(sampler.then_some(Binding::Sampler { index: 0 }));
     Plan {
         name: name.to_owned(),
         library: Source::Authored,
@@ -1939,9 +1931,7 @@ fn sampling_plan(
             TexturePlan::rgba16_float(to, to, None),
         ],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: function.to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings,
             grid: texel_grid(to),
@@ -1954,7 +1944,6 @@ fn sampling_plan(
                 tolerance: TEXEL_TOLERANCE,
             },
         }],
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -1984,7 +1973,7 @@ fn sampling() -> Plan {
         "sample_down",
         (SIDE, source),
         (half, expected),
-        Some(Filter::Linear),
+        true,
     )
 }
 
@@ -2020,7 +2009,7 @@ fn constexpr_sampling() -> Plan {
         "sample_up",
         (SIDE, source),
         (double, expected),
-        None,
+        false,
     )
 }
 
@@ -2068,13 +2057,7 @@ fn deep_sampling(name: &str, [x, y, z]: [u32; 3], per_group: [u32; 3], distinct:
         true => "sample_down_distinct",
         false => "sample_down_layers",
     };
-    let mut plan = sampling_plan(
-        name,
-        function,
-        (16, Vec::new()),
-        (16, expected),
-        Some(Filter::Linear),
-    );
+    let mut plan = sampling_plan(name, function, (16, Vec::new()), (16, expected), true);
     plan.textures = vec![
         TexturePlan::rgba16_float(side, side * layers, Some(source)),
         TexturePlan::rgba16_float(t, t * z, Some(vec![0.0; 4 * (t * t * z) as usize])),
@@ -2176,9 +2159,7 @@ fn read_write_plan(
         library: Source::Authored,
         buffers: Vec::new(),
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: function.to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: (0..textures.len())
                 .map(|index| texture(index as u32, index))
@@ -2194,7 +2175,6 @@ fn read_write_plan(
                 tolerance: 0.0,
             },
         }],
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -2278,9 +2258,7 @@ fn rw_fragment() -> Plan {
         library: Source::Authored,
         buffers: Vec::new(),
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "rw_fullscreen".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![texture(0, 0)],
             grid: Grid::Draw {
@@ -2293,7 +2271,6 @@ fn rw_fragment() -> Plan {
         expect: Vec::new(),
         textures: vec![image, target],
         expect_textures: vec![exact(0, mapped), exact(1, texels)],
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -2317,9 +2294,7 @@ fn texture_read() -> Plan {
         buffers: vec![unset(16 * u64::from(SIDE) * u64::from(SIDE))],
         textures: vec![TexturePlan::rgba16_float(SIDE, SIDE, Some(texels))],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "texels_out".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![texture(0, 0), buffer(0, 0), bytes(1, word_bytes(&[SIDE]))],
             grid: texel_grid(SIDE),
@@ -2329,7 +2304,6 @@ fn texture_read() -> Plan {
             values: Values::Words(stored),
         }],
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -2350,13 +2324,11 @@ fn texel_buffer(pixel_format: PixelFormat, usage: TextureUsage) -> TexturePlan {
         pixel_format,
         width: TEXEL_BUFFER_TEXELS,
         height: 1,
-        array_length: 1,
         sample_count: 1,
         usage,
         storage: Storage::Private,
         source: TextureSource::Buffer { buffer: 0 },
         texels: None,
-        bytes: None,
     }
 }
 
@@ -2409,9 +2381,7 @@ fn texel_buffer_write(name: &str, pixel_format: PixelFormat, stored: Vec<u32>) -
         buffers: vec![unset(u64::from(TEXEL_BUFFER_TEXELS) * u64::from(bytes))],
         textures: vec![texel_buffer(pixel_format, TextureUsage::SHADER_WRITE)],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: "texel_buffer_write".to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![texture(0, 0)],
             grid: Grid::groups_of_256(u64::from(TEXEL_BUFFER_TEXELS / 256)),
@@ -2421,7 +2391,6 @@ fn texel_buffer_write(name: &str, pixel_format: PixelFormat, stored: Vec<u32>) -
             values: Values::Words(stored),
         }],
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,
@@ -2586,9 +2555,7 @@ fn texel_buffer_read(name: &str, pixel_format: PixelFormat, reach: Reach) -> Pla
         ],
         textures: vec![texel_buffer(pixel_format, TextureUsage::SHADER_READ)],
         dispatches: vec![Dispatch {
-            blits: Vec::new(),
             function: function.to_owned(),
-            linked: Vec::new(),
             constants: Vec::new(),
             bindings: vec![source, buffer(0, 1)],
             grid: Grid::groups_of_256(u64::from(TEXEL_BUFFER_TEXELS / 16 / 256)),
@@ -2601,7 +2568,6 @@ fn texel_buffer_read(name: &str, pixel_format: PixelFormat, reach: Reach) -> Pla
             },
         }],
         expect_textures: Vec::new(),
-        outputs: Vec::new(),
         per_command_buffer: None,
         per_encoder: None,
         commit_to_complete: false,

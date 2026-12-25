@@ -1,36 +1,37 @@
-//! A state's own content holds no map of extended-range textures (`Kinds::maps`,
-//! `LoweringInputs::no_extended_slots`, `LoweringInputs::no_extended_handles`) until the device's
-//! first texture whose codes need the map, under a device cfg on every device of the cfg's kind:
+//! A state's own content holds the map of extended-range textures (`Kinds::maps`; without it
+//! `LoweringInputs::no_extended_slots` and `LoweringInputs::no_extended_handles`) where a texture
+//! whose codes need it lives as the state is made, under a device cfg on every device of the cfg's
+//! kind:
 //!
-//! - what sets it: a texture or view of `BGRA10_XR` or `BGR10_XR` that shaders may read through an
+//! - what is one: a texture or view of `BGRA10_XR` or `BGR10_XR` that shaders may read through an
 //!   index, and none of render-target usage alone, with no index, of `BGR10_XR_sRGB` or held in
 //!   two planes;
 //! - a state made before it takes its second content at its first draw or dispatch that binds one
 //!   at a slot, or that may reach one through a handle while one lives, or in a `finish_pipeline`
-//!   after the texture's making, once, whichever thread comes first, and one made after it takes
-//!   none;
+//!   after the texture's making, once, whichever thread comes first, and one made while one lives
+//!   takes none;
+//! - one a `finish_pipeline` still makes as the device's last handle goes is its state's alone, so
+//!   the device ends with the state;
 //! - every route reads Metal's values: a kernel's slot, a fragment and a vertex function's, a
 //!   texture bound between two draws of an encoder, an argument buffer, functions the consumer
 //!   compiled, a state for indirect command buffers and a pass that lacks one of the state's
 //!   colours.
-//!
-//! `llvm-as` assembles the functions; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::counters::Gauge;
-    use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::command::on_device::{each_device, PATIENCE};
     use crate::tests::draw::on_device::{
-        descriptor, examples, library, pass, read, run, state, target, Buffers, SIDE,
+        descriptor, examples, library, pass, read, state, target, Buffers, SIDE,
     };
     use crate::tests::extended_range::on_device::{
         filled, texel, Readers, LANES, LANES_TEXEL, SRGB,
     };
-    use crate::tests::labels::Label;
     use crate::{
-        ColorAttachmentDescriptor, Device, DeviceOptions, FunctionDescriptor, IndexClass, Metrics,
-        PixelFormat, PrimitiveType, RenderPipelineDescriptor, RenderPipelineState, ScissorRect,
-        StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
+        ColorAttachmentDescriptor, Device, DeviceOptions, FunctionDescriptor, Gauges, IndexClass,
+        Metrics, PixelFormat, PrimitiveType, RenderPipelineDescriptor, RenderPipelineState,
+        ScissorRect, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan_devtools::fixtures_dir;
     use std::sync::Barrier;
@@ -59,9 +60,10 @@ mod on_device {
         ]
     }
 
-    /// Whether a state made now holds the map, over a device of its own for each first texture.
+    /// Whether a state made now holds the map, over a device of its own for each kind of texture:
+    /// it does while one whose codes need the map lives, and no longer once the last one went.
     #[test]
-    fn the_first_texture_of_codes_a_slot_maps_sets_every_later_states_content() {
+    fn a_state_holds_the_map_where_a_texture_of_codes_lives_as_it_is_made() {
         let instance = crate::tests::validation::instance(&[]);
         for (name, physical) in crate::tests::devices_of_the_cfgs_kind(&instance) {
             for case in ["BGRA10_XR", "BGR10_XR", "a view", "a view of two planes"] {
@@ -103,7 +105,7 @@ mod on_device {
                     assert!(!holds(), "{what}: the base alone");
                     base.new_texture_view(LINEAR, TextureType::Type2D, 0..1, 0..1, Some(6))
                 });
-                match view {
+                match &view {
                     // A two-plane texture has no view in one of its planes' formats.
                     Some(Err(error)) if case == "a view of two planes" => {
                         println!("{what}: refused: {error}");
@@ -112,7 +114,8 @@ mod on_device {
                     Some(Err(error)) => panic!("{what}: {error}"),
                     Some(Ok(_)) | None => assert!(holds(), "{what}"),
                 }
-                drop(base);
+                drop((view, base));
+                assert!(!holds(), "{what}: none lives any more");
             }
         }
     }
@@ -123,10 +126,8 @@ mod on_device {
     /// contents once more when none lives. Readers made after it make none.
     #[test]
     fn a_state_made_before_the_first_such_texture_takes_its_second_content_at_its_first_draw() {
-        let Some(libraries) = Readers::libraries() else {
-            return;
-        };
-        each_device(Label::ExtendedContentsAtEncode, |name, _, device| {
+        let libraries = Readers::libraries();
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 2).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
             let metrics = || device.counters().metrics();
@@ -176,10 +177,8 @@ mod on_device {
     /// the reads that then need them make and wait for nothing.
     #[test]
     fn a_second_finish_makes_the_content_ahead_of_the_first_draw() {
-        let Some(libraries) = Readers::libraries() else {
-            return;
-        };
-        each_device(Label::ExtendedContentsFinished, |name, _, device| {
+        let libraries = Readers::libraries();
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 2).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
             let metrics = || device.counters().metrics();
@@ -240,14 +239,55 @@ mod on_device {
         });
     }
 
+    /// States outlive every handle of the device while a `finish_pipeline` of each, which found a
+    /// `BGR10_XR` texture alive, still makes the state's second content. The test gives that order
+    /// by the count of such textures, raised once the device is torn down: the device's map keeps
+    /// none of the contents, and the device goes with the last state.
+    #[test]
+    fn contents_made_after_the_teardown_go_with_their_states() {
+        let libraries = Readers::libraries();
+        each_device(|name, instance, device| {
+            let counters = device.counters();
+            let (kernels, draws) = {
+                let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
+                let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
+                let readers = Readers::new(name, &device, &libraries, false);
+                let Readers { kernels, draws, .. } = readers;
+                (kernels, draws)
+            };
+            assert_eq!(device.handles(), 1, "{name}: the test's");
+            let before = counters.metrics();
+            drop(device);
+            counters.rise(Gauge::CodedTextures);
+            for kernel in &kernels {
+                kernel.finish_pipeline().expect("finished");
+            }
+            for draw in &draws {
+                draw.finish_pipeline().expect("finished");
+            }
+            counters.fall(Gauge::CodedTextures);
+            let after = counters.metrics();
+            assert_eq!(made(&before, &after), [4, 0], "{name}: one a state");
+            assert_eq!(
+                counters.gauges().kernel_entries,
+                0,
+                "{name}: kept past the teardown, each holding the device"
+            );
+            drop((kernels, draws));
+            assert!(
+                instance.wait_until_devices_torn_down(PATIENCE),
+                "{name}: gone with its last state"
+            );
+            assert_eq!(counters.gauges(), Gauges::default(), "{name}");
+        });
+    }
+
     /// Two threads whose first reads of the first `BGR10_XR` texture come at once make each
     /// state's second content once between them, and both read Metal's values.
     #[test]
     fn two_threads_that_first_need_the_content_at_once_make_it_once() {
-        let Some(libraries) = Readers::libraries() else {
-            return;
-        };
-        each_device(Label::ExtendedContentsAtOnce, |name, _, device| {
+        let libraries = Readers::libraries();
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 1).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
             let readers = Readers::new(name, &device, &libraries, false);
@@ -262,7 +302,7 @@ mod on_device {
                         for answer in &encoded.answers {
                             assert!(answer.is_ok(), "{name}: {answer:?}");
                         }
-                        run(name, &encoded.command_buffer);
+                        ran(name, &encoded.command_buffer);
                     });
                 }
             });
@@ -319,7 +359,7 @@ mod on_device {
             step(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
         }
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         let texels = read(&color, 16);
         std::array::from_fn(|x| {
             std::array::from_fn(|c| {
@@ -336,13 +376,11 @@ mod on_device {
     /// the consumer compiled, which hold it too.
     #[test]
     fn every_route_to_a_slot_reads_the_first_such_texture_as_metal_does() {
-        let (Some(examples), Some(direct), Some(libraries)) = (
+        let (examples, direct, libraries) = (
             examples(),
             library(&fixtures_dir().join("examples/icb_direct_arguments.ll")),
             Readers::libraries(),
-        ) else {
-            return;
-        };
+        );
         let fragment = descriptor(&examples, "first_texel_fragment", FLOAT);
         let mut vertex = RenderPipelineDescriptor::new(function(&direct, "texture_vertex"));
         vertex.fragment = Some(function(&direct, "plain_fragment"));
@@ -358,7 +396,7 @@ mod on_device {
             ("a pass that lacks a colour", &lacking, false, 0),
             ("a state for command buffers", &commands, false, 0),
         ];
-        each_device(Label::ExtendedContentsRoutes, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = device.grant_indices(IndexClass::Texture, 1, 2).unwrap();
             let _samplers = device.grant_indices(IndexClass::Sampler, 1, 2).unwrap();
             let states = cases.map(|(_, d, _, _)| state(name, &device, d));

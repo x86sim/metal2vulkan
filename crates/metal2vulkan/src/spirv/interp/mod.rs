@@ -1,7 +1,7 @@
-//! CPU SPIR-V interpreter for L2 tests; never on a product path.
+//! CPU SPIR-V interpreter for the crate's tests; never on a product path.
 //!
 //! [`run`] executes the compute entry point of a finished [`TypedModule`] (before serialization)
-//! over a dispatch grid, with byte-array memory for every storage class the new core uses in
+//! over a dispatch grid, with byte-array memory for every storage class the translator uses in
 //! compute: `Function`, `Private`, `Input` (the compute builtins), `Workgroup`, `StorageBuffer`,
 //! `Uniform`, `PushConstant`, and `PhysicalStorageBuffer`. It is a test oracle, so it is strict
 //! where GPUs are silent: every behavior Vulkan leaves undefined that a test could depend on is a
@@ -379,6 +379,46 @@ pub struct Resources {
     /// constant without an entry takes its default; an entry for a key the module does not
     /// declare is ignored, as in Vulkan.
     pub spec: BTreeMap<SpecKey, u64>,
+}
+
+/// The push bytes `push` with the size word of each texture slot `m` reads one of
+/// (`PushField::TextureSize`), where the caller left it 0: that of the image at the element of
+/// `images` the slot's pushed resource ID names, as a runtime pushes the texture's; 0 where none is
+/// there and for nil. Images of two sizes at that element, each of an array of its own, are the
+/// caller's to tell apart: it pushes the word.
+fn size_push(m: &TypedModule, images: &[Image], mut push: Vec<u8>) -> Vec<u8> {
+    use crate::pipeline::sym::{HandleClass, PushField, ResourceKind};
+    let at = |field| {
+        let member = m.push_members().iter().find(|member| member.field == field);
+        member.map(|member| member.offset as usize)
+    };
+    for member in m.push_members() {
+        let PushField::TextureSize(slot) = member.field else {
+            continue;
+        };
+        let id = at(PushField::SlotGuestBase(slot))
+            .and_then(|at| push.get(at..at + 8))
+            .map_or(0, |id| {
+                id.iter().rev().fold(0, |id, b| id << 8 | u64::from(*b))
+            });
+        let at = member.offset as usize;
+        if push.len() < at + 4 {
+            push.resize(at + 4, 0);
+        }
+        if id == 0 || push[at..at + 4] != [0; 4] {
+            continue;
+        }
+        let mut sizes = (images.iter())
+            .filter(|image| {
+                let held = matches!(image.slot.kind, ResourceKind::Heap(HandleClass::Image(_)));
+                held && image.element == id as u32
+            })
+            .map(|image| image.extent[0] | image.extent[1] << 16);
+        let size = sizes.next().unwrap_or(0);
+        assert!(sizes.all(|s| s == size), "{slot:?}: a size word to push");
+        push[at..at + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    push
 }
 
 /// The push bytes `push` with the floor's tail word, which a runtime pushes zero, zeroed.

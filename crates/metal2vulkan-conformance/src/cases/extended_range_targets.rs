@@ -294,24 +294,23 @@ pub(super) fn half_bytes() -> Vec<u8> {
 ///
 /// A `BGRA10_XR` blend that reads the destination's alpha or color in a factor, or subtracts the
 /// source from the destination, runs in the fragment function too, on the destination it reads,
-/// and announces the same three.
+/// and announces the same three. So does a `BGR10_XR` blend with a destination color factor or a
+/// reverse subtraction. One whose destination's factor is the saturated source alpha, zero over a
+/// destination alpha of one, runs there from the source alone and announces the blend's note only.
 ///
 /// A blend the family does not draw is a panic here, so a new one is classified before it is
 /// recorded. Every texel still compares exactly: a difference is the gap the notes describe.
 pub(super) fn blend_notices(format: PixelFormat, blend: Option<&Blend>) -> Vec<Allowance> {
     use metal2vulkan::metal::BlendFactor as F;
-    let reads = |factor| {
-        matches!(
-            factor,
-            F::DestinationAlpha
-                | F::OneMinusDestinationAlpha
-                | F::DestinationColor
-                | F::OneMinusDestinationColor
-                | F::SourceAlphaSaturated
-        )
+    let reads = |factor| match factor {
+        F::DestinationColor | F::OneMinusDestinationColor => true,
+        F::DestinationAlpha | F::OneMinusDestinationAlpha | F::SourceAlphaSaturated => {
+            format == PixelFormat::BGRA10XR
+        }
+        _ => false,
     };
     let destination = |blend: &Blend| {
-        format == PixelFormat::BGRA10XR
+        matches!(format, PixelFormat::BGR10XR | PixelFormat::BGRA10XR)
             && (reads(blend.source_rgb)
                 || reads(blend.destination_rgb)
                 || blend.rgb == BlendOperation::ReverseSubtract)
@@ -328,6 +327,7 @@ pub(super) fn blend_notices(format: PixelFormat, blend: Option<&Blend>) -> Vec<A
         _ if destination(blend) => false,
         (F::One, F::Zero) => return Vec::new(),
         (F::SourceAlpha, F::OneMinusSourceAlpha) | (F::Zero, F::One) => false,
+        (F::One, F::SourceAlphaSaturated) if format == PixelFormat::BGR10XR => false,
         (F::One, F::One) | (F::One, F::OneMinusSourceAlpha) => true,
         // `BGR10_XR`'s blends of a destination factor of the source's color: through a second
         // output, whose factor Vulkan clamps to the unit range, outside the window.
@@ -388,24 +388,14 @@ pub(super) fn codes_and_padding(stored: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// one byte a texel of a target of `size`, a row of the layout per row of texels.
 pub(super) fn padding_layout(size: [u32; 2]) -> ByteLayout {
     let [width, height] = size;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [width, height, 1],
-        },
-        element: Element::U8,
-        row_offset: 0,
-        row_elements: width,
-        row_pitch: width,
-        rows: height,
-        image_pitch: width * height,
-        images: 1,
-        gaps: Gaps::Ignored,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [width, height],
+        Element::U8,
+        width,
+        width,
+        Gaps::Ignored,
+    )
 }
 
 /// The buffer the fills read their extent from: the row's width and the samples of a pixel, as the
@@ -552,44 +542,21 @@ pub(super) const FORMATS: [Format; 6] = [
 /// a diff names the texel by its position and prints the code it stored.
 pub(super) fn texel_layout(format: &Format, size: [u32; 2]) -> ByteLayout {
     let pitch = size[0] * format.texel;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [size[0], size[1], 1],
-        },
-        element: format.word,
-        row_offset: 0,
-        row_elements: size[0] * format.words,
-        row_pitch: pitch,
-        rows: size[1],
-        image_pitch: pitch * size[1],
-        images: 1,
-        // The rows are packed, so the sites cover every byte and there is no gap.
-        gaps: Gaps::Ignored,
-    }
+    // The rows are packed, so the sites cover every byte and there is no gap.
+    ByteLayout::image(
+        Aspect::Color,
+        [size[0], size[1]],
+        format.word,
+        size[0] * format.words,
+        pitch,
+        Gaps::Ignored,
+    )
 }
 
 /// The layout a `float4` read-back of `rows` rows of `per_row` texels is read under.
 pub(super) fn read_layout(per_row: u32, rows: u32) -> ByteLayout {
     let pitch = per_row * READ_BYTES;
-    ByteLayout {
-        region: Region::Buffer {
-            offset: 0,
-            length: u64::from(pitch) * u64::from(rows),
-        },
-        element: Element::F32,
-        row_offset: 0,
-        row_elements: per_row * 4,
-        row_pitch: pitch,
-        rows,
-        image_pitch: pitch * rows,
-        images: 1,
-        gaps: Gaps::Ignored,
-    }
+    ByteLayout::rows(rows, Element::F32, per_row * 4, pitch, Gaps::Ignored)
 }
 
 /// The two fixtures, under the entry points a case runs.
@@ -604,13 +571,7 @@ pub(super) fn shader_refs(
 ) -> Result<Vec<ShaderRef>, String> {
     let mut shaders = Vec::new();
     for entry in entries {
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{name}{extension}"),
-                entry: (*entry).to_owned(),
-                source_sha256: crate::sha256_hex(fixture(name, entry).text(extension)?.as_bytes()),
-            });
-        }
+        shaders.extend(fixture(name, entry).shaders(&[(*entry)])?);
     }
     Ok(shaders)
 }
@@ -778,10 +739,7 @@ impl Case for TargetDraw {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = [Some(ColorState::new(self.format.format))];
         let pipeline = made(
             sites,
@@ -843,10 +801,7 @@ impl Case for TargetDraw {
         }
 
         // A two-plane target: Metal copies none, so the answer is what Metal's own kernel reads.
-        let planes = fixture(PLANES, READ_FLOAT)
-            .loaded()
-            .map_err(|why| not_read("library/planes", why))?;
-        let plane_library = made(sites, "library/planes", side.library(&planes.source()))?;
+        let plane_library = fixture(PLANES, READ_FLOAT).library(side, sites, "library/planes")?;
         let read = made(
             sites,
             "pipeline/read",
@@ -934,10 +889,7 @@ impl Case for ClearTexels {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let planes = fixture(PLANES, READ_FLOAT)
-            .loaded()
-            .map_err(|why| not_read("library/planes", why))?;
-        let library = made(sites, "library/planes", side.library(&planes.source()))?;
+        let library = fixture(PLANES, READ_FLOAT).library(side, sites, "library/planes")?;
         let read = made(
             sites,
             "pipeline/read",
@@ -1194,10 +1146,7 @@ impl Case for ClearRoutes {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = [
             Some(ColorState::new(OTHER)),
             Some(ColorState::new(self.format.format)),

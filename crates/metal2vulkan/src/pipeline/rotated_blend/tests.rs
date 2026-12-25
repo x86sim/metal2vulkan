@@ -2,13 +2,11 @@
 //! channel by channel, and Vulkan's of the image holding it rotated, under the chosen state and
 //! second output.
 
-use std::path::Path;
-
 use super::*;
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::Needs;
 use crate::metal::PixelFormat;
-use crate::pipeline::testing::profile;
+use crate::pipeline::testing::{description, moltenvk, profile};
 
 /// One texel's four channels.
 type Texel = [f64; 4];
@@ -188,10 +186,6 @@ fn attachment(
     a
 }
 
-fn moltenvk() -> DeviceProfile {
-    profile("moltenvk-m3").expect("profile")
-}
-
 /// Every pair of Metal's color factors, under alpha factors that read nothing, the source's or
 /// destination's alpha, or the second output's, and each operation: every blend admitted stores
 /// Metal's, and every refusal is `NotImplemented(Format)`.
@@ -231,7 +225,7 @@ fn every_admitted_blend_stores_metals_rotated() {
                             Err(e) => {
                                 assert_eq!(
                                     e,
-                                    Unsupported::not_implemented(Feature::Format).into(),
+                                    Unsupported::format_use(FormatCause::RotatedBlend).into(),
                                     "{a:?}"
                                 );
                                 refused += 1;
@@ -374,7 +368,7 @@ fn blends_no_factor_gives_are_refused_typed() {
     ] {
         assert_eq!(
             rotated_blend(&a, &p),
-            Err(Unsupported::not_implemented(Feature::Format).into()),
+            Err(Unsupported::format_use(FormatCause::RotatedBlend).into()),
             "{a:?}"
         );
     }
@@ -386,10 +380,7 @@ fn blends_no_factor_gives_are_refused_typed() {
 fn a_second_output_needs_dual_source_blending() {
     use BlendFactor as F;
     use BlendOperation as O;
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let mut desc = description("moltenvk-m3").expect("description");
     assert!(desc.features.remove(&VkFeature::DualSrcBlend));
     let p = Device::from_queries(desc)
         .expect("device")
@@ -589,4 +580,33 @@ fn an_alpha_in_red_blend_stores_metals_alpha() {
     off.pixel_format = PixelFormat::A8Unorm;
     off.blending_enabled = false;
     assert_eq!(alpha_in_red_blend(&off, &p), Ok(None));
+}
+
+/// Metal 4's placeholders in an `A8Unorm` attachment's blend are their slots' defaults there too: a
+/// source factor of one, a destination factor of zero, added.
+#[test]
+fn an_alpha_in_red_blend_takes_metal_4s_placeholders_as_their_defaults() {
+    use BlendFactor as F;
+    use BlendOperation as O;
+    let p = moltenvk();
+    let blend = |alpha| {
+        let mut a = attachment((F::One, F::Zero, O::Add), alpha);
+        a.pixel_format = PixelFormat::A8Unorm;
+        alpha_in_red_blend(&a, &p)
+    };
+    for (held, meant) in [
+        ((F::Unspecialized, F::One, O::Max), (F::One, F::One, O::Max)),
+        (
+            (F::SourceAlpha, F::Unspecialized, O::Subtract),
+            (F::SourceAlpha, F::Zero, O::Subtract),
+        ),
+        (
+            (F::One, F::OneMinusSourceAlpha, O::Unspecialized),
+            (F::One, F::OneMinusSourceAlpha, O::Add),
+        ),
+    ] {
+        let want = blend(meant).expect("a blend");
+        assert!(want.is_some());
+        assert_eq!(blend(held), Ok(want), "{held:?}");
+    }
 }

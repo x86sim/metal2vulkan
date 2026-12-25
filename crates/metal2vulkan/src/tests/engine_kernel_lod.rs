@@ -8,16 +8,14 @@
 //! sixty-fourths of its `half` clamp. No query asks the device (`OpImageQueryLod`). A depth
 //! texture's query was not measured and is refused.
 //!
-//! The values are checked by the fixture's authored cases on Metal; here the structure. `llvm-as`
-//! assembles the fixture; without it the tests skip visibly.
+//! The values are checked by the fixture's authored cases on Metal; here the structure.
 
-use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkFeature;
 use crate::error::{Capability, Error, Feature, Needs};
 use crate::library::FunctionArtifact;
 use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, profile, AssembleError,
+    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, moltenvk, profile, uses,
 };
 use crate::spirv::testing::committed_profiles;
 
@@ -36,19 +34,8 @@ const KERNELS: [&str; 11] = [
     "lod_cube_linear_clamp",
 ];
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("rfs_kernel_lod.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected rfs_kernel_lod: {why}"),
-    }
-}
-
-fn m3() -> DeviceProfile {
-    profile("moltenvk-m3").expect("profile")
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("rfs_kernel_lod.ll"))
 }
 
 /// The profiles the runtime sampler's query is checked on.
@@ -90,13 +77,9 @@ fn has_constant(a: &FunctionArtifact, bits: u32) -> bool {
         .any(|(o, at)| *o == OP_CONSTANT && w[*at] >> 16 == 4 && w[at + 3] == bits)
 }
 
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
-}
-
-const OP_CONSTANT: u16 = 43;
-const OP_IMAGE_QUERY_LOD: u16 = 105;
-const OP_IMAGE_QUERY_LEVELS: u16 = 106;
+const OP_CONSTANT: u16 = crate::spv::Op::Constant as u16;
+const OP_IMAGE_QUERY_LOD: u16 = crate::spv::Op::ImageQueryLod as u16;
+const OP_IMAGE_QUERY_LEVELS: u16 = crate::spv::Op::ImageQueryLevels as u16;
 
 /// Every kernel compiles and passes L3 on every committed profile, and the vertex function where
 /// the profile lets a vertex function store (it writes its levels to a buffer; elsewhere it is
@@ -104,9 +87,7 @@ const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 /// profile.
 #[test]
 fn every_query_compiles_and_a_depth_query_is_refused_on_every_profile() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     for (stem, p) in committed_profiles().expect("profiles") {
         for entry in KERNELS {
             let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{entry} on {stem}: {e}"));
@@ -148,10 +129,8 @@ fn every_query_compiles_and_a_depth_query_is_refused_on_every_profile() {
 /// a mip filter or a clamp it is 0, and no level count is queried.
 #[test]
 fn a_constexpr_samplers_query_is_its_minimum_level() {
-    let Some(bc) = fixture() else {
-        return;
-    };
-    let p = m3();
+    let bc = fixture();
+    let p = moltenvk();
     for (entry, level) in [
         ("lod_2d_linear_clamp", Some(19.0 / 64.0)),
         ("lod_2d_nearest_clamp", Some(3.0)),
@@ -179,9 +158,7 @@ fn a_constexpr_samplers_query_is_its_minimum_level() {
 /// count, and asks the device for no level of detail.
 #[test]
 fn a_runtime_samplers_query_reads_its_pushed_word() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     for stem in QUERY_PROFILES {
         let p = profile(stem).unwrap_or_else(|e| panic!("{stem}: {e}"));
         for (entry, stage) in RUNTIME_SAMPLER_ENTRIES {

@@ -7,28 +7,26 @@
 //! into the image's shadow what it reads, all its texture reaches.
 //!
 //! The functions are the owned fixture `engine/var_reads`: `var_probe_read` reads its texture at
-//! the texel its buffer names and hands what it read to `var_seen_own`, which writes the colour
-//! its buffer names to colour 0, what the vertex function read to colour 1 and its own read of
-//! its texture, at the fragment's own pixel, to colour 2; `var_rect` with `var_solid` draws a
-//! rectangle of one colour. `engine/var_slot_reads` holds the same functions with the vertex
-//! function's read at texture slot 4 (`vsr_probe_read`) and the fragment function reading slot 0
-//! at the vertex function's texel (`vsr_seen_both`). `llvm-as` assembles them; without it the
-//! tests skip visibly.
+//! the texel its buffer names and hands what it read to `var_seen_own`, which writes the colour its
+//! buffer names to colour 0, what the vertex function read to colour 1 and its own read of its
+//! texture, at the fragment's own pixel, to colour 2; `var_rect` with `var_solid` draws a rectangle
+//! of one colour. `engine/var_slot_reads` holds the same functions with the vertex function's read
+//! at texture slot 4 (`vsr_probe_read`) and the fragment function reading slot 0 at the vertex
+//! function's texel (`vsr_seen_both`).
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::blit::on_device::settled;
-    use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::{each_device, each_device_and_without, ran, Without};
     use crate::tests::draw::on_device::{
-        floats, library, pass, read, readable, run, state, target, texels, Buffers, SIDE,
+        floats, library, pass, put, read, readable, state, target, texels, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
         ColorAttachmentDescriptor, Error, FunctionDescriptor, IndexBuffer, IndexClass, IndexType,
-        LoadAction, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
-        RenderPipelineDescriptor, ScissorRect, StageSource, StorageMode, StoreAction, Texture,
-        TextureDescriptor, TextureType, TextureUsage,
+        LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor,
+        ScissorRect, StageSource, StorageMode, StoreAction, Texture, TextureDescriptor,
+        TextureType, TextureUsage,
     };
     use metal2vulkan::metal::ColorWriteMask;
     use metal2vulkan_devtools::{engine_dir, fixtures_dir};
@@ -71,22 +69,9 @@ mod on_device {
     }
 
     /// `texture` filled with `color`.
-    fn filled(name: &str, texture: &Texture, color: [f32; 4]) {
+    fn filled(texture: &Texture, color: [f32; 4]) {
         let bytes = texels(|_, _| color);
-        let row = u64::from(SIDE * 4);
-        let whole = Region {
-            origin: [0; 3],
-            size: [SIDE, SIDE, 1],
-        };
-        (texture.replace_region(
-            whole,
-            0,
-            0,
-            crate::HostBytes::from(&bytes[..]),
-            row,
-            row * u64::from(SIDE),
-        ))
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        put(texture, 0, 0, &bytes);
     }
 
     /// The library's function `name` as a stage of a pipeline.
@@ -121,19 +106,16 @@ mod on_device {
     /// fragment function reads its own pixel alone, as its vertex function reads beyond it: one
     /// rendering interrupt and no in-pass barrier (`Metrics::rendering_interrupts`,
     /// `Metrics::in_pass_barriers`), both draws through the loop
-    /// (`Metrics::attachment_loop_reads` 2). Without the loop the vertex function's reads go
-    /// through the image's shadow, each reading draw copying the whole texture for it; the
-    /// fragment function's reads of its own pixel go in place where the pass is of the own inputs
-    /// form, the second after one in-pass barrier (`Metrics::attachment_in_place_reads`,
-    /// `Metrics::in_pass_barriers`), or none where the reading pipeline orders its reads after
-    /// earlier draws (`floor::Capabilities::raster_order`), else through the shadow too, with no
-    /// in-pass barrier. Each
-    /// device prints its counts.
+    /// (`Metrics::attachment_loop_reads` 2). Without the loop, which a device with it runs too, the
+    /// vertex function's reads go through the image's shadow, each reading draw copying the whole
+    /// texture for it, the second between a rendering ended and begun again around one barrier, which
+    /// orders the solid draw before the fragment function's read as well: so one rendering interrupt
+    /// and no in-pass barrier, whether that read of its own pixel goes in place
+    /// (`Metrics::attachment_in_place_reads`) or through the shadow too. Each device prints its
+    /// counts.
     #[test]
     fn every_device_orders_a_vertex_read_after_a_memory_barrier_by_ending_the_rendering() {
-        let Some(library) = library(&engine_dir().join("var_reads.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("var_reads.ll"));
         let mut reading = RenderPipelineDescriptor::new(function(&library, "var_probe_read"));
         reading.fragment = Some(function(&library, "var_seen_own"));
         colors(&mut reading, true);
@@ -144,14 +126,14 @@ mod on_device {
         let point = ([PROBED[0], PROBED[0] + 1], [PROBED[1], PROBED[1] + 1]);
         let first = ([4, 6], [0, 2]);
         let second = ([4, 6], [4, 6]);
-        each_device(Label::VertexReadBarrier, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        each_device_and_without(Without::FeedbackLoop, |name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let reading = state(name, &device, &reading);
             let solid = state(name, &device, &solid);
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            filled(name, &color, PRE);
+            filled(&color, PRE);
             let seen = target(
                 &device,
                 PixelFormat::RGBA8Unorm,
@@ -197,7 +179,7 @@ mod on_device {
             draw(encoder.memory_barrier());
             read_over(&mut encoder, second);
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let grown = |m: fn(&crate::Metrics) -> u64| m(&after) - m(&before);
             let interrupts = grown(|m| m.rendering_interrupts);
@@ -252,10 +234,9 @@ mod on_device {
                 ),
                 false => {
                     assert_eq!(
-                        (in_pass, loop_reads),
-                        (u64::from(in_place > 0 && !device.core().raster_order), 0),
-                        "{name}: in-pass barriers, one where the fragment function reads in \
-                         place and its pipeline orders no read, and reads through the loop"
+                        (interrupts, in_pass, loop_reads),
+                        (1, 0, 0),
+                        "{name}: rendering interrupts, in-pass barriers and reads through the loop"
                     );
                     assert!(
                         whole > 0,
@@ -279,10 +260,7 @@ mod on_device {
     /// into the image's shadow after the first draw. Each device prints its counts.
     #[test]
     fn every_device_reads_from_a_vertex_function_what_an_earlier_draw_of_its_pass_rendered() {
-        let Some(library) = library(&fixtures_dir().join("examples/icb_direct_arguments.ll"))
-        else {
-            return;
-        };
+        let library = library(&fixtures_dir().join("examples/icb_direct_arguments.ll"));
         let pipeline = |vertex: &str| {
             let mut d = RenderPipelineDescriptor::new(function(&library, vertex));
             d.fragment = Some(function(&library, "plain_fragment"));
@@ -291,8 +269,8 @@ mod on_device {
         };
         let plain = pipeline("plain_vertex");
         let reading = pipeline("texture_vertex");
-        each_device(Label::VertexReadAfterDraw, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let plain = state(name, &device, &plain);
@@ -311,7 +289,7 @@ mod on_device {
             draw(encoder.set_render_pipeline_state(&plain));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let written = read(&reference, 4);
             assert!(
                 written.chunks(4).all(|texel| texel == &written[..4]),
@@ -324,7 +302,7 @@ mod on_device {
             );
             // The pass: the plain draw at the texel the vertex function reads, then the read.
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            filled(name, &color, PRE);
+            filled(&color, PRE);
             let mut loaded = pass(&color, None);
             loaded.color_attachments[0].load_action = LoadAction::Load;
             let counters = device.counters();
@@ -347,7 +325,7 @@ mod on_device {
             draw(encoder.set_render_pipeline_state(&reading));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             assert_eq!(
                 read(&color, 4),
@@ -389,9 +367,7 @@ mod on_device {
     /// refusal), and the counts of the form that ran.
     #[test]
     fn every_device_reads_a_managed_viewed_storage_target_through_two_slots_of_an_indexed_draw() {
-        let Some(library) = library(&engine_dir().join("var_slot_reads.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("var_slot_reads.ll"));
         let mut reading = RenderPipelineDescriptor::new(function(&library, "vsr_probe_read"));
         reading.fragment = Some(function(&library, "vsr_seen_both"));
         colors(&mut reading, true);
@@ -402,8 +378,8 @@ mod on_device {
         let point = ([PROBED[0], PROBED[0] + 1], [PROBED[1], PROBED[1] + 1]);
         let area = ([4, 6], [4, 6]);
         let indices: Vec<u8> = (0u16..6).flat_map(|i| i.to_le_bytes()).collect();
-        each_device(Label::VertexReadManagedViewed, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let reading = state(name, &device, &reading);
@@ -425,7 +401,7 @@ mod on_device {
             }
             let color = (device.new_texture(&d, Some(4096)))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            filled(name, &color, PRE);
+            filled(&color, PRE);
             let form = match (color.attachment_read_cause(), color.looped()) {
                 (Some(cause), _) => format!("refused, {cause:?}"),
                 (None, true) => "through the loop".to_owned(),
@@ -482,7 +458,7 @@ mod on_device {
             };
             draw(encoder.draw_indexed_primitives(PrimitiveType::Triangle, 6, indexed, 1, 0, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let grown = |m: fn(&crate::Metrics) -> u64| m(&after) - m(&before);
             let loop_reads = grown(|m| m.attachment_loop_reads);
@@ -547,14 +523,11 @@ mod on_device {
     fn a_draw_reads_two_slices_of_one_image_in_the_vertex_and_fragment_functions() {
         use crate::tests::command::on_device::each_device_with;
         use crate::tests::draw::on_device::two_slices;
-        let Some(library) = library(&engine_dir().join("var_slot_reads.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("var_slot_reads.ll"));
         let mut d = RenderPipelineDescriptor::new(function(&library, "vsr_probe_read"));
         d.fragment = Some(function(&library, "vsr_seen_both"));
         colors(&mut d, true);
         each_device_with(
-            Label::VertexReadSlices,
             || crate::DeviceOptions {
                 without: &[ash::ext::attachment_feedback_loop_layout::NAME],
                 ..crate::DeviceOptions::default()
@@ -576,7 +549,7 @@ mod on_device {
                         c.texture = Some(t.clone());
                         c.store_action = StoreAction::Store;
                         if loaded & (1 << (i - 1)) != 0 {
-                            filled(name, t, color);
+                            filled(t, color);
                             c.load_action = LoadAction::Load;
                         } else {
                             let [r, g, b, a] = color.map(f64::from);
@@ -596,7 +569,7 @@ mod on_device {
                     e.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
                         .unwrap_or_else(|error| panic!("{name}: {error:?}"));
                     e.end_encoding();
-                    run(name, &cb);
+                    ran(name, &cb);
                     let after = counters.metrics();
                     assert_eq!(
                         after.renderings_before_first_draw, before.renderings_before_first_draw,

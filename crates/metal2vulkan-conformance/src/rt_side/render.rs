@@ -175,6 +175,7 @@ impl RtSide<'_> {
             return Ok(self.keep_texture(texture));
         }
         descriptor.storage_mode = match (spec.shared, spec.managed) {
+            _ if spec.memoryless => rt::StorageMode::Memoryless,
             (true, _) => rt::StorageMode::Shared,
             (false, true) => rt::StorageMode::Managed,
             (false, false) => rt::StorageMode::Private,
@@ -217,9 +218,11 @@ impl RtSide<'_> {
             let named = stage.library.unwrap_or(library);
             let function = (self.held_library(named)?.function(stage.entry))
                 .map_err(|error| self.on.translation_failure(&error))?;
-            Ok(rt::StageSource::Function(rt::FunctionDescriptor::new(
-                function,
-            )))
+            let mut function = rt::FunctionDescriptor::new(function);
+            if let Some(constants) = stage.constants {
+                function.constants = crate::function_facts::constant_values(constants);
+            }
+            Ok(rt::StageSource::Function(function))
         };
         let mut descriptor = rt::RenderPipelineDescriptor::new(stage(&spec.vertex)?);
         descriptor.fragment = spec.fragment.as_ref().map(stage).transpose()?;
@@ -235,6 +238,7 @@ impl RtSide<'_> {
         descriptor.alpha_to_coverage = apart.alpha_to_coverage;
         descriptor.alpha_to_one = apart.alpha_to_one;
         descriptor.input_primitive_topology = apart.input_primitive_topology;
+        descriptor.private = apart.private;
         let on = self.on;
         let state = (on.device)
             .new_render_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
@@ -313,6 +317,30 @@ impl RtSide<'_> {
                     blit.end_encoding();
                     copied.map_err(of_rt)
                 })(),
+                RenderWork::WriteTexture {
+                    from,
+                    offset,
+                    row_pitch,
+                    size,
+                    texture,
+                } => (|| {
+                    let (from, texture) = (self.held(*from)?, self.held_texture(*texture)?);
+                    let layout = rt::BufferLayout {
+                        offset: *offset,
+                        bytes_per_row: u64::from(*row_pitch),
+                        bytes_per_image: 0,
+                    };
+                    let place = rt::TexturePlace {
+                        slice: 0,
+                        level: 0,
+                        origin: [0; 3],
+                    };
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let copied =
+                        blit.copy_from_buffer(from, layout, [size[0], size[1], 1], texture, place);
+                    blit.end_encoding();
+                    copied.map_err(of_rt)
+                })(),
                 RenderWork::Dispatch(dispatch) => (|| {
                     let state =
                         (self.pipelines.get(dispatch.pipeline.0 as usize)).ok_or_else(|| {
@@ -339,10 +367,46 @@ impl RtSide<'_> {
                     encoder.end_encoding();
                     encoded
                 })(),
-                RenderWork::ComputeCommands { .. }
-                | RenderWork::ResetCommands { .. }
-                | RenderWork::CopyCommands { .. }
-                | RenderWork::OptimizeCommands { .. } => Err(Failure::unavailable(
+                RenderWork::ResetCommands {
+                    commands,
+                    first,
+                    count,
+                } => (|| {
+                    let commands = self.held_commands(*commands)?;
+                    let range = super::states::command_range(*first, *count);
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let reset = blit.reset_commands_in_buffer(commands, range);
+                    blit.end_encoding();
+                    reset.map_err(of_rt)
+                })(),
+                RenderWork::CopyCommands {
+                    from,
+                    first,
+                    count,
+                    into,
+                    into_index,
+                } => (|| {
+                    let (from, into) = (self.held_commands(*from)?, self.held_commands(*into)?);
+                    let range = super::states::command_range(*first, *count);
+                    let at = super::states::command_range(*into_index, 0).start;
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let copied = blit.copy_indirect_command_buffer(from, range, into, at);
+                    blit.end_encoding();
+                    copied.map_err(of_rt)
+                })(),
+                RenderWork::OptimizeCommands {
+                    commands,
+                    first,
+                    count,
+                } => (|| {
+                    let commands = self.held_commands(*commands)?;
+                    let range = super::states::command_range(*first, *count);
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let optimized = blit.optimize_indirect_command_buffer(commands, range);
+                    blit.end_encoding();
+                    optimized.map_err(of_rt)
+                })(),
+                RenderWork::ComputeCommands { .. } => Err(Failure::unavailable(
                     "newIndirectCommandBufferWithDescriptor:",
                 )),
             };
@@ -424,7 +488,7 @@ impl RtSide<'_> {
         if let Some(size) = pass.size {
             descriptor.render_target_width = size[0];
             descriptor.render_target_height = size[1];
-            descriptor.default_raster_sample_count = 1;
+            descriptor.default_raster_sample_count = pass.raster_samples;
         }
         descriptor.render_target_array_length = pass.array_length;
         for (at, color) in pass.colors.iter().enumerate() {
@@ -493,15 +557,32 @@ impl RtSide<'_> {
             .collect();
         let mut encoder = (command_buffer.render_command_encoder(&descriptor)).map_err(of_rt)?;
         notes.extend(descriptor.precision_notes());
-        let encoded = (pass.steps.iter()).try_for_each(|step| self.step(&mut encoder, step));
+        let mode = pass.opengl_mode;
+        // The runtime's descriptor holds no such mode: its encoder is told what lists do in it.
+        let started = match mode {
+            true => encoder.set_primitive_restart(rt::PrimitiveRestart::AllOnesInLists),
+            false => Ok(()),
+        };
+        let encoded = started.map_err(of_rt).and_then(|()| {
+            (pass.steps.iter()).try_for_each(|step| self.step(&mut encoder, step, mode))
+        });
         encoder.end_encoding();
         encoded
     }
 
-    /// One step of a pass on `encoder`.
-    fn step(&self, encoder: &mut rt::RenderCommandEncoder, step: &RenderStep) -> Answer<()> {
+    /// One step of a pass on `encoder`, the pass in OpenGL mode where `opengl_mode`.
+    fn step(
+        &self,
+        encoder: &mut rt::RenderCommandEncoder,
+        step: &RenderStep,
+        opengl_mode: bool,
+    ) -> Answer<()> {
         let buffer = |handle: Handle| self.held(handle);
         let texture = |handle: Handle| self.held_texture(handle);
+        let resource = |held: &StepResource| match held {
+            StepResource::Buffer(held) => buffer(*held).map(rt::Resource::Buffer),
+            StepResource::Texture(held) => texture(*held).map(rt::Resource::Texture),
+        };
         let sampler = |handle: Handle| self.held_sampler(handle);
         let indices = |held: Handle, offset: u64, index_type: rt::IndexType| {
             buffer(held).map(|buffer| rt::IndexBuffer {
@@ -525,6 +606,45 @@ impl RtSide<'_> {
             }
             RenderStep::StencilReference(value) => {
                 encoder.set_stencil_reference_value(*value);
+                Ok(())
+            }
+            RenderStep::LineWidth { bits } => {
+                encoder.set_line_width(f32::from_bits(*bits));
+                Ok(())
+            }
+            RenderStep::ProvokingVertexMode(mode) => {
+                let mode = match mode {
+                    0 => rt::ProvokingVertexMode::FirstVertex,
+                    1 => rt::ProvokingVertexMode::LastVertex,
+                    other => return Err(Failure::named("NoSuchMode", other.to_string())),
+                };
+                encoder.set_provoking_vertex_mode(mode).map_err(of_rt)
+            }
+            RenderStep::PrimitiveRestartIndex(index) => {
+                // Metal reads the index's low 32 bits.
+                let restart = match opengl_mode {
+                    true => rt::PrimitiveRestart::IndexInLists(*index as u32),
+                    false => rt::PrimitiveRestart::Index(*index as u32),
+                };
+                encoder.set_primitive_restart(restart).map_err(of_rt)
+            }
+            RenderStep::PrimitiveRestartOff(_) => {
+                (encoder.set_primitive_restart(rt::PrimitiveRestart::Never)).map_err(of_rt)
+            }
+            // Of either `BOOL`, but in a pass in OpenGL mode, where a `NO` restarts nothing.
+            RenderStep::PrimitiveRestart(enabled) => {
+                let restart = match (opengl_mode, enabled) {
+                    (true, true) => rt::PrimitiveRestart::AllOnesInLists,
+                    (true, false) => rt::PrimitiveRestart::Never,
+                    (false, _) => rt::PrimitiveRestart::AllOnes,
+                };
+                encoder.set_primitive_restart(restart).map_err(of_rt)
+            }
+            RenderStep::DrawMeshThreadgroups { groups, mesh } => {
+                (encoder.draw_mesh_threadgroups(*groups, [1; 3], *mesh)).map_err(of_rt)
+            }
+            RenderStep::AlphaTestReference { bits } => {
+                encoder.set_alpha_test_reference_value(f32::from_bits(*bits));
                 Ok(())
             }
             RenderStep::DepthBias(v) => {
@@ -874,20 +994,93 @@ impl RtSide<'_> {
                 ))
                 .map_err(of_rt)
             }
+            RenderStep::DrawPatchesIndirect {
+                control_points,
+                patch_indices,
+                patch_index_offset,
+                arguments,
+                offset,
+            } => {
+                let indices = match patch_indices {
+                    Some(held) => Some((buffer(*held)?, *patch_index_offset)),
+                    None => None,
+                };
+                let arguments = buffer(*arguments)?;
+                (encoder.draw_patches_indirect(*control_points, indices, arguments, *offset))
+                    .map_err(of_rt)
+            }
+            RenderStep::DrawIndexedPatchesIndirect {
+                control_points,
+                patch_indices,
+                patch_index_offset,
+                control_point_indices,
+                control_point_index_offset,
+                arguments,
+                offset,
+            } => {
+                let patches = match patch_indices {
+                    Some(held) => Some((buffer(*held)?, *patch_index_offset)),
+                    None => None,
+                };
+                let indices = rt::PatchIndexBuffers {
+                    patches,
+                    control_points: (buffer(*control_point_indices)?, *control_point_index_offset),
+                };
+                let arguments = buffer(*arguments)?;
+                (encoder.draw_indexed_patches_indirect(
+                    *control_points,
+                    indices,
+                    arguments,
+                    *offset,
+                ))
+                .map_err(of_rt)
+            }
+            RenderStep::ColorStoreAction { action, index } => {
+                (encoder.set_color_store_action(store(*action)?, *index as usize)).map_err(of_rt)
+            }
+            RenderStep::DepthStoreAction(action) => {
+                (encoder.set_depth_store_action(store(*action)?)).map_err(of_rt)
+            }
+            RenderStep::StencilStoreAction(action) => {
+                (encoder.set_stencil_store_action(store(*action)?)).map_err(of_rt)
+            }
             // The scope and the stages only narrow what Metal orders: the runtime's barrier orders
             // every access of the encoder's draws so far before its later ones.
             RenderStep::BarrierScope { .. } => encoder.memory_barrier().map_err(of_rt),
-            RenderStep::UseResource {
-                resource,
-                usage: bits,
-            } => {
-                let resource = match resource {
-                    StepResource::Buffer(held) => rt::Resource::Buffer(buffer(*held)?),
-                    StepResource::Texture(held) => rt::Resource::Texture(texture(*held)?),
-                };
-                (encoder.use_resource(resource, usage(bits.as_raw() as u64)?)).map_err(of_rt)
+            // The runtime's calls name no stages: a use declares the access for every one, and a
+            // barrier orders every one.
+            RenderStep::BarrierResources { resources, .. } => {
+                for held in resources {
+                    resource(held)?;
+                }
+                encoder.memory_barrier().map_err(of_rt)
             }
-            // The runtime's call names no stages: it declares the access for every one.
+            RenderStep::UseResource {
+                resource: held,
+                usage: bits,
+            }
+            | RenderStep::UseResourceInStages {
+                resource: held,
+                usage: bits,
+                ..
+            } => {
+                (encoder.use_resource(resource(held)?, usage(bits.as_raw() as u64)?)).map_err(of_rt)
+            }
+            RenderStep::UseResources {
+                resources,
+                usage: bits,
+            }
+            | RenderStep::UseResourcesInStages {
+                resources,
+                usage: bits,
+                ..
+            } => {
+                let usage = usage(bits.as_raw() as u64)?;
+                for held in resources {
+                    (encoder.use_resource(resource(held)?, usage)).map_err(of_rt)?;
+                }
+                Ok(())
+            }
             RenderStep::UseBuffer {
                 buffer: held,
                 write,

@@ -22,18 +22,14 @@
 //! wrap back into the buffer) the read lies outside the buffer and yields zero bytes on every
 //! device (`within_reach`, `access::pulled::prepare_within`), as plain Metal on an M3 Max reads a
 //! vertex buffer bound at a stride of `2^31 + 4` (`metal2vulkan-conformance`'s
-//! `attribute-stride-vertex-buffer`): the runtime refuses a draw that may fetch there from a buffer
-//! that holds those bytes. The steps:
+//! `attribute-stride-vertex-buffer`) (no buffer the runtime makes is longer than 2 GiB). The steps:
 //!
 //! - `PerVertex`: `VertexIndex` (it includes the base vertex in Vulkan as `[[vertex_id]]` does in
-//!   Metal); in the de-indexed and private list forms, whose draws have no indices, the vertex
-//!   the draw's index names ([`Step::CapturedVertex`], `super::CapturedIndex`), as
-//!   `[[vertex_id]]` reads it there;
+//!   Metal);
 //! - `PerInstance` with rate 1: `InstanceIndex` (which includes the base instance in both APIs);
 //! - `PerInstance` with rate `n > 1`: `base + (InstanceIndex - base) / n`, the element the
-//!   fixed-function divisor fetches, where `base` is the `BaseInstance` builtin with
-//!   `shaderDrawParameters` and the second lane of `PushField::BaseVertexInstance` without it (the
-//!   `BaseVertexInstance` mechanism). This is Metal's element as MoltenVK relies on it: it maps
+//!   fixed-function divisor fetches, where `base` is the `BaseInstance` builtin, which needs
+//!   `shaderDrawParameters`. This is Metal's element as MoltenVK relies on it: it maps
 //!   Vulkan's divisor to Metal's step rate and the first instance to Metal's base instance
 //!   unchanged while advertising `supportsNonZeroFirstInstance` (not observed on Metal here);
 //! - `Constant`: no element, the attribute's offset alone. Metal fetches the first element
@@ -67,11 +63,9 @@
 //! in, or for a layout of `MTLBufferLayoutStrideDynamic` the one the encoder binds the buffer with,
 //! from `PushField::StageInStride(buffer_index)`, where `element` is the step's ([`Step::Grid`],
 //! [`Step::Indexed`], [`Step::Constant`]; `super::stage_in` plans them), with the same reach as a
-//! vertex attribute's: the runtime refuses a dispatch that may fetch past `2^32` bytes from a
-//! buffer that holds those bytes. A
-//! dynamic layout bound with `MTLAttributeStrideStatic`, a vertex layout's or a kernel's, reads at
-//! its low 32 bits, `2^32 - 1`, so its first element is the one at the bind offset and every
-//! element past it reads zero, as plain Metal on an M3 Max answers both.
+//! vertex attribute's. A dynamic layout bound with `MTLAttributeStrideStatic`, a vertex layout's or
+//! a kernel's, reads at its low 32 bits, `2^32 - 1`, so its first element is the one at the bind
+//! offset and every element past it reads zero, as plain Metal on an M3 Max answers both.
 //!
 //! **Source buffers**. This family records which Metal buffer indices the fetch reads
 //! ([`super::StageIoPlan::buffers`]); their slots are the access family's (`lower::access::pulled`,
@@ -90,20 +84,19 @@ use crate::lower::arith::{narrow, ops, FloatFmt, Form, Held};
 use crate::lower::dispatch;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
-use crate::memory::leaf::{k32, Leaf, Path};
+use crate::memory::leaf::{Leaf, Path};
+use crate::metal::vertex::vk_vertex_format;
 use crate::metal::{VertexFormat, VertexStepFunction};
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::lower_inputs::VertexFetch;
 use crate::pipeline::stage_io::{PulledInput, StageBuiltin};
 use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, Contraction, ConvOp, GlslOp, IoDir, MemAccess, Type,
-};
+use crate::spirv::ir::{BinOp, Contraction, ConvOp, GlslOp, IoDir, MemAccess, Type};
+use crate::vk;
 
-use super::plan::{builtin, Shape};
+use super::plan::{builtin, draw_bases_enabled, Shape};
 
 /// How the bytes of a Metal vertex format encode its components (little-endian; the packed
 /// formats are named from the least significant bit).
@@ -256,77 +249,46 @@ pub fn class_match(encoding: Encoding, float: bool, attribute: u32) -> Result<Cl
     }
 }
 
-/// The encoding of `format`; `Invalid` is a placeholder, not a format.
+/// The encoding of `format`, whose bytes are those of its Vulkan format
+/// ([`vk_vertex_format`]). Err: `Invalid`, a placeholder and not a format.
 pub fn encoding(format: VertexFormat) -> Result<Encoding, Error> {
     use VertexFormat as V;
-    let int = |bits, count, signed, normalized| Encoding::Int {
+    Ok(match format {
+        V::UChar4NormalizedBGRA => Encoding::Bgra8Unorm,
+        V::Int1010102Normalized => Encoding::Rgb10A2 { signed: true },
+        V::UInt1010102Normalized => Encoding::Rgb10A2 { signed: false },
+        V::FloatRG11B10 => Encoding::Rg11B10Float,
+        V::FloatRGB9E5 => Encoding::Rgb9E5Float,
+        _ => {
+            let own = vk_vertex_format(format)?;
+            in_order(own).ok_or_else(|| {
+                crate::error::invariant(format!("vertex format {format:?} maps to {own:?}"))
+            })?
+        }
+    })
+}
+
+/// The encoding of `own`, a format of one to four components of one width in the order `x`, `y`,
+/// `z`, `w`; `None` for a format of no such encoding.
+fn in_order(own: vk::Format) -> Option<Encoding> {
+    use vk::NumericFormat as N;
+    let block = own.block()?;
+    let bits = u8::try_from(block.component_bits?).ok()?;
+    let count = u8::try_from(block.color_components.as_raw().count_ones()).ok()?;
+    let int = |signed, normalized| Encoding::Int {
         bits,
         count,
         signed,
         normalized,
     };
-    Ok(match format {
-        V::Invalid => {
-            return Err(Error::InvalidDescriptor(
-                DescriptorError::PlaceholderEnumValue {
-                    ty: VertexFormat::METAL_NAME,
-                    value: format.as_raw(),
-                },
-            ))
-        }
-        V::UChar => int(8, 1, false, false),
-        V::UChar2 => int(8, 2, false, false),
-        V::UChar3 => int(8, 3, false, false),
-        V::UChar4 => int(8, 4, false, false),
-        V::Char => int(8, 1, true, false),
-        V::Char2 => int(8, 2, true, false),
-        V::Char3 => int(8, 3, true, false),
-        V::Char4 => int(8, 4, true, false),
-        V::UCharNormalized => int(8, 1, false, true),
-        V::UChar2Normalized => int(8, 2, false, true),
-        V::UChar3Normalized => int(8, 3, false, true),
-        V::UChar4Normalized => int(8, 4, false, true),
-        V::CharNormalized => int(8, 1, true, true),
-        V::Char2Normalized => int(8, 2, true, true),
-        V::Char3Normalized => int(8, 3, true, true),
-        V::Char4Normalized => int(8, 4, true, true),
-        V::UChar4NormalizedBGRA => Encoding::Bgra8Unorm,
-        V::UShort => int(16, 1, false, false),
-        V::UShort2 => int(16, 2, false, false),
-        V::UShort3 => int(16, 3, false, false),
-        V::UShort4 => int(16, 4, false, false),
-        V::Short => int(16, 1, true, false),
-        V::Short2 => int(16, 2, true, false),
-        V::Short3 => int(16, 3, true, false),
-        V::Short4 => int(16, 4, true, false),
-        V::UShortNormalized => int(16, 1, false, true),
-        V::UShort2Normalized => int(16, 2, false, true),
-        V::UShort3Normalized => int(16, 3, false, true),
-        V::UShort4Normalized => int(16, 4, false, true),
-        V::ShortNormalized => int(16, 1, true, true),
-        V::Short2Normalized => int(16, 2, true, true),
-        V::Short3Normalized => int(16, 3, true, true),
-        V::Short4Normalized => int(16, 4, true, true),
-        V::Half => Encoding::Half { count: 1 },
-        V::Half2 => Encoding::Half { count: 2 },
-        V::Half3 => Encoding::Half { count: 3 },
-        V::Half4 => Encoding::Half { count: 4 },
-        V::Float => Encoding::Float { count: 1 },
-        V::Float2 => Encoding::Float { count: 2 },
-        V::Float3 => Encoding::Float { count: 3 },
-        V::Float4 => Encoding::Float { count: 4 },
-        V::Int => int(32, 1, true, false),
-        V::Int2 => int(32, 2, true, false),
-        V::Int3 => int(32, 3, true, false),
-        V::Int4 => int(32, 4, true, false),
-        V::UInt => int(32, 1, false, false),
-        V::UInt2 => int(32, 2, false, false),
-        V::UInt3 => int(32, 3, false, false),
-        V::UInt4 => int(32, 4, false, false),
-        V::Int1010102Normalized => Encoding::Rgb10A2 { signed: true },
-        V::UInt1010102Normalized => Encoding::Rgb10A2 { signed: false },
-        V::FloatRG11B10 => Encoding::Rg11B10Float,
-        V::FloatRGB9E5 => Encoding::Rgb9E5Float,
+    Some(match (block.color?, bits) {
+        (N::Uint, _) => int(false, false),
+        (N::Sint, _) => int(true, false),
+        (N::Unorm, _) => int(false, true),
+        (N::Snorm, _) => int(true, true),
+        (N::Sfloat, 16) => Encoding::Half { count },
+        (N::Sfloat, 32) => Encoding::Float { count },
+        _ => return None,
     })
 }
 
@@ -339,13 +301,13 @@ pub enum Step {
     PerInstance {
         index: usize,
         rate: u32,
-        base: Option<Base>,
+        base: Option<usize>,
     },
     /// The attribute's offset alone.
     Constant,
     /// A kernel stage-in step by thread position in the grid on `axis` (0 `x`, 1 `y`): the stage-in
     /// region's origin plus the position divided by `rate`, clamped to the region's last element
-    /// (`RuntimeFact::StageInRegion`).
+    /// (`PushField::StageInRegion`).
     Grid { axis: u8, rate: u32 },
     /// A kernel stage-in step through the index buffer on `axis`: the index at the thread position
     /// divided by `rate` and clamped to the region's last element, plus the region's origin.
@@ -354,9 +316,6 @@ pub enum Step {
         rate: u32,
         index: IndexRead,
     },
-    /// A per-vertex step in the de-indexed or private list form: the vertex the draw's index names
-    /// (`super::CapturedIndex`), read once at entry.
-    CapturedVertex,
 }
 
 /// The index read of an indexed kernel stage-in step: `bytes` (2 or 4) at the stepped and clamped
@@ -389,21 +348,12 @@ impl IndexRead {
 /// Where a pulled read's layout stride comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stride {
-    /// The `u32` push field the binder writes: a vertex layout's
+    /// The `u32` push field the consumer writes: a vertex layout's
     /// (`PushField::VertexBufferStride`), static or per bind, or a kernel stage-in layout's
     /// per-bind one (`PushField::StageInStride`).
     Push(PushField),
     /// A kernel stage-in layout's fixed one, from the descriptor.
     Static(u32),
-}
-
-/// Where a divided per-instance step reads the base instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Base {
-    /// The `BaseInstance` builtin, stage-IO object `index` (`shaderDrawParameters`).
-    Builtin { index: usize },
-    /// The second lane of `PushField::BaseVertexInstance`.
-    Push,
 }
 
 /// One planned pulled read: a parameter's value, fetched once at entry.
@@ -445,8 +395,7 @@ impl PulledRead {
             Step::Indexed { index, .. } => {
                 GRID_POSITION_WORDS + REGION_AXIS_WORDS + REACH_WORDS + index.leaf().cost() + 192
             }
-            // The index read is the plan's, counted once (`super::CAPTURED_INDEX_WORDS`).
-            Step::PerVertex { .. } | Step::PerInstance { .. } | Step::CapturedVertex => REACH_WORDS,
+            Step::PerVertex { .. } | Step::PerInstance { .. } => REACH_WORDS,
             Step::Constant => 0,
         };
         self.encoding.leaf().cost() + 4 * lane + 160 + element
@@ -479,7 +428,7 @@ pub fn slot(stage: Stage, buffer: u32) -> SlotRef {
 }
 
 /// Plan the pulled read of attribute `attribute` (fetched by `fetch`) into a parameter of form
-/// `form`: its step and the push fields and runtime facts it needs. Its source buffer is recorded
+/// `form`: its step and the push fields it needs. Its source buffer is recorded
 /// in [`super::StageIoPlan::buffers`]; the access family chooses that buffer's slot.
 pub(super) fn select(
     cx: &mut SelectCx<'_>,
@@ -504,15 +453,12 @@ pub(super) fn select(
     class_match(encoding, form.is_float(), attribute)?;
     decode_notes(cx, encoding, form);
     let s = slot(Stage::Vertex, buffer);
-    let draw_parameters = cx.profile.fields().draw_parameters;
-    // The de-indexed and private list forms' per-vertex element is the vertex its index names.
-    let captured = super::plan::captured_index_type(cx);
-    if let (VertexStepFunction::PerVertex, Some(ty)) = (step_function, captured) {
-        super::plan::captured_index(cx, ty);
+    let divided = step_function == VertexStepFunction::PerInstance && step_rate > 1;
+    if divided {
+        draw_bases_enabled(cx)?;
     }
     let sp = &mut cx.families.stage_io;
     let step = match step_function {
-        VertexStepFunction::PerVertex if captured.is_some() => Step::CapturedVertex,
         VertexStepFunction::PerVertex => Step::PerVertex {
             index: builtin(
                 sp,
@@ -535,19 +481,15 @@ pub(super) fn select(
                 Shape::U32,
                 StageBuiltin::InstanceIndex,
             );
-            let base = match (step_rate, draw_parameters) {
-                (1, _) => None,
-                (_, true) => Some(Base::Builtin {
-                    index: builtin(
-                        sp,
-                        crate::spv::BuiltIn::BaseInstance,
-                        IoDir::Input,
-                        Shape::U32,
-                        StageBuiltin::BaseInstance,
-                    ),
-                }),
-                (_, false) => Some(Base::Push),
-            };
+            let base = divided.then(|| {
+                builtin(
+                    sp,
+                    crate::spv::BuiltIn::BaseInstance,
+                    IoDir::Input,
+                    Shape::U32,
+                    StageBuiltin::BaseInstance,
+                )
+            });
             Step::PerInstance {
                 index,
                 rate: step_rate,
@@ -559,20 +501,8 @@ pub(super) fn select(
             return Err(Unsupported::tessellation(TessellationCause::PatchStep).into())
         }
     };
-    if let Step::PerInstance { base: Some(_), .. } = step {
-        cx.facts.insert(RuntimeFact::BaseVertexInstance);
-    }
-    if let Step::PerInstance {
-        base: Some(Base::Push),
-        ..
-    } = step
-    {
-        cx.push.insert(PushField::BaseVertexInstance);
-    }
     if step != Step::Constant {
         cx.push.insert(PushField::VertexBufferStride(buffer));
-        cx.facts
-            .insert(RuntimeFact::VertexBufferStride { layout: buffer });
     }
     // A view's read adds the bind residual; `access::finish_slots` drops the field for a source
     // buffer it reaches by device address, as for any slot.
@@ -580,9 +510,7 @@ pub(super) fn select(
     // The fetch reads at the vertex's or instance's offset, which is not a translation-time
     // constant.
     crate::lower::access::note_variable(cx, s, false, true);
-    cx.facts
-        .insert(RuntimeFact::VertexFetch { attr: attribute });
-    // The access family chooses the source buffer's slot, its facts, and its descriptor.
+    // The access family chooses the source buffer's slot and its descriptor.
     let sp = &mut cx.families.stage_io;
     sp.buffers.insert(buffer);
     // Link checks the projection it pipelines against this record.
@@ -613,7 +541,7 @@ pub fn divided(
     rate: u32,
 ) -> BResult<SValue> {
     let d = fb.binary(BinOp::ISub, instance, base)?;
-    let r = k32(fb, rate)?;
+    let r = fb.u32_value(rate)?;
     let q = fb.binary(BinOp::UDiv, d, r)?;
     fb.binary(BinOp::IAdd, base, q)
 }
@@ -627,12 +555,12 @@ pub fn displacement(
 ) -> BResult<SValue> {
     let at = match element {
         Some((e, stride)) => fb.binary(BinOp::IMul, e, stride)?,
-        None => return k32(fb, offset),
+        None => return fb.u32_value(offset),
     };
     if offset == 0 {
         return Ok(at);
     }
-    let o = k32(fb, offset)?;
+    let o = fb.u32_value(offset)?;
     fb.binary(BinOp::IAdd, at, o)
 }
 
@@ -670,13 +598,13 @@ fn field(fb: &mut FunctionBuilder<'_>, w: SValue, at: u32, width: u32) -> BResul
     let x = if at == 0 {
         w
     } else {
-        let s = k32(fb, at)?;
+        let s = fb.u32_value(at)?;
         fb.binary(BinOp::ShiftRightLogical, w, s)?
     };
     if at + width >= 32 {
         return Ok(x);
     }
-    let m = k32(fb, (1u32 << width) - 1)?;
+    let m = fb.u32_value((1u32 << width) - 1)?;
     fb.binary(BinOp::BitwiseAnd, x, m)
 }
 
@@ -731,7 +659,7 @@ const RECIPROCAL_OF_1023_TIMES_1025: f32 = ((1u32 << 20) + 1) as f32 / (1u64 << 
 /// Intel's Windows driver for the UHD Graphics 630 (101.2140) joins the products into one, whose
 /// rounding is the miss, whatever their `NoContraction`; one product leaves nothing to join.
 fn ten_bit_quotient(fb: &mut FunctionBuilder<'_>, c: SValue) -> BResult<SValue> {
-    let k = k32(fb, 1025)?;
+    let k = fb.u32_value(1025)?;
     let n = fb.binary(BinOp::IMul, c, k)?;
     let ft = ops::ty(fb, f32_scalar())?;
     let f = fb.convert(ConvOp::ConvertUToF, n, ft)?;
@@ -820,7 +748,7 @@ fn components(fb: &mut FunctionBuilder<'_>, e: Encoding, raw: SValue) -> BResult
             // (5): the same exponent field and bias, the mantissa's low bits zero.
             for (at, width, up) in [(0, 11, 4), (11, 11, 4), (22, 10, 5)] {
                 let c = field(fb, raw, at, width)?;
-                let s = k32(fb, up)?;
+                let s = fb.u32_value(up)?;
                 let h = fb.binary(BinOp::ShiftLeftLogical, c, s)?;
                 out.push(half(fb, h)?);
             }
@@ -829,9 +757,9 @@ fn components(fb: &mut FunctionBuilder<'_>, e: Encoding, raw: SValue) -> BResult
             // `2^(e - 24)` is the normal `f32` with biased exponent `e + 103`; the product with
             // a 9-bit mantissa is exact.
             let e = field(fb, raw, 27, 5)?;
-            let k = k32(fb, 103)?;
+            let k = fb.u32_value(103)?;
             let e = fb.binary(BinOp::IAdd, e, k)?;
-            let k = k32(fb, 23)?;
+            let k = fb.u32_value(23)?;
             let e = fb.binary(BinOp::ShiftLeftLogical, e, k)?;
             let ft = ops::ty(fb, f32_scalar())?;
             let scale = fb.convert(ConvOp::Bitcast, e, ft)?;
@@ -938,7 +866,7 @@ pub fn decode(
         } else {
             let v = match comps.get(i) {
                 Some(v) => *v,
-                None => k32(fb, u32::from(i == 3))?,
+                None => fb.u32_value(u32::from(i == 3))?,
             };
             ops::mask(fb, scalar, v)?
         };
@@ -991,7 +919,7 @@ fn stepped_position(
     match rate {
         1 => Ok(at),
         rate => {
-            let r = k32(fb, rate)?;
+            let r = fb.u32_value(rate)?;
             fb.binary(BinOp::UDiv, at, r)
         }
     }
@@ -1008,7 +936,7 @@ fn region_axis(
     let region = cx.push_field(fb, PushField::StageInRegion)?;
     let origin = fb.composite_extract(region, &[0, u32::from(axis)])?;
     let size = fb.composite_extract(region, &[1, u32::from(axis)])?;
-    let one = k32(fb, 1)?;
+    let one = fb.u32_value(1)?;
     Ok((origin, fb.binary(BinOp::ISub, size, one)?))
 }
 
@@ -1029,7 +957,7 @@ pub(super) fn emit(
             let stepped = stepped_position(cx, fb, axis, rate)?;
             let (origin, last) = region_axis(cx, fb, axis)?;
             let within = fb.glsl(GlslOp::UMin, &[stepped, last])?;
-            let n = k32(fb, index.bytes)?;
+            let n = fb.u32_value(index.bytes)?;
             let m = fb.binary(BinOp::IMul, within, n)?;
             let read = pulled::prepare(cx, fb, index.buffer, m, index.bytes)?;
             let element = read.load(fb, &index.leaf())?;
@@ -1045,21 +973,14 @@ pub(super) fn emit(
             base: Some(base),
         } => {
             let instance = load_builtin(cx, fb, index)?;
-            let base = match base {
-                Base::Builtin { index } => load_builtin(cx, fb, index)?,
-                Base::Push => {
-                    let v = cx.push_field(fb, PushField::BaseVertexInstance)?;
-                    fb.composite_extract(v, &[1])?
-                }
-            };
+            let base = load_builtin(cx, fb, base)?;
             Some(divided(fb, instance, base, rate)?)
         }
         Step::Constant => None,
-        Step::CapturedVertex => Some(super::captured_vertex(cx, fb)?),
     };
     let element = match (element, r.stride) {
         (Some(e), Stride::Push(field)) => Some((e, cx.push_field(fb, field)?)),
-        (Some(e), Stride::Static(s)) => Some((e, k32(fb, s)?)),
+        (Some(e), Stride::Static(s)) => Some((e, fb.u32_value(s)?)),
         (None, _) => None,
     };
     let n = r.encoding.bytes();
@@ -1092,10 +1013,7 @@ fn within_reach(
     // `e · s` may take `room` bytes; an offset and size past `2^32` leave none, so no element fits.
     let Some(room) = (1u64 << 32).checked_sub(u64::from(offset) + u64::from(n)) else {
         let ty = fb.module().ty(Type::Bool)?;
-        let c = fb.module().constant(Constant::Scalar {
-            ty,
-            bits: ConstBits(0),
-        })?;
+        let c = fb.module().scalar_const(ty, 0)?;
         return fb.module().const_value(c).map(Some);
     };
     // At most `2^32 - 1`: a format takes at least one byte.
@@ -1104,15 +1022,15 @@ fn within_reach(
         Stride::Static(0) => Ok(None),
         // `e · s <= room` exactly when `e <= floor(room / s)`.
         Stride::Static(s) => {
-            let most = k32(fb, room / s)?;
+            let most = fb.u32_value(room / s)?;
             fb.binary(BinOp::ULessThanEqual, e, most).map(Some)
         }
         Stride::Push(_) => {
-            let zero = k32(fb, 0)?;
-            let one = k32(fb, 1)?;
+            let zero = fb.u32_value(0)?;
+            let one = fb.u32_value(1)?;
             let none = fb.binary(BinOp::IEqual, s, zero)?;
             let by = fb.select(none, one, s)?;
-            let room = k32(fb, room)?;
+            let room = fb.u32_value(room)?;
             let most = fb.binary(BinOp::UDiv, room, by)?;
             let within = fb.binary(BinOp::ULessThanEqual, e, most)?;
             fb.binary(BinOp::LogicalOr, none, within).map(Some)

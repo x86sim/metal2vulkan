@@ -22,6 +22,9 @@
 //!   before the texture, the texels, the bytes between its rows and the 256 or more after them;
 //! - `texels`: the blit's read, which a program reads in the same command buffer.
 //!
+//! `resolve-into-view-over-buffer` resolves into, and reads, a view of such a texture in its own
+//! format.
+//!
 //! The sample mask decides which samples a draw writes, so no cell rests on where the device puts a
 //! sample, and every average of four of the case's values is a multiple of a sixteenth, exact in
 //! `half`, so none rests on a rounding ([`super::resolve_then_load`] states both).
@@ -35,13 +38,15 @@ use crate::render::{
     ColorState, OverBuffer, PassColor, Plane, ReadAt, RenderPass, RenderPipelineSpec, RenderStep,
     RenderWork, ScissorBox, TargetSpec,
 };
+use crate::texture::TextureRequest;
 use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Region, Sites, Value};
 use metal2vulkan::metal::PixelFormat;
 
-use super::extended_range_targets::{fixture, fixture_inputs, not_read, program, shader_refs};
+use super::extended_range_targets::{fixture, fixture_inputs, program, shader_refs};
 
-/// The case's name: its recording's file name and its row in the report.
+/// The cases' names: their recordings' file names and their rows in the report.
 const NAME: &str = "resolve-into-read-only-over-buffer";
+const VIEW: &str = "resolve-into-view-over-buffer";
 
 /// The owned fixture the resolve families share: the fullscreen triangle at vertex buffer 0's
 /// depth, and white under fragment buffer 0's sample mask.
@@ -154,32 +159,37 @@ fn buffer_layout() -> ByteLayout {
 
 /// The layout the blit's read is compared under: packed rows.
 fn texels_layout(width: u32) -> ByteLayout {
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [width, ROWS, 1],
-        },
-        element: Element::F16,
-        row_offset: 0,
-        row_elements: width * 4,
-        row_pitch: width * TEXEL,
-        rows: ROWS,
-        image_pitch: width * TEXEL * ROWS,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [width, ROWS],
+        Element::F16,
+        width * 4,
+        width * TEXEL,
+        Gaps::Compared,
+    )
 }
 
-/// The module's one case.
-pub struct ResolveReadOnly;
+/// The view of a resolve texture of `width` texels a row, in its own format.
+fn view(width: u32, texture: Handle) -> TextureRequest<'static> {
+    TextureRequest::read_2d(FORMAT.as_raw(), width, ROWS).viewing(texture)
+}
+
+/// One case: the resolve into the texture, or into a view of it.
+pub struct ResolveReadOnly {
+    view: bool,
+}
+
+/// Every case of the family.
+pub fn all() -> [ResolveReadOnly; 2] {
+    [false, true].map(|view| ResolveReadOnly { view })
+}
 
 impl Case for ResolveReadOnly {
     fn name(&self) -> &'static str {
-        NAME
+        match self.view {
+            false => NAME,
+            true => VIEW,
+        }
     }
 
     fn metal_source(&self) -> MetalSource {
@@ -212,15 +222,16 @@ impl Case for ResolveReadOnly {
                     &pass(width, zero, zero, zero).words(),
                 ),
             ]);
+            if self.view {
+                let view = view(width, zero).words();
+                inputs.push(Input::bytes(format!("view:{name}"), &view));
+            }
         }
         Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = fixture(DRAWS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library", why))?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = fixture(DRAWS, VERTEX).library(side, sites, "library")?;
         let colors = colors();
         let pipeline = made(
             sites,
@@ -242,6 +253,10 @@ impl Case for ResolveReadOnly {
                 &at("target/resolve"),
                 side.target(&resolved(width, buffer)),
             )?;
+            let texture = match self.view {
+                false => texture,
+                true => made(sites, &at("view"), side.texture(&view(width, texture)))?,
+            };
             let samples = made(sites, &at("target"), side.target(&attachment(width)))?;
             let bytes = (width * TEXEL * ROWS) as usize;
             let into = made(sites, &at("buffer/texels"), side.zeroed_buffer(bytes))?;

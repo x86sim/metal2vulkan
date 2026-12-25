@@ -16,8 +16,10 @@
 mod on_device {
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{floats, library, pass, read, run, state, target, SIDE};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{floats, library, pass, read, state, target, SIDE};
+    use crate::tests::layered::on_device::columns;
+    use crate::tests::skips::skipped;
     use crate::{
         ColorAttachmentDescriptor, DrawKind, Error, FunctionDescriptor, Gap, PixelFormat,
         PrimitiveType, RenderPipelineDescriptor, ScissorRect, StageSource, TextureUsage, Viewport,
@@ -48,24 +50,9 @@ mod on_device {
             other => panic!("{name}: {:?}", other.map(|_| ())),
         }
     }
-
-    /// The viewport over columns `[x, x + width)` of the target, every row, depth `[0, 1]`.
-    fn columns(x: u32, width: u32) -> Viewport {
-        Viewport {
-            origin_x: f64::from(x),
-            origin_y: 0.0,
-            width: f64::from(width),
-            height: f64::from(SIDE),
-            znear: 0.0,
-            zfar: 1.0,
-        }
-    }
-
     #[test]
     fn every_device_selects_a_viewport_and_its_scissor_per_primitive() {
-        let Some(library) = library(&engine_dir().join("rt6_viewports.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("rt6_viewports.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -74,7 +61,7 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function("rt6_select"));
         d.fragment = Some(function("rt6_viewport_read"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::Viewports, |name, _, device| {
+        each_device(|name, _, device| {
             if !selects(name, &device, &d) {
                 return;
             }
@@ -88,7 +75,7 @@ mod on_device {
             // The upload that moves the new target to its home layout, in a submission apart.
             let first = queue.command_buffer().expect("a command buffer");
             (first.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
-            run(name, &first);
+            ran(name, &first);
             let counters = device.counters();
             settled(&device);
             let before = counters.metrics();
@@ -138,7 +125,7 @@ mod on_device {
             draw(encoder.set_scissor_rects(&[whole, top]));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             assert_eq!(
                 after.pipelines_created - before.pipelines_created,
@@ -165,12 +152,12 @@ mod on_device {
     /// they differ, the second `[-1, 1]` and the first `[0, 1]`, the draw is refused
     /// (`DrawKind::Viewport`), as the depth range twin folds one range for every viewport; where
     /// both are `[-1, 1]`, it draws through the twin, made once
-    /// (`Metrics::depth_range_twins`), each instance where its viewport puts it.
+    /// (`Metrics::depth_range_twins`), each instance where its viewport puts it. A draw whose make
+    /// of the twin passes the translator's deadline answers that error, and the next draw makes the
+    /// twin: an error of the host's state is not the content's for its life.
     #[test]
     fn every_device_draws_a_function_that_selects_its_viewport_through_one_depth_range_alone() {
-        let Some(library) = library(&engine_dir().join("rt6_viewports.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("rt6_viewports.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -180,7 +167,7 @@ mod on_device {
         d.fragment = Some(function("rt6_viewport_read"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         d.depth_format = Some(PixelFormat::Depth32Float);
-        each_device(Label::ViewportDepths, |name, _, device| {
+        each_device(|name, _, device| {
             if !selects(name, &device, &d) {
                 return;
             }
@@ -255,10 +242,14 @@ mod on_device {
                 }
                 encoder.end_encoding();
                 return;
+            crate::pipeline::HOST.set(crate::pipeline::Host::Late(0));
+            match encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0) {
+                Err(Error::Translation { error, .. }) if crate::pipeline::passes(&error) => {}
+                other => panic!("{name}: a twin made past the deadline: {other:?}"),
             }
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             assert_eq!(
                 after.depth_range_twins - before.depth_range_twins,
@@ -280,6 +271,126 @@ mod on_device {
         });
     }
 
+    /// Two threads that each make a state's first draw through a depth range past `[0, 1]` at once
+    /// make its depth range twin once between them, each function lowered once: the second waits
+    /// for the first's make. Each call into the translator is held a moment as it begins, so both
+    /// have asked before either could answer.
+    #[test]
+    fn two_threads_first_draws_through_a_depth_range_make_the_twin_once() {
+        use crate::pipeline::{Host, HOST};
+        use crate::render::Fold;
+        use std::time::Duration;
+
+        let library = library(&engine_dir().join("rt6_viewports.ll"));
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let mut d = RenderPipelineDescriptor::new(function("rt6_select"));
+        d.fragment = Some(function("rt6_viewport_read"));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        d.depth_format = Some(PixelFormat::Depth32Float);
+        each_device(|name, _, device| {
+            let state = state(name, &device, &d);
+            let counters = device.counters();
+            let before = counters.metrics();
+            let start = std::sync::Barrier::new(2);
+            let [first, second] = std::thread::scope(|scope| {
+                let draws = [(); 2].map(|()| {
+                    scope.spawn(|| {
+                        HOST.set(Host::Slow(
+                            Duration::from_secs(20),
+                            Duration::from_millis(300),
+                        ));
+                        start.wait();
+                        let twin = state.folded(Fold::new(true, false, false));
+                        HOST.set(Host::Idle);
+                        twin.unwrap_or_else(|error| panic!("{name}: {error}"))
+                    })
+                });
+                draws.map(|draw| draw.join().expect("a draw's thread"))
+            });
+            assert!(std::sync::Arc::ptr_eq(&first.inner, &second.inner));
+            let after = counters.metrics();
+            let made = (
+                after.depth_range_twins - before.depth_range_twins,
+                after.translations_at_encode - before.translations_at_encode,
+            );
+            assert_eq!(made, (1, 1), "{name}: twins made, stalls of a draw on one");
+            println!("{name}: two first draws at once, one twin made");
+        });
+    }
+
+    /// A vertex function of seven clip distances behind a fragment function that reads its
+    /// position, under a depth range past `[0, 1]`: the depth range twin's two more pass a device's
+    /// `maxClipDistances` of 8, so the translator refuses the twin at its vertex function, at the
+    /// state's first such draw. The state keeps the refusal: its second such draw answers the same
+    /// and lowers nothing.
+    #[test]
+    fn every_device_keeps_a_twins_refusal_for_the_states_later_draws() {
+        use metal2vulkan_devtools::llvm_assemble_text;
+
+        let path = engine_dir().join("fan_clip_distances.ll");
+        let six = std::fs::read_to_string(&path).expect("the vertex function");
+        let seven = (six.replace("[6 x float]", "[7 x float]"))
+            .replace("[7 x float] poison", "[7 x float] zeroinitializer")
+            .replace(
+                "clip_distance_array_size\", i32 6",
+                "clip_distance_array_size\", i32 7",
+            );
+        let clips = metal2vulkan::library::Library::from_air(&llvm_assemble_text(&seven))
+            .expect("the library");
+        let maps = library(&engine_dir().join("rfb_viewports.ll"));
+        let function = |library: &metal2vulkan::library::Library, name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let mut d = RenderPipelineDescriptor::new(function(&clips, "fan_clip_triangle"));
+        d.fragment = Some(function(&maps, "rfb_position"));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+        each_device(|name, _, device| {
+            let limits = device.core().translator.profile().limits();
+            if limits.max_clip_distances > 8 {
+                skipped(
+                    name,
+                    format_args!("{} clip distances", limits.max_clip_distances),
+                );
+                return;
+            }
+            let state = state(name, &device, &d);
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            draw(encoder.set_render_pipeline_state(&state));
+            let positions = floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
+            draw(encoder.set_vertex_bytes(&positions, 0));
+            draw(encoder.set_viewport(Viewport {
+                znear: -1.0,
+                ..columns(0, SIDE)
+            }));
+            let [first, second] = [(); 2].map(|()| {
+                let before = device.counters().metrics().translations;
+                match encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0) {
+                    Err(Error::Translation { error, .. }) if !crate::pipeline::passes(&error) => {}
+                    other => panic!("{name}: a twin of nine clip distances: {other:?}"),
+                }
+                device.counters().metrics().translations - before
+            });
+            encoder.end_encoding();
+            assert_eq!((first, second), (1, 0), "{name}: functions lowered");
+            println!("{name}: a refused twin lowered {first} function, then {second}");
+        });
+    }
+
     /// Draws through viewports Vulkan takes no form of (`RenderCommandEncoder::set_viewport`),
     /// each fragment storing its position and facing (`rfb_position`):
     ///
@@ -294,12 +405,10 @@ mod on_device {
     /// (`DrawKind::Viewport`) where they need different maps, and drawn where both are mirrored.
     #[test]
     fn every_device_draws_through_viewports_vulkan_takes_no_form_of() {
-        let (Some(maps), Some(selects)) = (
+        let (maps, selects) = (
             library(&engine_dir().join("rfb_viewports.ll")),
             library(&engine_dir().join("rt6_viewports.ll")),
-        ) else {
-            return;
-        };
+        );
         let descriptor = |library: &metal2vulkan::library::Library, vertex, fragment, format| {
             let function = |name| {
                 StageSource::Function(FunctionDescriptor::new(
@@ -318,7 +427,7 @@ mod on_device {
             "rt6_viewport_read",
             PixelFormat::RGBA8Unorm,
         );
-        each_device(Label::ViewportMaps, |name, _, device| {
+        each_device(|name, _, device| {
             let position = state(name, &device, &position);
             let select = state(name, &device, &select);
             let format = |format| target(&device, format, TextureUsage::RENDER_TARGET);
@@ -389,7 +498,7 @@ mod on_device {
             draw(encoder.set_viewports(&[mirror(left), mirror(right)]));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 2, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             assert_eq!(
                 (

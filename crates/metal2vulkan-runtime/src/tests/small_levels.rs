@@ -11,10 +11,11 @@
 //!   texture into a Private one (a guest's), from a buffer, into a buffer, by `replace_region` and
 //!   by `get_bytes` copies the level's one block whole, every byte of levels 8 to 11 (or of the
 //!   bytes read) plain Metal's: probe `compressed_copies_of_small_levels.m` in the conformance
-//!   crate, an Apple M3 Max, macOS 27.0.1, job m3-max-73696, with the validation layer off.
+//!   crate, an Apple M3 Max, macOS 27.0.1, with the validation layer off.
 
 use crate::blit::{buffer_copy, texture_copy, BufferLayout, Lies, Side, TexturePlace};
 use crate::error::{Error, Gap, Refusal};
+use crate::tests::blit::refused;
 use crate::texture::{CopyUnit, Placed};
 use crate::{PixelFormat, TextureDescriptor, TextureType};
 use ash::vk::{self, Handle};
@@ -56,14 +57,6 @@ fn placed(level: u32, origin: [u32; 3], size: [u32; 3]) -> Placed {
         layer: 0,
         origin,
         size,
-    }
-}
-
-fn refused<T>(result: Result<Option<T>, Error>) -> Refusal {
-    match result {
-        Err(Error::Refused(refusal)) => refusal,
-        Err(other) => panic!("not a refusal: {other}"),
-        Ok(_) => panic!("not a refusal: it was checked"),
     }
 }
 
@@ -187,8 +180,8 @@ fn a_copy_between_levels_whose_places_stop_at_different_edges_is_a_gap() {
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::draw::on_device::bytes_of;
     use crate::{
         BlitCommandEncoder, Block, Buffer, BufferLayout, CommandBuffer, CommandQueue, Device,
         Error, Gap, HostBytes, IndexClass, MemoryClass, PixelFormat, Region, StorageMode, Texture,
@@ -196,6 +189,7 @@ mod on_device {
     };
     use std::cell::Cell;
 
+    use crate::tests::blit::on_device::fnv;
     /// The levels each case fills and reads back: 8 (8 x 4 texels), 9 (4 x 2), 10 (2 x 1) and 11
     /// (1 x 1).
     const LEVELS: std::ops::RangeInclusive<u32> = 8..=11;
@@ -217,13 +211,6 @@ mod on_device {
         (0..across * down * unit)
             .map(|k| fill.unwrap_or(((0x11 * level as usize + 3 * k + 1) & 0xff) as u8))
             .collect()
-    }
-
-    /// FNV-1a 64 of `bytes`.
-    fn fnv(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
     }
 
     fn whole(level: u32) -> Region {
@@ -283,9 +270,7 @@ mod on_device {
             let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
             blit(&mut encoder);
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(self.name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{}", self.name);
+            ran(self.name, &command_buffer);
         }
 
         /// Levels 8 to 11 of `texture` filled with `fill`, or the source's bytes: by
@@ -363,21 +348,14 @@ mod on_device {
                     offset += *len as u64;
                 }
             });
-            read(&out)
+            bytes_of(&out)
         }
-    }
-
-    /// A Shared buffer's bytes, as the host reads them.
-    fn read(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the buffer is alive, `length` bytes long, and no GPU work uses it.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
     }
 
     /// Plain Metal's FNV-1a 64 of each case's read-back: probe
     /// `compressed_copies_of_small_levels.m` in the conformance crate, an Apple M3 Max, macOS
-    /// 27.0.1, job m3-max-73696, with the validation layer off: levels 8 to 11 of a texture
-    /// destination, or a buffer destination's 64 bytes.
+    /// 27.0.1, with the validation layer off: levels 8 to 11 of a texture destination, or a buffer
+    /// destination's 64 bytes.
     const METAL: [(&str, u64); 30] = [
         ("bc1-mp-9-block", 0xdf21_4fe1_8bfe_662d),
         ("bc1-b2t-9-block", 0xdf21_4fe1_8bfe_662d),
@@ -443,7 +421,7 @@ mod on_device {
 
     #[test]
     fn every_device_copies_a_level_smaller_than_a_block_at_the_block_s_size() {
-        each_device(Label::SmallLevels, |name, _, device| {
+        each_device(|name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             let block = (device.take_block(MemoryClass::Shared, 4096)).expect("a Shared block");
             // The textures, 19 a format, take an index each from one grant.
@@ -519,7 +497,7 @@ mod on_device {
                         ))
                         .unwrap_or_else(|error| panic!("{name}: {}: {error}", case("t2b")))
                     });
-                    check(name, &case("t2b"), read(&out), read_out(level, unit));
+                    check(name, &case("t2b"), bytes_of(&out), read_out(level, unit));
                     // replaceRegion of the block into a Managed texture of 0xdd.
                     let to = run.texture(StorageMode::Managed);
                     run.fill(&to, Some(0xdd));

@@ -5,22 +5,22 @@
 //! floor's choice over the view finds its types and is refused with that choice's refusal where not.
 
 use crate::floor::{
-    choose, decide, flag_names, limits, vulkan_name, BelowFloor, DriverBug, Features,
-    IndirectCommandForm, IndirectCommandLimits, MemoryTypes, Missing, Promoted, Queried,
-    ALPHA_TO_ONE, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS,
-    BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES,
-    CACHE_CONTROL, CALIBRATED_TIMESTAMP_EXTENSIONS, CLIP_DISTANCES, DEVICE_EXTENSIONS,
-    EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INDIRECT_DRAWS,
-    INSTANCE_EXTENSIONS, LARGE_POINTS, LINEAR_ATTACHMENTS, LINE_EXTENSIONS, LOGIC_OPS,
-    MAINTENANCE4, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS, ONE_FORM, OPTIONAL,
-    OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK,
-    PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, PROMOTED_DYNAMIC_STATES,
-    QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TESS_POINT_SIZES,
-    TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, UNIFIED_LAYOUTS,
-    UNIFIED_LAYOUT_EXTENSIONS, VERSION, VERTEX_STORES, VIEWPORT_INDEX,
+    choose, creation_extensions, decide, flag_names, limits, vulkan_name, BelowFloor, DriverBug,
+    Features, Group, IndirectCommandForm, IndirectCommandLimits, MemoryTypes, Missing, Queried,
+    ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS,
+    BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS,
+    GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS, INSTANCE_EXTENSIONS, LIST_RESTART,
+    LIST_RESTART_EXTENSIONS, MEMORY_FLAG_NAMES, MESH_EXTENSIONS, MESH_STAGES, OPTIONAL,
+    OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_LIBRARIES,
+    PIPELINE_LIBRARY_EXTENSIONS, PIPELINE_ROBUSTNESS, PORTABILITY, PORTABILITY_STATED,
+    PRIVATE_MEMORY, PROVOKING_VERTEX, PROVOKING_VERTEX_EXTENSIONS, RASTER_ORDER,
+    RASTER_ORDER_EXTENSIONS, REPORTED, REQUIRED, RESTART_INDEX, RESTART_INDEX_EXTENSIONS,
+    RING_MEMORY, SHARED_MEMORY, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS,
+    UNIFIED_LAYOUTS, UNIFIED_LAYOUT_EXTENSIONS, VERSION,
 };
 use ash::vk;
 use std::collections::BTreeSet;
+use std::ffi::CStr;
 use std::fs;
 
 /// Memory with the given types, each in heap 0.
@@ -125,16 +125,21 @@ pub(super) fn at_the_floor() -> Queried {
     features.line_rasterization.bresenham_lines = vk::TRUE;
 
     Queried {
-        version: vk::make_api_version(0, 1, 3, 0),
-        limits: vk::PhysicalDeviceLimits::default()
-            .max_sampler_allocation_count(4000)
-            .max_color_attachments(8)
-            .max_fragment_output_attachments(8)
-            .max_push_constants_size(128)
-            .max_compute_work_group_invocations(1024)
-            .max_compute_work_group_size([1024, 1024, 64])
-            .timestamp_compute_and_graphics(true)
-            .standard_sample_locations(true),
+        properties: vk::PhysicalDeviceProperties::default()
+            .api_version(vk::API_VERSION_1_3)
+            .limits(
+                vk::PhysicalDeviceLimits::default()
+                    .max_sampler_allocation_count(4000)
+                    .max_color_attachments(8)
+                    .max_fragment_output_attachments(8)
+                    .max_push_constants_size(128)
+                    .max_compute_work_group_invocations(1024)
+                    .max_compute_work_group_size([1024, 1024, 64])
+                    .timestamp_compute_and_graphics(true)
+                    .standard_sample_locations(true),
+            ),
+        vulkan11: vk::PhysicalDeviceVulkan11Properties::default(),
+        vulkan13: vk::PhysicalDeviceVulkan13Properties::default(),
         vulkan12: vk::PhysicalDeviceVulkan12Properties::default()
             .max_per_stage_descriptor_update_after_bind_sampled_images(3 * 65_536)
             .max_descriptor_set_update_after_bind_sampled_images(3 * 65_536)
@@ -159,6 +164,8 @@ pub(super) fn at_the_floor() -> Queried {
         generated_commands: crate::dgc::DgcProperties::default(),
         tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
         pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+        sample_locations: vk::PhysicalDeviceSampleLocationsPropertiesEXT::default(),
+        provoking_vertex: vk::PhysicalDeviceProvokingVertexPropertiesEXT::default(),
         driver_bugs: Vec::new(),
     }
 }
@@ -176,11 +183,14 @@ const SHORT: [fn(&mut Queried); 4] = [
     },
 ];
 
+/// The two extensions generated commands need.
+const GENERATED: [&CStr; 2] = [crate::dgc::NAME, ash::khr::maintenance5::NAME];
+
 /// A device at the floor that lists both extensions of indirect command buffers, reports both
 /// features, and offers an execution of the runtime's largest command: lavapipe's limits.
 fn with_indirect_commands() -> Queried {
     let mut device = at_the_floor();
-    (device.extensions).extend(INDIRECT_COMMANDS.iter().map(|&name| name.to_owned()));
+    (device.extensions).extend(GENERATED.map(CStr::to_owned));
     device.features.generated_commands.device_generated_commands = vk::TRUE;
     device.features.maintenance5.maintenance5 = vk::TRUE;
     let offered = &mut device.generated_commands;
@@ -193,20 +203,19 @@ fn with_indirect_commands() -> Queried {
     device
 }
 
-/// Indirect command buffers come with both extensions and both features, enabled together, and
+/// Indirect command buffers come with both extensions and both features, and
 /// the device's limits, the tessellation stages among them where the device's stages hold them; a
 /// device short of either feature, of the Vulkan index buffer input mode or of a command's 560
-/// bytes gets neither extension and neither feature, and stays above the floor.
+/// bytes does not get generated commands' extension and feature, and stays above the floor.
+/// `VK_KHR_maintenance5` is enabled wherever it is listed, its feature where it is reported too.
 #[test]
-fn indirect_commands_take_both_extensions_or_neither() {
+fn indirect_commands_take_both_extensions_and_leave_maintenance5() {
     let capabilities = decide(&with_indirect_commands()).expect("above the floor");
     assert_eq!(
         capabilities.indirect_commands,
         Some(IndirectCommandForm::Generated(IndirectCommandLimits {
             sequences: 1 << 20,
             tokens: 16,
-            token_offset: 2047,
-            stride: 2048,
             tessellation_stages: false,
         }))
     );
@@ -216,8 +225,8 @@ fn indirect_commands_take_both_extensions_or_neither() {
         .expect("above the floor")
         .indirect_commands;
     assert_eq!(limits.map(|l| l.limits().tessellation_stages), Some(true));
-    for name in INDIRECT_COMMANDS {
-        assert!(capabilities.extensions.contains(name), "{name:?} enabled");
+    for name in GENERATED {
+        assert!(capabilities.extensions.contains(&name), "{name:?} enabled");
     }
     let features = &capabilities.features;
     assert_eq!(
@@ -232,19 +241,15 @@ fn indirect_commands_take_both_extensions_or_neither() {
         shorten(&mut device);
         let capabilities = decide(&device).expect("above the floor");
         assert_eq!(capabilities.indirect_commands, None, "short of item {at}");
-        for name in INDIRECT_COMMANDS {
-            assert!(
-                !capabilities.extensions.contains(name),
-                "{name:?} with item {at} short"
-            );
-        }
+        let kept = GENERATED.map(|name| capabilities.extensions.contains(&name));
+        assert_eq!(kept, [false, true], "extensions with item {at} short");
         let features = &capabilities.features;
         assert_eq!(
             (
                 features.generated_commands.device_generated_commands,
                 features.maintenance5.maintenance5
             ),
-            (vk::FALSE, vk::FALSE),
+            (vk::FALSE, device.features.maintenance5.maintenance5),
             "short of item {at}"
         );
     }
@@ -269,7 +274,7 @@ fn indirect_commands_run_as_multi_draws_without_the_extension() {
         for feature in INDIRECT_DRAWS {
             *(feature.field)(&mut device.features) = vk::TRUE;
         }
-        device.limits.max_draw_indirect_count = 7;
+        device.properties.limits.max_draw_indirect_count = 7;
     };
     let mut device = at_the_floor();
     report(&mut device);
@@ -299,10 +304,10 @@ fn indirect_commands_run_as_multi_draws_without_the_extension() {
         "{form:?}"
     );
     assert_eq!(enabled, 0, "the features of the form it does not take");
-    for name in INDIRECT_COMMANDS {
+    for name in GENERATED {
         let mut device = with_indirect_commands();
         report(&mut device);
-        (device.extensions).retain(|listed| listed.as_c_str() != *name);
+        (device.extensions).retain(|listed| listed.as_c_str() != name);
         let decided = decided(&device);
         assert_eq!(
             decided,
@@ -496,12 +501,11 @@ fn a_device_at_the_floor_is_above_it() {
     assert!(!capabilities.subgroup_uniform_control_flow);
     assert!(!capabilities.texel_offset_operand);
     assert!(!capabilities.dual_source_blend);
-    let extensions: Vec<_> = DEVICE_EXTENSIONS
-        .iter()
-        .chain(LINE_EXTENSIONS)
-        .copied()
-        .collect();
-    assert_eq!(capabilities.extensions, extensions);
+    assert!(!capabilities.wide_lines);
+    assert!(!capabilities.provoking_vertex_last);
+    assert!(!capabilities.primitive_restart_index);
+    assert!(!capabilities.primitive_restart_in_lists);
+    assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
     assert_eq!(capabilities.queue_family, 0);
     assert_eq!(
         choose(&capabilities.memory, u32::MAX),
@@ -519,19 +523,8 @@ fn a_device_at_the_floor_is_above_it() {
             required.member
         );
     }
-    for optional in (OPTIONAL.iter().chain(STEP_RATES))
-        .chain(MIN_LOD_CLAMPS)
-        .chain(FILL_MODES)
-        .chain(ALPHA_TO_ONE)
-        .chain(CLIP_DISTANCES)
-        .chain(TESS_POINT_SIZES)
-        .chain(MULTI_VIEWPORTS)
-        .chain(VIEWPORT_INDEX)
-        .chain(VERTEX_STORES)
-        .chain(QUAD_CONTROL)
-        .chain(PIXEL_INTERLOCK)
-        .chain(BARYCENTRICS)
-    {
+    let grouped = GROUPS.iter().flat_map(|group| group.1);
+    for optional in OPTIONAL.iter().chain(REPORTED).chain(grouped) {
         assert!(!holds(enabled, optional), "{} is enabled", optional.member);
     }
     assert_eq!(enabled.core.geometry_shader, vk::FALSE);
@@ -1013,7 +1006,7 @@ fn each_low_limit_is_named() {
             24_000,
         ),
         (
-            |d| d.limits.max_sampler_allocation_count = 3999,
+            |d| d.properties.limits.max_sampler_allocation_count = 3999,
             "maxSamplerAllocationCount",
             4000,
         ),
@@ -1028,32 +1021,32 @@ fn each_low_limit_is_named() {
             6 * 65_536 + 24_001,
         ),
         (
-            |d| d.limits.max_compute_work_group_invocations = 1023,
+            |d| d.properties.limits.max_compute_work_group_invocations = 1023,
             "maxComputeWorkGroupInvocations",
             1024,
         ),
         (
-            |d| d.limits.max_compute_work_group_size[0] = 1023,
+            |d| d.properties.limits.max_compute_work_group_size[0] = 1023,
             "maxComputeWorkGroupSize[0]",
             1024,
         ),
         (
-            |d| d.limits.max_compute_work_group_size[1] = 1023,
+            |d| d.properties.limits.max_compute_work_group_size[1] = 1023,
             "maxComputeWorkGroupSize[1]",
             1024,
         ),
         (
-            |d| d.limits.max_compute_work_group_size[2] = 63,
+            |d| d.properties.limits.max_compute_work_group_size[2] = 63,
             "maxComputeWorkGroupSize[2]",
             64,
         ),
         (
-            |d| d.limits.timestamp_compute_and_graphics = vk::FALSE,
+            |d| d.properties.limits.timestamp_compute_and_graphics = vk::FALSE,
             "timestampComputeAndGraphics",
             1,
         ),
         (
-            |d| d.limits.standard_sample_locations = vk::FALSE,
+            |d| d.properties.limits.standard_sample_locations = vk::FALSE,
             "standardSampleLocations",
             1,
         ),
@@ -1063,12 +1056,12 @@ fn each_low_limit_is_named() {
             36,
         ),
         (
-            |d| d.limits.max_color_attachments = 7,
+            |d| d.properties.limits.max_color_attachments = 7,
             "maxColorAttachments",
             8,
         ),
         (
-            |d| d.limits.max_fragment_output_attachments = 7,
+            |d| d.properties.limits.max_fragment_output_attachments = 7,
             "maxFragmentOutputAttachments",
             8,
         ),
@@ -1457,7 +1450,7 @@ fn memory_flags_are_named_as_vulkan_names_them() {
 #[test]
 fn a_device_below_vulkan_1_2_is_named_by_its_version() {
     let mut device = at_the_floor();
-    device.version = vk::make_api_version(0, 1, 1, 130);
+    device.properties.api_version = vk::make_api_version(0, 1, 2, 198);
     device.features = Features::default();
     let missing = only_missing(&device);
     assert_eq!(
@@ -1561,7 +1554,7 @@ fn every_missing_item_is_named_at_once() {
     device.extensions.clear();
     device.features.vulkan13.dynamic_rendering = vk::FALSE;
     device.features.core.shader_int64 = vk::FALSE;
-    device.limits.max_color_attachments = 4;
+    device.properties.limits.max_color_attachments = 4;
     device.families[0].queue_flags = vk::QueueFlags::COMPUTE;
     device.memory = memory(&[DEVICE_LOCAL, SHARED_MEMORY]);
     let Err(below) = decide(&device) else {
@@ -1640,6 +1633,7 @@ fn a_device_that_lists_the_portability_subset_is_asked_for_its_features() {
         below.missing,
         [
             feature(PORTABILITY_FEATURES, "imageViewFormatSwizzle"),
+            feature(PORTABILITY_FEATURES, "imageViewFormatReinterpretation"),
             feature(PORTABILITY_FEATURES, "mutableComparisonSamplers"),
             feature(PORTABILITY_FEATURES, "multisampleArrayImage"),
             feature(PORTABILITY_FEATURES, "imageView2DOn3DImage"),
@@ -1654,6 +1648,7 @@ fn a_device_that_lists_the_portability_subset_is_asked_for_its_features() {
     reported.constant_alpha_color_blend_factors = vk::TRUE;
     reported.events = vk::TRUE;
     reported.image_view_format_swizzle = vk::TRUE;
+    reported.image_view_format_reinterpretation = vk::TRUE;
     reported.mutable_comparison_samplers = vk::TRUE;
     reported.multisample_array_image = vk::TRUE;
     reported.image_view2_d_on3_d_image = vk::TRUE;
@@ -1663,13 +1658,22 @@ fn a_device_that_lists_the_portability_subset_is_asked_for_its_features() {
     assert_eq!(
         (
             enabled.image_view_format_swizzle,
+            enabled.image_view_format_reinterpretation,
             enabled.mutable_comparison_samplers,
             enabled.multisample_array_image,
             enabled.image_view2_d_on3_d_image,
             enabled.constant_alpha_color_blend_factors,
             enabled.events,
         ),
-        (vk::TRUE, vk::TRUE, vk::TRUE, vk::TRUE, vk::TRUE, vk::FALSE)
+        (
+            vk::TRUE,
+            vk::TRUE,
+            vk::TRUE,
+            vk::TRUE,
+            vk::TRUE,
+            vk::TRUE,
+            vk::FALSE
+        )
     );
 }
 
@@ -1719,539 +1723,121 @@ fn the_translator_sees_the_portability_subset_device_creation_enables() {
         .contains(&VkFeature::ImageViewFormatSwizzle));
 }
 
-/// A device that lists a vertex attribute divisor extension, the KHR or only the EXT, and reports
-/// the step-rate feature is given it, and the translator sees both; the zero divisor beside it is
-/// not enabled, and a device that lists the extension without the feature is given the extension
-/// alone.
+/// Each optional feature is enabled where the device reports it, and it alone: the floor's device
+/// with it differs from the floor's in that feature, and in the translator's name for it. What an
+/// extension's structure holds beside such a feature stays off.
 #[test]
-fn the_step_rate_feature_is_enabled_where_reported() {
+fn an_optional_feature_is_enabled_where_reported() {
     use crate::floor::shader_enables;
-    use metal2vulkan::device::{VkExtension, VkFeature};
-    let divisor = ash::khr::vertex_attribute_divisor::NAME;
-    let mut device = at_the_floor();
-    device.extensions.push(divisor.to_owned());
-    let unreported = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(unreported.extensions.contains(&divisor));
-    assert!(STEP_RATES
-        .iter()
-        .all(|feature| !holds(&unreported.features, feature)));
-    assert!(!shader_enables(&unreported)
-        .features
-        .contains(&VkFeature::VertexAttributeInstanceRateDivisor));
-
-    let reported = &mut device.features.divisor;
-    reported.vertex_attribute_instance_rate_divisor = vk::TRUE;
-    reported.vertex_attribute_instance_rate_zero_divisor = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    let enabled = &capabilities.features.divisor;
-    assert_eq!(enabled.vertex_attribute_instance_rate_divisor, vk::TRUE);
-    assert_eq!(
-        enabled.vertex_attribute_instance_rate_zero_divisor,
-        vk::FALSE
-    );
-    let enables = shader_enables(&capabilities);
-    assert!(enables
-        .features
-        .contains(&VkFeature::VertexAttributeInstanceRateDivisor));
-    assert!(enables
-        .extensions
-        .contains(&VkExtension::KhrVertexAttributeDivisor));
-
-    let older = ash::ext::vertex_attribute_divisor::NAME;
-    let mut device = at_the_floor();
-    device.extensions.push(older.to_owned());
-    device
-        .features
-        .divisor
-        .vertex_attribute_instance_rate_divisor = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(capabilities.extensions.contains(&older));
-    assert!(!capabilities.extensions.contains(&divisor));
-    assert_eq!(
-        capabilities
-            .features
-            .divisor
-            .vertex_attribute_instance_rate_divisor,
-        vk::TRUE
-    );
-    let enables = shader_enables(&capabilities);
-    assert!(enables
-        .features
-        .contains(&VkFeature::VertexAttributeInstanceRateDivisor));
-    assert!(enables
-        .extensions
-        .contains(&VkExtension::ExtVertexAttributeDivisor));
-}
-
-/// A device that lists `VK_EXT_fragment_shader_interlock` and reports `fragmentShaderPixelInterlock`
-/// is given both, and the translator sees both; one that lists the extension without the feature
-/// is given the extension alone. The extension's other features stay off.
-#[test]
-fn the_pixel_interlock_is_enabled_where_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::{VkExtension, VkFeature};
-    let extension = ash::ext::fragment_shader_interlock::NAME;
-    let mut device = at_the_floor();
-    device.extensions.push(extension.to_owned());
-    let unreported = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(unreported.extensions.contains(&extension));
-    assert!(PIXEL_INTERLOCK
-        .iter()
-        .all(|feature| !holds(&unreported.features, feature)));
-    let enables = shader_enables(&unreported);
-    assert!(enables
-        .extensions
-        .contains(&VkExtension::ExtFragmentShaderInterlock));
-    assert!(!enables
-        .features
-        .contains(&VkFeature::FragmentShaderPixelInterlock));
-
-    device.features.interlock.fragment_shader_pixel_interlock = vk::TRUE;
-    device.features.interlock.fragment_shader_sample_interlock = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    let interlock = &capabilities.features.interlock;
-    assert_eq!(interlock.fragment_shader_pixel_interlock, vk::TRUE);
-    assert_eq!(interlock.fragment_shader_sample_interlock, vk::FALSE);
-    let enables = shader_enables(&capabilities);
-    assert!(enables
-        .features
-        .contains(&VkFeature::FragmentShaderPixelInterlock));
-    assert!(!enables
-        .features
-        .contains(&VkFeature::FragmentShaderSampleInterlock));
-    assert!(enables
-        .extensions
-        .contains(&VkExtension::ExtFragmentShaderInterlock));
-}
-
-/// A device that reports `shaderResourceMinLod` is given it, and the translator sees it; one that
-/// does not is given neither.
-#[test]
-fn the_min_lod_clamp_is_enabled_where_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::VkFeature;
-    let mut device = at_the_floor();
-    let unreported = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(unreported.features.core.shader_resource_min_lod, vk::FALSE);
-    assert!(!shader_enables(&unreported)
-        .features
-        .contains(&VkFeature::ShaderResourceMinLod));
-
-    device.features.core.shader_resource_min_lod = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(capabilities.features.core.shader_resource_min_lod, vk::TRUE);
-    assert!(shader_enables(&capabilities)
-        .features
-        .contains(&VkFeature::ShaderResourceMinLod));
-}
-
-/// A device that reports `fillModeNonSolid` is given it, and the translator sees it; one that does
-/// not is given neither.
-#[test]
-fn the_fill_mode_feature_is_enabled_where_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::VkFeature;
-    let mut device = at_the_floor();
-    let unreported = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(unreported.features.core.fill_mode_non_solid, vk::FALSE);
-    assert!(!shader_enables(&unreported)
-        .features
-        .contains(&VkFeature::FillModeNonSolid));
-
-    device.features.core.fill_mode_non_solid = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(capabilities.features.core.fill_mode_non_solid, vk::TRUE);
-    assert!(shader_enables(&capabilities)
-        .features
-        .contains(&VkFeature::FillModeNonSolid));
-}
-
-/// A device without `shaderOutputViewportIndex` is above the floor, and neither it nor the
-/// translator's description is given the feature: with `multiViewport` the translator refuses a
-/// vertex function's `[[viewport_array_index]]` there (`Feature::ShaderOutputViewportIndex`), and
-/// without it the function stores no index.
-#[test]
-fn a_device_without_the_viewport_index_output_meets_the_floor() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::VkFeature;
-    let mut device = at_the_floor();
-    device.features.vulkan12.shader_output_viewport_index = vk::FALSE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(
-        capabilities.features.vulkan12.shader_output_viewport_index,
-        vk::FALSE
-    );
-    assert!(!shader_enables(&capabilities)
-        .features
-        .contains(&VkFeature::ShaderOutputViewportIndex));
-}
-
-/// A device without `alphaToOne` is above the floor, and neither it nor the translator's
-/// description is given the feature, so the translator refuses `alphaToOneEnabled` there
-/// (`Feature::AlphaToOne`); a device that reports it is given it, and the translator sees it.
-#[test]
-fn the_alpha_to_one_feature_is_enabled_where_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::VkFeature;
-    let mut device = at_the_floor();
-    let unreported = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(unreported.features.core.alpha_to_one, vk::FALSE);
-    assert!(!shader_enables(&unreported)
-        .features
-        .contains(&VkFeature::AlphaToOne));
-
-    device.features.core.alpha_to_one = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(capabilities.features.core.alpha_to_one, vk::TRUE);
-    assert!(shader_enables(&capabilities)
-        .features
-        .contains(&VkFeature::AlphaToOne));
-}
-
-/// A device without `dualSrcBlend` is above the floor, and neither it nor the translator's
-/// description is given the feature, so the translator refuses there what needs a second output
-/// (`Feature::DualSourceBlending`); a device that reports it is given it, and the translator sees
-/// it.
-#[test]
-fn dual_source_blending_is_enabled_where_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::VkFeature;
-    let mut device = at_the_floor();
-    for (reported, value) in [(false, vk::FALSE), (true, vk::TRUE)] {
-        device.features.core.dual_src_blend = value;
-        let capabilities = decide(&device).unwrap_or_else(|below| panic!("{reported}: {below}"));
-        assert_eq!(capabilities.features.core.dual_src_blend, value);
-        assert_eq!(
-            shader_enables(&capabilities)
-                .features
-                .contains(&VkFeature::DualSrcBlend),
-            reported
-        );
-    }
-}
-
-/// A device that lists `VK_KHR_shader_quad_control` and reports `shaderQuadControl` is given both,
-/// and the translator sees both; one that lists the extension without the feature is given the
-/// extension alone.
-#[test]
-fn quad_control_is_enabled_where_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::{VkExtension, VkFeature};
-    let extension = ash::khr::shader_quad_control::NAME;
-    let mut device = at_the_floor();
-    device.extensions.push(extension.to_owned());
-    let unreported = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(unreported.extensions.contains(&extension));
-    assert!(QUAD_CONTROL
-        .iter()
-        .all(|feature| !holds(&unreported.features, feature)));
-    let enables = shader_enables(&unreported);
-    assert!(enables
-        .extensions
-        .contains(&VkExtension::KhrShaderQuadControl));
-    assert!(!enables.features.contains(&VkFeature::ShaderQuadControl));
-
-    device.features.quad_control.shader_quad_control = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(
-        capabilities.features.quad_control.shader_quad_control,
-        vk::TRUE
-    );
-    let enables = shader_enables(&capabilities);
-    assert!(enables.features.contains(&VkFeature::ShaderQuadControl));
-    assert!(enables
-        .extensions
-        .contains(&VkExtension::KhrShaderQuadControl));
-}
-
-/// A device that lists `VK_KHR_fragment_shader_barycentric` and reports
-/// `fragmentShaderBarycentric` is given both, and the translator sees both; one that lists the
-/// extension without the feature, or reports the feature without listing it, is given neither, so
-/// the extension is named among those enabled only with its feature.
-#[test]
-fn barycentrics_are_enabled_where_listed_and_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::{VkExtension, VkFeature};
-    let extension = ash::khr::fragment_shader_barycentric::NAME;
     let answer = |device: &Queried| {
         let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
-        let enables = shader_enables(&capabilities);
-        let enabled = capabilities.extensions.contains(&extension);
-        let feature = BARYCENTRICS
-            .iter()
-            .all(|feature| holds(&capabilities.features, feature));
-        assert_eq!(
-            enables
-                .extensions
-                .contains(&VkExtension::KhrFragmentShaderBarycentric),
-            enabled,
-            "the translator's extension"
-        );
-        assert_eq!(
-            enables
-                .features
-                .contains(&VkFeature::FragmentShaderBarycentric),
-            feature,
-            "the translator's feature"
-        );
-        (enabled, feature)
-    };
-    let mut device = at_the_floor();
-    assert_eq!(answer(&device), (false, false), "at the floor");
-    device.extensions.push(extension.to_owned());
-    assert_eq!(answer(&device), (false, false), "listed, not reported");
-    device.features.barycentric.fragment_shader_barycentric = vk::TRUE;
-    assert_eq!(answer(&device), (true, true), "listed and reported");
-    let mut device = at_the_floor();
-    device.features.barycentric.fragment_shader_barycentric = vk::TRUE;
-    assert_eq!(answer(&device), (false, false), "reported, not listed");
-}
-
-/// A device that lists `VK_EXT_mesh_shader` and reports `taskShader`, `meshShader` and
-/// `multiDrawIndirect` is given the extension and all three, and the translator sees them; one
-/// that lacks any one of the three, or reports them without listing the extension, is given none
-/// of them, so the extension is named among those enabled only with its stages. `drawIndirectCount`
-/// is not among them: a device without it is given the mesh stages.
-#[test]
-fn mesh_stages_are_enabled_where_listed_with_all_three_features() {
-    use crate::floor::{shader_enables, MESH_EXTENSIONS, MESH_STAGES};
-    use metal2vulkan::device::{VkExtension, VkFeature};
-    let answer = |device: &Queried| {
-        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
-        let enables = shader_enables(&capabilities);
-        let enabled = (MESH_EXTENSIONS.iter())
-            .filter(|name| capabilities.extensions.contains(name))
-            .count();
-        let features = (MESH_STAGES.iter())
+        let held: Vec<&str> = (OPTIONAL.iter().chain(REPORTED))
             .filter(|feature| holds(&capabilities.features, feature))
-            .count();
-        let stated = [
-            VkFeature::TaskShader,
-            VkFeature::MeshShader,
-            VkFeature::MultiDrawIndirect,
-        ]
-        .iter()
-        .filter(|feature| enables.features.contains(feature))
-        .count();
-        assert_eq!(stated, features, "features stated");
-        assert_eq!(
-            usize::from(enables.extensions.contains(&VkExtension::ExtMeshShader)),
-            enabled,
-            "extension stated"
-        );
-        (enabled, features)
+            .map(|feature| feature.member)
+            .collect();
+        (held, shader_enables(&capabilities).features)
     };
-    let reported = |device: &mut Queried| {
-        device.features.mesh.task_shader = vk::TRUE;
-        device.features.mesh.mesh_shader = vk::TRUE;
-        device.features.core.multi_draw_indirect = vk::TRUE;
-    };
-    let mut device = at_the_floor();
-    assert_eq!(answer(&device), (0, 0), "at the floor");
-    reported(&mut device);
-    assert_eq!(answer(&device), (0, 0), "reported, not listed");
-    device
-        .extensions
-        .push(ash::ext::mesh_shader::NAME.to_owned());
-    assert_eq!(answer(&device), (1, 3), "listed and reported");
-    device.features.vulkan12.draw_indirect_count = vk::FALSE;
-    assert_eq!(answer(&device), (1, 3), "without drawIndirectCount");
-    for lacking in MESH_STAGES {
+    let (held, named) = answer(&at_the_floor());
+    assert!(held.is_empty(), "at the floor: {held:?}");
+    for feature in OPTIONAL.iter().chain(REPORTED) {
         let mut device = at_the_floor();
-        device
-            .extensions
-            .push(ash::ext::mesh_shader::NAME.to_owned());
-        reported(&mut device);
-        *(lacking.field)(&mut device.features) = vk::FALSE;
-        assert_eq!(answer(&device), (0, 0), "without {}", lacking.member);
+        let beside = &mut device.features;
+        (beside.divisor).vertex_attribute_instance_rate_zero_divisor = vk::TRUE;
+        beside.interlock.fragment_shader_sample_interlock = vk::TRUE;
+        *(feature.field)(&mut device.features) = vk::TRUE;
+        let (held, with) = answer(&device);
+        assert_eq!(held, [feature.member]);
+        let mut expected = named.clone();
+        expected.extend(feature.translator);
+        assert_eq!(with, expected, "{}: the translator's", feature.member);
+        let enabled = decide(&device).expect("above the floor").features;
+        assert_eq!(
+            (
+                enabled.divisor.vertex_attribute_instance_rate_zero_divisor,
+                enabled.interlock.fragment_shader_sample_interlock,
+            ),
+            (vk::FALSE, vk::FALSE),
+            "beside {}",
+            feature.member
+        );
     }
 }
 
-/// A device that lists `VK_EXT_border_color_swizzle` and reports `borderColorSwizzleFromImage` is
-/// given the extension, `VK_EXT_custom_border_color` (which it requires: Vulkan's
-/// `VUID-vkCreateDevice-ppEnabledExtensionNames-01387`), and both its features; one that lists it
-/// with `borderColorSwizzle` alone (as Vulkan requires of every device that lists it), or reports
-/// the features without listing it, is given none. The translator's description states what is
-/// enabled, and nothing else.
+/// Each group of extensions and features ([`GROUPS`]) is enabled whole on a device that offers it
+/// and whatever else it waits on, its extensions after the floor's; a device that lacks one of its
+/// extensions or of its features enables none of it.
 #[test]
-fn the_border_swizzle_is_enabled_where_the_device_reports_it_from_the_image() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::{VkExtension, VkFeature};
-    let answer = |device: &Queried| {
+fn a_group_is_enabled_whole_or_not_at_all() {
+    let answer = |device: &Queried, group: &Group| {
         let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
-        let enabled = (BORDER_SWIZZLE_EXTENSIONS.iter())
+        let extensions: Vec<&CStr> = (group.0.iter().copied())
             .filter(|name| capabilities.extensions.contains(name))
-            .count();
-        let features = (BORDER_SWIZZLE.iter())
+            .collect();
+        let features: Vec<&str> = (group.1.iter())
             .filter(|feature| holds(&capabilities.features, feature))
-            .count();
-        let enables = shader_enables(&capabilities);
-        let stated = [
-            VkFeature::BorderColorSwizzle,
-            VkFeature::BorderColorSwizzleFromImage,
-        ]
-        .iter()
-        .filter(|feature| enables.features.contains(feature))
-        .count();
-        assert_eq!(stated, features, "features stated");
-        let stated = [
-            VkExtension::ExtCustomBorderColor,
-            VkExtension::ExtBorderColorSwizzle,
-        ]
-        .iter()
-        .filter(|extension| enables.extensions.contains(extension))
-        .count();
-        assert_eq!(stated, enabled, "extensions stated");
-        (enabled, features)
-    };
-    let listed = |device: &mut Queried| {
-        (device.extensions).extend(
-            BORDER_SWIZZLE_EXTENSIONS
-                .iter()
-                .map(|&name| name.to_owned()),
-        );
-        device.features.border_swizzle.border_color_swizzle = vk::TRUE;
-    };
-    let mut device = at_the_floor();
-    assert_eq!(answer(&device), (0, 0), "at the floor");
-    listed(&mut device);
-    assert_eq!(answer(&device), (0, 0), "listed, without from-image");
-    device
-        .features
-        .border_swizzle
-        .border_color_swizzle_from_image = vk::TRUE;
-    assert_eq!(answer(&device), (2, 2), "listed, with from-image");
-    let mut device = at_the_floor();
-    let reported = &mut device.features.border_swizzle;
-    reported.border_color_swizzle = vk::TRUE;
-    reported.border_color_swizzle_from_image = vk::TRUE;
-    assert_eq!(answer(&device), (0, 0), "reported, not listed");
-}
-
-/// A device that lists `VK_NV_linear_color_attachment` is given it, and `linearColorAttachment`
-/// where it reports it (Vulkan requires it of every device that lists the extension); one that
-/// reports the feature without listing the extension is given neither. The translator is told of
-/// neither.
-#[test]
-fn the_linear_attachment_is_enabled_where_listed_and_reported() {
-    use crate::floor::shader_enables;
-    let name = ash::nv::linear_color_attachment::NAME;
-    let floor = shader_enables(&decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}")));
-    let answer = |device: &Queried| {
-        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
+            .map(|feature| feature.member)
+            .collect();
         assert_eq!(
-            shader_enables(&capabilities),
-            floor,
-            "what the translator is told"
+            capabilities
+                .features
+                .unified_layouts
+                .unified_image_layouts_video,
+            vk::FALSE
         );
-        (
-            capabilities.extensions.contains(&name),
-            (capabilities.features.linear_attachment).linear_color_attachment == vk::TRUE,
-        )
+        (extensions, features)
     };
-    let mut device = at_the_floor();
-    assert_eq!(answer(&device), (false, false), "at the floor");
-    device.features.linear_attachment.linear_color_attachment = vk::TRUE;
-    assert_eq!(answer(&device), (false, false), "reported, not listed");
-    device.extensions.push(name.to_owned());
-    assert_eq!(answer(&device), (true, true), "listed and reported");
-    device.features.linear_attachment.linear_color_attachment = vk::FALSE;
-    assert_eq!(answer(&device), (true, false), "listed, not reported");
-}
-
-/// A device that lists `VK_EXT_device_fault` is given it, and `deviceFault` where it reports it
-/// (Vulkan requires it of every device that lists the extension); one that reports the feature
-/// without listing the extension is given neither.
-#[test]
-fn the_fault_report_is_enabled_where_listed_and_reported() {
-    let name = ash::ext::device_fault::NAME;
-    let answer = |device: &Queried| {
-        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
-        (
-            capabilities.extensions.contains(&name),
-            capabilities.features.fault.device_fault == vk::TRUE,
-        )
+    let offer = |device: &mut Queried, group: &Group| {
+        (device.extensions).extend(group.0.iter().map(|&name| name.to_owned()));
+        for feature in group.1 {
+            *(feature.field)(&mut device.features) = vk::TRUE;
+        }
     };
-    let mut device = at_the_floor();
-    assert_eq!(answer(&device), (false, false), "at the floor");
-    device.features.fault.device_fault = vk::TRUE;
-    assert_eq!(answer(&device), (false, false), "reported, not listed");
-    device.extensions.push(name.to_owned());
-    assert_eq!(answer(&device), (true, true), "listed and reported");
-}
-
-/// A device that lists `VK_EXT_extended_dynamic_state` is given it, and `extendedDynamicState`
-/// where it reports it, and the translator is told of each that is enabled; one that reports the
-/// feature without listing the extension is given neither. RADV of Mesa 26.3.1 makes the cache of
-/// the fragment epilogs that a depth or stencil output under a dynamic test enable draws through
-/// only on a device that enables this feature or one of a few others.
-#[test]
-fn the_extended_dynamic_state_is_enabled_where_listed_and_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::{VkExtension, VkFeature};
-    let name = ash::ext::extended_dynamic_state::NAME;
-    let answer = |device: &Queried| {
-        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
-        let enables = shader_enables(&capabilities);
-        (
-            capabilities.extensions.contains(&name),
-            (capabilities.features.extended_dynamic_state).extended_dynamic_state == vk::TRUE,
-            enables
-                .extensions
-                .contains(&VkExtension::ExtExtendedDynamicState),
-            enables.features.contains(&VkFeature::ExtendedDynamicState),
-        )
-    };
-    let mut device = at_the_floor();
-    assert_eq!(
-        answer(&device),
-        (false, false, false, false),
-        "at the floor"
-    );
-    (device.features.extended_dynamic_state).extended_dynamic_state = vk::TRUE;
-    assert_eq!(
-        answer(&device),
-        (false, false, false, false),
-        "reported, not listed"
-    );
-    device.extensions.push(name.to_owned());
-    assert_eq!(
-        answer(&device),
-        (true, true, true, true),
-        "listed and reported"
-    );
-    (device.features.extended_dynamic_state).extended_dynamic_state = vk::FALSE;
-    assert_eq!(
-        answer(&device),
-        (true, false, true, false),
-        "listed, not reported"
-    );
-}
-
-/// A device that lists `VK_KHR_maintenance8` and reports `maintenance8` has both enabled, and the
-/// translator is told of both, so a sample at a texel offset the shader computes takes it as its
-/// own `Offset` operand; a device at the floor has neither, and the translator, told of neither,
-/// branches over the offset's values.
-#[test]
-fn a_run_time_texel_offset_is_the_sample_s_operand_where_maintenance8_is_reported() {
-    use crate::floor::{shader_enables, MAINTENANCE8};
-    use metal2vulkan::device::{VkExtension, VkFeature};
-    let answer = |device: &Queried| {
-        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
-        let enables = shader_enables(&capabilities);
-        (
-            capabilities.texel_offset_operand,
-            capabilities.extensions.contains(&MAINTENANCE8),
-            capabilities.features.maintenance8.maintenance8 == vk::TRUE,
-            enables.features.contains(&VkFeature::Maintenance8),
-            enables.extensions.contains(&VkExtension::KhrMaintenance8),
-        )
-    };
-    let mut device = at_the_floor();
-    assert_eq!(answer(&device), (false, false, false, false, false));
-    device.extensions.push(MAINTENANCE8.to_owned());
-    device.features.maintenance8.maintenance8 = vk::TRUE;
-    assert_eq!(answer(&device), (true, true, true, true, true));
+    let nothing = || (Vec::new(), Vec::new());
+    for group in GROUPS {
+        // What the groups wait on beside their own extensions and features.
+        let bare = || {
+            let mut device = at_the_floor();
+            device.generated_commands = with_indirect_commands().generated_commands;
+            if group.0 == INDIRECT_COMMANDS {
+                (device.extensions).push(ash::khr::maintenance5::NAME.to_owned());
+                device.features.maintenance5.maintenance5 = vk::TRUE;
+            }
+            (device.tile_image).shader_tile_image_coherent_read_accelerated = vk::TRUE;
+            let library = &mut device.pipeline_library;
+            library.graphics_pipeline_library_fast_linking = vk::TRUE;
+            library.graphics_pipeline_library_independent_interpolation_decoration = vk::TRUE;
+            (device.provoking_vertex).provoking_vertex_mode_per_pipeline = vk::TRUE;
+            (device.vulkan12).max_per_stage_update_after_bind_resources = u32::MAX;
+            device.features.unified_layouts.unified_image_layouts_video = vk::TRUE;
+            if group.0 == TILE_IMAGE_EXTENSIONS {
+                offer(&mut device, &GROUPS[0]);
+            }
+            device
+        };
+        let whole = || {
+            let mut device = bare();
+            offer(&mut device, group);
+            device
+        };
+        let name = group.1[0].member;
+        assert_eq!(answer(&bare(), group), nothing(), "{name}: not offered");
+        let all = (
+            group.0.to_vec(),
+            group.1.iter().map(|feature| feature.member).collect(),
+        );
+        assert_eq!(answer(&whole(), group), all, "{name}: offered");
+        for lacking in group.0 {
+            let mut device = whole();
+            (device.extensions).retain(|name| name.as_c_str() != *lacking);
+            assert_eq!(answer(&device, group), nothing(), "without {lacking:?}");
+        }
+        for lacking in group.1 {
+            let mut device = whole();
+            *(lacking.field)(&mut device.features) = vk::FALSE;
+            let answered = answer(&device, group);
+            assert_eq!(answered, nothing(), "without {}", lacking.member);
+        }
+    }
 }
 
 /// Every device at the floor reads attachments, whose limits hold the sampled-texture array's
@@ -2368,7 +1954,7 @@ fn the_attachment_reads_take_the_feedback_loop_where_all_three_are_reported_and_
 /// driver of the driver-bug row `DriverBug::PipelineLibraries`, whose capabilities name the row.
 #[test]
 fn pipeline_libraries_take_both_extensions_the_feature_and_both_properties() {
-    use crate::floor::{shader_enables, PIPELINE_LIBRARIES, PIPELINE_LIBRARY_EXTENSIONS};
+    use crate::floor::shader_enables;
     let offering = || {
         let mut device = at_the_floor();
         (device.extensions).extend(PIPELINE_LIBRARY_EXTENSIONS.iter().map(|&n| n.to_owned()));
@@ -2438,6 +2024,109 @@ fn pipeline_libraries_take_both_extensions_the_feature_and_both_properties() {
     assert!(none.is_empty(), "no row named: {none:?}");
 }
 
+/// The last provoking vertex takes the extension, its feature and `provokingVertexModePerPipeline`,
+/// which device creation then enables, the transform feedback feature beside it never: a device
+/// that lacks any one of the three is given none, and the translator is told of none.
+#[test]
+fn the_last_provoking_vertex_takes_the_extension_the_feature_and_the_property() {
+    use crate::floor::shader_enables;
+    let offering = || {
+        let mut device = at_the_floor();
+        (device.extensions).push(ash::ext::provoking_vertex::NAME.to_owned());
+        let features = &mut device.features.provoking_vertex;
+        features.provoking_vertex_last = vk::TRUE;
+        features.transform_feedback_preserves_provoking_vertex = vk::TRUE;
+        (device.provoking_vertex).provoking_vertex_mode_per_pipeline = vk::TRUE;
+        device
+    };
+    let answer = |device: &Queried| {
+        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
+        let features = &capabilities.features.provoking_vertex;
+        assert_eq!(
+            features.transform_feedback_preserves_provoking_vertex,
+            vk::FALSE
+        );
+        assert_eq!(
+            shader_enables(&capabilities),
+            shader_enables(&decide(&at_the_floor()).expect("the floor")),
+            "the translator is told of neither"
+        );
+        (
+            capabilities.provoking_vertex_last,
+            (capabilities.extensions).contains(&ash::ext::provoking_vertex::NAME),
+            features.provoking_vertex_last == vk::TRUE,
+        )
+    };
+    assert_eq!(
+        answer(&offering()),
+        (true, true, true),
+        "everything offered"
+    );
+    type Lack = fn(&mut Queried);
+    let lacks: [(Lack, &str); 3] = [
+        (
+            |d| (d.extensions).retain(|n| n.as_c_str() != ash::ext::provoking_vertex::NAME),
+            "VK_EXT_provoking_vertex",
+        ),
+        (
+            |d| d.features.provoking_vertex.provoking_vertex_last = vk::FALSE,
+            "provokingVertexLast",
+        ),
+        (
+            |d| (d.provoking_vertex).provoking_vertex_mode_per_pipeline = vk::FALSE,
+            "provokingVertexModePerPipeline",
+        ),
+    ];
+    for (lack, what) in lacks {
+        let mut device = offering();
+        lack(&mut device);
+        assert_eq!(answer(&device), (false, false, false), "without {what}");
+    }
+}
+
+/// Lists that restart take their extension and feature, with a restart index's or without: a device
+/// that lacks either of the two enables neither, and the patch lists' feature beside it is never
+/// enabled.
+#[test]
+fn lists_restart_with_a_restart_index_or_without() {
+    let offering = || {
+        let mut device = at_the_floor();
+        for extensions in [RESTART_INDEX_EXTENSIONS, LIST_RESTART_EXTENSIONS] {
+            (device.extensions).extend(extensions.iter().map(|&name| name.to_owned()));
+        }
+        device.features.restart_index.primitive_restart_index = vk::TRUE;
+        let features = &mut device.features.list_restart;
+        features.primitive_topology_list_restart = vk::TRUE;
+        features.primitive_topology_patch_list_restart = vk::TRUE;
+        device
+    };
+    let answer = |device: &Queried| {
+        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
+        let features = &capabilities.features.list_restart;
+        assert_eq!(features.primitive_topology_patch_list_restart, vk::FALSE);
+        [
+            capabilities.primitive_restart_in_lists,
+            (capabilities.extensions).contains(&LIST_RESTART_EXTENSIONS[0]),
+            features.primitive_topology_list_restart == vk::TRUE,
+        ]
+    };
+    assert_eq!(answer(&offering()), [true; 3], "everything offered");
+    let mut device = offering();
+    (device.extensions).retain(|name| name.as_c_str() != RESTART_INDEX_EXTENSIONS[0]);
+    device.features.restart_index.primitive_restart_index = vk::FALSE;
+    assert_eq!(answer(&device), [true; 3], "without a restart index");
+    let mut device = offering();
+    (device.extensions).retain(|name| name.as_c_str() != LIST_RESTART_EXTENSIONS[0]);
+    assert_eq!(answer(&device), [false; 3], "without the extension");
+    let mut device = offering();
+    device.features.list_restart.primitive_topology_list_restart = vk::FALSE;
+    assert_eq!(
+        answer(&device),
+        [false; 3],
+        "without primitiveTopologyListRestart"
+    );
+}
+
 /// A set layout the created device does not support is named by its set.
 #[test]
 fn a_set_layout_the_device_does_not_support_is_named() {
@@ -2450,7 +2139,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
 #[test]
 fn the_optional_features_decide_the_capabilities() {
     type Set = fn(&mut Features);
-    let cases: [(Set, &str); 12] = [
+    let cases: [(Set, &str); 10] = [
         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
         (
             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
@@ -2493,6 +2182,7 @@ fn the_optional_features_decide_the_capabilities() {
             "storage_buffer8_bit_access",
         ),
         (|f| f.core.dual_src_blend = vk::TRUE, "dual_source_blend"),
+        (|f| f.core.wide_lines = vk::TRUE, "wide_lines"),
     ];
     assert_eq!(
         cases.len(),
@@ -2528,6 +2218,7 @@ fn the_optional_features_decide_the_capabilities() {
                 capabilities.features.vulkan12.storage_buffer8_bit_access == vk::TRUE,
             ),
             ("dual_source_blend", capabilities.dual_source_blend),
+            ("wide_lines", capabilities.wide_lines),
         ];
         for (name, value) in answers {
             assert_eq!(
@@ -2651,11 +2342,21 @@ fn the_readme_states_the_floor() {
                 .map(|name| (name, "device, with indirect command buffers")),
         )
         .chain(
-            crate::floor::MESH_EXTENSIONS
+            MESH_EXTENSIONS
                 .iter()
                 .map(|name| (name, "device, with the mesh stages")),
         )
-        .chain(crate::floor::RASTER_ORDER_EXTENSIONS.iter().map(|name| {
+        .chain(
+            RESTART_INDEX_EXTENSIONS
+                .iter()
+                .map(|name| (name, "device, where it is reported with its feature")),
+        )
+        .chain(
+            LIST_RESTART_EXTENSIONS
+                .iter()
+                .map(|name| (name, "device, where it is reported with its feature")),
+        )
+        .chain(RASTER_ORDER_EXTENSIONS.iter().map(|name| {
             (
                 name,
                 "device, without the feedback loop, where colour access is reported",
@@ -2674,14 +2375,19 @@ fn the_readme_states_the_floor() {
                 .map(|name| (name, "device, where listed with its feature")),
         )
         .chain(
-            crate::floor::PIPELINE_LIBRARY_EXTENSIONS
+            PIPELINE_LIBRARY_EXTENSIONS
                 .iter()
                 .map(|name| (name, "device, with pipeline libraries")),
         )
+        .chain(PROVOKING_VERTEX_EXTENSIONS.iter().map(|name| {
+            (
+                name,
+                "device, where listed with its last vertex, chosen per pipeline",
+            )
+        }))
         .map(|(name, place)| (name.to_string_lossy().into_owned(), place.to_string()))
         .collect();
-    let created: BTreeSet<String> = crate::floor::creation_extensions()
-        .chain(CALIBRATED_TIMESTAMP_EXTENSIONS)
+    let created: BTreeSet<String> = creation_extensions()
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
     let placed: BTreeSet<String> = (code.iter())
@@ -2694,124 +2400,41 @@ fn the_readme_states_the_floor() {
     );
     assert_eq!(stated, code, "the README's extensions");
 
-    for (header, features) in [
-        (["Feature", "Structure", "Used for"], REQUIRED),
-        (["Optional feature", "Structure", "Used for"], OPTIONAL),
-        (
-            ["Portability feature", "Structure", "Used for"],
-            PORTABILITY,
-        ),
-        (
-            ["Stated portability feature", "Structure", "Used for"],
-            PORTABILITY_STATED,
-        ),
-        (
-            ["Attachment-read feature", "Structure", "Used for"],
-            ATTACHMENT_READS,
-        ),
-        (
-            ["Rasterization-order feature", "Structure", "Used for"],
-            crate::floor::RASTER_ORDER,
-        ),
-        (["Step-rate feature", "Structure", "Used for"], STEP_RATES),
-        (["Min-LOD feature", "Structure", "Used for"], MIN_LOD_CLAMPS),
-        (["Fill-mode feature", "Structure", "Used for"], FILL_MODES),
-        (
-            ["Alpha-to-one feature", "Structure", "Used for"],
-            ALPHA_TO_ONE,
-        ),
-        (["One-form feature", "Structure", "Used for"], ONE_FORM),
-        (
-            ["Large-point feature", "Structure", "Used for"],
-            LARGE_POINTS,
-        ),
-        (
-            ["Bresenham-line feature", "Structure", "Used for"],
-            BRESENHAM_LINES,
-        ),
-        (
-            ["Maintenance4 feature", "Structure", "Used for"],
-            MAINTENANCE4,
-        ),
-        (
-            ["Cache-control feature", "Structure", "Used for"],
-            CACHE_CONTROL,
-        ),
-        (
-            ["Clip-distance feature", "Structure", "Used for"],
-            CLIP_DISTANCES,
-        ),
-        (
-            ["Tessellation-point-size feature", "Structure", "Used for"],
-            TESS_POINT_SIZES,
-        ),
-        (
-            ["Multi-viewport feature", "Structure", "Used for"],
-            MULTI_VIEWPORTS,
-        ),
-        (
-            ["Viewport-index feature", "Structure", "Used for"],
-            VIEWPORT_INDEX,
-        ),
-        (
-            ["Vertex-store feature", "Structure", "Used for"],
-            VERTEX_STORES,
-        ),
-        (
-            ["Quad-control feature", "Structure", "Used for"],
-            QUAD_CONTROL,
-        ),
-        (
-            ["Pixel-interlock feature", "Structure", "Used for"],
-            PIXEL_INTERLOCK,
-        ),
-        (
-            ["Barycentric feature", "Structure", "Used for"],
-            BARYCENTRICS,
-        ),
-        (
-            ["Border-swizzle feature", "Structure", "Used for"],
-            BORDER_SWIZZLE,
-        ),
-        (
-            ["Linear-attachment feature", "Structure", "Used for"],
-            LINEAR_ATTACHMENTS,
-        ),
-        (
-            ["Fault-report feature", "Structure", "Used for"],
-            FAULT_REPORTS,
-        ),
-        (
-            ["Pipeline-robustness feature", "Structure", "Used for"],
-            PIPELINE_ROBUSTNESS,
-        ),
-        (
-            ["Extended-dynamic-state feature", "Structure", "Used for"],
-            EXTENDED_DYNAMIC_STATE,
-        ),
-        (
-            ["Logic-operation feature", "Structure", "Used for"],
-            LOGIC_OPS,
-        ),
-        (
-            ["Mesh-stage feature", "Structure", "Used for"],
-            crate::floor::MESH_STAGES,
-        ),
-        (
-            ["Indirect-draw feature", "Structure", "Used for"],
-            INDIRECT_DRAWS,
-        ),
-        (
-            ["Unified-layout feature", "Structure", "Used for"],
-            UNIFIED_LAYOUTS,
-        ),
-        (
-            ["Pipeline-library feature", "Structure", "Used for"],
-            crate::floor::PIPELINE_LIBRARIES,
-        ),
-    ] {
-        let stated: BTreeSet<(String, String)> = table(&section, &header)
-            .into_iter()
+    // Each feature the runtime enables where reported has a section of its own, with its table.
+    let reported: &[&str] = &[
+        "Step-rate feature",
+        "Min-LOD feature",
+        "Fill-mode feature",
+        "Alpha-to-one feature",
+        "Quad-control feature",
+        "Pixel-interlock feature",
+        "Linear-attachment feature",
+        "Fault-report feature",
+        "Extended-dynamic-state feature",
+        "Maintenance feature",
+    ];
+    let tables: [(&[&str], &[crate::floor::Feature]); 17] = [
+        (&["Feature"], REQUIRED),
+        (&["Optional feature"], OPTIONAL),
+        (&["Portability feature"], PORTABILITY),
+        (&["Stated portability feature"], PORTABILITY_STATED),
+        (reported, REPORTED),
+        (&["Attachment-read feature"], ATTACHMENT_READS),
+        (&["Rasterization-order feature"], RASTER_ORDER),
+        (&["Barycentric feature"], BARYCENTRICS),
+        (&["Border-swizzle feature"], BORDER_SWIZZLE),
+        (&["Pipeline-robustness feature"], PIPELINE_ROBUSTNESS),
+        (&["Mesh-stage feature"], MESH_STAGES),
+        (&["Restart-index feature"], RESTART_INDEX),
+        (&["List-restart feature"], LIST_RESTART),
+        (&["Indirect-draw feature"], INDIRECT_DRAWS),
+        (&["Unified-layout feature"], UNIFIED_LAYOUTS),
+        (&["Pipeline-library feature"], PIPELINE_LIBRARIES),
+        (&["Provoking-vertex feature"], PROVOKING_VERTEX),
+    ];
+    for (headers, features) in tables {
+        let stated: BTreeSet<(String, String)> = (headers.iter())
+            .flat_map(|&header| table(&section, &[header, "Structure", "Used for"]))
             .map(|row| (row[1].clone(), row[0].clone()))
             .collect();
         let code: BTreeSet<(String, String)> = features
@@ -2819,12 +2442,12 @@ fn the_readme_states_the_floor() {
             .map(|feature| (feature.structure.to_string(), vulkan_name(feature.member)))
             .collect();
         assert_eq!(code.len(), features.len(), "a feature listed twice");
-        assert_eq!(stated, code, "the README's {}s", header[0].to_lowercase());
+        assert_eq!(stated, code, "the README's {}s", headers.join("s, "));
     }
 
     // The per-stage resource limit's README minimum leaves out the colour attachments.
     let mut device = at_the_floor();
-    device.limits.max_color_attachments = 0;
+    device.properties.limits.max_color_attachments = 0;
     let stated: BTreeSet<(String, u32)> = table(&section, &["Limit", "Minimum", "Used for"])
         .into_iter()
         .map(|row| {
@@ -3045,118 +2668,8 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(capabilities.queue_family)
             .queue_priorities(&priorities)];
-        let Features {
-            core,
-            mut vulkan11,
-            mut vulkan12,
-            mut vulkan13,
-            mut maximal_reconvergence,
-            mut subgroup_uniform_control_flow,
-            mut quad_control,
-            mut interlock,
-            mut barycentric,
-            mut robustness2,
-            mut portability,
-            mut feedback_loop,
-            mut feedback_loop_dynamic,
-            mut local_read,
-            mut raster_order,
-            mut divisor,
-            mut border_swizzle,
-            mut linear_attachment,
-            mut fault,
-            mut line_rasterization,
-            mut generated_commands,
-            mut maintenance5,
-            mut maintenance8,
-            mut pipeline_robustness,
-            mut extended_dynamic_state,
-            mut extended_dynamic_state2,
-            mut mesh,
-            mut tile_image,
-            mut unified_layouts,
-            mut graphics_pipeline_library,
-        } = capabilities.features;
-        let mut features = vk::PhysicalDeviceFeatures2::default()
-            .features(core)
-            .push_next(&mut vulkan11)
-            .push_next(&mut vulkan12)
-            .push_next(&mut vulkan13)
-            .push_next(&mut robustness2);
-        let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
-        if enabled(ash::ext::line_rasterization::NAME) {
-            features = features.push_next(&mut line_rasterization);
-        }
-        if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
-            features = features.push_next(&mut maximal_reconvergence);
-        }
-        if enabled(ash::khr::shader_subgroup_uniform_control_flow::NAME) {
-            features = features.push_next(&mut subgroup_uniform_control_flow);
-        }
-        if enabled(ash::khr::shader_quad_control::NAME) {
-            features = features.push_next(&mut quad_control);
-        }
-        if enabled(ash::ext::fragment_shader_interlock::NAME) {
-            features = features.push_next(&mut interlock);
-        }
-        if enabled(ash::khr::fragment_shader_barycentric::NAME) {
-            features = features.push_next(&mut barycentric);
-        }
-        if enabled(ash::khr::portability_subset::NAME) {
-            features = features.push_next(&mut portability);
-        }
-        if capabilities.feedback_loop {
-            features = features
-                .push_next(&mut feedback_loop)
-                .push_next(&mut feedback_loop_dynamic)
-                .push_next(&mut local_read);
-        }
-        if capabilities.tile_image_color_read {
-            features = features.push_next(&mut tile_image);
-        }
-        if capabilities.unified_layouts {
-            features = features.push_next(&mut unified_layouts);
-        }
-        if capabilities.pipeline_libraries {
-            features = features.push_next(&mut graphics_pipeline_library);
-        }
-        if capabilities.raster_order {
-            features = features.push_next(&mut raster_order);
-        }
-        if enabled(ash::khr::vertex_attribute_divisor::NAME)
-            || enabled(ash::ext::vertex_attribute_divisor::NAME)
-        {
-            features = features.push_next(&mut divisor);
-        }
-        if enabled(ash::ext::border_color_swizzle::NAME) {
-            features = features.push_next(&mut border_swizzle);
-        }
-        if enabled(ash::nv::linear_color_attachment::NAME) {
-            features = features.push_next(&mut linear_attachment);
-        }
-        if enabled(ash::ext::device_fault::NAME) {
-            features = features.push_next(&mut fault);
-        }
-        if let Some(IndirectCommandForm::Generated(_)) = capabilities.indirect_commands {
-            features = features
-                .push_next(&mut generated_commands)
-                .push_next(&mut maintenance5);
-        }
-        if enabled(crate::floor::MAINTENANCE8) {
-            features = features.push_next(&mut maintenance8);
-        }
-        if enabled(ash::ext::pipeline_robustness::NAME) {
-            features = features.push_next(&mut pipeline_robustness);
-        }
-        if enabled(ash::ext::extended_dynamic_state::NAME) {
-            features = features.push_next(&mut extended_dynamic_state);
-        }
-        if enabled(ash::ext::extended_dynamic_state2::NAME) {
-            features = features.push_next(&mut extended_dynamic_state2);
-        }
-        if enabled(ash::ext::mesh_shader::NAME) {
-            features = features.push_next(&mut mesh);
-        }
+        let mut features = capabilities.features;
+        let mut features = features.chain(|name| capabilities.extensions.contains(&name));
         let extensions: Vec<*const c_char> = capabilities
             .extensions
             .iter()
@@ -3293,9 +2806,8 @@ fn every_device_the_loader_lists_is_above_the_floor() {
 #[test]
 fn a_device_with_no_cached_coherent_type_opens_where_the_floor_chooses_its_types() {
     use crate::tests::command::on_device::each_device_under_the_view;
-    use crate::tests::labels::Label;
 
-    each_device_under_the_view(Label::Floor, |name, _, device, memory| {
+    each_device_under_the_view(|name, _, device, memory| {
         let types = device.memory_types();
         let shared = memory.memory_types_as_slice()[types.shared as usize];
         assert!(
@@ -3480,132 +2992,6 @@ fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration
     assert!(!no_loop.tile_image_color_read);
 }
 
-/// Unified image layouts are taken, the extension and `unifiedImageLayouts` enabled, where the
-/// device lists the extension and reports the feature, and neither is enabled where it lacks
-/// either; `unifiedImageLayoutsVideo` is never enabled.
-#[test]
-fn unified_layouts_require_the_extension_and_its_feature() {
-    let extension = UNIFIED_LAYOUT_EXTENSIONS[0];
-    let mut device = at_the_floor();
-    device.features.unified_layouts.unified_image_layouts = vk::TRUE;
-    device.features.unified_layouts.unified_image_layouts_video = vk::TRUE;
-    let unlisted = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(!unlisted.unified_layouts);
-    assert!(!unlisted.extensions.contains(&extension));
-    assert_eq!(
-        unlisted.features.unified_layouts.unified_image_layouts,
-        vk::FALSE
-    );
-
-    device.extensions.push(extension.to_owned());
-    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(caps.unified_layouts);
-    assert!(caps.extensions.contains(&extension));
-    assert_eq!(
-        caps.features.unified_layouts.unified_image_layouts,
-        vk::TRUE
-    );
-    assert_eq!(
-        caps.features.unified_layouts.unified_image_layouts_video,
-        vk::FALSE
-    );
-
-    device.features.unified_layouts.unified_image_layouts = vk::FALSE;
-    let unreported = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(!unreported.unified_layouts);
-    assert!(!unreported.extensions.contains(&extension));
-}
-
-/// Each of the optional stage and viewport features (`CLIP_DISTANCES`, `TESS_POINT_SIZES`,
-/// `MULTI_VIEWPORTS`, `VIEWPORT_INDEX`, `VERTEX_STORES`) is omitted at the floor and enabled (and
-/// forwarded to the translator) when the device reports it.
-#[test]
-fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
-    use crate::floor::shader_enables;
-    use metal2vulkan::device::VkFeature;
-
-    type Set = fn(&mut Features);
-    let cases: [(Set, &[crate::floor::Feature], VkFeature); 5] = [
-        (
-            |f| f.core.shader_clip_distance = vk::TRUE,
-            CLIP_DISTANCES,
-            VkFeature::ShaderClipDistance,
-        ),
-        (
-            |f| f.core.shader_tessellation_and_geometry_point_size = vk::TRUE,
-            TESS_POINT_SIZES,
-            VkFeature::ShaderTessellationAndGeometryPointSize,
-        ),
-        (
-            |f| f.core.multi_viewport = vk::TRUE,
-            MULTI_VIEWPORTS,
-            VkFeature::MultiViewport,
-        ),
-        (
-            |f| f.vulkan12.shader_output_viewport_index = vk::TRUE,
-            VIEWPORT_INDEX,
-            VkFeature::ShaderOutputViewportIndex,
-        ),
-        (
-            |f| f.core.vertex_pipeline_stores_and_atomics = vk::TRUE,
-            VERTEX_STORES,
-            VkFeature::VertexPipelineStoresAndAtomics,
-        ),
-    ];
-    for (set, table, vk_feature) in cases {
-        let bare = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
-        assert!(!holds(&bare.features, &table[0]));
-        assert!(!shader_enables(&bare).features.contains(&vk_feature));
-
-        let mut device = at_the_floor();
-        set(&mut device.features);
-        let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-        assert!(holds(&capabilities.features, &table[0]));
-        assert!(shader_enables(&capabilities).features.contains(&vk_feature));
-    }
-}
-
-/// A Mali-G715-shaped device (lacking `robustImageAccess2`, `shaderClipDistance`,
-/// `shaderTessellationAndGeometryPointSize`, `multiViewport`, and `vertexPipelineStoresAndAtomics`,
-/// while reporting `nullDescriptor` and `VK_EXT_rasterization_order_attachment_access`) is above
-/// the floor with in-place rasterization-order reads enabled and hardware `robustImageAccess2` off.
-#[test]
-fn a_mali_g715_shaped_device_is_above_the_floor() {
-    let mut device = at_the_floor();
-    device
-        .extensions
-        .push(ash::ext::robustness2::NAME.to_owned());
-    device.features.robustness2.null_descriptor = vk::TRUE;
-    device
-        .extensions
-        .push(ash::ext::rasterization_order_attachment_access::NAME.to_owned());
-    device
-        .features
-        .raster_order
-        .rasterization_order_color_attachment_access = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(!capabilities.robust_image_access2);
-    assert!(!capabilities.feedback_loop);
-    assert!(capabilities.raster_order);
-    assert_eq!(capabilities.features.core.shader_clip_distance, vk::FALSE);
-    assert_eq!(
-        capabilities
-            .features
-            .core
-            .shader_tessellation_and_geometry_point_size,
-        vk::FALSE
-    );
-    assert_eq!(capabilities.features.core.multi_viewport, vk::FALSE);
-    assert_eq!(
-        capabilities
-            .features
-            .core
-            .vertex_pipeline_stores_and_atomics,
-        vk::FALSE
-    );
-    assert_eq!(capabilities.features.robustness2.null_descriptor, vk::TRUE);
-}
-
 #[test]
 fn fetch_elements_follows_available_descriptor_headroom() {
     use crate::floor::{
@@ -3623,7 +3009,7 @@ fn fetch_elements_follows_available_descriptor_headroom() {
         v.max_update_after_bind_descriptors_in_all_pools = arrays + SAMPLER_DESCRIPTORS;
         d
     };
-    let colors = at_the_floor().limits.max_color_attachments;
+    let colors = at_the_floor().properties.limits.max_color_attachments;
     let base = at_the_floor();
     assert_eq!(
         fetch_elements(&base.vulkan12, colors, false, 0, false, 0),

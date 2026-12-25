@@ -3,7 +3,7 @@
 
 use crate::alias::Placement;
 use crate::capture::Modified;
-use crate::counters::{Gauge, Part};
+use crate::counters::{Gauge, Metric, Part};
 use crate::device::{Core, Device};
 use crate::error::{Error, Refusal};
 use crate::hazard::HeapId;
@@ -14,7 +14,7 @@ use crate::texture::{HeapRange, SizeAndAlign};
 use ash::vk;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The longest buffer [`Device::new_buffer`] makes: 2 GiB. A shader reaches a buffer argument's
 /// bytes by 32-bit offsets from its bind address, which the translator may read as signed, 2 GiB
@@ -72,6 +72,13 @@ pub(crate) struct BufferInner {
     core: Arc<Core>,
     /// Its resource id, for the hazard sets.
     id: u32,
+    /// Whether a dispatch's use of it has nothing to look up: a dispatch used it and lies over no
+    /// older one ([`BufferObject::older`]).
+    alone: AtomicBool,
+    /// Of one in no heap, from a dispatch's first use of it: the ids of the buffers and heaps over
+    /// any of its bytes that a dispatch had used
+    /// ([`Ids::first_use`](crate::hazard::Ids::first_use)). One in a heap takes the heap's.
+    older: OnceLock<Box<[u32]>>,
     /// The heap the consumer placed it in ([`Device::new_heap_buffer`]), whose id its uses take in
     /// the hazard sets.
     heap: Option<Arc<HeapId>>,
@@ -148,6 +155,38 @@ impl Drop for DeviceCopy {
 }
 
 impl BufferInner {
+    /// Records into `command` the copy of the bytes `[start, start + length)` of its device copy
+    /// into the consumer's; nothing where it has none.
+    ///
+    /// # Safety
+    ///
+    /// `command` is a command buffer of `device`, recording outside any render pass, behind a
+    /// barrier that orders what wrote the device copy, and what records it keeps the buffer until
+    /// it retires.
+    pub(crate) unsafe fn copy_back(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        start: u64,
+        length: u64,
+    ) {
+        let Some(copy) = &self.copy else {
+            return;
+        };
+        let ((from, src_offset), (to, dst_offset)) = (
+            copy.range(start),
+            self.block.memory.range(self.offset + start),
+        );
+        let region = vk::BufferCopy {
+            src_offset,
+            dst_offset,
+            size: length,
+        };
+        // SAFETY: the caller's contract; the copy's place and the buffer's range of its block are
+        // each `length` bytes, and do not overlap.
+        unsafe { device.cmd_copy_buffer(command, from, to, &[region]) };
+    }
+
     /// Whether a copy-in may take the whole buffer in place of the ranges named of it
     /// ([`Buffer::did_modify_range`]): it has a device copy no command recorded may write, which
     /// no texture over it in an image of its own follows, and is at most [`WHOLE_COPY_IN`] bytes.
@@ -207,6 +246,10 @@ impl BufferInner {
 impl Drop for BufferInner {
     fn drop(&mut self) {
         let core = &self.core;
+        if self.older.get().is_some() {
+            let (block, start) = self.reached();
+            core.ids.last_use(self.id, block, start);
+        }
         core.ids.give_back(self.id);
         core.counters.fall(Gauge::Buffers);
         let gauge = self.block.memory.class.buffer_gauge();
@@ -290,7 +333,7 @@ impl Device {
                 heap_len: heap.len,
             }));
         }
-        let id = (self.core().heap_ids).of(self.core(), heap.block, heap.offset);
+        let id = (self.core().heap_ids).of(self.core(), &heap);
         let at = heap.offset.saturating_add(offset);
         self.placed_buffer(heap.block, at, length, None, Some(id))
     }
@@ -311,10 +354,7 @@ impl Device {
             crate::command::not_in_scheduled_handler()?;
         }
         let end = offset + length;
-        let contents = block.memory.mapping.map(|mapping| {
-            // SAFETY: `offset` is inside the block.
-            Mapping::new(unsafe { mapping.at(offset) })
-        });
+        let contents = contents_at(&block, offset);
         if let Some(from) = zero_from.filter(|&from| from < length) {
             match contents {
                 Some(contents) => {
@@ -338,7 +378,7 @@ impl Device {
                 }
                 None => (self.core().work).zero(self.core(), &block, offset + from, end)?,
             }
-            self.core().counters.zeroed(length - from);
+            (self.core().counters).count_by(Metric::BytesZeroed, length - from);
         }
         Ok(self.buffer(block, offset, length, contents, None, heap))
     }
@@ -405,7 +445,7 @@ impl Device {
             let end = start + (length - copied);
             let held = Held::Copy(Arc::clone(copy));
             core.work.fill(core, held, copy_buffer, start, end)?;
-            core.counters.zeroed(length - copied);
+            core.counters.count_by(Metric::BytesZeroed, length - copied);
         }
         if copied > 0 {
             core.work.made(&buffer.inner, copied)?;
@@ -452,7 +492,8 @@ impl Device {
     ///   GPU's writes of them ([`Buffer::new_texture`]), those of textures released since among
     ///   them;
     /// - the copies in of the ranges [`Buffer::did_modify_range`] named that no commit has taken,
-    ///   and of a new buffer's first bytes ([`Device::new_managed_buffer`]).
+    ///   or that one took whose command buffer ended without running, none submitted since, and of
+    ///   a new buffer's first bytes ([`Device::new_managed_buffer`]).
     ///
     /// It makes one commit of its own that names each buffer that owes one, whose submission makes
     /// them in that order, as any commit that names the buffers does, and waits for it. Where none
@@ -510,15 +551,7 @@ impl Device {
         length: u64,
     ) -> Result<Buffer, Error> {
         crate::command::not_in_scheduled_handler()?;
-        if length == 0 {
-            return Err(Error::Refused(Refusal::EmptyBuffer));
-        }
-        if length > MAX_BUFFER_LENGTH {
-            return Err(Error::Refused(Refusal::BufferTooLong {
-                length,
-                max: MAX_BUFFER_LENGTH,
-            }));
-        }
+        check_length(length)?;
         let (block, offset) = bytes;
         let block = self.core().placed(block, offset, length)?;
         if block.memory.class == MemoryClass::Private {
@@ -549,10 +582,7 @@ impl Device {
                 Some((copy_block, copy_offset))
             }
         };
-        let contents = block.memory.mapping.map(|mapping| {
-            // SAFETY: `offset` is inside the block.
-            Mapping::new(unsafe { mapping.at(offset) })
-        });
+        let contents = contents_at(&block, offset);
         let Some((copy_block, copy_offset)) = copy else {
             return Ok(self.buffer(block, offset, length, contents, Some(None), None));
         };
@@ -616,7 +646,7 @@ impl Device {
     }
 
     /// A new buffer's handle, counted in [`Gauges::buffers`](crate::Gauges::buffers), placed in
-    /// `heap` where it has one: a heap's, or an exported surface's ([`crate::Surface::buffer`]).
+    /// `heap` where it has one.
     /// `managed` is `Some` for a Managed buffer, holding its device copy where it has one.
     pub(crate) fn buffer(
         &self,
@@ -672,6 +702,12 @@ impl Core {
     }
 }
 
+/// The host's address of byte `offset` of `block`, inside it, where the host maps the block.
+fn contents_at(block: &Block, offset: u64) -> Option<Mapping> {
+    // SAFETY: `offset` is inside the block.
+    (block.memory.mapping).map(|mapping| Mapping::new(unsafe { mapping.at(offset) }))
+}
+
 /// Whether Metal makes a buffer of `length` bytes.
 ///
 /// Err: [`Refusal::EmptyBuffer`]; [`Refusal::BufferTooLong`].
@@ -724,6 +760,8 @@ impl BufferInner {
         Arc::new(BufferInner {
             core: Arc::clone(core),
             id: core.ids.take(),
+            alone: AtomicBool::new(false),
+            older: OnceLock::new(),
             heap,
             place,
             block,
@@ -734,6 +772,32 @@ impl BufferInner {
             copy: managed.flatten(),
             overs: Arc::new(ManagedOvers::new(core.counters.clone())),
         })
+    }
+
+    /// Where the bytes shaders reach start: in its device copy, where it has one.
+    fn reached(&self) -> (BlockId, u64) {
+        match &self.copy {
+            Some(copy) => (copy.block.memory.id, copy.offset),
+            None => (self.block.memory.id, self.offset),
+        }
+    }
+
+    /// [`BufferObject::used`], but for one found alone before.
+    #[cold]
+    #[inline(never)]
+    fn lies_over(&self) -> bool {
+        let older = match &self.heap {
+            Some(heap) => heap.older(),
+            None => self.older.get_or_init(|| {
+                let (block, start) = self.reached();
+                let end = start.saturating_add(self.length);
+                (self.core.ids).first_use(self.id, block, start, end)
+            }),
+        };
+        if older.is_empty() {
+            self.alone.store(true, Ordering::Relaxed);
+        }
+        !older.is_empty()
     }
 }
 
@@ -782,28 +846,28 @@ impl Buffer {
     /// macOS 26.7.1, 8 rounds each, takes a named range at the first commit whose encoders bind
     /// the buffer in a compute or a vertex slot (with a draw), declare it by `useResource:` or read
     /// it in a blit's copy, with its bytes as of that commit; an unrelated commit takes nothing;
-    /// and a buffer no encoder names, reached through its address, keeps its last synced bytes
-    /// (jobs 81602 and 81644). The other ways of naming it hold to the same rule unaudited on
-    /// Metal. The copy reads the consumer's bytes as it runs, so a write made after the commit may
-    /// reach it, where Metal leaves the range undefined for the GPU. Of any other buffer it does
-    /// nothing, as the GPU reads the consumer's bytes, as it does on an Intel UHD Graphics 630,
-    /// whose Managed buffers are one copy (jobs 81603 and 81645). It allocates nothing.
+    /// and a buffer no encoder names, reached through its address, keeps its last synced bytes. The
+    /// other ways of naming it hold to the same rule unaudited on Metal. The copy reads the
+    /// consumer's bytes as it runs, so a write made after the commit may reach it, where Metal
+    /// leaves the range undefined for the GPU. Of any other buffer it does nothing, as the GPU
+    /// reads the consumer's bytes, as it does on an Intel UHD Graphics 630, whose Managed buffers
+    /// are one copy. It allocates nothing.
     ///
     /// The copy-in takes the whole buffer in place of the ranges named, up to
     /// [`WHOLE_COPY_IN`] bytes of buffer, while no command recorded so far may have written the
     /// device copy: then every byte of it is one the consumer's block held, and a byte the
     /// consumer changed and never named is there too. Metal's contract leaves such a byte
     /// undefined for the GPU. The 5300M uploads the whole of a buffer of 4 KiB and of 64 MiB for a
-    /// range of 256 bytes named, and the named bytes alone once the GPU wrote the buffer (jobs
-    /// 22553 and 44786), and a program Apple ships names its matrices so. What may write the device
-    /// copy: a slot a function writes, a declaration by `useResource:` for writing, a blit's
-    /// destination, a visibility result buffer, a texture over the buffer that a command writes or
-    /// renders, and every buffer named in a command buffer that may write through an address or
-    /// that executes an indirect command buffer. From the first of them on, the ranges are taken
-    /// alone for the buffer's life, and so while a texture over the buffer in an image of its own
-    /// lives ([`Buffer::new_texture`]). A consumer that keeps more of its bytes elsewhere asks
-    /// first ([`modified_range`](Self::modified_range)), and one that knows no other byte changed
-    /// says so ([`did_modify_range_only`](Self::did_modify_range_only)).
+    /// range of 256 bytes named, and the named bytes alone once the GPU wrote the buffer, and a
+    /// program Apple ships names its matrices so. What may write the device copy: a slot a function
+    /// writes, a declaration by `useResource:` for writing, a blit's destination, a visibility
+    /// result buffer, a texture over the buffer that a command writes or renders, and every buffer
+    /// named in a command buffer that may write through an address or that executes an indirect
+    /// command buffer. From the first of them on, the ranges are taken alone for the buffer's life,
+    /// and so while a texture over the buffer in an image of its own lives
+    /// ([`Buffer::new_texture`]). A consumer that keeps more of its bytes elsewhere asks first
+    /// ([`modified_range`](Self::modified_range)), and one that knows no other byte changed says so
+    /// ([`did_modify_range_only`](Self::did_modify_range_only)).
     ///
     /// Err: [`Refusal::ModifiedRange`] for a range that leaves the buffer; for a copy,
     /// [`Error::Quiesced`].
@@ -941,23 +1005,28 @@ pub(crate) trait BufferObject {
     /// The buffer itself.
     fn object(&self) -> &Arc<BufferInner>;
 
-    /// [`Buffer::gpu_address`].
-    fn gpu_address(&self) -> u64 {
+    /// The block shaders reach the buffer's bytes in (a Managed buffer's device copy's, where it
+    /// has one) and where they begin in it.
+    #[inline]
+    fn reached(&self) -> (&Arc<Block>, u64) {
         let inner = self.object();
         match &inner.copy {
-            Some(copy) => copy.block.memory.address + copy.offset(),
-            None => inner.block.memory.address + inner.offset,
+            Some(copy) => (&copy.block, copy.offset),
+            None => (&inner.block, inner.offset),
         }
+    }
+
+    /// [`Buffer::gpu_address`].
+    fn gpu_address(&self) -> u64 {
+        let (block, offset) = self.reached();
+        block.memory.address + offset
     }
 
     /// A public call put the bytes shaders reach (a Managed buffer's device copy, where it has
     /// one) where a shader may write them outside every bound slot: their block is marked where it
     /// is exported ([`Block::address_out`]).
     fn address_out(&self) {
-        let inner = self.object();
-        (inner.copy.as_ref())
-            .map_or(&inner.block, |copy| &copy.block)
-            .address_out();
+        self.reached().0.address_out();
     }
 
     /// [`Buffer::length`].
@@ -970,12 +1039,12 @@ pub(crate) trait BufferObject {
         self.object().contents.map(Mapping::get)
     }
 
-    /// The bytes commands reach in it where they are Shared memory the runtime maps (a pool block
-    /// or a non-coherent host-pointer import), widened to whole atoms of `atom` bytes: what the
-    /// flushes and invalidates of Shared memory name (`crate::coherence`). `None` in Private
-    /// memory, a coherent import or an export, and for a Managed buffer with a device copy, whose
-    /// commands reach the copy: only its copy-ins and its synchronize touch the block of its
-    /// bytes, and each flushes or invalidates its own bytes there.
+    /// The bytes commands reach in it where they are Shared memory the runtime maps, widened to
+    /// whole atoms of `atom` bytes: what the flushes and invalidates of Shared memory name
+    /// (`crate::coherence`). `None` in Private memory, an import or an export, and for a Managed
+    /// buffer with a device copy, whose commands reach the copy: only its copy-ins and its
+    /// synchronize touch the block of its bytes, and each flushes or invalidates its own bytes
+    /// there.
     fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
         self.shared_span(0, u64::MAX, atom)
     }
@@ -1029,11 +1098,8 @@ pub(crate) trait BufferObject {
     /// The bytes from the buffer's first byte to the end of the block shaders reach it in: its
     /// block's, or a Managed buffer's device copy's.
     fn device_tail(&self) -> u64 {
-        let inner = self.object();
-        match &inner.copy {
-            Some(copy) => copy.block.memory.len.saturating_sub(copy.offset),
-            None => inner.block.memory.len.saturating_sub(inner.offset),
-        }
+        let (block, offset) = self.reached();
+        block.memory.len.saturating_sub(offset)
     }
 
     /// Whether the memory shaders reach the buffer in, its block's or a Managed buffer's device
@@ -1047,34 +1113,26 @@ pub(crate) trait BufferObject {
     /// view in a block of a length that is one stays within the block. The pool's blocks are
     /// multiples of its granule; imported and exported memory is the length its handle gives.
     fn unpadded(&self) -> bool {
-        let inner = self.object();
-        let memory = match &inner.copy {
-            Some(copy) => copy.memory(),
-            None => &inner.block.memory,
-        };
-        memory.len % metal2vulkan::device::CONSTANT_COPY_ALIGNMENT != 0
+        !(self.reached().0.memory.len).is_multiple_of(metal2vulkan::device::CONSTANT_COPY_ALIGNMENT)
     }
 
     /// The `VkBuffer` shaders reach the buffer through and the buffer's offset in it.
     fn device_range(&self) -> (vk::Buffer, u64) {
-        let inner = self.object();
-        match &inner.copy {
-            Some(copy) => copy.range(0),
-            None => inner.block.memory.range(inner.offset),
-        }
+        let (block, offset) = self.reached();
+        block.memory.range(offset)
     }
 
-    /// Where byte `offset` of an exported surface's memory, whose resources are `aliases`, lies
-    /// in the `VkBuffer` shaders reach this buffer through, and its offset there, where this
-    /// buffer is on that memory ([`crate::Surface::buffer`]); `None` for any other buffer.
-    fn surface_range(
-        &self,
-        aliases: &Arc<crate::handed::Aliases>,
-        offset: u64,
-    ) -> Option<(vk::Buffer, u64)> {
-        let inner = self.object();
-        let on = (inner.block.aliases.as_ref()).is_some_and(|own| Arc::ptr_eq(own, aliases));
-        (on && inner.copy.is_none()).then(|| inner.block.memory.range(offset))
+    /// The `VkBuffer` shaders reach the buffer through and byte `offset` of the buffer in it,
+    /// which a command reads values of `alignment` bytes at.
+    ///
+    /// Err: [`Refusal::ArgumentPlace`] for a place that is no multiple of `alignment`.
+    fn argument_place(&self, offset: u64, alignment: u64) -> Result<(vk::Buffer, u64), Error> {
+        let (buffer, at) = self.device_range();
+        let place = at + offset;
+        match place.is_multiple_of(alignment) {
+            true => Ok((buffer, place)),
+            false => Err(Error::Refused(Refusal::ArgumentPlace { place, alignment })),
+        }
     }
 
     /// Its own resource id, whatever heap it is in.
@@ -1094,11 +1152,34 @@ pub(crate) trait BufferObject {
     }
 
     /// Its id in the compute encoders' hazard sets: its heap's where the consumer placed it in a
-    /// heap ([`Device::new_heap_buffer`]), its surface's for an exported surface's buffer in place
-    /// ([`crate::Surface::buffer`]), its own elsewhere.
+    /// heap ([`Device::new_heap_buffer`]), its own elsewhere.
     fn tracked_id(&self) -> u32 {
         let inner = self.object();
         (inner.heap.as_ref()).map_or(inner.id, |heap| heap.get())
+    }
+
+    /// A dispatch may use it from here on: whether its bytes belong to a buffer one used before it
+    /// too, whose ids [`older`](Self::older) then has. Every buffer a dispatch marks in the hazard
+    /// sets passes here first, as it is bound or declared.
+    #[inline(always)]
+    fn used(&self) -> bool {
+        let inner = self.object();
+        !inner.alone.load(Ordering::Relaxed) && inner.lies_over()
+    }
+
+    /// The ids of the buffers and heaps over any of its bytes, or of its heap's, that a dispatch
+    /// used before it.
+    fn older(&self) -> &[u32] {
+        let inner = self.object();
+        if let Some(heap) = &inner.heap {
+            return heap.older();
+        }
+        let older = inner.older.get();
+        debug_assert!(
+            older.is_some(),
+            "a buffer a dispatch reaches was looked up at its first use"
+        );
+        older.map_or(&[], |older| older)
     }
 
     /// Whether `core` is the device this buffer was made on.

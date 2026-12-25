@@ -40,6 +40,11 @@
 //! computes Metal's over the destination it reads
 //! (`pipeline::extended_blend::takes_shader_blend`), on a device that orders that read.
 //!
+//! Four more draw them into the `BGR10_XR` target under a blend that no Vulkan blend of its codes
+//! gives either (`DECODED_BLENDS`): a destination color factor, a reverse subtraction, and the
+//! saturated source alpha as the destination's factor, which is zero where the destination's alpha
+//! is one, so the target stores the source.
+//!
 //! Four more cases ([`raw_masked`]) draw the same sources into the `BGR10_XR` target's same
 //! destination under a write mask of some of its channels, and record what Metal's store leaves in
 //! the two top bits under a mask ([`RawMaskedDraw`]).
@@ -64,7 +69,7 @@ use crate::transcript::{Node, Observed, Sites, Value};
 use metal2vulkan::metal::{BlendFactor, BlendOperation, ColorWriteMask};
 
 use super::extended_range_targets::{
-    blend_notices, codes_and_padding, fixture, fixture_inputs, half_bytes, not_read, padding_apart,
+    blend_notices, codes_and_padding, fixture, fixture_inputs, half_bytes, padding_apart,
     padding_layout, program, read_layout, shader_refs, shape, texel_layout, Format, FILLS,
     FILL_HALF, FORMATS, HEIGHT, PLANES, READ_FLOAT, VERTEX, WIDTH,
 };
@@ -183,14 +188,45 @@ const SOURCE_COLOR_BLENDS: [(&str, &str, BlendFactor, BlendFactor); 2] = [
     ),
 ];
 
+/// A blend of one equation for color and alpha alike.
+const fn both(source: BlendFactor, destination: BlendFactor, operation: BlendOperation) -> Blend {
+    let equation = (source, destination, operation);
+    Blend::separate(equation, equation)
+}
+
+/// The `BGR10_XR` blends whose equation needs the destination's decoded color or the difference
+/// from it: a case's name, its blend's name, and the blend.
+const DECODED_BLENDS: [(&str, &str, Blend); 4] = {
+    use BlendFactor as F;
+    const ADD: BlendOperation = BlendOperation::Add;
+    [
+        (
+            "xr-blend-bgr10xr-multiply",
+            "multiply",
+            both(F::DestinationColor, F::Zero, ADD),
+        ),
+        (
+            "xr-blend-bgr10xr-exclusion",
+            "exclusion",
+            both(F::OneMinusDestinationColor, F::OneMinusSourceColor, ADD),
+        ),
+        (
+            "xr-blend-bgr10xr-reverse",
+            "reverse",
+            both(F::One, F::One, BlendOperation::ReverseSubtract),
+        ),
+        (
+            "xr-blend-bgr10xr-saturated-destination",
+            "saturated-destination",
+            both(F::One, F::SourceAlphaSaturated, ADD),
+        ),
+    ]
+};
+
 /// The `BGRA10_XR` blends of the destination's own alpha and color: a case's name, its blend's
 /// name, and the blend.
 const DESTINATION_BLENDS: [(&str, &str, Blend); 7] = {
     use BlendFactor as F;
-    const fn both(source: F, destination: F, operation: BlendOperation) -> Blend {
-        let equation = (source, destination, operation);
-        Blend::separate(equation, equation)
-    }
     const ADD: BlendOperation = BlendOperation::Add;
     [
         (
@@ -232,7 +268,7 @@ const DESTINATION_BLENDS: [(&str, &str, Blend); 7] = {
 };
 
 /// A case: one format blended under one of the three blends, `BGR10_XR` under one of
-/// `SOURCE_COLOR_BLENDS`, or `BGRA10_XR` under one of `DESTINATION_BLENDS`.
+/// `SOURCE_COLOR_BLENDS` or `DECODED_BLENDS`, or `BGRA10_XR` under one of `DESTINATION_BLENDS`.
 pub struct ExtendedRangeBlend {
     name: &'static str,
     format: Format,
@@ -296,13 +332,18 @@ pub fn all() -> Vec<ExtendedRangeBlend> {
             blend_name,
         });
     }
-    for (name, blend_name, blend) in DESTINATION_BLENDS {
-        cases.push(ExtendedRangeBlend {
-            name,
-            format: FORMATS[0],
-            blend,
-            blend_name,
-        });
+    for (blends, format) in [
+        (&DECODED_BLENDS[..], bgr10()),
+        (&DESTINATION_BLENDS[..], FORMATS[0]),
+    ] {
+        for &(name, blend_name, blend) in blends {
+            cases.push(ExtendedRangeBlend {
+                name,
+                format,
+                blend,
+                blend_name,
+            });
+        }
     }
     cases
 }
@@ -390,10 +431,7 @@ impl Case for ExtendedRangeBlend {
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let (plane, alpha) = destination(&self.format);
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = self.colors();
         let pipeline = made(
             sites,
@@ -409,10 +447,7 @@ impl Case for ExtendedRangeBlend {
         // would otherwise be rewritten by the kernel's own conversion.
         let mut planes_library = None;
         if !alpha.is_empty() {
-            let planes = fixture(PLANES, WRITE_FLOAT)
-                .loaded()
-                .map_err(|why| not_read("library/planes", why))?;
-            let held = made(sites, "library/planes", side.library(&planes.source()))?;
+            let held = fixture(PLANES, WRITE_FLOAT).library(side, sites, "library/planes")?;
             planes_library = Some(held);
             let write = made(
                 sites,
@@ -659,10 +694,7 @@ impl Case for RawMaskedDraw {
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let format = bgr10();
         let (plane, _) = destination(&format);
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = self.colors();
         let pipeline = made(
             sites,
@@ -812,7 +844,10 @@ mod tests {
         assert_eq!(asked.len(), cases.len());
         assert_eq!(
             cases.len(),
-            FORMATS.len() * BLENDS.len() + SOURCE_COLOR_BLENDS.len() + DESTINATION_BLENDS.len()
+            FORMATS.len() * BLENDS.len()
+                + SOURCE_COLOR_BLENDS.len()
+                + DECODED_BLENDS.len()
+                + DESTINATION_BLENDS.len()
         );
     }
 

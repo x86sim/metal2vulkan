@@ -40,11 +40,13 @@
 //!
 //! **Stored and converted pointers** ([`PointerValue::ToInt`], [`PointerValue::StorePointer`]).
 //! An escaping slot root stays static (`memory::plan`), so `ptrtoint` of a static fat pointer is
-//! its Metal address as above, truncated to the integer's width (a `bool` its low bit), and a
-//! stored one is that address as an 8-byte leaf (stored pointers are guest addresses) through its
-//! destination, as `dynamic` stores a wide pointer's: a static-root pointer, a wide pointer (a
-//! pointer loaded from memory or made from an integer, at the address it holds), or a pointer cell
-//! in an arena (an open cell, whose bytes are read at an offset only the run knows).
+//! its Metal address as above, a wide pointer's the address it holds and null's 0, truncated to the
+//! integer's width (a `bool` its low bit), and a stored one is that address as an 8-byte leaf
+//! (stored pointers are guest addresses) through its destination (`dynamic::source`): a static-root
+//! pointer, a wide pointer (a pointer loaded from memory or made from an integer, at the address it
+//! holds), or a pointer cell in an arena (an open cell, whose bytes are read at an offset only the
+//! run knows). A pointer into the constant blob or a typed constant has no Metal address and is
+//! refused.
 //!
 //! **Handles of the other families.** A command buffer, pipeline state, acceleration structure, or
 //! function table loaded from an argument buffer, or any access-family instruction on one, is
@@ -54,26 +56,24 @@
 use std::borrow::Cow;
 
 use crate::air::ir::{
-    Align, BinOp as AirBin, CastOp, Const, Inst, InstId, InstKind, IntPredicate, Type, Value,
-    ValueId,
+    Align, BinOp as AirBin, CastOp, Inst, InstId, InstKind, IntPredicate, Type, Value, ValueId,
 };
 use crate::budget::Meter;
 use crate::error::{AccessCause, Error, Feature, Unsupported};
 use crate::lower::emit::{EmitCx, SlotMemo};
 use crate::lower::select::SelectCx;
-use crate::memory::leaf::k32;
+use crate::memory::handles::null_or_undef;
 use crate::memory::provenance::{gep_displacement, HandleClass, OffsetRange, Repr};
-use crate::memory::roots::k64;
 use crate::pipeline::sym::{PushField, SlotRef};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, Value as SValue};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, ConvOp, Type as SType};
+use crate::spirv::ir::{BinOp, Constant, ConvOp, Type as SType};
 
 use super::dynamic::Source;
-use super::emit::fat_part;
+use super::emit::{blob_side, fat_part, side};
 use super::local::{self, Home, LocalPtr};
-use super::{blob, buffer_roots, dynamic, operand, psb, refuse, statics, AccessPlan};
+use super::{blob, buffer_roots, dynamic, operand, psb, refuse, statics, AccessPlan, PtrSide};
 
 /// Bytes a `u32` offset tells apart.
 const SPAN: i128 = 1 << 32;
@@ -139,10 +139,10 @@ pub enum PointerValue {
         a: Addr,
         b: Addr,
     },
-    /// `ptrtoint` of a static fat pointer to `i<bits>`.
+    /// `ptrtoint` of a buffer pointer to `i<bits>` (at most 64): its address, truncated.
     ToInt { of: Addr, bits: u8 },
-    /// A static fat pointer stored as its 8-byte Metal address through a static-root pointer, a
-    /// wide pointer, or an arena's pointer cell.
+    /// A buffer pointer stored as its 8-byte Metal address through a static-root pointer, a wide
+    /// pointer, or an arena's pointer cell.
     StorePointer { to: Box<Source>, value: Addr },
 }
 
@@ -207,24 +207,11 @@ impl PointerValue {
     }
 }
 
-/// Whether `v` is the null pointer constant (or an undefined pointer), in any space.
-pub(super) fn null_pointer_constant(cx: &SelectCx<'_>, v: Value) -> bool {
-    let Value::Const(c) = v else { return false };
-    matches!(
-        cx.entry.module.consts().get(c).map(|k| &k.value),
-        Some(Const::Null | Const::Undef | Const::Poison)
-    )
-}
-
 /// Whether `v` is a device or constant pointer constant that is the null root: `null`, `undef`,
 /// or `poison`. A threadgroup or private null is not: the arena families hold those pointers as
 /// offsets with no null value, so such a constant operand stays refused there.
 pub(super) fn null_constant(cx: &SelectCx<'_>, v: Value) -> bool {
-    let Value::Const(c) = v else { return false };
-    matches!(
-        cx.entry.module.consts().get(c).map(|k| &k.value),
-        Some(Const::Null | Const::Undef | Const::Poison)
-    ) && buffer_space(cx, v)
+    null_or_undef(cx.entry, v) && buffer_space(cx, v)
 }
 
 /// Whether `v` is a device or constant pointer that can only be null: the null constant, or a
@@ -401,7 +388,7 @@ fn at_or_after(cx: &SelectCx<'_>, v: Value, m: &mut Meter) -> Result<bool, Error
                 }
                 for &i in indices {
                     m.tick(1)?;
-                    if super::const_index(cx, i).is_none() && !not_negative(cx, i, OPERANDS) {
+                    if cx.entry.module.signed_int(i).is_none() && !not_negative(cx, i, OPERANDS) {
                         return Ok(false);
                     }
                 }
@@ -447,7 +434,7 @@ fn width(cx: &SelectCx<'_>, v: Value) -> Option<u32> {
 /// proven within `depth` operands of it; `None` for a value of another type.
 fn significant(cx: &SelectCx<'_>, v: Value, depth: u32) -> Option<u32> {
     let width = width(cx, v)?;
-    if let Some(k) = super::const_index(cx, v) {
+    if let Some(k) = cx.entry.module.signed_int(v) {
         return Some(match u64::try_from(k) {
             Ok(k) => u64::BITS - k.leading_zeros(),
             Err(_) => width,
@@ -475,7 +462,11 @@ fn significant(cx: &SelectCx<'_>, v: Value, depth: u32) -> Option<u32> {
             AirBin::Mul => of(*a)? + of(*b)?,
             AirBin::UDiv => of(*a)?,
             AirBin::Shl | AirBin::LShr => {
-                let by = super::const_index(cx, *b).and_then(|k| u32::try_from(k).ok());
+                let by = cx
+                    .entry
+                    .module
+                    .signed_int(*b)
+                    .and_then(|k| u32::try_from(k).ok());
                 match (by.filter(|&k| k < width), op) {
                     (Some(k), AirBin::Shl) => of(*a)? + k,
                     (Some(k), _) => of(*a)?.saturating_sub(k),
@@ -580,9 +571,8 @@ fn address(cx: &mut SelectCx<'_>, v: Value, k: &Kind, m: &mut Meter) -> Result<A
     }
 }
 
-/// Select `icmp pred a, b` of device or constant pointers, or `None` for a compare another
-/// module selects: of thread or threadgroup pointers (the arena family's), and of wide pointers
-/// with each other or with null (`dynamic`).
+/// Select `icmp pred a, b` of device or constant pointers, or `None` for one of thread or
+/// threadgroup pointers, which the arena family selects.
 fn compare(
     cx: &mut SelectCx<'_>,
     pred: IntPredicate,
@@ -595,7 +585,6 @@ fn compare(
     }
     let (ka, kb) = (kind(cx, a)?, kind(cx, b)?);
     Ok(Some(match (&ka, &kb) {
-        (Kind::Wide, Kind::Wide | Kind::Null) | (Kind::Null, Kind::Wide) => return Ok(None),
         (Kind::Blob, Kind::Blob) if unsigned_or_equality(pred) => PointerValue::CompareOffsets {
             pred,
             a: Offset::Local(blob::blob_ptr(cx, a)?),
@@ -641,51 +630,21 @@ fn compare(
     }))
 }
 
-/// Whether stored or converted pointer `v` takes the static form here: a static fat pointer, whose
-/// root stays static where it escapes (`memory::plan`). Every other pointer is `dynamic`'s (or
-/// refused there).
-fn static_escape(cx: &SelectCx<'_>, v: Value) -> Result<Option<Kind>, Error> {
-    if !buffer_space(cx, v) {
-        return Ok(None);
-    }
-    Ok(match kind(cx, v) {
-        Ok(Kind::Fat) => Some(Kind::Fat),
-        _ => None,
-    })
-}
-
-/// A store of pointer `val` (taking the static form) through `ptr`: a leaf store of its
-/// address through a static-root destination, at the address a wide one holds, or into an arena's
-/// pointer cell (`dynamic::store_destination`). A destination in the blob, a typed object or a
-/// constant global is refused.
+/// A store of buffer pointer `val` through `ptr`: a leaf store of its address where
+/// `dynamic::source` finds the destination.
 fn store_pointer(
     cx: &mut SelectCx<'_>,
     val: Value,
-    k: Kind,
     ptr: Value,
     align: Option<Align>,
     m: &mut Meter,
 ) -> Result<PointerValue, Error> {
+    let k = kind(cx, val)?;
     let ty = cx
         .value_ty(val)
         .ok_or_else(|| cx.invariant("a stored pointer without a type"))?;
     let leaf = dynamic::pointer_leaf(cx, ty, align)?;
-    let to = match cx.memory.repr(ptr) {
-        Some(Repr::BufPtr { wide: false, .. }) => {
-            let (targets, null, in_blob) = buffer_roots(cx, ptr, m)?;
-            if in_blob {
-                return Err(refuse(AccessCause::ConstantAddress));
-            }
-            Source::Static(super::access_with_leaf(
-                cx,
-                (ptr, None),
-                leaf,
-                targets,
-                (null, false, false),
-            )?)
-        }
-        _ => dynamic::store_destination(cx, ptr, leaf)?,
-    };
+    let to = dynamic::source(cx, ptr, leaf, (true, false), m)?;
     Ok(PointerValue::StorePointer {
         to: Box::new(to),
         value: address(cx, val, &k, m)?,
@@ -714,10 +673,8 @@ pub fn select(
         InstKind::Cast {
             op: CastOp::PtrToInt,
             v,
-        } => {
-            let Some(k) = static_escape(cx, *v)? else {
-                return Ok(None);
-            };
+        } if buffer_space(cx, *v) => {
+            let k = kind(cx, *v)?;
             let bits = match cx.entry.module.types().get(inst.ty) {
                 Some(Type::Int(b @ 1..=64)) => *b,
                 _ => return Err(refuse(AccessCause::PointerInteger)),
@@ -733,10 +690,7 @@ pub fn select(
             align,
             volatile: false,
             atomic: None,
-        } => match static_escape(cx, *val)? {
-            Some(k) => store_pointer(cx, *val, k, *ptr, *align, m).map(Some),
-            None => Ok(None),
-        },
+        } if buffer_space(cx, *val) => store_pointer(cx, *val, *ptr, *align, m).map(Some),
         _ => Ok(None),
     }
 }
@@ -747,7 +701,7 @@ pub fn select(
 /// or `None` for another representation.
 pub fn null_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option<SValue>> {
     if *ty == DemoteTy::Address {
-        return super::psb::k64(fb, 0).map(Some);
+        return fb.u64_value(0).map(Some);
     }
     // A fat pointer `(root, offset)`.
     let (width, len) = match ty {
@@ -759,10 +713,7 @@ pub fn null_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option
         signed: false,
     })?;
     let vec = fb.module().ty(SType::Vector { elem, len })?;
-    let zero = fb.module().constant(Constant::Scalar {
-        ty: elem,
-        bits: ConstBits(0),
-    })?;
+    let zero = fb.module().scalar_const(elem, 0)?;
     let c = fb.module().constant(Constant::Composite {
         ty: vec,
         parts: vec![zero; len as usize].into(),
@@ -773,19 +724,22 @@ pub fn null_value(fb: &mut FunctionBuilder<'_>, ty: &DemoteTy) -> BResult<Option
 /// Whether AIR value `v` is a device or constant pointer constant that is the null root (the
 /// emitter's view of [`null_constant`]).
 fn null_source(cx: &EmitCx<'_>, v: ValueId) -> bool {
-    let Some(Value::Const(c)) = cx.plan.values.value(v) else {
-        return false;
-    };
-    let Some(k) = cx.entry.module.consts().get(c) else {
-        return false;
-    };
-    matches!(k.value, Const::Null | Const::Undef | Const::Poison)
-        && matches!(
-            cx.entry.module.types().get(k.ty),
-            Some(Type::Ptr {
-                space: crate::air::ir::AddrSpace::Device | crate::air::ir::AddrSpace::Constant
-            })
-        )
+    use crate::air::ir::AddrSpace;
+    cx.plan.values.value(v).is_some_and(|v| {
+        null_or_undef(cx.entry, v)
+            && matches!(
+                pointer_space(cx, v),
+                Some(AddrSpace::Device | AddrSpace::Constant)
+            )
+    })
+}
+
+/// The address space of pointer value `v`, `None` for a value that is no pointer.
+fn pointer_space(cx: &EmitCx<'_>, v: Value) -> Option<crate::air::ir::AddrSpace> {
+    let module = &cx.entry.module;
+    module
+        .value_ty(cx.entry.func, v)
+        .and_then(|t| module.types().ptr_space(t))
 }
 
 /// The value of AIR value `v` when it is a null device or constant pointer constant used as a
@@ -804,7 +758,8 @@ pub fn null_operand(
 }
 
 /// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a planned
-/// constant (including threadgroup offsets), a null in the phi's representation, or `src`'s value.
+/// constant (including threadgroup offsets), a null in the phi's representation, or `src`'s value;
+/// a place in the constant blob as the fat pointer `(BLOB_ROOT, offset)` where the phi is one.
 pub fn phi_incoming(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -815,30 +770,48 @@ pub fn phi_incoming(
     if let Some(x) = super::handle::phi_constant(cx, fb, phi, src)? {
         return Ok(x);
     }
+    let ty = phi_ty(cx, phi);
     if let Some(offset) = arena_constant(cx, src) {
-        if phi_ty(cx, phi) == Some(DemoteTy::ArenaOffset) {
-            return k32(fb, offset);
+        if let Some(d @ (DemoteTy::ArenaOffset | DemoteTy::FatPtr)) = &ty {
+            return place(cx, fb, d, offset);
         }
     }
     if null_source(cx, src) || null_load_source(cx, src) {
-        let ty = cx
-            .plan
-            .phis
-            .binary_search_by_key(&phi, |(v, _)| *v)
-            .ok()
-            .and_then(|i| cx.plan.phis.get(i))
-            .map(|(_, t)| t.clone());
-        if let Some(ty) = ty {
-            if let Some(x) = null_value(fb, &ty)? {
+        if let Some(ty) = &ty {
+            if let Some(x) = null_value(fb, ty)? {
                 return Ok(x);
             }
         }
     }
-    cx.operand(fb, src)
+    let x = cx.operand(fb, src)?;
+    // A blob pointer, its offset, where the phi is a fat pointer: placed under `BLOB_ROOT`.
+    let word = fb.module().ty(SType::Int {
+        width: 32,
+        signed: false,
+    })?;
+    if ty == Some(DemoteTy::FatPtr) && fb.value_ty(x)? == word {
+        return blob_side(fb, x);
+    }
+    Ok(x)
+}
+
+/// The pointer at offset `at` of the constant blob, an arena or a typed object, in representation
+/// `d`: that offset, or the fat pointer `(BLOB_ROOT, at)` for a place in the blob.
+pub(crate) fn place(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    d: &DemoteTy,
+    at: u32,
+) -> BResult<SValue> {
+    match d {
+        DemoteTy::ArenaOffset => fb.u32_value(at),
+        DemoteTy::FatPtr => side(cx, fb, PtrSide::Blob(LocalPtr::Offset(at))),
+        _ => Err(cx.fail("a global's address in a representation that holds none")),
+    }
 }
 
 /// The lowered type of phi `phi`.
-fn phi_ty(cx: &EmitCx<'_>, phi: ValueId) -> Option<DemoteTy> {
+pub(super) fn phi_ty(cx: &EmitCx<'_>, phi: ValueId) -> Option<DemoteTy> {
     cx.plan
         .phis
         .binary_search_by_key(&phi, |(v, _)| *v)
@@ -850,17 +823,10 @@ fn phi_ty(cx: &EmitCx<'_>, phi: ValueId) -> Option<DemoteTy> {
 /// A threadgroup global's planned offset or the private arena's reserved null word
 /// (`access::local::lowered_pointer`).
 fn arena_constant(cx: &EmitCx<'_>, v: ValueId) -> Option<u32> {
-    let Value::Const(c) = cx.plan.values.value(v)? else {
+    let v @ Value::Const(c) = cx.plan.values.value(v)? else {
         return None;
     };
-    let k = cx.entry.module.consts().get(c)?;
-    if matches!(k.value, Const::Null | Const::Undef | Const::Poison)
-        && matches!(
-            cx.entry.module.types().get(k.ty),
-            Some(Type::Ptr {
-                space: crate::air::ir::AddrSpace::Thread
-            })
-        )
+    if null_or_undef(cx.entry, v) && pointer_space(cx, v) == Some(crate::air::ir::AddrSpace::Thread)
     {
         return Some(0);
     }
@@ -883,7 +849,7 @@ pub(super) fn slot_address(
         return Ok(address);
     }
     let base = direct_base(cx, fb, slot)?;
-    let bias = k32(fb, super::SLOT_ADDRESS_BIAS as u32)?;
+    let bias = fb.u32_value(super::SLOT_ADDRESS_BIAS as u32)?;
     let address = psb::add_slot_offset(fb, base, bias)?;
     cx.remember_slot(fb, key, address);
     Ok(address)
@@ -934,7 +900,7 @@ pub(super) fn emit_address(
     a: &Addr,
 ) -> BResult<SValue> {
     match a {
-        Addr::Null => k64(fb, 0),
+        Addr::Null => fb.u64_value(0),
         // A wide pointer is the address it holds.
         Addr::Wide(p) => cx.operand(fb, *p),
         Addr::Static(s) => {
@@ -974,7 +940,7 @@ pub(super) fn static_address(
         acc = Some(match acc {
             None => here,
             Some(prev) => {
-                let rk = k32(fb, r)?;
+                let rk = fb.u32_value(r)?;
                 let is = fb.binary(BinOp::IEqual, root, rk)?;
                 fb.select(is, here, prev)?
             }
@@ -1008,35 +974,32 @@ fn offset_value(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, o: Offset) ->
             let p = cx.operand(fb, v)?;
             fat_part(fb, p, 1)
         }
-        Offset::Local(p) => blob::ptr_value(cx, fb, p),
+        Offset::Local(p) => local::ptr_value(cx, fb, p),
     }
 }
 
 /// Address `x` (a `u64`) truncated to `i<bits>`, held as its value family holds it: an `i1` as a
 /// `bool` (the low bit), up to 32 bits zero-extended in a `u32`, a wider integer masked in a `u64`.
-fn truncated(fb: &mut FunctionBuilder<'_>, x: SValue, bits: u8) -> BResult<SValue> {
+pub(super) fn truncated(fb: &mut FunctionBuilder<'_>, x: SValue, bits: u8) -> BResult<SValue> {
     if bits > 32 {
         if bits == 64 {
             return Ok(x);
         }
-        let m = k64(fb, (1u64 << bits) - 1)?;
+        let m = fb.u64_value((1u64 << bits) - 1)?;
         return fb.binary(BinOp::BitwiseAnd, x, m);
     }
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let low = fb.convert(ConvOp::UConvert, x, u32_)?;
     match bits {
         1 => {
-            let one = k32(fb, 1)?;
+            let one = fb.u32_value(1)?;
             let b = fb.binary(BinOp::BitwiseAnd, low, one)?;
-            let z = k32(fb, 0)?;
+            let z = fb.u32_value(0)?;
             fb.binary(BinOp::INotEqual, b, z)
         }
         32 => Ok(low),
         _ => {
-            let m = k32(fb, (1u32 << bits) - 1)?;
+            let m = fb.u32_value((1u32 << bits) - 1)?;
             fb.binary(BinOp::BitwiseAnd, low, m)
         }
     }
@@ -1054,7 +1017,7 @@ pub fn emit(
             let mut x = offset_value(cx, fb, *a)?;
             let mut y = offset_value(cx, fb, *b)?;
             if !matches!(pred, IntPredicate::Eq | IntPredicate::Ne) && *start as u32 != 0 {
-                let k = k32(fb, *start as u32)?;
+                let k = fb.u32_value(*start as u32)?;
                 x = fb.binary(BinOp::ISub, x, k)?;
                 y = fb.binary(BinOp::ISub, y, k)?;
             }
@@ -1071,14 +1034,7 @@ pub fn emit(
         }
         PointerValue::StorePointer { to, value } => {
             let v = emit_address(cx, fb, value)?;
-            match &**to {
-                Source::Static(to) => {
-                    let p = cx.operand(fb, to.ptr)?;
-                    let m = fat_part(fb, p, 1)?;
-                    super::emit::access_at(cx, fb, to, p, m, Some(v))?;
-                }
-                to => dynamic::emit_store_word(cx, fb, to, v)?,
-            }
+            dynamic::emit_source(cx, fb, to, Some(v))?;
             return Ok(());
         }
     };

@@ -17,8 +17,7 @@
 //!   is a cache miss: compile again and replace the entry.
 //!
 //! [`VariantKey`] names a variant of a pipeline, the lowering inputs each of its functions
-//! compiles under ([`VariantKey::lowering_inputs`]), and
-//! [`SpecializationKey`] is the data of one `VkSpecializationInfo`.
+//! compiles under ([`VariantKey::lowering_inputs`]).
 //!
 //! Three versions move independently: the crate's (the API), [`SEMANTICS_VERSION`] (the output:
 //! every key includes it, so a bump misses every cached artifact), and [`ARTIFACT_FORMAT_VERSION`]
@@ -30,14 +29,13 @@
 // checksum (`envelope`, `checksum`). A load is trusted by that identity plus a linear sanity scan
 // of every module (`scan`), not by re-running the owned verifier.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 pub use crate::air::container::Hash256;
 use crate::device::Device;
 use crate::pipeline::lower_inputs::StorageImageChoice;
 use crate::pipeline::sym::SlotRef;
-use crate::vk;
 
 mod artifacts;
 mod checksum;
@@ -60,7 +58,7 @@ mod tests;
 /// unchanged version, and its bless records the version. Independent of the crate's version and of
 /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
 /// history.
-pub const SEMANTICS_VERSION: u32 = 2521;
+pub const SEMANTICS_VERSION: u32 = 2542;
 
 /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
 /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -70,7 +68,7 @@ pub const SEMANTICS_VERSION: u32 = 2521;
 /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
 /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
 /// bumps it says what changed; this comment keeps no history.
-pub const ARTIFACT_FORMAT_VERSION: u32 = 645;
+pub const ARTIFACT_FORMAT_VERSION: u32 = 652;
 
 /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
 /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
@@ -87,13 +85,12 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 645;
 /// artifact whose zero value would change what existing pipelines do needs the same bump (or the
 /// executor's), since its digest omits it.
 ///
-/// This workspace's validation holds every recorded run to it beside the run's artifact content
-/// digest (`cache::digest`), and its runtime guard fails when the runtime's sources no longer hash
-/// to the hash it pins (`runtime-sources.sha256` in the validation crate). An edit there either
+/// The validation crate's runtime guard fails when the runtime's sources no longer hash to the hash
+/// it pins (`runtime-sources.sha256`). An edit there either
 /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
 /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
 /// keeps no history.
-pub const RUNTIME_VERSION: u32 = 2692;
+pub const RUNTIME_VERSION: u32 = 2711;
 
 /// Writes a digest as lowercase hex.
 pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -148,14 +145,6 @@ pub struct VariantKey {
     /// runs simdgroups on whole subgroups.
     #[cfg_attr(feature = "serde", serde(default))]
     pub emulated_simdgroups: bool,
-    /// The render pipeline draws each vertex amplification as a draw of its own
-    /// (`LoweringInputs::amplification_draws` for its vertex and fragment functions): the variant a
-    /// shape whose amplification Vulkan multiview cannot draw as Metal renders it asks for (a `nil`
-    /// mapping above a count of 1, layers out of order, apart or repeated, a viewport offset, a
-    /// stage that chooses or reads its slice, or more amplifications than the device has views;
-    /// `bind::graphics`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub amplification_draws: Option<crate::pipeline::AmplificationDraws>,
     /// The kernel runs a ragged `dispatchThreads` grid in the threadgroups its threads fill, at the
     /// call's threadgroup size, the last along an axis Metal's partial threadgroup
     /// (`LoweringInputs::partial_threadgroups`): the variant such a dispatch of a kernel that
@@ -171,65 +160,6 @@ pub struct VariantKey {
         serde(default, with = "crate::pipeline::serde_pairs")
     )]
     pub extended_range: BTreeMap<SlotRef, crate::metal::format::ExtendedRange>,
-    /// Color attachments of the pass the render pipeline has no pixel format for, the pass's
-    /// pixel format of each by color index: plain Metal stores zero
-    /// bytes into each at every sample a draw covers. The variant's pipeline has each attachment
-    /// in that format, written whole and unblended, and its fragment function writes zero to it
-    /// (`LoweringInputs::zeroed_colors`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub zeroed_colors: BTreeMap<u32, crate::metal::PixelFormat>,
-    /// Color attachments the render pipeline has a pixel format for and the pass has none, by
-    /// color index: plain Metal drops the fragment function's
-    /// writes there. The variant's fragment function keeps no output at each
-    /// (`LoweringInputs::dropped_colors`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub dropped_colors: BTreeSet<u32>,
-    /// The bytes of each cell of a tile function's explicit imageblock standing alone that the
-    /// render pass keeps, fewer than the cell holds: plain
-    /// Metal reads the block's other words as zero and drops their writes. The variant's
-    /// function does (`LoweringInputs::kept_imageblock_bytes`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub kept_imageblock_bytes: Option<u32>,
-    /// The fragment function clamps the depth it writes to the draw's depth clamp range itself
-    /// (`LoweringInputs::depth_clamp_range`): the variant a draw
-    /// in depth clamp mode through a range above 0 runs, where Metal stores a negative NaN as 0.
-    ///
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub depth_clamp_range: bool,
-    /// The fragment function's triangles are drawn with Metal's last vertex first
-    /// (`LoweringInputs::rotated_weights`): the variant a listed
-    /// triangle draw under Apple's last provoking vertex runs, whose `[[barycentric_coord]]` reads
-    /// take Metal's weights back from the drawn triangle's.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub rotated_weights: bool,
-    /// The pipeline draws its lines, or its triangles' edges, as bands of triangles through
-    /// synthesized tessellation stages, each patch one primitive of this kind
-    /// (`pipeline::link::band`): the variant a draw of lines, or of
-    /// triangles in fill mode `Lines`, at an Apple `setLineWidth:` width the device's own lines do
-    /// not draw runs. Its graphics state states it (`GraphicsState::line_band`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub line_band: Option<crate::pipeline::BandPrimitive>,
-    /// The de-indexed form of a pipeline whose vertex function writes the primitive ID's varying
-    /// (`LoweringInputs::primitive_id_indices`): the vertex
-    /// function of an indexed draw of this index type runs the draw's indices as `index count`
-    /// vertices from 0, read at the draw's index address, so each primitive's stream position names
-    /// it. The runtime asks for it for an indexed draw of such a pipeline.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub primitive_id_indices: Option<crate::metal::IndexType>,
-    /// A draw of Metal's private quads or quad strip, listed as two triangles a quad, of a
-    /// pipeline whose fragment function reads Vulkan's `PrimitiveId`: the variant's fragment function reads `[[primitive_id]]` as that
-    /// value shifted right by one, the quad's (`LoweringInputs::quad_primitive_ids`). The runtime
-    /// asks for it for such a draw (`RuntimeFact::QuadPrimitiveIds`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub quad_primitive_ids: bool,
-    /// A draw of one of Metal's private primitive types drawn in the pulled list form
-    ///: the variant's vertex function runs each position of the
-    /// consumer's list once, without indices, reading its index and Metal's base vertex at the
-    /// list's address (`LoweringInputs::private_list`). The runtime asks for it for such a draw
-    /// whose vertex function writes memory or the primitive ID's varying, or whose vertex start
-    /// a list's base vertex cannot carry (`RuntimeFact::PrivateList`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub private_list: bool,
     /// The render pipeline draws a rasterization-rate-mapped pass's regions several at a time,
     /// each one draw of a multi-draw whose index selects its viewport and scissor: its vertex
     /// function stores `ViewportIndex` as `DrawIndex`
@@ -237,14 +167,13 @@ pub struct VariantKey {
     #[cfg_attr(feature = "serde", serde(default))]
     pub region_viewports: bool,
     /// The vertex function folds the draw's viewport depth range into its position's z and stores
-    /// clip space's z bounds as two clip distances (`LoweringInputs::depth_range_fold`,
-    /// `RuntimeFact::DepthRangeFold`): the variant a draw that reads the depth through a range
-    /// past `[0, 1]` runs.
+    /// clip space's z bounds as two clip distances (`LoweringInputs::depth_range_fold`): the
+    /// variant a draw that reads the depth through a range past `[0, 1]` runs.
     #[cfg_attr(feature = "serde", serde(default))]
     pub depth_range_fold: bool,
     /// The vertex function folds the map of the draw's viewport into its position's x and y
-    /// (`LoweringInputs::viewport_fold`, `RuntimeFact::ViewportFold`): the variant a draw through
-    /// a viewport Vulkan takes no form of runs.
+    /// (`LoweringInputs::viewport_fold`): the variant a draw through a viewport Vulkan takes no
+    /// form of runs.
     #[cfg_attr(feature = "serde", serde(default))]
     pub viewport_fold: bool,
     /// The vertex function fetches every attribute it reads in the shader (`VertexFetch::Pulled`),
@@ -285,38 +214,16 @@ impl VariantKey {
 
     /// Whether nothing needs a variant (the common path).
     pub fn is_empty(&self) -> bool {
-        self.storage_images.is_empty()
-            && !self.emulated_simdgroups
-            && self.amplification_draws.is_none()
-            && !self.partial_threadgroups
-            && self.extended_range.is_empty()
-            && self.zeroed_colors.is_empty()
-            && self.dropped_colors.is_empty()
-            && self.kept_imageblock_bytes.is_none()
-            && !self.depth_clamp_range
-            && !self.rotated_weights
-            && self.line_band.is_none()
-            && self.primitive_id_indices.is_none()
-            && !self.quad_primitive_ids
-            && !self.private_list
-            && !self.region_viewports
-            && !self.depth_range_fold
-            && !self.viewport_fold
-            && !self.pulled_attributes
-            && !self.indirect_records
-            && !self.input_attachments
-            && !self.tile_image_attachments
+        *self == VariantKey::default()
     }
 
-    /// The lowering inputs of the function of `stage` under this key: its storage-image choices,
-    /// device-address slots, kept storage views, raw sRGB slots, for the kernel the emulated
-    /// simdgroups and the partial threadgroups, for the vertex and fragment functions the draws of
-    /// one amplification each, for the fragment function the colors it writes zero to and those it
-    /// drops, its depth's clamp range and whether its draws' tests are read-only, for a tile
-    /// function the imageblock bytes its pass keeps, and for the vertex function the dropped
-    /// `Layer` output, the window depth and its commands' records (a vertex function's projection
-    /// is derived from the vertex descriptor when the pipeline compiles,
-    /// `Device::render_variant_key`). A key carries no stage-input descriptor: a kernel of a
+    /// The lowering inputs of the function of `stage` under this key. For every function: its
+    /// storage-image choices and its slots of an extended-range format. For a kernel: the
+    /// emulated simdgroups and the partial threadgroups. For the vertex function: the region
+    /// viewports, the folds of the depth range and of the viewport, and its commands' records.
+    /// The key's other fields are not copied here: the render pipeline's compile reads the pulled
+    /// attributes and the two forms of attachment reads (a vertex function's projection is derived
+    /// from the vertex descriptor there too, `Device::render_variant_key`). A key carries no stage-input descriptor: a kernel of a
     /// compute pipeline with one compiles its variant under these inputs with the pipeline's
     /// `stage_input` added (`LoweringInputs::stage_input`).
     pub fn lowering_inputs(
@@ -334,9 +241,6 @@ impl VariantKey {
             self.emulated_simdgroups && stage == crate::pipeline::sym::Stage::Kernel;
         out.partial_threadgroups =
             self.partial_threadgroups && stage == crate::pipeline::sym::Stage::Kernel;
-        out.amplification_draws = self
-            .amplification_draws
-            .filter(|_| stage != crate::pipeline::sym::Stage::Kernel);
         out.region_viewports =
             self.region_viewports && stage == crate::pipeline::sym::Stage::Vertex;
         out.depth_range_fold =
@@ -350,39 +254,7 @@ impl VariantKey {
             .filter(|(s, _)| s.stage == stage)
             .map(|(s, x)| (*s, *x))
             .collect();
-        if stage == crate::pipeline::sym::Stage::Fragment {
-            out.zeroed_colors = self.zeroed_colors.clone();
-            out.dropped_colors = self.dropped_colors.clone();
-            out.depth_clamp_range = self.depth_clamp_range;
-            out.rotated_weights = self.rotated_weights;
-        }
-        out.primitive_id_indices = self
-            .primitive_id_indices
-            .filter(|_| stage == crate::pipeline::sym::Stage::Vertex);
-        out.quad_primitive_ids =
-            self.quad_primitive_ids && stage == crate::pipeline::sym::Stage::Fragment;
-        out.private_list = self.private_list && stage == crate::pipeline::sym::Stage::Vertex;
-        out.kept_imageblock_bytes = self
-            .kept_imageblock_bytes
-            .filter(|_| stage == crate::pipeline::sym::Stage::Kernel);
         out
-    }
-}
-
-/// Specialization data for one Vulkan pipeline, ready for `VkSpecializationInfo`: the packed
-/// constant bytes and the map entries into them.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SpecializationKey {
-    pub data: Vec<u8>,
-    pub entries: Vec<vk::SpecializationMapEntry>,
-}
-
-impl SpecializationKey {
-    /// The key with no specialization constants.
-    pub fn new() -> SpecializationKey {
-        SpecializationKey::default()
     }
 }
 

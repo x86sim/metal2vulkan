@@ -350,6 +350,17 @@ pub fn notice_allowance(code: &str) -> crate::allowance::Allowance {
     )
 }
 
+/// The declaration a case that makes a texture of `format` needs on the runtime for `R10Unorm_X6`
+/// and `RG10Unorm_X12`, whose texture states the static note of its filtered samples; `None` for
+/// any other format.
+pub fn padded_plane_notice(
+    format: metal2vulkan::metal::PixelFormat,
+) -> Option<crate::allowance::Allowance> {
+    use metal2vulkan::metal::PixelFormat::{R10UnormX6, RG10UnormX12};
+    matches!(format, R10UnormX6 | RG10UnormX12)
+        .then(|| notice_allowance(crate::degradation::Degradation::BicubicFilterArithmetic.code()))
+}
+
 /// The declaration a case that samples through a runtime sampler slot needs on the runtime:
 /// `pixel-sampler-scaling` ([`crate::degradation::Degradation::PixelSamplerScaling`]), the
 /// static note of a sample whose sampler may state pixel coordinates, which the translator then
@@ -365,22 +376,6 @@ pub fn notice_allowance(code: &str) -> crate::allowance::Allowance {
 /// each divergent at the notices site.
 pub fn pixel_sampler_scaling_notice() -> crate::allowance::Allowance {
     notice_allowance(crate::degradation::Degradation::PixelSamplerScaling.code())
-}
-
-/// The declaration a case needs where a kernel it runs holds a SIMD-group access pair:
-/// `simdgroup-access-order` ([`crate::degradation::Degradation::SimdgroupAccessOrder`]), the
-/// static note of a kernel holding two accesses of threadgroup or device memory, at least one a
-/// write, that the translator does not find disjoint between two threads of one SIMD-group, with
-/// no barrier or atomic between them. Under the identity domains of `metal2vulkan-runtime` no
-/// such pair is ordered, as documented Metal orders none (docs/API.md, accepted differences, "The
-/// threads of a SIMD-group run in no order between barriers"), so the runtime records the note for
-/// every such kernel, on every device.
-///
-/// A declaration, like every [`notice_allowance`]: it loosens the notices site alone, and every
-/// value still compares exactly. A case whose words are lockstep's alone loosens them by the note
-/// too (`simdgroup_lockstep`).
-pub fn simdgroup_access_order_notice() -> crate::allowance::Allowance {
-    notice_allowance(crate::degradation::Degradation::SimdgroupAccessOrder.code())
 }
 
 /// The slug of `docs/API.md`'s accepted difference that says what the runtime, which presents a
@@ -542,24 +537,6 @@ pub const NATIVE_NOTES: &[crate::degradation::Degradation] = {
         D::DeviceOcclusionCount,
     ]
 };
-
-/// The codes of `announced` the times half's degraded-set rule counts, sorted and once each:
-/// every one but the device's native answers ([`NATIVE_NOTES`]).
-///
-/// **What the rule is for.** A notice can say the device lacked the exact form and the runtime did
-/// something cheaper, so a time taken with it is of a different amount of work, and pooling it
-/// with one taken without it would read the device's gap as a saving ([`crate::times::fold`]). A
-/// native note never says that: the device's native form of the operation is the only form the
-/// runtime builds, so the work is the same whether the note fired or not.
-pub fn degrading(announced: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut codes: Vec<String> = announced
-        .into_iter()
-        .filter(|code| !NATIVE_NOTES.iter().any(|kind| kind.code() == code))
-        .collect();
-    codes.sort();
-    codes.dedup();
-    codes
-}
 
 /// The suite's standing declarations: one [`notice_allowance`] per [`NATIVE_NOTES`] kind, which
 /// [`crate::compare::compare_run`] holds beside every case's own allowances.

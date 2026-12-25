@@ -37,15 +37,12 @@
 //!   the attribute's offset alone, the same for every control point of every patch, as Metal
 //!   fetches it once (measured on an Apple M3 Max: each control point reads element 0). A member no
 //!   instruction reads, and a field Metal marks `air.arg_unused`, is zero and fetches nothing.
-//! - `[[base_instance]]`, on a profile with `shaderDrawParameters`, is a `uint` patch input at
+//! - `[[base_instance]]`, which needs `shaderDrawParameters`, is a `uint` patch input at
 //!   the fixed location `TessellationStage::BASE_INSTANCE_LOCATION`, which the control stage
-//!   writes from the vertex stage's `BaseInstance` (the draw's first instance, which the binder
+//!   writes from the vertex stage's `BaseInstance` (the draw's first instance, which the consumer
 //!   draws as Metal's `baseInstance`): an evaluation shader has no `BaseInstance`. Every patch of
 //!   every instance reads the draw's `baseInstance` (measured on an Apple M3 Max, two patches of
-//!   two instances from base instance 3). On a profile without the feature it is the second lane
-//!   of `PushField::BaseVertexInstance`, which the binder writes with the draw's base instance, as
-//!   a vertex function's is there; an indirect draw of patches then needs its arguments on the
-//!   host. A `ushort` parameter holds its low 16 bits.
+//!   two instances from base instance 3). A `ushort` parameter holds its low 16 bits.
 //! - `[[amplification_id]]` is `ViewIndex` and `[[amplification_count]]` the
 //!   `SpecKey::AmplificationCount` constant, as in a vertex function. A multiview pipeline with
 //!   tessellation stages also needs `multiviewTessellationShader`, the pipeline's to require.
@@ -53,7 +50,7 @@
 //! A fragment function's `[[primitive_id]]` behind the function is the flat varying it writes at
 //! each return under `LoweringInputs::primitive_id_varying`: the patch's position in its draw, a
 //! `uint` patch input at the fixed location `TessellationStage::PATCH_POSITION_LOCATION`, which
-//! the control stage writes (`stage_io::PrimitiveIdStore::Patch`). Metal's value there is that
+//! the control stage writes. Metal's value there is that
 //! position, patch start included, the same in every instance and at every triangle the
 //! tessellator makes of the patch, with or without a patch index buffer, whose word at the
 //! position is the patch index (measured on an Apple M3 Max); Vulkan's `PrimitiveId` counts the
@@ -88,8 +85,8 @@ use crate::air::Entry;
 use crate::device::requirements::VkFeature;
 use crate::device::subgroup::SimdClass;
 use crate::error::{
-    Capability, DescriptorError, Error, Feature, LowerFamily, RuntimeInput, TessellationCause,
-    Unsupported,
+    invariant, Capability, DescriptorError, Error, Feature, LowerFamily, RuntimeInput,
+    TessellationCause, Unsupported,
 };
 use crate::lower::access::{pulled, BufferReach};
 use crate::lower::arith::legal::{form_on, refuse_int64_interface};
@@ -99,9 +96,7 @@ use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::stage_io;
 use crate::lower::stage_io::fetch::{self, Encoding, PulledRead, Step, Stride};
 use crate::lower::strategy::FamilyStrategy;
-use crate::memory::leaf::k32;
 use crate::metal::VertexStepFunction;
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{PatchDomain, TessellationStage};
 use crate::pipeline::lower_inputs::VertexFetch;
 use crate::pipeline::stage_io::{IoNumeric, IoType, PulledInput, StageBuiltin};
@@ -109,9 +104,7 @@ use crate::pipeline::sym::{PushField, Stage};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, GlobalId, TypeId, Value as SValue};
-use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ExecMode, GlslOp, IoDir, MemAccess, Type as SType,
-};
+use crate::spirv::ir::{BinOp, Constant, ExecMode, GlslOp, IoDir, MemAccess, Type as SType};
 
 pub mod factors;
 
@@ -121,13 +114,6 @@ fn not_lowered() -> Error {
 
 fn not_implemented(cause: TessellationCause) -> Error {
     Unsupported::tessellation(cause).into()
-}
-
-fn invariant(detail: &str) -> Error {
-    Error::Internal(crate::error::InternalError::new(
-        crate::error::InternalKind::Invariant,
-        detail,
-    ))
 }
 
 /// The element index a pulled patch attribute reads.
@@ -174,25 +160,36 @@ impl PatchRead {
     }
 }
 
+/// An input the evaluation entry's module may declare, in the order it declares them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Input {
+    /// `TessCoord`.
+    Coord,
+    /// The patch index, a patch input.
+    Patch,
+    /// The patch's position in its draw, a patch input ([`patch_position`]).
+    Position,
+    /// The instance, a patch input.
+    Instance,
+    /// The draw's base instance, a patch input: an evaluation shader has no `BaseInstance`.
+    BaseInstance,
+    /// `ViewIndex`.
+    View,
+    /// The control points' elements ([`element_array`]).
+    Elements,
+    /// The indirect command the patch's draw is, a patch input ([`command`]).
+    Command,
+}
+
 /// Where a used parameter of the evaluation entry comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     /// `TessCoord`, its first `lanes` lanes.
     Coord { lanes: u8 },
-    /// The patch-index patch input, into an integer of `form` (a `ushort` holds its low 16 bits
+    /// `u32` input `input` (the patch index, the instance, the base instance, or `ViewIndex` for
+    /// Metal's `[[amplification_id]]`), into an integer of `form` (a `ushort` holds its low 16 bits
     /// zero-extended).
-    PatchIndex { form: Form },
-    /// The instance patch input, into an integer of `form`.
-    Instance { form: Form },
-    /// `[[base_instance]]`, the draw's base instance, the base-instance patch input (a profile with
-    /// `shaderDrawParameters`), into an integer of `form`: an evaluation shader has no
-    /// `BaseInstance`.
-    BaseInstance { form: Form },
-    /// `[[base_instance]]` on a profile without `shaderDrawParameters`: lane 1 of
-    /// `PushField::BaseVertexInstance`, into an integer of `form`.
-    PushedBaseInstance { form: Form },
-    /// `ViewIndex`, Metal's `[[amplification_id]]`, into an integer of `form`.
-    ViewIndex { form: Form },
+    Index { input: Input, form: Form },
     /// `[[amplification_count]]`, the `SpecKey::AmplificationCount` constant.
     AmplificationCount { form: Form },
     /// A patch attribute, fetched at entry and held.
@@ -218,23 +215,30 @@ enum Reads {
     All,
 }
 
+impl Reads {
+    /// Whether member `k`, field `field` of the control point, is fetched: it is read, and Metal
+    /// fetches it. A field Metal marks unused (`air.arg_unused`) no instruction's result depends
+    /// on, and its pipeline fetches nothing for it (a descriptor may omit its attribute): zero, as
+    /// an unread member, also when the struct is used whole. A field its function-constant
+    /// predicate removes is not declared (MSL 5.8.1.3): Metal fetches nothing for it and defines no
+    /// value for its read, which reads zero, as any absent argument passed by value does.
+    fn fetches(&self, k: usize, field: &ControlPointField) -> bool {
+        let read = match self {
+            Reads::All => true,
+            Reads::Members(m) => u32::try_from(k).is_ok_and(|k| m.contains(&k)),
+        };
+        read && !field.unused && !field.gated_off
+    }
+}
+
 /// The plan of a post-tessellation vertex function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalPlan {
     pub domain: PatchDomain,
     /// `[[patch(_, N)]]` (0 when unstated).
     pub control_points: u32,
-    /// Whether the module declares `TessCoord`, the patch-index input, the patch-position
-    /// input, the instance input, the base-instance input, `ViewIndex`, the control points'
-    /// elements, and the command input.
-    pub coord: bool,
-    pub patch: bool,
-    pub position: bool,
-    pub instance: bool,
-    pub base_instance: bool,
-    pub view: bool,
-    pub elements: bool,
-    pub command: bool,
+    /// The inputs the module declares.
+    pub inputs: BTreeSet<Input>,
     /// Every used parameter this family owns.
     pub params: Vec<EvalParam>,
     /// The members each control-point call's result has read, by call.
@@ -386,14 +390,7 @@ pub fn attributes_read(e: &Entry) -> BTreeMap<u32, IoNumeric> {
             IoNumeric::Uint
         }
     };
-    let mut used = BTreeSet::new();
-    for inst in body.insts.values() {
-        inst.kind.for_each_value(|v| {
-            if let Value::Arg(a) = v {
-                used.insert(a.raw());
-            }
-        });
-    }
+    let used = crate::lower::users::params_used(body);
     for b in &e.ep.params {
         let ParamRole::PatchInput(PatchInput::Patch { location }) = &b.role else {
             continue;
@@ -429,11 +426,7 @@ pub fn attributes_read(e: &Entry) -> BTreeMap<u32, IoNumeric> {
             _ => None,
         });
         for (k, (field, member)) in fields.into_iter().flatten().zip(members.iter()).enumerate() {
-            let read = match &reads {
-                Reads::All => true,
-                Reads::Members(m) => u32::try_from(k).is_ok_and(|k| m.contains(&k)),
-            };
-            if !read || field.unused || field.gated_off {
+            if !reads.fetches(k, field) {
                 continue;
             }
             if let AbiInt::Const(a) = field.location.index {
@@ -467,31 +460,27 @@ pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     cx.families.tessellation.eval = Some(EvalPlan {
         domain,
         control_points,
-        coord: false,
-        patch: false,
-        position: false,
-        instance: false,
-        base_instance: false,
-        view: false,
-        elements: false,
-        command: false,
+        inputs: BTreeSet::new(),
         params: Vec::new(),
         reads,
     });
     Ok(())
 }
 
-/// Declare the patch-position input, which the function's primitive ID varying is
-/// (`stage_io::PrimitiveIdStore::Patch`).
+/// Declare the patch-position input, which the function's primitive ID varying is.
 pub fn read_patch_position(cx: &mut SelectCx<'_>) -> Result<(), Error> {
-    eval(cx)?.position = true;
-    Ok(())
+    declares(cx, Input::Position)
 }
 
 /// Declare the command input, the indirect command the patch's draw is
 /// (`stage_io::record::CommandIndex::Patch`).
 pub fn read_command(cx: &mut SelectCx<'_>) -> Result<(), Error> {
-    eval(cx)?.command = true;
+    declares(cx, Input::Command)
+}
+
+/// Have the module declare input `input`.
+fn declares(cx: &mut SelectCx<'_>, input: Input) -> Result<(), Error> {
+    eval(cx)?.inputs.insert(input);
     Ok(())
 }
 
@@ -539,7 +528,7 @@ enum Kind {
 }
 
 /// Plan the pulled read of attribute `attribute` of kind `kind` into a value of form `form`: its
-/// element and the push fields, facts, and source buffer it needs (as `stage_io::fetch` plans a
+/// element and the push fields and source buffer it needs (as `stage_io::fetch` plans a
 /// vertex function's pulled attribute).
 fn pulled_read(
     cx: &mut SelectCx<'_>,
@@ -584,8 +573,6 @@ fn pulled_read(
     };
     if element != Element::None {
         cx.push.insert(PushField::VertexBufferStride(buffer));
-        cx.facts
-            .insert(RuntimeFact::VertexBufferStride { layout: buffer });
     }
     cx.push.insert(PushField::SlotBindOffset(fetch::slot(
         Stage::Vertex,
@@ -593,8 +580,6 @@ fn pulled_read(
     )));
     // The fetch reads at a control point's offset, which is not a translation-time constant.
     crate::lower::access::note_variable(cx, fetch::slot(Stage::Vertex, buffer), false, true);
-    cx.facts
-        .insert(RuntimeFact::VertexFetch { attr: attribute });
     // The source buffers are the vertex function's pulled-attribute buffers: the access family
     // chooses their slots, and link checks the projection against this record.
     let sp = &mut cx.families.stage_io;
@@ -618,11 +603,10 @@ fn pulled_read(
             .pulled
             .insert(at, PulledInput::new(attribute, ty, fetch));
     }
-    let e = eval(cx)?;
     match element {
-        Element::Patch => e.patch = true,
-        Element::ControlPoint => e.elements = true,
-        Element::Instance => e.instance = true,
+        Element::Patch => declares(cx, Input::Patch)?,
+        Element::ControlPoint => declares(cx, Input::Elements)?,
+        Element::Instance => declares(cx, Input::Instance)?,
         Element::None => {}
     }
     Ok(PatchRead {
@@ -643,6 +627,15 @@ fn int_scalar(f: Form) -> Result<Form, Error> {
     }
 }
 
+/// The source of a parameter of AIR type `ty` that is `u32` input `input`, which the module
+/// declares.
+fn index(cx: &mut SelectCx<'_>, ty: AirTypeId, input: Input) -> Result<Source, Error> {
+    refuse_int64_interface(cx.entry, ty)?;
+    let form = int_scalar(form_on(cx.entry, cx.profile, ty)?)?;
+    declares(cx, input)?;
+    Ok(Source::Index { input, form })
+}
+
 /// Plan a used builtin or patch input `b` of a post-tessellation vertex function.
 pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
     let ty = cx
@@ -659,56 +652,30 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
             if f.held != Held::Float(FloatFmt::F32) || f.lanes != lanes {
                 return Err(not_lowered());
             }
-            eval(cx)?.coord = true;
+            declares(cx, Input::Coord)?;
             Source::Coord { lanes }
         }
-        ParamRole::Builtin(Builtin::PatchId) => {
-            refuse_int64_interface(cx.entry, ty)?;
-            let form = int_scalar(form_on(cx.entry, cx.profile, ty)?)?;
-            eval(cx)?.patch = true;
-            Source::PatchIndex { form }
-        }
-        ParamRole::Builtin(Builtin::InstanceId) => {
-            refuse_int64_interface(cx.entry, ty)?;
-            let form = int_scalar(form_on(cx.entry, cx.profile, ty)?)?;
-            eval(cx)?.instance = true;
-            Source::Instance { form }
-        }
-        // The control stage hands the draw's base instance on where the vertex stage can read
-        // `BaseInstance` (`shaderDrawParameters`); elsewhere the binder writes a draw of patches'
-        // base instance into the push field's second lane (and reads an indirect draw's arguments
-        // on the host to do so).
+        ParamRole::Builtin(Builtin::PatchId) => index(cx, ty, Input::Patch)?,
+        ParamRole::Builtin(Builtin::InstanceId) => index(cx, ty, Input::Instance)?,
+        // The control stage hands on the draw's base instance, which the vertex stage reads from
+        // `BaseInstance`.
         ParamRole::Builtin(Builtin::BaseInstance) => {
-            refuse_int64_interface(cx.entry, ty)?;
-            let form = int_scalar(form_on(cx.entry, cx.profile, ty)?)?;
-            if cx.profile.fields().draw_parameters {
-                eval(cx)?.base_instance = true;
-                Source::BaseInstance { form }
-            } else {
-                cx.push.insert(PushField::BaseVertexInstance);
-                cx.facts.insert(RuntimeFact::BaseVertexInstance);
-                Source::PushedBaseInstance { form }
-            }
-        }
-        // A tessellation pipeline is drawn amplified as views only: the binder does not draw its
-        // patches one amplification at a time.
-        ParamRole::Builtin(Builtin::AmplificationId) if cx.inputs.amplification_draws.is_some() => {
-            return Err(Unsupported::not_implemented(Feature::VertexAmplification).into())
+            let source = index(cx, ty, Input::BaseInstance)?;
+            stage_io::draw_bases_enabled(cx)?;
+            source
         }
         ParamRole::Builtin(Builtin::AmplificationId) => {
-            refuse_int64_interface(cx.entry, ty)?;
-            let form = int_scalar(form_on(cx.entry, cx.profile, ty)?)?;
+            let source = index(cx, ty, Input::View)?;
             stage_io::view_index_enabled(cx)?;
             let contract = &mut cx.families.stage_io.interface.builtins;
             if !contract.contains(&StageBuiltin::ViewIndex) {
                 contract.push(StageBuiltin::ViewIndex);
                 contract.sort();
             }
-            eval(cx)?.view = true;
-            Source::ViewIndex { form }
+            source
         }
         ParamRole::Builtin(Builtin::AmplificationCount) => Source::AmplificationCount {
-            form: stage_io::amplification_count_form(cx, ty)?,
+            form: stage_io::index_form(cx, ty)?,
         },
         ParamRole::Builtin(_) => return Err(not_implemented(TessellationCause::Builtin)),
         ParamRole::PatchInput(PatchInput::Patch { location }) => {
@@ -777,17 +744,7 @@ pub fn select(
         .ok_or_else(|| invariant("an unrecorded control-point call"))?;
     let mut out = Vec::with_capacity(members.len());
     for (k, (field, member)) in fields.iter().zip(members).enumerate() {
-        let read = match &reads {
-            Reads::All => true,
-            Reads::Members(m) => u32::try_from(k).is_ok_and(|k| m.contains(&k)),
-        };
-        // A field Metal marks unused (`air.arg_unused`) no instruction's result depends on, and
-        // its pipeline fetches nothing for it (a descriptor may omit its attribute): zero, as an
-        // unread member, also when the struct is used whole. A field its function-constant
-        // predicate removes is not declared (MSL 5.8.1.3): Metal fetches nothing for it and
-        // defines no value for its read, which reads zero, as any absent argument passed by
-        // value does.
-        if !read || field.unused || field.gated_off {
+        if !reads.fetches(k, field) {
             out.push(None);
             continue;
         }
@@ -815,18 +772,9 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The module-scope objects of an evaluation entry.
+/// The module-scope objects of an evaluation entry: its inputs.
 #[derive(Clone, Debug, Default)]
-pub struct Declared {
-    pub coord: Option<GlobalId>,
-    pub patch: Option<GlobalId>,
-    pub position: Option<GlobalId>,
-    pub instance: Option<GlobalId>,
-    pub base_instance: Option<GlobalId>,
-    pub view: Option<GlobalId>,
-    pub elements: Option<GlobalId>,
-    pub command: Option<GlobalId>,
-}
+pub struct Declared(BTreeMap<Input, GlobalId>);
 
 /// Declare the evaluation entry's inputs and add its patch domain to `modes`.
 pub fn declare(
@@ -842,42 +790,28 @@ pub fn declare(
         PatchDomain::Triangle => ExecMode::Triangles,
         PatchDomain::Quad => ExecMode::Quads,
     });
-    let u32_ = mb.ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    if e.coord {
-        let f32_ = mb.ty(SType::Float { width: 32 })?;
-        let v3 = mb.ty(SType::Vector { elem: f32_, len: 3 })?;
-        d.coord = Some(mb.builtin(crate::spv::BuiltIn::TessCoord, IoDir::Input, v3)?);
-    }
-    if e.patch {
-        let at = TessellationStage::PATCH_INDEX_LOCATION;
-        d.patch = Some(mb.fixed_io(at, IoDir::Input, u32_, true)?);
-    }
-    if e.position {
-        let at = TessellationStage::PATCH_POSITION_LOCATION;
-        d.position = Some(mb.fixed_io(at, IoDir::Input, u32_, true)?);
-    }
-    if e.instance {
-        let at = TessellationStage::INSTANCE_LOCATION;
-        d.instance = Some(mb.fixed_io(at, IoDir::Input, u32_, true)?);
-    }
-    if e.base_instance {
-        let at = TessellationStage::BASE_INSTANCE_LOCATION;
-        d.base_instance = Some(mb.fixed_io(at, IoDir::Input, u32_, true)?);
-    }
-    if e.view {
-        d.view = Some(mb.builtin(crate::spv::BuiltIn::ViewIndex, IoDir::Input, u32_)?);
-    }
-    if e.elements {
-        let at = TessellationStage::CONTROL_POINT_LOCATION;
-        let ty = element_array(mb, e.control_points)?;
-        d.elements = Some(mb.fixed_io(at, IoDir::Input, ty, true)?);
-    }
-    if e.command {
-        let at = TessellationStage::COMMAND_LOCATION;
-        d.command = Some(mb.fixed_io(at, IoDir::Input, u32_, true)?);
+    let u32_ = mb.uint_ty(32)?;
+    for &input in &e.inputs {
+        let flat = |mb: &mut ModuleBuilder, at| mb.fixed_io(at, IoDir::Input, u32_, true);
+        let g = match input {
+            Input::Coord => {
+                let f32_ = mb.f32_ty()?;
+                let v3 = mb.ty(SType::Vector { elem: f32_, len: 3 })?;
+                mb.builtin(crate::spv::BuiltIn::TessCoord, IoDir::Input, v3)?
+            }
+            Input::Patch => flat(mb, TessellationStage::PATCH_INDEX_LOCATION)?,
+            Input::Position => flat(mb, TessellationStage::PATCH_POSITION_LOCATION)?,
+            Input::Instance => flat(mb, TessellationStage::INSTANCE_LOCATION)?,
+            Input::BaseInstance => flat(mb, TessellationStage::BASE_INSTANCE_LOCATION)?,
+            Input::View => mb.builtin(crate::spv::BuiltIn::ViewIndex, IoDir::Input, u32_)?,
+            Input::Elements => {
+                let ty = element_array(mb, e.control_points)?;
+                let at = TessellationStage::CONTROL_POINT_LOCATION;
+                mb.fixed_io(at, IoDir::Input, ty, true)?
+            }
+            Input::Command => flat(mb, TessellationStage::COMMAND_LOCATION)?,
+        };
+        d.0.insert(input, g);
     }
     Ok(d)
 }
@@ -885,15 +819,9 @@ pub fn declare(
 /// The `uvec4[ceil(n / 4)]` that holds `n` control points' elements
 /// (`TessellationStage::CONTROL_POINT_LOCATION`).
 pub fn element_array(mb: &mut ModuleBuilder, n: u32) -> BResult<TypeId> {
-    let u32_ = mb.ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = mb.uint_ty(32)?;
     let v4 = mb.ty(SType::Vector { elem: u32_, len: 4 })?;
-    let len = mb.constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(u64::from(n.div_ceil(4))),
-    })?;
+    let len = mb.scalar_const(u32_, u64::from(n.div_ceil(4)))?;
     mb.ty(SType::Array {
         elem: v4,
         len,
@@ -901,12 +829,17 @@ pub fn element_array(mb: &mut ModuleBuilder, n: u32) -> BResult<TypeId> {
     })
 }
 
-/// Load the input `g` in the open block.
-fn load(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, g: Option<GlobalId>) -> BResult<SValue> {
-    let Some(g) = g else {
-        return Err(cx.fail("a tessellation input that is not declared"));
-    };
-    let p = fb.module().global_value(g)?;
+/// The variable of input `input`.
+fn variable(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, input: Input) -> BResult<SValue> {
+    match cx.decl.families.tessellation.0.get(&input) {
+        Some(g) => fb.module().global_value(*g),
+        None => Err(cx.fail(format!("tessellation input {input:?} is not declared"))),
+    }
+}
+
+/// Load input `input` in the open block.
+fn load(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, input: Input) -> BResult<SValue> {
+    let p = variable(cx, fb, input)?;
     fb.load(p, MemAccess::default())
 }
 
@@ -949,11 +882,9 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
         let Some(v) = cx.plan.values.id(Value::Arg(ArgIdx::new(param))) else {
             return Err(cx.fail(format!("patch input {param} is out of range")));
         };
-        let d = &cx.decl.families.tessellation;
-        let (patch, instance) = (d.patch, d.instance);
         let element = match r.element {
-            Element::Patch => Some(load(cx, fb, patch)?),
-            Element::Instance => Some(load(cx, fb, instance)?),
+            Element::Patch => Some(load(cx, fb, Input::Patch)?),
+            Element::Instance => Some(load(cx, fb, Input::Instance)?),
             Element::None => None,
             Element::ControlPoint => {
                 return Err(cx.fail("a control-point read planned as a patch input"))
@@ -968,14 +899,12 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
 /// The patch's position in its draw, the patch-position input ([`read_patch_position`]),
 /// loaded here.
 pub fn patch_position(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-    let position = cx.decl.families.tessellation.position;
-    load(cx, fb, position)
+    load(cx, fb, Input::Position)
 }
 
 /// The indirect command the patch's draw is, the command input ([`read_command`]), loaded here.
 pub fn command(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
-    let command = cx.decl.families.tessellation.command;
-    load(cx, fb, command)
+    load(cx, fb, Input::Command)
 }
 
 /// The value of builtin `b` of the evaluation entry in its lowered representation, loaded at
@@ -993,12 +922,9 @@ pub fn param_value(
         .as_ref()
         .and_then(|e| e.params.iter().find(|p| p.param == b.param))
         .map(|p| p.source);
-    let d = &cx.decl.families.tessellation;
-    let (coord, patch, instance, base_instance, view) =
-        (d.coord, d.patch, d.instance, d.base_instance, d.view);
     match source {
         Some(Source::Coord { lanes }) => {
-            let x = load(cx, fb, coord)?;
+            let x = load(cx, fb, Input::Coord)?;
             if lanes == 3 {
                 Ok(x)
             } else {
@@ -1006,25 +932,8 @@ pub fn param_value(
             }
         }
         // The inputs are 32-bit: a narrower parameter holds their low bits zero-extended.
-        Some(Source::PatchIndex { form }) => {
-            let x = load(cx, fb, patch)?;
-            ops::mask(fb, form, x)
-        }
-        Some(Source::Instance { form }) => {
-            let x = load(cx, fb, instance)?;
-            ops::mask(fb, form, x)
-        }
-        Some(Source::BaseInstance { form }) => {
-            let x = load(cx, fb, base_instance)?;
-            ops::mask(fb, form, x)
-        }
-        Some(Source::PushedBaseInstance { form }) => {
-            let v = cx.push_field(fb, PushField::BaseVertexInstance)?;
-            let x = fb.composite_extract(v, &[stage_io::DrawBase::Instance.lane()])?;
-            ops::mask(fb, form, x)
-        }
-        Some(Source::ViewIndex { form }) => {
-            let x = load(cx, fb, view)?;
+        Some(Source::Index { input, form }) => {
+            let x = load(cx, fb, input)?;
             ops::mask(fb, form, x)
         }
         Some(Source::AmplificationCount { form }) => stage_io::amplification_count(fb, form),
@@ -1073,16 +982,13 @@ pub fn emit(
         .any(|r| r.element == Element::ControlPoint);
     let element = if per_point {
         let k = cx.operand(fb, index)?;
-        let last = k32(fb, n.saturating_sub(1))?;
+        let last = fb.u32_value(n.saturating_sub(1))?;
         let k = fb.glsl(GlslOp::UMin, &[k, last])?;
-        let two = k32(fb, 2)?;
+        let two = fb.u32_value(2)?;
         let quad = fb.binary(BinOp::ShiftRightLogical, k, two)?;
-        let three = k32(fb, 3)?;
+        let three = fb.u32_value(3)?;
         let lane = fb.binary(BinOp::BitwiseAnd, k, three)?;
-        let Some(elements) = cx.decl.families.tessellation.elements else {
-            return Err(cx.fail("a control-point read without the elements input"));
-        };
-        let base = fb.module().global_value(elements)?;
+        let base = variable(cx, fb, Input::Elements)?;
         let ptr = fb.access_chain(base, &[quad, lane])?;
         Some(fb.load(ptr, MemAccess::default())?)
     } else {

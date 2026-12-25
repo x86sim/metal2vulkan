@@ -18,7 +18,6 @@ mod imports;
 pub(super) mod indices;
 mod judged;
 mod makes;
-mod over_frames;
 pub(super) mod places;
 mod prepass;
 mod render;
@@ -81,7 +80,6 @@ mod states;
 mod surfaces;
 #[cfg(test)]
 mod tests;
-pub(super) mod unwritten;
 mod videos;
 
 pub(super) use exported::{LANDINGS, MAKINGS, PARTS, UNJUDGED};
@@ -90,8 +88,8 @@ pub use judged::{gauge_records, judged_records, HELD};
 use super::args::{arg, data, metal, narrow, option_sets, refuse, uint, variant, Fields};
 use super::covers::SlotStage;
 use super::dumps::Part;
-use super::pixels::Shape;
-use super::player::{Backend, CounterRead, Gauges, Made, PlayError, ReadCopy};
+use super::managed::{ManagedCopies, ManagedSetting};
+use super::player::{Backend, CounterRead, Gauges, Made, PlayError, ReadCopy, Shape};
 use super::prepass::{Ahead, AheadGrid};
 use super::stream::Call;
 use super::translator;
@@ -99,7 +97,6 @@ use super::value::{Name, Value};
 use crate::gpu::wait::new_runtime::{wait_until_retired, Retired};
 use crate::gpu::wait::SubmissionBackend;
 use crate::gpu::DeviceType;
-use metal2vulkan::metal::format::{plane_formats, YCbCrMatrix, YCbCrRange};
 use metal2vulkan::metal::resource_word::TextureWord;
 use metal2vulkan::metal::sampler::SamplerWord;
 use metal2vulkan::pipeline::{LinkedFunction, LinkedFunctions};
@@ -107,7 +104,7 @@ use metal2vulkan_runtime as rt;
 use places::{class_index, granule, Place, Places};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 pub use videos::VideoHandle;
 
 /// What the play skipped because the runtime does not build it yet, and beside it the pipeline
@@ -524,6 +521,13 @@ const STAGES: [&str; 4] = [
     "gpu_end_to_handler",
 ];
 
+/// Each cause's executed counters, its copies and their bytes (`rt::Metrics::over`), in
+/// `rt::OverCause::ALL`'s order.
+static OVER_KEYS: LazyLock<[[String; 2]; rt::OverCause::ALL.len()]> = LazyLock::new(|| {
+    rt::OverCause::ALL
+        .map(|cause| ["over_copies", "over_copy_bytes"].map(|of| format!("{of}_{}", cause.name())))
+});
+
 /// The executed counters of the completion thread's steps from a command buffer's GPU end to its
 /// handlers (`rt::Metrics::gpu_end_to_handler_steps_nanos`), all and the tail's, in its order.
 const HANDLER_STEPS: [[&str; 6]; 2] = [
@@ -613,21 +617,6 @@ struct Creation {
     new_kernel: bool,
 }
 
-/// How the device that recorded a stream kept a Managed buffer: Metal's `hasUnifiedMemory`
-/// there. With unified memory a Managed buffer is one copy, so a CPU write needs no
-/// `didModifyRange:`; without it the GPU has a copy of its own, made from the buffer's bytes at
-/// its creation and changed after only by `didModifyRange:`. A stream does not record it: the
-/// player is told it for each stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ManagedCopies {
-    /// Recorded with unified memory: every Managed buffer plays as a Shared one, on every device.
-    One,
-    /// Recorded without it: a Managed buffer plays as the runtime's Managed buffer. A no-copy
-    /// one's GPU copy takes the bytes the stream records before its first use, its nearest record
-    /// of its bytes at creation.
-    Two,
-}
-
 /// A committed command buffer not yet seen retired ([`NewRuntime::commit`]).
 struct InFlight {
     /// Its place in the commit order, from 1.
@@ -702,16 +691,13 @@ pub struct NewRuntime {
     unrecorded_tessellation: render::UnrecordedTessellation,
     /// Each open encoder's command buffer.
     owners: HashMap<u64, u64>,
-    /// How the recording's device kept Managed buffers; `None` where the player was not told,
-    /// and a Managed buffer is refused.
-    managed: Option<ManagedCopies>,
+    /// What the player was told of the recording's Managed buffers before the play.
+    managed: ManagedSetting,
+    /// The play is on a GPU, not a CPU device.
+    gpu: bool,
     /// The host's display library (`with_display_library`), which a library from source of no
     /// arguments is made of.
     display: Option<Vec<u8>>,
-    /// The texture the play holds live from its start to its end (`with_live_texture`), outside
-    /// the stream's objects, and the buffer holding its planes' bytes where it is held as its
-    /// planes.
-    live: Option<(rt::Texture, Option<rt::Buffer>)>,
     /// The Managed buffers made.
     managed_buffers: u64,
     /// The no-copy Managed buffers of a two-copy stream whose first use has not been committed,
@@ -722,9 +708,7 @@ pub struct NewRuntime {
     from_first_use: HashSet<u64>,
     /// Whether the stream told the form itself (`m2v.deviceIdentity`): its no-copy Managed
     /// buffers then carry their bytes at creation.
-    identity: bool,
-    /// The Shared buffers a dispatch read before anything recorded reached their bytes.
-    unwritten: unwritten::Unwritten,
+    identity: Option<ManagedCopies>,
     /// The host's copies between buffers and the guest's RAM, in the host's one-copy form
     /// (`guest_ram`).
     guest_ram: guest_ram::GuestRam,
@@ -776,9 +760,6 @@ pub struct NewRuntime {
     tiled_textures: u64,
     /// Of those in an image of their own, how many of each pixel format and usage.
     copied_over_kinds: BTreeMap<String, u64>,
-    /// The over copies by frame, and the textures in an image of their own each frame's calls
-    /// named: the report's `over copies by frame` line.
-    over_frames: over_frames::OverFrames,
     /// The textures over a surface's plane, and the entries under them.
     surfaces: surfaces::Surfaces,
     /// The video surfaces, made through the surface call.
@@ -1010,11 +991,6 @@ fn texture_class(pf: rt::PixelFormat, usage: rt::TextureUsage) -> Option<rt::Ind
         .then_some(rt::IndexClass::Texture)
 }
 
-/// The bytes between rows of each plane of a live texture held as its planes
-/// (`NewRuntime::with_live_texture`): room for a 64-texel row of any plane format, a chroma plane
-/// of 16-bit codes at full width the widest.
-const LIVE_PLANE_ROW: u64 = 256;
-
 /// How long the device has, once the backend ends or drops, to finish its GPU work and stop its
 /// threads.
 const QUIESCE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1083,62 +1059,9 @@ impl Ended {
 /// holds.
 fn named(gauges: rt::Gauges) -> Vec<(&'static str, u64)> {
     let threads = gauges.threads.iter().filter(|&&id| id != 0).count() as u64;
-    vec![
-        ("threads", threads),
-        ("buffers", gauges.buffers),
-        ("textures", gauges.textures),
-        ("samplers", gauges.samplers),
-        ("pipelines", gauges.pipelines),
-        ("kernels", gauges.kernels),
-        ("kernel_entries", gauges.kernel_entries),
-        ("texture_facts", gauges.texture_facts),
-        ("kernel_variants", gauges.kernel_variants),
-        ("word_pipelines", gauges.word_pipelines),
-        ("word_texture_buffers", gauges.word_texture_buffers),
-        ("rows_views", gauges.rows_views),
-        ("chroma_textures", gauges.chroma_textures),
-        ("render_contents", gauges.render_contents),
-        ("libraries", gauges.libraries),
-        ("attachment_views", gauges.attachment_views),
-        ("command_buffers", gauges.command_buffers),
-        ("descriptor_slots", gauges.descriptor_slots),
-        ("blocks", gauges.blocks),
-        ("imports", gauges.imports),
-        ("exports", gauges.exports),
-        ("surface_imports", gauges.surface_imports),
-        ("over_imports", gauges.over_imports),
-        ("events", gauges.events),
-        ("device_samplers", gauges.device_samplers),
-        ("lod_clamp_variants", gauges.lod_clamp_variants),
-        ("spilled_bytes", gauges.spilled_bytes),
-        ("managed_spilled_bytes", gauges.managed_spilled_bytes),
-        ("host_bytes", gauges.host_bytes),
-        ("shared_allocation_bytes", gauges.shared_allocation_bytes),
-        ("private_allocation_bytes", gauges.private_allocation_bytes),
-        ("shared_idle_bytes", gauges.shared_idle_bytes),
-        ("private_idle_bytes", gauges.private_idle_bytes),
-        ("shared_idle_age_nanos", gauges.shared_idle_age_nanos),
-        ("private_idle_age_nanos", gauges.private_idle_age_nanos),
-        ("shared_reserve_bytes", gauges.shared_reserve_bytes),
-        ("private_reserve_bytes", gauges.private_reserve_bytes),
-        ("shared_long_reused_bytes", gauges.shared_long_reused_bytes),
-        (
-            "private_long_reused_bytes",
-            gauges.private_long_reused_bytes,
-        ),
-        ("staging_bytes", gauges.staging_bytes),
-        ("stage_entries", gauges.stage_entries),
-        ("stage_entry_bytes", gauges.stage_entry_bytes),
-        ("pipeline_cache_bytes", gauges.pipeline_cache_bytes),
-        ("shadows", gauges.shadows),
-        ("shadow_bytes", gauges.shadow_bytes),
-        ("textures_copied_over", gauges.textures_copied_over),
-        ("timestamp_pools", gauges.timestamp_pools),
-        ("occlusion_pools", gauges.occlusion_pools),
-        ("render_passes", gauges.render_passes),
-        ("framebuffers", gauges.framebuffers),
-        ("input_set_pools", gauges.input_set_pools),
-    ]
+    std::iter::once(("threads", threads))
+        .chain(gauges.named())
+        .collect()
 }
 
 impl Drop for NewRuntime {
@@ -1191,7 +1114,6 @@ impl NewRuntime {
             textures_over: [0; 2],
             tiled_textures: 0,
             copied_over_kinds: BTreeMap::new(),
-            over_frames: over_frames::OverFrames::default(),
             surfaces: surfaces::Surfaces::default(),
             videos: videos::Videos::new(VideoHandle::DmaBuf),
             exported: exported::Exported::default(),
@@ -1215,14 +1137,13 @@ impl NewRuntime {
             substitutes: Substitutes::default(),
             unrecorded_tessellation: render::UnrecordedTessellation::default(),
             owners: HashMap::new(),
-            managed: None,
+            managed: ManagedSetting::default(),
+            gpu: device_type == DeviceType::Gpu,
             display: None,
-            live: None,
             managed_buffers: 0,
             fresh: HashMap::new(),
             from_first_use: HashSet::new(),
-            identity: false,
-            unwritten: unwritten::Unwritten::default(),
+            identity: None,
             guest_ram: guest_ram::GuestRam::default(),
             users: HashMap::new(),
             seconds: second::Seconds::default(),
@@ -1262,9 +1183,10 @@ impl NewRuntime {
         self
     }
 
-    /// The backend told how the stream's recording device kept Managed buffers.
-    pub fn with_managed(mut self, copies: ManagedCopies) -> Self {
-        self.managed = Some(copies);
+    /// The backend told what the player knows of how the stream's recording device kept Managed
+    /// buffers, and what the command line asks for.
+    pub fn with_managed(mut self, setting: ManagedSetting) -> Self {
+        self.managed = setting;
         self
     }
 
@@ -1311,16 +1233,10 @@ impl NewRuntime {
     }
 
     /// The backend that prepares each compute dispatch the read-ahead finds
-    /// (`Backend::prepare`) on `width` threads of its own, as a consumer's pre-pass does; none at
-    /// 0.
-    pub fn with_prepass(mut self, width: usize) -> Self {
-        self.prepass = (width > 0).then(|| prepass::Pool::new(width));
+    /// (`Backend::prepare`) on four threads of its own, as a consumer's pre-pass does.
+    pub fn with_prepass(mut self) -> Self {
+        self.prepass = Some(prepass::Pool::new(4));
         self
-    }
-
-    /// The pre-pass's width: its threads, 0 where none runs.
-    pub fn prepass_width(&self) -> usize {
-        self.prepass.as_ref().map_or(0, prepass::Pool::width)
     }
 
     /// The backend told the consumer's decoder route, the handle its video surfaces are made
@@ -1339,37 +1255,6 @@ impl NewRuntime {
     pub fn with_display_library(mut self, metallib: Vec<u8>) -> Self {
         self.display = Some(metallib);
         self
-    }
-
-    /// The backend holding one texture of `format` live through the play, which no recorded call
-    /// reaches: a 2 by 2 2D texture of shader-read usage with no index of its own
-    /// (`rt::Device::new_texture_for_views`), or, for a format the runtime holds as its planes
-    /// (`metal2vulkan::metal::format::plane_formats`), the texture Metal makes over a surface's
-    /// planes (`rt::Buffer::new_ycbcr_texture`): 64 by 16 over a Shared buffer, each plane's rows
-    /// `LIVE_PLANE_ROW` bytes apart, at the texture class's last index, since a texture held as
-    /// its planes has its chroma plane at its index's element of the second-plane array. A
-    /// measurement's arm: the runtime chooses contents by what lives on the device (a 4:2:2
-    /// texture's handles content, `rt::Metrics::chroma_contents`; a two-plane texture's,
-    /// `rt::Metrics::two_plane_contents`), so a play holding one runs every state that reaches a
-    /// float image through a handle on that content.
-    pub fn with_live_texture(mut self, format: rt::PixelFormat) -> Result<Self, rt::Error> {
-        let mut d = rt::TextureDescriptor::new(rt::TextureType::Type2D, format, 2, 2);
-        d.usage = rt::TextureUsage::SHADER_READ;
-        if plane_formats(format).is_none() {
-            self.live = Some((self.device.new_texture_for_views(&d)?, None));
-            return Ok(self);
-        }
-        (d.width, d.height) = (64, 16);
-        let length = 2 * LIVE_PLANE_ROW * u64::from(d.height);
-        let block = (self.device).take_block(rt::MemoryClass::Shared, length)?;
-        let surface = (self.device).new_buffer(block.id, 0, length, None)?;
-        let index = rt::IndexClass::Texture.range().end - 1;
-        let chroma = LIVE_PLANE_ROW * u64::from(d.height);
-        let planes = [(0, LIVE_PLANE_ROW), (chroma, LIVE_PLANE_ROW)];
-        let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
-        let texture = surface.new_ycbcr_texture(&d, Some(index), planes, conversion)?;
-        self.live = Some((texture, Some(surface)));
-        Ok(self)
     }
 
     /// Ends the play's device before the process exits, as the runtime's contract asks of a
@@ -1391,20 +1276,11 @@ impl NewRuntime {
         }
     }
 
-    /// How a Managed buffer of `call` plays: as a Shared buffer for a one-copy stream, the
-    /// runtime's Managed buffer for a two-copy one; refused where neither the stream's
-    /// `m2v.deviceIdentity` record nor `--managed` told the player, the refusal saying which
-    /// `--managed` form a recording device of each kind takes.
-    fn managed_form(&mut self, call: &Call) -> Result<ManagedCopies, PlayError> {
-        let copies = self.managed.ok_or_else(|| {
-            refuse(
-                call,
-                "a Managed buffer, and the stream has no m2v.deviceIdentity record to say how \
-                 the recording device kept one: play it with --managed one-copy where that \
-                 device had unified memory (hasUnifiedMemory), --managed two-copy where it had \
-                 not",
-            )
-        })?;
+    /// How a Managed buffer plays: as a Shared buffer for a one-copy stream, the runtime's Managed
+    /// buffer for a two-copy one. Refused where nothing says which the stream is, or the command
+    /// line names the other.
+    fn managed_form(&mut self) -> Result<ManagedCopies, PlayError> {
+        let (copies, _) = self.managed.form(self.identity, self.gpu)?;
         self.managed_buffers += 1;
         Ok(copies)
     }
@@ -1783,11 +1659,11 @@ impl NewRuntime {
         no_copy: Option<imports::NoCopy>,
     ) -> Result<Option<(Object, Made)>, PlayError> {
         let mode = match mode {
-            rt::StorageMode::Managed => match self.managed_form(call)? {
+            rt::StorageMode::Managed => match self.managed_form()? {
                 ManagedCopies::One => rt::StorageMode::Shared,
                 ManagedCopies::Two => {
                     // A stream that tells its form gives a no-copy buffer's bytes at creation.
-                    if no_copy.is_some() && !self.identity && bytes.is_empty() {
+                    if no_copy.is_some() && self.identity.is_none() && bytes.is_empty() {
                         self.fresh.insert(call.result, None);
                     }
                     rt::StorageMode::Managed
@@ -1800,9 +1676,6 @@ impl NewRuntime {
             rt::StorageMode::Shared | rt::StorageMode::Managed => rt::MemoryClass::Shared,
             _ => return Err(refuse(call, format!("a {mode:?} buffer of this call"))),
         };
-        if class == rt::MemoryClass::Shared && bytes.is_empty() {
-            self.unwritten.made(call.result, None);
-        }
         let completed = self.completed();
         // Each copy's place keeps the slack the buffer had in the recording.
         let recorded = granule(call.answer("gpuAddress").and_then(Value::as_address));
@@ -2102,7 +1975,7 @@ impl NewRuntime {
         let state = self.numbered(|device, ids| {
             device.new_compute_pipeline_state(descriptor, |samplers| ids(samplers))
         })?;
-        step.modules(None);
+        step.modules(None)?;
         state.finish_pipeline()?;
         Ok(state)
     }
@@ -2184,7 +2057,7 @@ impl NewRuntime {
             let (device, descriptor) = (self.device.clone(), descriptor.clone());
             self.states.give(what, move |numbering, step| {
                 let state = device.new_compute_pipeline_state(&descriptor, |s| numbering.ids(s))?;
-                step.modules(None);
+                step.modules(None)?;
                 state.finish_pipeline()
             });
             return unaddressed(Object::Skipped);
@@ -2379,9 +2252,6 @@ impl NewRuntime {
                 // A block's bytes are undefined: the player zeroes them.
                 (self.zero_block(&block, length)).map_err(failed(call))?;
                 self.block_bytes[class_index(class)] += length;
-                if class == rt::MemoryClass::Shared {
-                    self.unwritten.block(call.result);
-                }
                 let made = Made {
                     address: block.gpu_address,
                 };
@@ -2642,7 +2512,7 @@ impl NewRuntime {
         range: rt::HeapRange,
         class: rt::MemoryClass,
     ) -> Result<Option<(Object, Made)>, PlayError> {
-        let block = (call.receiver, range, class);
+        let block = (range, class);
         match &*call.selector {
             "newBufferWithLength:options:offset:" => {
                 self.in_block(call, block, uint(call, 0)?, uint(call, 1)?, uint(call, 2)?)
@@ -2663,14 +2533,14 @@ impl NewRuntime {
         }
     }
 
-    /// A buffer of `length` bytes and storage options `raw` at `offset` in `block` (the block's
-    /// object, its range and its class). A two-copy Managed one's GPU copy, on a device that keeps
+    /// A buffer of `length` bytes and storage options `raw` at `offset` in `block` (its range
+    /// and class). A two-copy Managed one's GPU copy, on a device that keeps
     /// one, is the one place the play holds for it, placed as a Private buffer of its length is;
     /// the stream's block holds its bytes.
     fn in_block(
         &mut self,
         call: &Call,
-        (object, range, class): (u64, rt::HeapRange, rt::MemoryClass),
+        (range, class): (rt::HeapRange, rt::MemoryClass),
         length: u64,
         raw: u64,
         offset: u64,
@@ -2680,7 +2550,7 @@ impl NewRuntime {
         let mut copy = None;
         let buffer = match storage(call, raw)? {
             rt::StorageMode::Managed if class == rt::MemoryClass::Shared => {
-                match self.managed_form(call)? {
+                match self.managed_form()? {
                     ManagedCopies::One => device.new_buffer(range.block, at, length, None),
                     ManagedCopies::Two if device.has_unified_memory() => {
                         self.seconds.in_block += 1;
@@ -2712,10 +2582,6 @@ impl NewRuntime {
             _ => device.new_buffer(range.block, at, length, None),
         };
         let buffer = buffer.map_err(failed(call))?;
-        if class == rt::MemoryClass::Shared {
-            self.unwritten
-                .made(call.result, Some((object, offset..offset + length)));
-        }
         addressed(buffer, copy)
     }
 
@@ -2744,7 +2610,7 @@ impl NewRuntime {
             let bytes = self.device.new_buffer(range.block, at, length, None);
             write_into(&bytes.map_err(failed(call))?, 0, contents)?;
         }
-        self.in_block(call, (object, range, class), length, raw, offset)
+        self.in_block(call, (range, class), length, raw, offset)
     }
 
     /// A call of buffer `buffer`.
@@ -2784,7 +2650,6 @@ impl NewRuntime {
                     if in_image {
                         let kind = format!("{:?} {:?}", descriptor.pixel_format, descriptor.usage);
                         *self.copied_over_kinds.entry(kind).or_default() += 1;
-                        self.over_frames.made(call.result);
                     }
                 }
                 Ok(made)
@@ -2981,7 +2846,6 @@ impl Backend for NewRuntime {
         if &*call.selector == "release" {
             self.owners.remove(&call.receiver);
             self.fresh.remove(&call.receiver);
-            self.unwritten.released(call.receiver);
             self.outside.remove(&call.receiver);
             self.queue_of.remove(&call.receiver);
             // A second copy's CPU copy: the commits so far copied from it.
@@ -3000,7 +2864,6 @@ impl Backend for NewRuntime {
             self.videos.released(call.receiver);
             self.exported.released(call.receiver);
             self.substitutes.live.remove(&call.receiver);
-            self.over_frames.released(call.receiver);
             self.unrecorded_tessellation.released(call.receiver);
             self.skips.roots.remove(&call.receiver);
             match self.objects.remove(&call.receiver) {
@@ -3067,11 +2930,7 @@ impl Backend for NewRuntime {
                 self.substitutes.live.insert(call.result, false);
             }
         }
-        self.over_named(call);
         if let Some(&command_buffer) = self.owners.get(&call.receiver) {
-            // Skipped encoders too: what the program's GPU passes reach is the stream's.
-            let compute = matches!(self.objects.get(&call.receiver), Some(Object::Compute(_)));
-            self.unwritten.encoded(call, command_buffer, compute);
             let mut named = Vec::new();
             objects_named(&call.args, &mut named);
             self.indices.named(command_buffer, &named);
@@ -3257,7 +3116,6 @@ impl Backend for NewRuntime {
 
     fn write(&mut self, target: u64, offset: u64, bytes: &[u8]) -> Result<(), PlayError> {
         let end = offset + bytes.len() as u64;
-        self.unwritten.written(target, offset..end);
         if let Some(cpu) = self.seconds.cpu(target) {
             // The CPU's copy of a buffer with a second copy; bytes recorded before a no-copy
             // one's first use reach its GPU copy at the next commit.
@@ -3481,301 +3339,11 @@ impl Backend for NewRuntime {
 
     fn counters(&mut self, read: &mut CounterRead) {
         let metrics = self.device.counters().metrics();
-        // Every metric that sums: a frame's is the difference of two reads. Each read pushes the
-        // same names in the same order.
+        // Every metric that sums, a frame's the difference of two reads, and the parts of those that
+        // are more than one number. Each read pushes the same names in the same order.
+        let sums = |name: &str| !["max", "longest"].iter().any(|of| name.contains(of));
+        read.extend(metrics.named().filter(|(name, _)| sums(name)));
         read.extend([
-            ("submissions", metrics.submissions),
-            ("pushes", metrics.pushes),
-            ("pushes_held", metrics.pushes_held),
-            ("passes", metrics.passes),
-            ("indirect_executions", metrics.indirect_executions),
-            (
-                "indirect_execution_commands",
-                metrics.indirect_execution_commands,
-            ),
-            ("barriers", metrics.barriers),
-            ("pass_start_barriers", metrics.pass_start_barriers),
-            ("pass_home_barriers", metrics.pass_home_barriers),
-            ("blit_barriers", metrics.blit_barriers),
-            ("dispatch_hazard_barriers", metrics.dispatch_hazard_barriers),
-            (
-                "dispatch_after_write_barriers",
-                metrics.dispatch_after_write_barriers,
-            ),
-            (
-                "dispatch_write_after_read_barriers",
-                metrics.dispatch_write_after_read_barriers,
-            ),
-            (
-                "dispatch_encoder_end_barriers",
-                metrics.dispatch_encoder_end_barriers,
-            ),
-            (
-                "dispatch_pass_end_barriers",
-                metrics.dispatch_pass_end_barriers,
-            ),
-            (
-                "dispatch_indirect_barriers",
-                metrics.dispatch_indirect_barriers,
-            ),
-            (
-                "dispatch_unbound_barriers",
-                metrics.dispatch_unbound_barriers,
-            ),
-            (
-                "dispatch_arena_piece_barriers",
-                metrics.dispatch_arena_piece_barriers,
-            ),
-            ("dispatch_heap_barriers", metrics.dispatch_heap_barriers),
-            ("dispatch_other_barriers", metrics.dispatch_other_barriers),
-            ("bound_dispatches", metrics.bound_dispatches),
-            ("address_dispatches", metrics.address_dispatches),
-            ("buffer_sets_written", metrics.buffer_sets_written),
-            ("buffer_sets_held", metrics.buffer_sets_held),
-            ("segment_end_barriers", metrics.segment_end_barriers),
-            ("upload_barriers", metrics.upload_barriers),
-            ("submit_barriers", metrics.submit_barriers),
-            ("other_barriers", metrics.other_barriers),
-            ("bytes_copied", metrics.bytes_copied),
-            ("heap_moves", metrics.heap_moves),
-            ("home_moves", metrics.home_moves),
-            ("stencil_bit_draws", metrics.stencil_bit_draws),
-            ("sample_copies", metrics.sample_copies),
-            ("texel_copies", metrics.texel_copies),
-            ("astc_decodes", metrics.astc_decodes),
-            (
-                "sample_interpolating_states",
-                metrics.sample_interpolating_states,
-            ),
-            ("tiled_fills", metrics.tiled_fills),
-            ("tiled_fill_bytes", metrics.tiled_fill_bytes),
-            ("over_copies", metrics.over_copies),
-            ("over_copy_batches", metrics.over_copy_batches),
-            (
-                "textures_copied_over_made",
-                metrics.textures_copied_over_made,
-            ),
-            (
-                "textures_copied_over_gone_copied_at_most_once",
-                metrics.textures_copied_over_gone_copied_at_most_once,
-            ),
-            (
-                "textures_copied_over_gone_copied_2_to_10",
-                metrics.textures_copied_over_gone_copied_2_to_10,
-            ),
-            (
-                "textures_copied_over_gone_copied_over_10",
-                metrics.textures_copied_over_gone_copied_over_10,
-            ),
-            ("over_copy_bytes", metrics.over_copy_bytes),
-            ("over_copies_imported", metrics.over_copies_imported),
-            ("over_copy_bytes_imported", metrics.over_copy_bytes_imported),
-            ("over_copy_bytes_private", metrics.over_copy_bytes_private),
-            ("over_copy_bytes_shared", metrics.over_copy_bytes_shared),
-            ("managed_over_releases", metrics.managed_over_releases),
-            (
-                "managed_over_release_copies",
-                metrics.managed_over_release_copies,
-            ),
-            ("rendering_interrupts", metrics.rendering_interrupts),
-            ("resolves", metrics.resolves),
-            (
-                "renderings_before_first_draw",
-                metrics.renderings_before_first_draw,
-            ),
-            ("renderings_not_begun", metrics.renderings_not_begun),
-            ("repeated_state_sets", metrics.repeated_state_sets),
-            (
-                "over_copies_before_clears",
-                metrics.over_copies_before_clears,
-            ),
-            (
-                "over_copy_bytes_before_clears",
-                metrics.over_copy_bytes_before_clears,
-            ),
-            ("over_copies_host_memory", metrics.over_copies_host_memory),
-            (
-                "over_copy_bytes_host_memory",
-                metrics.over_copy_bytes_host_memory,
-            ),
-            (
-                "over_copies_host_memory_restore",
-                metrics.over_copies_host_memory_restore,
-            ),
-            (
-                "over_copy_bytes_host_memory_restore",
-                metrics.over_copy_bytes_host_memory_restore,
-            ),
-            ("over_copies_dma_buf", metrics.over_copies_dma_buf),
-            ("over_copy_bytes_dma_buf", metrics.over_copy_bytes_dma_buf),
-            ("over_copies_dma_bufs", metrics.over_copies_dma_bufs),
-            ("over_copy_bytes_dma_bufs", metrics.over_copy_bytes_dma_bufs),
-            ("over_copies_dedicated", metrics.over_copies_dedicated),
-            (
-                "over_copy_bytes_dedicated",
-                metrics.over_copy_bytes_dedicated,
-            ),
-            ("over_copies_surface", metrics.over_copies_surface),
-            ("over_copy_bytes_surface", metrics.over_copy_bytes_surface),
-            ("over_copies_spilled", metrics.over_copies_spilled),
-            ("over_copy_bytes_spilled", metrics.over_copy_bytes_spilled),
-            ("over_copies_linear", metrics.over_copies_linear),
-            ("over_copy_bytes_linear", metrics.over_copy_bytes_linear),
-            (
-                "over_copies_linear_features",
-                metrics.over_copies_linear_features,
-            ),
-            (
-                "over_copy_bytes_linear_features",
-                metrics.over_copy_bytes_linear_features,
-            ),
-            ("over_copies_view_storage", metrics.over_copies_view_storage),
-            (
-                "over_copy_bytes_view_storage",
-                metrics.over_copy_bytes_view_storage,
-            ),
-            ("over_copies_pitch", metrics.over_copies_pitch),
-            ("over_copy_bytes_pitch", metrics.over_copy_bytes_pitch),
-            ("over_copies_render_reach", metrics.over_copies_render_reach),
-            (
-                "over_copy_bytes_render_reach",
-                metrics.over_copy_bytes_render_reach,
-            ),
-            ("over_copies_alignment", metrics.over_copies_alignment),
-            (
-                "over_copy_bytes_alignment",
-                metrics.over_copy_bytes_alignment,
-            ),
-            ("over_copies_image_memory", metrics.over_copies_image_memory),
-            (
-                "over_copy_bytes_image_memory",
-                metrics.over_copy_bytes_image_memory,
-            ),
-            ("over_copies_plane_layout", metrics.over_copies_plane_layout),
-            (
-                "over_copy_bytes_plane_layout",
-                metrics.over_copy_bytes_plane_layout,
-            ),
-            ("over_copies_allocations", metrics.over_copies_allocations),
-            (
-                "over_copy_bytes_allocations",
-                metrics.over_copy_bytes_allocations,
-            ),
-            ("attachment_read_copies", metrics.attachment_read_copies),
-            (
-                "attachment_read_copy_bytes",
-                metrics.attachment_read_copy_bytes,
-            ),
-            ("attachment_loop_reads", metrics.attachment_loop_reads),
-            (
-                "attachment_in_place_reads",
-                metrics.attachment_in_place_reads,
-            ),
-            (
-                "colorless_attachment_reads",
-                metrics.colorless_attachment_reads,
-            ),
-            ("in_pass_barriers", metrics.in_pass_barriers),
-            ("split_draw_primitives", metrics.split_draw_primitives),
-            ("unordered_fetch_draws", metrics.unordered_fetch_draws),
-            (
-                "unslotted_attachment_reads",
-                metrics.unslotted_attachment_reads,
-            ),
-            (
-                "unread_texture_declarations",
-                metrics.unread_texture_declarations,
-            ),
-            ("bytes_zeroed", metrics.bytes_zeroed),
-            ("takes_from_free_ranges", metrics.takes_from_free_ranges),
-            ("block_zero_fills", metrics.block_zero_fills),
-            ("block_zero_fill_bytes", metrics.block_zero_fill_bytes),
-            ("texture_clears", metrics.texture_clears),
-            ("texture_clear_bytes", metrics.texture_clear_bytes),
-            ("texture_clear_barriers", metrics.texture_clear_barriers),
-            ("pipelines_created", metrics.pipelines_created),
-            ("pipeline_creation_nanos", metrics.pipeline_creation_nanos),
-            ("pipelines_linked", metrics.pipelines_linked),
-            ("libraries_made", metrics.libraries_made),
-            ("word_contents", metrics.word_contents),
-            ("heap_word_runs", metrics.heap_word_runs),
-            ("tested_word_runs", metrics.tested_word_runs),
-            ("word_pipelines_created", metrics.word_pipelines_created),
-            ("word_pipeline_nanos", metrics.word_pipeline_nanos),
-            ("first_use_waits", metrics.first_use_waits),
-            ("first_use_wait_nanos", metrics.first_use_wait_nanos),
-            ("first_use_variant_waits", metrics.first_use_variant_waits),
-            (
-                "first_use_variant_wait_nanos",
-                metrics.first_use_variant_wait_nanos,
-            ),
-            ("made_ahead_variants", metrics.made_ahead_variants),
-            ("made_ahead_variant_nanos", metrics.made_ahead_variant_nanos),
-            ("translations_at_encode", metrics.translations_at_encode),
-            (
-                "content_lookups_at_encode",
-                metrics.content_lookups_at_encode,
-            ),
-            ("chroma_contents", metrics.chroma_contents),
-            ("chroma_launches", metrics.chroma_launches),
-            ("two_plane_contents", metrics.two_plane_contents),
-            ("two_plane_launches", metrics.two_plane_launches),
-            ("extended_contents", metrics.extended_contents),
-            ("extended_content_nanos", metrics.extended_content_nanos),
-            ("rows_contents", metrics.rows_contents),
-            ("rows_contents_unrun", metrics.rows_contents_unrun),
-            ("rows_content_nanos", metrics.rows_content_nanos),
-            ("rows_content_max_nanos", metrics.rows_content_max_nanos),
-            ("rows_dispatches", metrics.rows_dispatches),
-            (
-                "first_use_unfinished_waits",
-                metrics.first_use_unfinished_waits,
-            ),
-            ("first_use_line_waits", metrics.first_use_line_waits),
-            (
-                "first_use_line_wait_nanos",
-                metrics.first_use_line_wait_nanos,
-            ),
-            (
-                "first_use_line_wait_max_nanos",
-                metrics.first_use_line_wait_max_nanos,
-            ),
-            ("first_use_point_waits", metrics.first_use_point_waits),
-            (
-                "first_use_point_wait_nanos",
-                metrics.first_use_point_wait_nanos,
-            ),
-            ("first_use_raster_waits", metrics.first_use_raster_waits),
-            (
-                "first_use_raster_wait_nanos",
-                metrics.first_use_raster_wait_nanos,
-            ),
-            ("finished_pipelines", metrics.finished_pipelines),
-            ("failed_finishes", metrics.failed_finishes),
-            (
-                "partial_variant_whole_grids",
-                metrics.partial_variant_whole_grids,
-            ),
-            ("level_field_commands", metrics.level_field_commands),
-            ("blocks_made", metrics.blocks_made),
-            ("block_bytes_made", metrics.block_bytes_made),
-            ("shared_long_reuses", metrics.shared_long_reuses),
-            ("private_long_reuses", metrics.private_long_reuses),
-            ("allocations_mapped", metrics.allocations_mapped),
-            (
-                "allocations_mapped_on_takes",
-                metrics.allocations_mapped_on_takes,
-            ),
-            ("allocation_map_refusals", metrics.allocation_map_refusals),
-            ("consumer_allocations", metrics.consumer_allocations),
-            (
-                "consumer_allocation_nanos",
-                metrics.consumer_allocation_nanos,
-            ),
-            ("maker_allocation_nanos", metrics.maker_allocation_nanos),
-            ("maker_memory_calls", metrics.maker_memory_calls),
-            ("maker_yields", metrics.maker_yields),
-            ("maker_yield_nanos", metrics.maker_yield_nanos),
             ("texture_plans", metrics.texture_plans.count),
             ("texture_plan_nanos", metrics.texture_plans.total_nanos),
             ("texture_elements", metrics.texture_elements.count),
@@ -3783,8 +3351,6 @@ impl Backend for NewRuntime {
                 "texture_element_nanos",
                 metrics.texture_elements.total_nanos,
             ),
-            ("allocations_freed", metrics.allocations_freed),
-            ("submissions_during_frees", metrics.submissions_during_frees),
             ("idle_frees_under_250ms", metrics.idle_frees_by_age[0]),
             ("idle_frees_250_275ms", metrics.idle_frees_by_age[1]),
             ("idle_frees_275_350ms", metrics.idle_frees_by_age[2]),
@@ -3798,63 +3364,6 @@ impl Backend for NewRuntime {
             ("idle_reuses_500ms_1s", metrics.idle_reuses_by_age[4]),
             ("idle_reuses_1_2s", metrics.idle_reuses_by_age[5]),
             ("idle_reuses_2s_up", metrics.idle_reuses_by_age[6]),
-            (
-                "dispatches_without_effects",
-                metrics.dispatches_without_effects,
-            ),
-            ("translations", metrics.translations),
-            ("translations_loaded", metrics.translations_loaded),
-            ("render_records_read", metrics.render_records_read),
-            ("render_records_stale", metrics.render_records_stale),
-            ("ring_writes", metrics.ring_writes),
-            ("upload_waits", metrics.upload_waits),
-            ("staging_sleeps", metrics.staging_sleeps),
-            ("synchronizations", metrics.synchronizations),
-            ("commit_lock_wait_nanos", metrics.commit_lock_wait_nanos),
-            ("managed_bytes_captured", metrics.managed_bytes_captured),
-            ("over_copies_captured", metrics.over_copies_captured),
-            ("over_copies_draw_rows", metrics.over_copies_draw_rows),
-            ("held_releases", metrics.held_releases),
-            ("held_release_bytes", metrics.held_release_bytes),
-            ("held_release_starts", metrics.held_release_starts),
-            ("stamps_not_available", metrics.stamps_not_available),
-            ("untimed_command_buffers", metrics.untimed_command_buffers),
-            (
-                "commit_to_scheduled_nanos",
-                metrics.commit_to_scheduled_nanos,
-            ),
-            (
-                "scheduled_to_gpu_start_nanos",
-                metrics.scheduled_to_gpu_start_nanos,
-            ),
-            ("gpu_run_nanos", metrics.gpu_run_nanos),
-            ("gpu_end_to_handler_nanos", metrics.gpu_end_to_handler_nanos),
-            (
-                "scheduled_to_gpu_start_behind_nanos",
-                metrics.scheduled_to_gpu_start_behind_nanos,
-            ),
-            ("gpu_end_to_handler_tail", metrics.gpu_end_to_handler_tail),
-            ("calibrations", metrics.calibrations),
-            ("calibration_nanos", metrics.calibration_nanos),
-            ("completion_pairings", metrics.completion_pairings),
-            ("held_starts", metrics.held_starts),
-            ("held_start_gap_nanos", metrics.held_start_gap_nanos),
-            ("runtime_command_buffers", metrics.runtime_command_buffers),
-            (
-                "runtime_command_buffer_gpu_nanos",
-                metrics.runtime_command_buffer_gpu_nanos,
-            ),
-            ("waits_behind_counter", metrics.waits_behind_counter),
-            ("external_acquires", metrics.external_acquires),
-            ("external_releases", metrics.external_releases),
-            ("sparse_binds", metrics.sparse_binds),
-            ("surfaces_in_place", metrics.surfaces_in_place),
-            ("surfaces_copied", metrics.surfaces_copied),
-            (
-                "textures_in_place_over_imports",
-                metrics.textures_in_place_over_imports,
-            ),
-            ("surface_waits", metrics.surface_waits),
             ("skipped_encoders", self.skips.encoders),
             ("skipped_objects", self.skips.objects),
             ("skipped_render_states", self.skips.render_state_count()),
@@ -3885,6 +3394,10 @@ impl Backend for NewRuntime {
             ("not_attempted", self.skips.not_attempted_count()),
             ("gap_pipeline_ids", self.unanswered_pipeline_ids),
         ]);
+        for (&cause, [copies, bytes]) in rt::OverCause::ALL.iter().zip(&*OVER_KEYS) {
+            let over = metrics.over(cause);
+            read.extend([(copies.as_str(), over.copies), (bytes.as_str(), over.bytes)]);
+        }
         let steps = [
             metrics.gpu_end_to_handler_steps_nanos,
             metrics.gpu_end_to_handler_tail_steps_nanos,
@@ -3908,76 +3421,11 @@ impl Backend for NewRuntime {
             let at = class_index(class);
             self.block_bytes[at] + placed[at]
         };
-        Gauges::from([
-            ("blocks", gauges.blocks),
-            ("imports", gauges.imports),
-            ("exports", gauges.exports),
-            ("surface_imports", gauges.surface_imports),
-            ("over_imports", gauges.over_imports),
-            ("buffers", gauges.buffers),
-            ("textures", gauges.textures),
-            ("textures_copied_over", gauges.textures_copied_over),
-            ("samplers", gauges.samplers),
-            ("lod_clamp_variants", gauges.lod_clamp_variants),
-            ("level_elements", gauges.level_elements),
-            ("pipelines", gauges.pipelines),
-            ("kernels", gauges.kernels),
-            ("kernel_variants", gauges.kernel_variants),
-            ("word_pipelines", gauges.word_pipelines),
-            ("word_texture_buffers", gauges.word_texture_buffers),
-            ("rows_views", gauges.rows_views),
-            ("chroma_textures", gauges.chroma_textures),
-            ("kernel_entries", gauges.kernel_entries),
-            ("render_contents", gauges.render_contents),
-            ("libraries", gauges.libraries),
-            ("attachment_views", gauges.attachment_views),
-            ("command_buffers", gauges.command_buffers),
-            ("descriptor_slots", gauges.descriptor_slots),
-            ("events", gauges.events),
-            ("device_samplers", gauges.device_samplers),
-            ("shadows", gauges.shadows),
-            ("resolve_images", gauges.resolve_images),
-            ("plane_stand_ins", gauges.plane_stand_ins),
-            ("timestamp_pools", gauges.timestamp_pools),
-            ("occlusion_pools", gauges.occlusion_pools),
-            ("buffer_set_pools", gauges.buffer_set_pools),
-            ("second_plane_sets", gauges.second_plane_sets),
-            ("render_passes", gauges.render_passes),
-            ("framebuffers", gauges.framebuffers),
-            ("input_set_pools", gauges.input_set_pools),
-            ("surface_buffers", gauges.surface_buffers),
-            ("indirect_command_buffers", gauges.indirect_command_buffers),
-            ("releases_waiting", gauges.releases_waiting),
-            ("handles_out", gauges.handles_out),
-            ("pipeline_cache_bytes", gauges.pipeline_cache_bytes),
-            ("spilled_bytes", gauges.spilled_bytes),
-            ("managed_spilled_bytes", gauges.managed_spilled_bytes),
-            ("shared_allocation_bytes", gauges.shared_allocation_bytes),
-            ("private_allocation_bytes", gauges.private_allocation_bytes),
-            ("shared_idle_bytes", gauges.shared_idle_bytes),
-            ("private_idle_bytes", gauges.private_idle_bytes),
-            ("shared_idle_age_nanos", gauges.shared_idle_age_nanos),
-            ("private_idle_age_nanos", gauges.private_idle_age_nanos),
-            ("shared_reserve_bytes", gauges.shared_reserve_bytes),
-            ("private_reserve_bytes", gauges.private_reserve_bytes),
-            ("shared_long_reused_bytes", gauges.shared_long_reused_bytes),
-            (
-                "private_long_reused_bytes",
-                gauges.private_long_reused_bytes,
-            ),
-            ("private_units", gauges.private_units),
-            ("private_unit_used_bytes", gauges.private_unit_used_bytes),
-            ("texture_block_held_bytes", gauges.texture_block_held_bytes),
-            ("texture_block_bytes", gauges.texture_block_bytes),
-            ("private_take_held_bytes", gauges.private_take_held_bytes),
-            ("private_take_bytes", gauges.private_take_bytes),
-            ("texture_own_bytes", gauges.texture_own_bytes),
-            ("staging_bytes", gauges.staging_bytes),
-            ("stage_entries", gauges.stage_entries),
-            ("stage_entry_bytes", gauges.stage_entry_bytes),
+        let blocks = [
             ("shared_block_bytes", held(rt::MemoryClass::Shared)),
             ("private_block_bytes", held(rt::MemoryClass::Private)),
-        ])
+        ];
+        gauges.named().chain(blocks).collect()
     }
 
     /// The gauges once the runtime's own threads have freed what the frame's work held: what the
@@ -4033,11 +3481,8 @@ impl Backend for NewRuntime {
         lines.extend(ended.map(|(frame, stages)| stages_line(&frame.to_string(), stages)));
         lines.push(stages_line("end", &stages(&metrics)));
         lines.extend(self.makes.lines());
-        if let Some(copies) = self.managed {
-            let from = match self.identity {
-                true => "the stream's device identity",
-                false => "the player's setting",
-            };
+        let managed = self.managed.form(self.identity, self.gpu);
+        if let Ok((copies, from)) = managed {
             let mut line = match copies {
                 ManagedCopies::One => format!(
                     "managed one copy ({from}): {} Managed buffers played as Shared",
@@ -4091,7 +3536,7 @@ impl Backend for NewRuntime {
                 "skipped render encoders {kind} {count}, the first at frame {frame}, call {at}"
             ));
         }
-        if self.managed == Some(ManagedCopies::Two) && self.device.has_unified_memory() {
+        if matches!(managed, Ok((ManagedCopies::Two, _))) && self.device.has_unified_memory() {
             lines.push(self.seconds.line());
         }
         lines.extend(self.no_copies.lines());
@@ -4118,7 +3563,6 @@ impl Backend for NewRuntime {
                 kinds.join(", ")
             ));
         }
-        lines.push(self.over_frames.line(&metrics));
         lines.push(self.surfaces.line());
         lines.push(self.videos.line());
         lines.push(self.exported.line());
@@ -4135,7 +3579,6 @@ impl Backend for NewRuntime {
         lines.push(self.unrecorded_tessellation.line());
         lines.push(self.asides.line());
         lines.push(self.places.line());
-        lines.push(self.unwritten.line());
         lines.push(self.indices.line());
         lines.push(self.indices.kept_line());
         lines
@@ -4151,9 +3594,7 @@ impl Backend for NewRuntime {
         while (self.frame_stages.len() as u64) < frame {
             let metrics = self.device.counters().metrics();
             self.frame_stages.push(stages(&metrics));
-            self.over_frames.ended(&metrics);
         }
-        self.over_frames.located();
     }
 
     fn announced_bytes_recorded(&mut self) {
@@ -4161,8 +3602,7 @@ impl Backend for NewRuntime {
     }
 
     fn recorded_unified_memory(&mut self, unified: bool) {
-        self.identity = true;
-        self.managed = Some(match unified {
+        self.identity = Some(match unified {
             true => ManagedCopies::One,
             false => ManagedCopies::Two,
         });
@@ -4190,14 +3630,5 @@ impl Backend for NewRuntime {
         let written = accesses.into_iter();
         let written = written.filter(|(_, access)| !matches!(access, rt::BindingAccess::ReadOnly));
         Some(written.map(|(slot, _)| u64::from(slot)).collect())
-    }
-
-    fn managed_texture(&self, texture: u64) -> Option<bool> {
-        match self.objects.get(&texture) {
-            Some(Object::Texture(texture)) => {
-                Some(texture.descriptor().storage_mode == rt::StorageMode::Managed)
-            }
-            _ => None,
-        }
     }
 }
