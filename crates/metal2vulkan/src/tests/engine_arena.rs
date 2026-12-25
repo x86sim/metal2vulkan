@@ -1034,23 +1034,18 @@ fn a_program_scope_buffer_binding_reads_its_bound_buffer() {
   %t1 = xor i32 %t, 1
   %q1 = getelementptr inbounds i32, ptr addrspace(2) %p1, i32 %t1
   %v1 = load i32, ptr addrspace(2) %q1, align 4"#;
-    let Some(bc) = assemble(
-        "global_binding",
-        &two_word_kernel("global_binding", globals, body),
-    ) else {
-        return;
-    };
+    let bc = assemble(&two_word_kernel("global_binding", globals, body));
     let src: Vec<u32> = (0..16u32).map(|t| 1000 + 7 * t).collect();
     let want: Vec<u32> = (0..16u32)
         .flat_map(|t| [src[t as usize], src[(t ^ 1) as usize]])
         .collect();
     for stem in PROFILES {
-        let prof = p(stem);
-        l3(&bc, "global_binding", &prof, stem);
+        let prof = profile(stem).expect("profile");
+        check_l3(&bc, "global_binding", &prof, stem);
         let (plan, m) = typed_module(&bc, "global_binding", &prof).expect("module");
         let mut res = resources(&plan, 0, 32, 16, &[]);
         res.buffers.push(Buffer {
-            slot: Some(out_slot(1)),
+            slot: Some(buffer_slot(1)),
             address: None,
             bytes: src.iter().flat_map(|w| w.to_le_bytes()).collect(),
         });

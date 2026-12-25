@@ -11,8 +11,8 @@ use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, OperandRule};
 use crate::spirv::ids::{GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, Constant, Contraction, ConvOp, DerivOp, GlslOp, ImageOperands, ImageQuery,
-    MemAccess, QuadDirection, Type as SType, UnOp,
+    BinOp, Constant, Contraction, ConvOp, DerivOp, GlslOp, ImageOperands, ImageQuery, MemAccess,
+    QuadDirection, Type as SType, UnOp,
 };
 
 use crate::air::ir::ValueId;

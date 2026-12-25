@@ -180,9 +180,7 @@ fn a_fold_past_the_clip_distance_limits_is_refused() {
 /// the feature, and one that reports it folds the same function.
 #[test]
 fn a_fold_without_clip_distance_is_refused() {
-    let Some(viewports) = fixture("rfb_viewports") else {
-        return;
-    };
+    let viewports = engine_fixture("rfb_viewports");
     let floor = crate::pipeline::testing::profile("runtime-floor").expect("runtime-floor");
     assert!(!floor
         .enabled()
@@ -190,7 +188,7 @@ fn a_fold_without_clip_distance_is_refused() {
         .contains(&VkFeature::ShaderClipDistance));
     let plain = compile_with(&viewports, "rfb_full", &floor, &inputs(false))
         .unwrap_or_else(|e| panic!("the floor without the fold: {e}"));
-    assert!(!plain.facts.contains(&RuntimeFact::DepthRangeFold));
+    assert_eq!(placed(&plain, PushField::DepthRangeFold), None);
     let refusal = compile_with(&viewports, "rfb_full", &floor, &inputs(true))
         .map(|_| ())
         .map_err(unlocated);
@@ -209,7 +207,7 @@ fn a_fold_without_clip_distance_is_refused() {
         .contains(&VkFeature::ShaderClipDistance));
     let folded = compile_with(&viewports, "rfb_full", &reported, &inputs(true))
         .unwrap_or_else(|e| panic!("the fold where reported: {e}"));
-    assert!(folded.facts.contains(&RuntimeFact::DepthRangeFold));
+    assert!(placed(&folded, PushField::DepthRangeFold).is_some());
 }
 
 /// Under the identity domains, on the runtime's devices' profiles, a render pipeline of a folded

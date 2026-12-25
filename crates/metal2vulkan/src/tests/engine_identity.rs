@@ -4503,12 +4503,10 @@ fn occupancy_guards_nil_unowned_and_freed_slots_without_null_descriptor() {
         OCCUPANCY_BINDING, OCCUPANCY_SAMPLED_WORD_BASE, OCCUPANCY_STORAGE_WORD_BASE,
         OCCUPANCY_WORDS,
     };
-    let (Some(tex_bc), Some(ta_bc)) = (
-        assemble_text("tex_occ", &texture_kernel(false)),
-        assemble_text("ta_occ", ATOMIC_KERNEL),
-    ) else {
-        return;
-    };
+    let (tex_bc, ta_bc) = (
+        llvm_assemble_text(&texture_kernel(false)),
+        llvm_assemble_text(ATOMIC_KERNEL),
+    );
 
     // Native `nullDescriptor` profile omits binding 7 and `HandleClass::Occupancy`.
     let native = profile("lavapipe").expect("lavapipe");

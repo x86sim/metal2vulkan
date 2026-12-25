@@ -250,7 +250,7 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() 
     union.features.extend(draws.features);
     union.features.extend(ordered.features);
     union.extensions.extend(ordered.extensions);
-    device.version = vk::make_api_version(0, 1, 2, 0);
+    device.properties.api_version = vk::make_api_version(0, 1, 2, 0);
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     let promoted = shader_enables(&capabilities);
     union.features.extend(promoted.features);

@@ -46,12 +46,11 @@ const MESA_KOSMICKRISP: vk::DriverId = vk::DriverId::from_raw(28);
 /// open-source (AMDVLK) and proprietary drivers, the linear plane pitch row on RADV and the
 /// capture-replay rows on NVIDIA's and AMD's proprietary drivers and Intel's for Windows, each at
 /// every version; the multisample stencil copy row on Intel's for Windows from
-/// [`INTEL_101_2140`] on, and the wrong pages row in [`INTEL_LEGACY`] alone; the array-bind,
-/// compute-write and raster-order writes rows on Qualcomm's and the indirect patch instances row
-/// on KosmicKrisp, each at every version, and on Qualcomm's the input attachment reads row from
-/// [`QUALCOMM_512_800_64`] on and the drawless resolve row from [`QUALCOMM_512_842_3`] on; and the
-/// layered input reads row on lavapipe at every version; none elsewhere (the Mali rows' closed
-/// ranges hold one version, checked by their own tests).
+/// [`INTEL_101_2140`] on, and the wrong pages row in [`INTEL_LEGACY`] alone; the raster-order
+/// writes row on Qualcomm's and the indirect patch instances row on KosmicKrisp, each at every
+/// version, and the input attachment reads row on Qualcomm's from [`QUALCOMM_512_800_64`] and the
+/// drawless resolve row from [`QUALCOMM_512_842_3`]; and the layered input reads row on lavapipe at
+/// every version.
 fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
     match driver {
         vk::DriverId::NVIDIA_PROPRIETARY => &[DriverBug::CaptureReplay],
@@ -71,23 +70,15 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
         vk::DriverId::AMD_PROPRIETARY => &[DriverBug::PipelineLibraries, DriverBug::CaptureReplay],
         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
         vk::DriverId::QUALCOMM_PROPRIETARY if version >= QUALCOMM_512_842_3 => &[
-            DriverBug::UpdateAfterBindReadAtBind,
-            DriverBug::ComputeAddressWritesUnseen,
             DriverBug::RasterOrderWrites,
             DriverBug::InputAttachmentReads,
             DriverBug::DrawlessResolve,
         ],
         vk::DriverId::QUALCOMM_PROPRIETARY if version >= QUALCOMM_512_800_64 => &[
-            DriverBug::UpdateAfterBindReadAtBind,
-            DriverBug::ComputeAddressWritesUnseen,
             DriverBug::RasterOrderWrites,
             DriverBug::InputAttachmentReads,
         ],
-        vk::DriverId::QUALCOMM_PROPRIETARY => &[
-            DriverBug::UpdateAfterBindReadAtBind,
-            DriverBug::ComputeAddressWritesUnseen,
-            DriverBug::RasterOrderWrites,
-        ],
+        vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::RasterOrderWrites],
         MESA_KOSMICKRISP => &[DriverBug::IndirectPatchInstances],
         vk::DriverId::MESA_LLVMPIPE => &[DriverBug::LayeredInputReads],
         _ => &[],
@@ -234,34 +225,6 @@ fn the_linear_plane_pitch_row_misreads_a_slice_off_its_alignment() {
         );
     }
     assert!(misread_pitch(u64::MAX, 2, 4), "a pitch times rows past u64");
-}
-
-/// The ARM Mali AFBC row applies only to ARM's proprietary driver at `0x0c40_1000` and dies at
-/// `0x0c40_1001`, leaving other Mali versions (e.g. Mali-G52/G715) and other drivers untouched.
-#[test]
-fn mali_optimal_color_afbc_bug_range() {
-    let mali = vk::DriverId::ARM_PROPRIETARY;
-    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
-    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::OptimalColorAfbc));
-    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
-    assert_eq!(
-        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
-        Vec::<DriverBug>::new()
-    );
-}
-
-/// The ARM Mali declared-shared-heap row applies only to ARM's proprietary driver at `0x0c40_1000`
-/// and dies at `0x0c40_1001`, leaving Mali-G52/G715 and all other drivers untouched.
-#[test]
-fn mali_declared_shared_heap_coherence_bug_range() {
-    let mali = vk::DriverId::ARM_PROPRIETARY;
-    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
-    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::DeclaredSharedHeapCoherence));
-    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
-    assert_eq!(
-        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
-        Vec::<DriverBug>::new()
-    );
 }
 
 /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no

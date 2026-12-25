@@ -1280,7 +1280,7 @@ fn heap_arrays_are_set_one_s_identity_arrays() {
     }
     assert_eq!(got, want);
     // On a device with native `nullDescriptor`, binding 7 is omitted.
-    let lp = profile("lavapipe");
+    let lp = profile("lavapipe").expect("lavapipe");
     assert!(lp.fields().descriptors.null_descriptor);
     let ll = link(&[&va, &fa], &render(), &lp).expect("link lavapipe");
     assert_eq!(ll.layout.sets[1].bindings.len(), 7);

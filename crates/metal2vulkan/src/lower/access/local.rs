@@ -149,7 +149,8 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, GlslOp, IoDir, MemAccess, Scope, StorageClass, Type as SType,
+    BinOp, ConstBits, Constant, ConvOp, GlslOp, IoDir, MemAccess, Scope, StorageClass,
+    Type as SType,
 };
 use crate::spv::BuiltIn;
 

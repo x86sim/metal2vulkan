@@ -132,8 +132,9 @@ pub use lower_inputs::{
 };
 pub use own::{
     own_draw, own_kernel, own_level_draw, own_ycbcr_draw, AstcDecodeBlock, ConvertedLayout,
-    ConvertedPlanes, ExecutionCounts, LevelBlock, OwnDrawModules, OwnKernel, SampleAspect, SampleBytes,
-    SampleWrite, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw, YCbCrStoreBlock,
+    ConvertedPlanes, ExecutionCounts, LevelBlock, OwnDrawModules, OwnKernel, SampleAspect,
+    SampleBytes, SampleWrite, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw,
+    YCbCrStoreBlock,
 };
 pub use table::FunctionHandle;
 // The vocabulary the pipeline surface reaches: render-pipeline keys, runtime facts, and

@@ -1140,10 +1140,7 @@ pub(crate) const REQUIRED: &[Feature] = &[
     feature!(vulkan12.host_query_reset),
     feature!(vulkan13.synchronization2 => Synchronization2),
     feature!(vulkan13.dynamic_rendering),
-
 ];
-
-
 
 /// The features of the portability subset the runtime requires of a device that lists
 /// `VK_KHR_portability_subset`. A device that does not list it offers each of them by Vulkan's
@@ -2262,7 +2259,6 @@ pub(crate) unsafe fn query(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
     without: &[&CStr],
-
 ) -> Queried {
     // SAFETY: the caller's contract; each structure below is one Vulkan 1.2 defines, read only
     // from a device of Vulkan 1.2 or later, one Vulkan 1.3 defines, read only from a device of
@@ -2341,8 +2337,13 @@ pub(crate) unsafe fn query(
         // An extension's feature structure may be read only from a device that lists the
         // extension; on another, its features stay false.
         let listed = |extension: &CStr| lists(&queried.extensions, extension);
-        let mut features =
-            queried.features.chain(|name| if name == VULKAN_1_3 { !below } else { listed(name) });
+        let mut features = queried.features.chain(|name| {
+            if name == VULKAN_1_3 {
+                !below
+            } else {
+                listed(name)
+            }
+        });
         instance.get_physical_device_features2(physical, &mut features);
         let (core, mut next) = (features.features, features.p_next);
         while let Some(structure) = next.cast::<vk::BaseOutStructure<'_>>().as_mut() {
@@ -2350,7 +2351,9 @@ pub(crate) unsafe fn query(
         }
         queried.features.core = core;
         if below {
-            let Features { vulkan13, promoted, .. } = &mut queried.features;
+            let Features {
+                vulkan13, promoted, ..
+            } = &mut queried.features;
             promoted.vulkan13(vulkan13);
         }
 

@@ -25,7 +25,7 @@
 use super::listed_tests::profile;
 use super::{
     checked, fit_linear, form, own_checks, same_components, sampled_view_usage, texel_shape, Bind,
-    Explicit, Unmade,
+    Unmade,
 };
 use crate::counters::OverCause;
 use crate::{
@@ -141,8 +141,7 @@ fn a_linear_render_target_stays_in_place_without_the_sampled_usage_where_it_woul
         at: 0,
         bytes_per_row: 256,
         reach: None,
-        restore_limit: None,
-        explicit: Explicit::None,
+        dma_buf: None,
     };
     for (looped, inputs) in [(false, false), (true, false), (false, true)] {
         for fits in [true, false] {

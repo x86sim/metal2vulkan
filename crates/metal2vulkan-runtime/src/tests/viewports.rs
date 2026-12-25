@@ -242,6 +242,7 @@ mod on_device {
                 }
                 encoder.end_encoding();
                 return;
+            }
             crate::pipeline::HOST.set(crate::pipeline::Host::Late(0));
             match encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0) {
                 Err(Error::Translation { error, .. }) if crate::pipeline::passes(&error) => {}

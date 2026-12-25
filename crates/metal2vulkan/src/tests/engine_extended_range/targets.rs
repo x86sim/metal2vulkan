@@ -1350,7 +1350,11 @@ fn two_plane_targets_render_their_alpha_planes_past_the_last_attachment() {
         match p.fields().enabled.features.contains(&looped) {
             true => {
                 let f = made.unwrap_or_else(|e| panic!("{stem}: destination-over: {e}"));
-                assert!(f.interface.io.shader_blends.contains(&0), "{stem}");
+                assert!(
+                    (f.precision)
+                        .contains(&crate::pipeline::artifact::PrecisionNote::ExtendedRangeFetch),
+                    "{stem}"
+                );
             }
             false => super::blended_pipelines::lacks_fetch(&made.expect_err(stem), stem),
         }

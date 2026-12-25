@@ -260,7 +260,11 @@ fn feature_dependent_entries_name_their_capability() {
             other => panic!("{entry}: {other:?}"),
         }
     };
-    match compile(&bc, "stage_io_vertex_clip", &prof("runtime-floor")) {
+    match compile(
+        &bc,
+        "stage_io_vertex_clip",
+        &profile("runtime-floor").expect("runtime-floor"),
+    ) {
         Err(Error::Unsupported(u)) => {
             assert_eq!(u.feature, Feature::ClipDistance, "stage_io_vertex_clip");
             assert_eq!(
@@ -678,7 +682,7 @@ fn a_vertex_function_without_outputs_writes_the_default_point_size() {
         );
     }
     let stem = "moltenvk-m3";
-    let p = prof(stem);
+    let p = profile(stem).expect("profile");
     let a = compile(&bc, "ob3_index_buffer", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
     assert!(a.interface.io.outputs.is_empty(), "{stem}: a void function");
     assert_eq!(

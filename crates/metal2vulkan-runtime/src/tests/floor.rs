@@ -93,11 +93,16 @@ pub(super) fn at_the_floor() -> Queried {
     features.core.depth_bias_clamp = vk::TRUE;
     features.core.draw_indirect_first_instance = vk::TRUE;
     features.core.depth_clamp = vk::TRUE;
+    features.core.shader_clip_distance = vk::TRUE;
+    features.core.shader_tessellation_and_geometry_point_size = vk::TRUE;
     features.core.large_points = vk::TRUE;
     features.vulkan12.shader_output_layer = vk::TRUE;
+    features.core.multi_viewport = vk::TRUE;
+    features.vulkan12.shader_output_viewport_index = vk::TRUE;
     features.core.shader_int16 = vk::TRUE;
     features.vulkan12.shader_int8 = vk::TRUE;
     features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
+    features.vulkan12.storage_buffer8_bit_access = vk::TRUE;
     features.vulkan12.scalar_block_layout = vk::TRUE;
     features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
     features.vulkan12.vulkan_memory_model = vk::TRUE;
@@ -105,10 +110,12 @@ pub(super) fn at_the_floor() -> Queried {
     features.vulkan13.subgroup_size_control = vk::TRUE;
     features.vulkan13.compute_full_subgroups = vk::TRUE;
     features.vulkan13.robust_image_access = vk::TRUE;
+    features.robustness2.robust_image_access2 = vk::TRUE;
     features.core.independent_blend = vk::TRUE;
     features.core.fragment_stores_and_atomics = vk::TRUE;
     features.core.tessellation_shader = vk::TRUE;
     features.core.sample_rate_shading = vk::TRUE;
+    features.core.vertex_pipeline_stores_and_atomics = vk::TRUE;
     features.core.occlusion_query_precise = vk::TRUE;
     features.vulkan11.multiview = vk::TRUE;
     features.vulkan11.shader_draw_parameters = vk::TRUE;
@@ -122,6 +129,7 @@ pub(super) fn at_the_floor() -> Queried {
     features.vulkan13.dynamic_rendering = vk::TRUE;
     features.vulkan13.pipeline_creation_cache_control = vk::TRUE;
     features.vulkan13.maintenance4 = vk::TRUE;
+    features.robustness2.null_descriptor = vk::TRUE;
     features.line_rasterization.bresenham_lines = vk::TRUE;
 
     Queried {
@@ -147,10 +155,11 @@ pub(super) fn at_the_floor() -> Queried {
             .max_descriptor_set_update_after_bind_storage_images(3 * 65_536)
             .max_per_stage_descriptor_update_after_bind_samplers(3 * 8000)
             .max_descriptor_set_update_after_bind_samplers(3 * 8000)
-            .max_per_stage_update_after_bind_resources(6 * 65_536 + 9)
-            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000 + 1),
+            .max_per_stage_update_after_bind_resources(6 * 65_536 + 8)
+            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000),
         features,
-        extensions: (DEVICE_EXTENSIONS.iter().chain(LINE_EXTENSIONS))
+        extensions: DEVICE_EXTENSIONS
+            .iter()
             .map(|&name| name.to_owned())
             .collect(),
         families: vec![vk::QueueFamilyProperties {
@@ -436,15 +445,11 @@ fn the_translator_sees_only_what_device_creation_enables() {
     let mut device = at_the_floor();
     device.features.core.geometry_shader = vk::TRUE;
     device.features.vulkan13.robust_image_access = vk::TRUE;
-    device
-        .extensions
-        .push(ash::ext::robustness2::NAME.to_owned());
-    device.features.robustness2.null_descriptor = vk::TRUE;
     device.features.robustness2.robust_buffer_access2 = vk::TRUE;
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert_eq!(
         capabilities.features.robustness2.robust_image_access2,
-        vk::FALSE
+        vk::TRUE
     );
     assert_eq!(
         capabilities.features.robustness2.robust_buffer_access2,
@@ -452,13 +457,13 @@ fn the_translator_sees_only_what_device_creation_enables() {
     );
     let enables = shader_enables(&capabilities);
     assert!(enables.features.contains(&VkFeature::RobustImageAccess));
-    assert!(!enables.features.contains(&VkFeature::RobustImageAccess2));
+    assert!(enables.features.contains(&VkFeature::RobustImageAccess2));
     assert!(enables.features.contains(&VkFeature::IndependentBlend));
     assert!(enables
         .features
         .contains(&VkFeature::FragmentStoresAndAtomics));
     assert!(enables.features.contains(&VkFeature::TessellationShader));
-    assert!(!enables
+    assert!(enables
         .features
         .contains(&VkFeature::VertexPipelineStoresAndAtomics));
     assert!(enables.features.contains(&VkFeature::Multiview));
@@ -529,11 +534,13 @@ fn a_device_at_the_floor_is_above_it() {
     }
     assert_eq!(enabled.core.geometry_shader, vk::FALSE);
     assert_eq!(enabled.vulkan11.storage_input_output16, vk::FALSE);
+    assert_eq!(enabled.vulkan12.shader_output_viewport_index, vk::TRUE);
     assert_eq!(enabled.vulkan12.shader_output_layer, vk::TRUE);
     assert_eq!(enabled.vulkan13.robust_image_access, vk::TRUE);
     assert_eq!(enabled.core.independent_blend, vk::TRUE);
     assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
     assert_eq!(enabled.core.tessellation_shader, vk::TRUE);
+    assert_eq!(enabled.core.vertex_pipeline_stores_and_atomics, vk::TRUE);
     assert_eq!(enabled.core.occlusion_query_precise, vk::TRUE);
     assert_eq!(enabled.vulkan11.multiview, vk::TRUE);
     assert_eq!(enabled.vulkan11.shader_draw_parameters, vk::TRUE);
@@ -549,110 +556,15 @@ fn a_device_at_the_floor_is_above_it() {
     );
 }
 
-/// A device that reports none of the one-form features, no large points and no Bresenham lines,
-/// and lists no line rasterization extension, as Mesa's Dozen (WSL 2) does, is above the floor:
-/// device creation enables none of them and not the extension, so the translator refuses what
-/// needs a one-form feature and lines are drawn by the device's default rule.
-#[test]
-fn a_device_without_the_one_form_features_large_points_or_bresenham_lines_is_above_the_floor() {
-    let mut device = at_the_floor();
-    for feature in ONE_FORM.iter().chain(LARGE_POINTS).chain(BRESENHAM_LINES) {
-        *(feature.field)(&mut device.features) = vk::FALSE;
-    }
-    device
-        .extensions
-        .retain(|name| !LINE_EXTENSIONS.contains(&name.as_c_str()));
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
-    for feature in ONE_FORM.iter().chain(LARGE_POINTS).chain(BRESENHAM_LINES) {
-        assert!(
-            !holds(&capabilities.features, feature),
-            "{} is enabled",
-            feature.member
-        );
-    }
-
-    // Listed without its feature, the extension is not enabled either.
-    device
-        .extensions
-        .extend(LINE_EXTENSIONS.iter().map(|&name| name.to_owned()));
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
-    assert_eq!(
-        capabilities.features.line_rasterization.bresenham_lines,
-        vk::FALSE
-    );
-
-    // Each one-form feature the device reports is enabled on its own.
-    for feature in ONE_FORM.iter().chain(LARGE_POINTS) {
-        let mut one = device.features;
-        *(feature.field)(&mut one) = vk::TRUE;
-        let capabilities = decide(&Queried {
-            features: one,
-            ..at_the_floor()
-        })
-        .unwrap_or_else(|below| panic!("{below}"));
-        assert!(
-            holds(&capabilities.features, feature),
-            "{} is not enabled",
-            feature.member
-        );
-    }
-}
-
-/// A device as ARM's Mali-G78 is: at the floor but for `shaderOutputLayer` and compute
-/// workgroups of 512 threads.
-fn under_the_floor_as_a_g78() -> Queried {
-    let mut device = at_the_floor();
-    device.features.vulkan12.shader_output_layer = vk::FALSE;
-    device.limits.max_compute_work_group_invocations = 512;
-    device.limits.max_compute_work_group_size = [512, 512, 512];
-    device
-}
-
-/// The floor refuses a device as the G78 is for its workgroups alone: `shaderOutputLayer` is one
-/// of [`ONE_FORM`]'s, enabled where reported. The small floor takes it.
-#[test]
-fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_of_512() {
-    let device = under_the_floor_as_a_g78();
-    let below = crate::floor::decide_under(&device, false).expect_err("under the floor");
-    let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
-    assert_eq!(named.len(), 3, "{named:?}");
-    assert!(
-        named.iter().all(|m| m.contains("maxComputeWorkGroup")),
-        "{named:?}"
-    );
-    let capabilities =
-        crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
-    // Left off, not asked of the device: the translator refuses what would write `Layer`.
-    assert_eq!(
-        capabilities.features.vulkan12.shader_output_layer,
-        vk::FALSE
-    );
-}
-
-#[test]
-fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_otherwise() {
-    let capabilities =
-        crate::floor::decide_under(&at_the_floor(), true).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
-    // Workgroups under 512 are under it too, and so is everything else the floor asks for.
-    let mut device = under_the_floor_as_a_g78();
-    device.limits.max_compute_work_group_invocations = 511;
-    assert!(crate::floor::decide_under(&device, true).is_err());
-    let mut device = under_the_floor_as_a_g78();
-    device.features.core.shader_int64 = vk::FALSE;
-    assert!(crate::floor::decide_under(&device, true).is_err());
-}
-
 #[test]
 fn each_missing_feature_is_named() {
     const V11: &str = "VkPhysicalDeviceVulkan11Features";
     const V12: &str = "VkPhysicalDeviceVulkan12Features";
     const V13: &str = "VkPhysicalDeviceVulkan13Features";
     const CORE: &str = "VkPhysicalDeviceFeatures";
+    const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
     type Clear = fn(&mut Features);
-    let cases: [(Clear, Missing); 51] = [
+    let cases: [(Clear, Missing); 66] = [
         (
             |f| f.vulkan12.buffer_device_address = vk::FALSE,
             feature(V12, "bufferDeviceAddress"),
@@ -762,6 +674,10 @@ fn each_missing_feature_is_named() {
             feature(V11, "storageBuffer16BitAccess"),
         ),
         (
+            |f| f.vulkan12.storage_buffer8_bit_access = vk::FALSE,
+            feature(V12, "storageBuffer8BitAccess"),
+        ),
+        (
             |f| f.vulkan12.scalar_block_layout = vk::FALSE,
             feature(V12, "scalarBlockLayout"),
         ),
@@ -806,8 +722,16 @@ fn each_missing_feature_is_named() {
             feature(CORE, "fragmentStoresAndAtomics"),
         ),
         (
+            |f| f.core.tessellation_shader = vk::FALSE,
+            feature(CORE, "tessellationShader"),
+        ),
+        (
             |f| f.core.sample_rate_shading = vk::FALSE,
             feature(CORE, "sampleRateShading"),
+        ),
+        (
+            |f| f.core.vertex_pipeline_stores_and_atomics = vk::FALSE,
+            feature(CORE, "vertexPipelineStoresAndAtomics"),
         ),
         (
             |f| f.core.occlusion_query_precise = vk::FALSE,
@@ -846,6 +770,22 @@ fn each_missing_feature_is_named() {
             feature(V13, "dynamicRendering"),
         ),
         (
+            |f| f.vulkan13.pipeline_creation_cache_control = vk::FALSE,
+            feature(V13, "pipelineCreationCacheControl"),
+        ),
+        (
+            |f| f.vulkan13.maintenance4 = vk::FALSE,
+            feature(V13, "maintenance4"),
+        ),
+        (
+            |f| f.robustness2.null_descriptor = vk::FALSE,
+            feature(ROBUSTNESS2, "nullDescriptor"),
+        ),
+        (
+            |f| f.robustness2.robust_image_access2 = vk::FALSE,
+            feature(ROBUSTNESS2, "robustImageAccess2"),
+        ),
+        (
             |f| f.core.sampler_anisotropy = vk::FALSE,
             feature(CORE, "samplerAnisotropy"),
         ),
@@ -861,6 +801,7 @@ fn each_missing_feature_is_named() {
             |f| f.core.shader_image_gather_extended = vk::FALSE,
             feature(CORE, "shaderImageGatherExtended"),
         ),
+        (|f| f.core.logic_op = vk::FALSE, feature(CORE, "logicOp")),
         (
             |f| f.core.full_draw_index_uint32 = vk::FALSE,
             feature(CORE, "fullDrawIndexUint32"),
@@ -881,6 +822,37 @@ fn each_missing_feature_is_named() {
             |f| f.core.depth_clamp = vk::FALSE,
             feature(CORE, "depthClamp"),
         ),
+        (
+            |f| f.core.shader_clip_distance = vk::FALSE,
+            feature(CORE, "shaderClipDistance"),
+        ),
+        (
+            |f| f.core.shader_tessellation_and_geometry_point_size = vk::FALSE,
+            feature(CORE, "shaderTessellationAndGeometryPointSize"),
+        ),
+        (
+            |f| f.vulkan12.shader_output_layer = vk::FALSE,
+            feature(V12, "shaderOutputLayer"),
+        ),
+        (
+            |f| f.core.multi_viewport = vk::FALSE,
+            feature(CORE, "multiViewport"),
+        ),
+        (
+            |f| f.vulkan12.shader_output_viewport_index = vk::FALSE,
+            feature(V12, "shaderOutputViewportIndex"),
+        ),
+        (
+            |f| f.core.large_points = vk::FALSE,
+            feature(CORE, "largePoints"),
+        ),
+        (
+            |f| f.line_rasterization.bresenham_lines = vk::FALSE,
+            feature(
+                "VkPhysicalDeviceLineRasterizationFeaturesEXT",
+                "bresenhamLines",
+            ),
+        ),
     ];
     assert_eq!(
         cases.len(),
@@ -892,68 +864,6 @@ fn each_missing_feature_is_named() {
         clear(&mut device.features);
         assert_eq!(only_missing(&device), expected);
     }
-}
-
-/// A device without `logicOp` (ARM's Mali-G720 and Immortalis-G925) is above the floor, with it left
-/// off: the translator refuses only the pipelines that need it.
-#[test]
-fn a_device_without_logic_operations_is_above_the_floor() {
-    use metal2vulkan::device::VkFeature;
-    let mut device = at_the_floor();
-    device.features.core.logic_op = vk::FALSE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(capabilities.features.core.logic_op, vk::FALSE);
-    let enabled = crate::floor::shader_enables(&capabilities);
-    assert!(!enabled.features.contains(&VkFeature::LogicOp));
-    // Reported, it is enabled.
-    let capabilities = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(capabilities.features.core.logic_op, vk::TRUE);
-    let enabled = crate::floor::shader_enables(&capabilities);
-    assert!(enabled.features.contains(&VkFeature::LogicOp));
-}
-
-/// An Adreno 6xx-shaped device under Turnip (lacking `storageBuffer8BitAccess`) is above the
-/// floor, with the feature left off so the translator lowers 8-bit buffer accesses to 32-bit
-/// word operations; reported, it is enabled and forwarded to the translator.
-#[test]
-fn a_device_without_storage_buffer_8bit_access_is_above_the_floor() {
-    use metal2vulkan::device::VkFeature;
-    let device = at_the_floor();
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(
-        capabilities.features.vulkan12.storage_buffer8_bit_access,
-        vk::FALSE
-    );
-    let enabled = crate::floor::shader_enables(&capabilities);
-    assert!(!enabled
-        .features
-        .contains(&VkFeature::StorageBuffer8BitAccess));
-    // Reported, it is enabled.
-    let mut with_8bit = at_the_floor();
-    with_8bit.features.vulkan12.storage_buffer8_bit_access = vk::TRUE;
-    let capabilities = decide(&with_8bit).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(
-        capabilities.features.vulkan12.storage_buffer8_bit_access,
-        vk::TRUE
-    );
-    let enabled = crate::floor::shader_enables(&capabilities);
-    assert!(enabled
-        .features
-        .contains(&VkFeature::StorageBuffer8BitAccess));
-}
-
-#[test]
-fn native_nulls_need_no_occupancy_descriptor() {
-    let mut device = at_the_floor();
-    device
-        .extensions
-        .push(ash::ext::robustness2::NAME.to_owned());
-    device.features.robustness2.null_descriptor = vk::TRUE;
-    device.vulkan12.max_per_stage_update_after_bind_resources = 393_224;
-    device
-        .vulkan12
-        .max_update_after_bind_descriptors_in_all_pools = 417_216;
-    decide(&device).expect("the native layout fits exactly");
 }
 
 #[test]
@@ -1011,14 +921,14 @@ fn each_low_limit_is_named() {
             4000,
         ),
         (
-            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 6 * 65_536 + 8,
+            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 6 * 65_536 + 7,
             "maxPerStageUpdateAfterBindResources",
-            6 * 65_536 + 9,
+            6 * 65_536 + 8,
         ),
         (
-            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 24_000,
+            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 23_999,
             "maxUpdateAfterBindDescriptorsInAllPools",
-            6 * 65_536 + 24_001,
+            6 * 65_536 + 24_000,
         ),
         (
             |d| d.properties.limits.max_compute_work_group_invocations = 1023,
@@ -1448,104 +1358,16 @@ fn memory_flags_are_named_as_vulkan_names_them() {
 }
 
 #[test]
-fn a_device_below_vulkan_1_2_is_named_by_its_version() {
+fn a_device_below_vulkan_1_3_is_named_by_its_version() {
     let mut device = at_the_floor();
     device.properties.api_version = vk::make_api_version(0, 1, 2, 198);
     device.features = Features::default();
     let missing = only_missing(&device);
     assert_eq!(
         missing,
-        Missing::Version(vk::make_api_version(0, 1, 1, 130))
+        Missing::Version(vk::make_api_version(0, 1, 2, 198))
     );
-    assert_eq!(missing.to_string(), "Vulkan 1.1.130, below 1.2");
-}
-
-/// A Vulkan 1.2 device whose promoted extensions report every Vulkan 1.3 feature the floor
-/// requires is above the floor, as Mesa's Dozen (WSL 2) is meant to be: device creation enables the
-/// promoted extensions it lists. One that lacks some is named by each item it lacks, never by its
-/// version.
-#[test]
-fn a_vulkan_1_2_device_is_named_by_everything_it_lacks_never_by_its_version() {
-    let mut device = at_the_floor();
-    device.version = vk::make_api_version(0, 1, 2, 198);
-    device
-        .extensions
-        .extend(PROMOTED.iter().map(|&name| name.to_owned()));
-    // The dynamic states Vulkan 1.3 made core, which a Vulkan 1.2 device takes through their
-    // extensions (`PROMOTED_DYNAMIC_STATES`), each listed with its feature.
-    for &name in PROMOTED_DYNAMIC_STATES {
-        if !device
-            .extensions
-            .iter()
-            .any(|listed| listed.as_c_str() == name)
-        {
-            device.extensions.push(name.to_owned());
-        }
-    }
-    (device.features.extended_dynamic_state).extended_dynamic_state = vk::TRUE;
-    (device.features.extended_dynamic_state2).extended_dynamic_state2 = vk::TRUE;
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    for &name in PROMOTED {
-        assert!(
-            capabilities.extensions.contains(&name),
-            "{} is not enabled",
-            name.to_string_lossy()
-        );
-    }
-    // A Vulkan 1.3 device enables none of them: their features are its own.
-    device.version = vk::make_api_version(0, 1, 3, 0);
-    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    for &name in PROMOTED {
-        assert!(!capabilities.extensions.contains(&name));
-    }
-
-    device.version = vk::make_api_version(0, 1, 2, 198);
-    device.features.vulkan13.dynamic_rendering = vk::FALSE;
-    device.features.core.independent_blend = vk::FALSE;
-    // Without VK_EXT_robustness2, which the floor no longer asks for (OPTIONAL_EXTENSIONS).
-    device
-        .extensions
-        .retain(|name| name.as_c_str() != ash::ext::robustness2::NAME);
-    let Err(below) = decide(&device) else {
-        panic!("the device is above the floor");
-    };
-    assert_eq!(
-        below.missing,
-        [
-            feature("VkPhysicalDeviceFeatures", "independentBlend"),
-            feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
-        ]
-    );
-}
-
-#[test]
-fn the_promoted_extensions_report_every_vulkan_1_3_feature_the_floor_reads() {
-    let mut promoted = Promoted::default();
-    promoted.subgroup_size_control.subgroup_size_control = vk::TRUE;
-    promoted.subgroup_size_control.compute_full_subgroups = vk::TRUE;
-    promoted.image_robustness.robust_image_access = vk::TRUE;
-    promoted.demote.shader_demote_to_helper_invocation = vk::TRUE;
-    promoted.terminate.shader_terminate_invocation = vk::TRUE;
-    promoted
-        .zero_initialize
-        .shader_zero_initialize_workgroup_memory = vk::TRUE;
-    promoted.synchronization2.synchronization2 = vk::TRUE;
-    promoted.maintenance4.maintenance4 = vk::TRUE;
-    promoted.dynamic_rendering.dynamic_rendering = vk::TRUE;
-    promoted.cache_control.pipeline_creation_cache_control = vk::TRUE;
-    let mut features = Features::default();
-    promoted.vulkan13(&mut features.vulkan13);
-    for feature in REQUIRED.iter().chain(OPTIONAL) {
-        if feature.structure == "VkPhysicalDeviceVulkan13Features" {
-            assert_eq!(
-                *(feature.field)(&mut features),
-                vk::TRUE,
-                "{} is not read through a promoted extension",
-                feature.member
-            );
-        }
-    }
-    assert_eq!(PROMOTED.len(), 9);
+    assert_eq!(missing.to_string(), "Vulkan 1.2.198, below 1.3");
 }
 
 #[test]
@@ -1563,6 +1385,9 @@ fn every_missing_item_is_named_at_once() {
     assert_eq!(
         below.missing,
         [
+            Missing::Extension(ash::khr::swapchain::NAME),
+            Missing::Extension(ash::ext::robustness2::NAME),
+            Missing::Extension(ash::ext::line_rasterization::NAME),
             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
             Missing::Limit {
@@ -1583,8 +1408,8 @@ fn every_missing_item_is_named_at_once() {
     );
     assert_eq!(
         below.to_string(),
-        "the device is below the runtime's floor: it lacks \
-         VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+        "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+         VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
@@ -1607,7 +1432,6 @@ fn an_optional_extension_is_enabled_where_listed() {
         }
         let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
         let mut expected = DEVICE_EXTENSIONS.to_vec();
-        expected.extend(LINE_EXTENSIONS);
         expected.push(extension);
         assert_eq!(capabilities.extensions, expected);
     }
@@ -2169,18 +1993,6 @@ fn the_optional_features_decide_the_capabilities() {
             |f| f.maintenance8.maintenance8 = vk::TRUE,
             "texel_offset_operand",
         ),
-        (
-            |f| f.robustness2.robust_image_access2 = vk::TRUE,
-            "robust_image_access2",
-        ),
-        (
-            |f| f.robustness2.null_descriptor = vk::TRUE,
-            "null_descriptor",
-        ),
-        (
-            |f| f.vulkan12.storage_buffer8_bit_access = vk::TRUE,
-            "storage_buffer8_bit_access",
-        ),
         (|f| f.core.dual_src_blend = vk::TRUE, "dual_source_blend"),
         (|f| f.core.wide_lines = vk::TRUE, "wide_lines"),
     ];
@@ -2208,15 +2020,6 @@ fn the_optional_features_decide_the_capabilities() {
                 capabilities.subgroup_uniform_control_flow,
             ),
             ("texel_offset_operand", capabilities.texel_offset_operand),
-            ("robust_image_access2", capabilities.robust_image_access2),
-            (
-                "null_descriptor",
-                capabilities.features.robustness2.null_descriptor == vk::TRUE,
-            ),
-            (
-                "storage_buffer8_bit_access",
-                capabilities.features.vulkan12.storage_buffer8_bit_access == vk::TRUE,
-            ),
             ("dual_source_blend", capabilities.dual_source_blend),
             ("wide_lines", capabilities.wide_lines),
         ];
@@ -2295,21 +2098,6 @@ fn the_readme_states_the_floor() {
                 .map(|name| (name, "instance, where offered")),
         )
         .chain(DEVICE_EXTENSIONS.iter().map(|name| (name, "device")))
-        .chain(
-            PROMOTED
-                .iter()
-                .map(|name| (name, "device of Vulkan 1.2, where listed")),
-        )
-        .chain(
-            PROMOTED_DYNAMIC_STATES[1..]
-                .iter()
-                .map(|name| (name, "device of Vulkan 1.2, required with its feature")),
-        )
-        .chain(
-            LINE_EXTENSIONS
-                .iter()
-                .map(|name| (name, "device, where listed with its feature")),
-        )
         .chain(CALIBRATED_TIMESTAMP_EXTENSIONS.iter().map(|name| {
             (
                 name,
@@ -2563,79 +2351,6 @@ fn the_floor_profile_states_exactly_the_floor() {
     assert_eq!(stated, code, "the profile's limits");
 }
 
-/// The committed `runtime-typical` profile (`metal2vulkan-validation/profiles/runtime-typical.json`,
-/// the floor's device with the features every Vulkan 1.3 venue reports, which the translator's and
-/// validation's tests of those forms load) states `runtime-floor`'s floor block unchanged, and in its
-/// `m2v_runtime_typical` block exactly [`LINE_EXTENSIONS`], `VK_KHR_swapchain` and
-/// `VK_EXT_robustness2`, and the features of [`ONE_FORM`], [`LARGE_POINTS`], [`BRESENHAM_LINES`],
-/// [`MAINTENANCE4`], [`CACHE_CONTROL`], the tables of one form iDroid's series made
-/// ([`LOGIC_OPS`] to [`VERTEX_STORES`]) and the four of [`OPTIONAL`] that left the floor
-/// (`dualSrcBlend`, robustness2's two and `storageBuffer8BitAccess`). `scripts/regen-device-profiles` writes both.
-#[test]
-fn the_typical_profile_states_the_floor_and_its_one_form_features() {
-    let read = |stem: &str| -> serde_json::Value {
-        let path = metal2vulkan_devtools::validation_dir().join(format!("profiles/{stem}.json"));
-        let text = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
-        serde_json::from_str(&text)
-            .unwrap_or_else(|error| panic!("parsing {}: {error}", path.display()))
-    };
-    let typical = read("runtime-typical");
-    assert_eq!(
-        typical["capabilities"]["m2v_runtime_floor"],
-        read("runtime-floor")["capabilities"]["m2v_runtime_floor"],
-        "the typical profile's floor block"
-    );
-    let block = &typical["capabilities"]["m2v_runtime_typical"];
-    let stated: BTreeSet<String> = block["extensions"]
-        .as_object()
-        .expect("the block's extensions")
-        .keys()
-        .cloned()
-        .collect();
-    let code: BTreeSet<String> = (LINE_EXTENSIONS.iter())
-        .chain([&ash::khr::swapchain::NAME, &ash::ext::robustness2::NAME])
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(stated, code, "the typical profile's extensions");
-    let mut stated = BTreeSet::new();
-    for (structure, members) in block["features"].as_object().expect("the block's features") {
-        for (member, value) in members.as_object().expect("a structure's members") {
-            assert_eq!(
-                value,
-                &serde_json::Value::Bool(true),
-                "{structure}.{member}"
-            );
-            stated.insert((structure.clone(), member.clone()));
-        }
-    }
-    let left_the_floor = [
-        "dual_src_blend",
-        "robust_image_access2",
-        "null_descriptor",
-        "storage_buffer8_bit_access",
-    ];
-    let code: BTreeSet<(String, String)> = (ONE_FORM.iter())
-        .chain(LARGE_POINTS)
-        .chain(BRESENHAM_LINES)
-        .chain(MAINTENANCE4)
-        .chain(CACHE_CONTROL)
-        .chain(LOGIC_OPS)
-        .chain(TESS_POINT_SIZES)
-        .chain(MULTI_VIEWPORTS)
-        .chain(VIEWPORT_INDEX)
-        .chain(CLIP_DISTANCES)
-        .chain(VERTEX_STORES)
-        .chain(
-            OPTIONAL
-                .iter()
-                .filter(|f| left_the_floor.contains(&f.member)),
-        )
-        .map(|feature| (feature.structure.to_string(), vulkan_name(feature.member)))
-        .collect();
-    assert_eq!(stated, code, "the typical profile's features");
-}
-
 #[test]
 fn vulkan_names_follow_the_registry() {
     assert_eq!(vulkan_name("buffer_device_address"), "bufferDeviceAddress");
@@ -2682,14 +2397,6 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         // SAFETY: the caller's contract; `info` and what it points to live through the call.
         let device = unsafe { instance.create_device(physical, &info, None) }
             .map_err(|error| format!("creating the device with the floor's features: {error}"))?;
-        // A Vulkan 1.2 device's Vulkan 1.3 commands load as the runtime loads them (`crate::vk12`).
-        // SAFETY: `physical` is one of `instance`'s.
-        let api = unsafe { instance.get_physical_device_properties(physical) }.api_version;
-        let device = match api < VERSION {
-            // SAFETY: `device` was made from `instance` just now, of Vulkan 1.2.
-            true => unsafe { crate::vk12::reload(instance, &device) },
-            false => device,
-        };
         // SAFETY: `device` was created from `physical` with `capabilities.features`.
         let memory = unsafe { memory_types(&device, capabilities) };
         // SAFETY: nothing made from `device` is alive.
@@ -3070,15 +2777,4 @@ fn fetch_elements_follows_available_descriptor_headroom() {
         fetch_elements(&with_bufs.vulkan12, colors, false, bufs, true, 0),
         0
     );
-
-    // The occupancy bits of a device without null descriptors are one descriptor more.
-    let mut guarded = with_limits(3 * TEXTURES + FETCH_ELEMENTS, colors);
-    let of = |d: &Queried| fetch_elements(&d.vulkan12, colors, false, 0, false, 1);
-    assert_eq!(of(&guarded), 0);
-    guarded.vulkan12.max_per_stage_update_after_bind_resources += 1;
-    assert_eq!(of(&guarded), 0);
-    guarded
-        .vulkan12
-        .max_update_after_bind_descriptors_in_all_pools += 1;
-    assert_eq!(of(&guarded), FETCH_ELEMENTS);
 }

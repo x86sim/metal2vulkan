@@ -1703,44 +1703,6 @@ fn own_pixel_reads_take_their_colours_input_where_the_word_says_so() {
     }
 }
 
-/// A module of two fragment functions over colors 0 and 1 of the four-lane `scalar` type the
-/// source names `name`: `save` reads color 0 and returns it as color 1 alone, and `pass` returns
-/// it as both.
-fn saving_module(scalar: &str, name: &str) -> String {
-    let lanes = format!("<4 x {scalar}>");
-    format!(
-        r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
-target triple = "air64_v28-apple-macosx26.0.0"
-
-define <{{ {lanes} }}> @save({lanes} %below) memory(none) {{
-  %a = insertvalue <{{ {lanes} }}> poison, {lanes} %below, 0
-  ret <{{ {lanes} }}> %a
-}}
-
-define <{{ {lanes}, {lanes} }}> @pass({lanes} %below) memory(none) {{
-  %a = insertvalue <{{ {lanes}, {lanes} }}> poison, {lanes} %below, 0
-  %b = insertvalue <{{ {lanes}, {lanes} }}> %a, {lanes} %below, 1
-  ret <{{ {lanes}, {lanes} }}> %b
-}}
-
-!air.fragment = !{{!0, !1}}
-!air.version = !{{!7}}
-!air.language_version = !{{!8}}
-!air.compile_options = !{{!9}}
-!0 = !{{ptr @save, !2, !5}}
-!1 = !{{ptr @pass, !3, !5}}
-!2 = !{{!4}}
-!3 = !{{!10, !4}}
-!4 = !{{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"{name}"}}
-!5 = !{{!6}}
-!6 = !{{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"{name}", !"air.arg_name", !"below"}}
-!7 = !{{i32 2, i32 8, i32 0}}
-!8 = !{{!"Metal", i32 4, i32 0, i32 0}}
-!9 = !{{!"air.compile.framebuffer_fetch_enable"}}
-!10 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"{name}"}}"#
-    )
-}
-
 /// Lavapipe's committed profile with the attachment feedback loop and `VK_EXT_shader_tile_image`'s
 /// colour read: a device the runtime lowers its render contents for under
 /// `VariantKey::tile_image_attachments`.

@@ -174,12 +174,10 @@ fn the_pixel_interlock_orders_a_raster_order_group_on_memory_alone_under_the_ide
 
 #[test]
 fn a_consumer_that_takes_raster_order_groups_unordered_compiles_them_without_the_interlock() {
-    let (Some(examples), Some(groups)) = (
+    let (examples, groups) = (
         library("../examples/runtime_examples.ll"),
         library("fragment_rog.ll"),
-    ) else {
-        return;
-    };
+    );
     let without = device_taking(false, true);
     let p = pipeline(&without, &examples, &groups, "rog_buffer")
         .unwrap_or_else(|e| panic!("rog_buffer taken unordered: {e}"));

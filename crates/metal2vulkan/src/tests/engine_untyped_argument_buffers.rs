@@ -13,39 +13,19 @@
 //!
 //! `llvm-as` assembles the fixtures; without it the tests skip visibly.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use super::engine_handles::{has_sampled_heap, uses};
+use super::engine_handles::has_sampled_heap;
 use crate::error::{Error, Feature, Needs, Unsupported};
 use crate::library::FunctionArtifact;
-use crate::pipeline::testing::{compile, link_and_validate, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{compile, link_and_validate, llvm_assemble_text, uses};
 use crate::spirv::testing::committed_profiles;
 
 const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
 
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-untyped-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 fn unsupported(e: Error) -> Unsupported {
@@ -106,9 +86,7 @@ fn untyped_argument_buffer_handles_are_heap_lookups() {
         "@@SECOND@@",
         "  %w = call i32 @air.get_width_texture_2d(ptr addrspace(1) %t2, i32 0)",
     );
-    let Some(bc) = assemble("untyped", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let mut compiled = Vec::new();
     for (stem, p) in committed_profiles().expect("profiles") {
         match compile(&bc, "untyped", &p) {
@@ -143,9 +121,7 @@ fn an_untyped_offset_of_two_accesses_is_refused() {
         "@@SECOND@@",
         "  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t2, <2 x i32> zeroinitializer, <4 x float> zeroinitializer, i32 0, i32 2)",
     );
-    let Some(bc) = assemble("untyped_two", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let p = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
     let u = unsupported(compile(&bc, "untyped", &p).expect_err("refused"));
     assert_eq!(
@@ -206,9 +182,7 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 /// from no memory, and the word through its literal address is zero (`access::absent`).
 #[test]
 fn reads_through_no_object_compile() {
-    let Some(bc) = assemble("nowhere", NOWHERE) else {
-        return;
-    };
+    let bc = assemble(NOWHERE);
     let mut compiled = Vec::new();
     for (stem, p) in committed_profiles().expect("profiles") {
         match compile(&bc, "nowhere", &p) {
