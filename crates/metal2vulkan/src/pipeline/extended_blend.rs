@@ -8,7 +8,9 @@
 //! (`PrecisionNote::ExtendedRangeBlend`). Vulkan's blend is off.
 //!
 //! On `BGR10_XR` and `BGRA10_XR` the function takes over a blend of the codes that would
-//! need a second output on a device without `dualSrcBlend` ([`takes_shader_blend`]).
+//! need a second output on a device without `dualSrcBlend`, or beside more colors the function
+//! writes than the device takes beside a second output ([`takes_shader_blend`],
+//! [`no_second_output`]).
 //! It also computes equations that no blend of the codes can express, including destination
 //! color factors and reverse subtraction. `BGR10_XR` has destination alpha one, so a saturated
 //! source alpha weighs a color by zero. `BGRA10_XR` reads alpha and blends its fourth code.
@@ -379,14 +381,45 @@ fn shader_blend(pf: PixelFormat, b: &ExtendedUnormBlend, dual: bool) -> Option<S
     })
 }
 
-/// The shader blend the function takes on this device. Only dual-source blending
-/// can provide the second output for a Vulkan blend of the codes.
+/// The shader blend the function takes on this device, at an attachment where a second output
+/// finds no room if `no_second_output` ([`no_second_output`]). Only dual-source blending can
+/// provide the second output for a Vulkan blend of the codes.
 pub(crate) fn takes_shader_blend(
     pf: PixelFormat,
     b: &ExtendedUnormBlend,
     p: &DeviceProfile,
+    no_second_output: bool,
 ) -> Option<ShaderBlend> {
-    shader_blend(pf, b, p.fields().fragment.dual_src_blend)
+    shader_blend(
+        pf,
+        b,
+        p.fields().fragment.dual_src_blend && !no_second_output,
+    )
+}
+
+/// Whether a second output the function would add for color `index`, of format `pf`, finds no
+/// room on `p` beside the `written` color attachments the function writes (its outputs of index
+/// 0, and an `RGB10A8_2P_XR10` color's alpha plane). Only `BGR10_XR` and `BGRA10_XR` take one, on
+/// a device with `dualSrcBlend` (`RGB10A8_2P_XR10` never does, [`reads`]). Vulkan takes a second
+/// output only at an attachment below `maxFragmentDualSrcAttachments`, and only where the function
+/// writes no more colors than that (VUID-RuntimeSpirv-Fragment-06427): 1 on most devices, Direct3D
+/// 12's (Dozen) among them, and never less where the device has `dualSrcBlend`. QuartzCore's
+/// `path_blit_frag_lph`, in WebKit's GPU process, blends premultiplied alpha into `BGRA10_XR`
+/// beside `RGBA16Float` and `R32Float`.
+pub(crate) fn no_second_output(
+    pf: PixelFormat,
+    index: u32,
+    written: usize,
+    p: &DeviceProfile,
+) -> bool {
+    use crate::device::requirements::VkLimit;
+    let single = matches!(pf, PixelFormat::BGR10XR | PixelFormat::BGRA10XR);
+    if !single || !p.fields().fragment.dual_src_blend {
+        return false;
+    }
+    let over =
+        |n: usize| n > 1 && (p.over(VkLimit::MaxFragmentDualSrcAttachments, n as u64)).is_some();
+    over(index as usize + 1) || over(written)
 }
 
 /// Whether the color equation of `b` reads the destination's alpha, which `RGB10A8_2P_XR10` holds
@@ -520,10 +553,12 @@ pub(crate) fn notes(pf: PixelFormat, b: &ExtendedUnormBlend) -> Vec<PrecisionNot
 /// `NotImplemented(Format)` where neither covers the blend (naming `FormatCause::TwoPlaneBlend`
 /// for `RGB10A8_2P_XR10`, `FormatCause::ExtendedRangeBlend` for the others), and the descriptor's
 /// own errors. A blend of Metal's own second
-/// output still goes through the dual-source feature check.
+/// output still goes through the dual-source feature check. `no_second_output` as
+/// [`takes_shader_blend`]'s.
 pub(crate) fn extended_blend(
     a: &ColorAttachmentDescriptor,
     p: &DeviceProfile,
+    no_second_output: bool,
 ) -> Result<Option<ExtendedBlend>, Error> {
     use vk::BlendFactor as V;
     // Metal 4's placeholders resolve to their slot's own default first.
@@ -532,7 +567,7 @@ pub(crate) fn extended_blend(
     let b = ExtendedUnormBlend::of(a);
     // The fragment stage is checked against this same blend by `color_writes::check`.
     // Its output already contains the encoded result, even on devices without dual source.
-    if pf == PixelFormat::BGR10XRSRGB && takes_shader_blend(pf, &b, p).is_some() {
+    if pf == PixelFormat::BGR10XRSRGB && takes_shader_blend(pf, &b, p, no_second_output).is_some() {
         return Ok(None);
     }
     let Some(plain) = blend_factors(a, p)? else {
@@ -550,7 +585,7 @@ pub(crate) fn extended_blend(
         return Err(refused());
     }
     // A shader blend already includes both terms in the encoded output.
-    if takes_shader_blend(pf, &b, p).is_some() {
+    if takes_shader_blend(pf, &b, p, no_second_output).is_some() {
         return Ok(None);
     }
     if plane_multiply(pf, &b) {
@@ -596,8 +631,10 @@ pub(crate) fn extended_blend(
         },
         alpha_op,
     };
-    // Without dual-source blending, a synthesized factor already took the shader blend.
-    debug_assert!(!state.reads_second_output() || p.fields().fragment.dual_src_blend);
+    // Without room for a second output, a synthesized factor already took the shader blend.
+    debug_assert!(
+        !state.reads_second_output() || (p.fields().fragment.dual_src_blend && !no_second_output)
+    );
     // The second output holds Metal's color and alpha in the image's channels.
     let lanes = synthesized.then(|| [2, 1, 0, 3].map(FactorLane::Output));
     Ok(Some(ExtendedBlend { state, lanes }))

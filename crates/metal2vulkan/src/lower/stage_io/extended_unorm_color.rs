@@ -63,8 +63,8 @@ use crate::metal::format::{extended_unorm_field, ExtendedRange};
 use crate::metal::{BlendFactor, BlendOperation, PixelFormat};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::extended_blend::{
-    covered, lane_alpha, notes, plane_multiply, reads_destination_alpha, takes_shader_blend,
-    ShaderBlend,
+    covered, lane_alpha, no_second_output, notes, plane_multiply, reads_destination_alpha,
+    takes_shader_blend, ShaderBlend,
 };
 use crate::pipeline::lower_inputs::{ColorForm, ExtendedUnormColor};
 use crate::pipeline::stage_io::{IoNumeric, IoType};
@@ -103,9 +103,10 @@ pub(super) fn plan(
     }
     // The codes the function stores are the device's arithmetic (`write_codes` in [`encode`]). It
     // stores none where Vulkan blends the image's codes, whose note is `ExtendedRangeBlend`.
+    let crowded = no_second_output(e.pixel_format, color, written_colors(cx), cx.profile);
     let shader = e
         .blend
-        .and_then(|b| takes_shader_blend(e.pixel_format, &b, cx.profile));
+        .and_then(|b| takes_shader_blend(e.pixel_format, &b, cx.profile, crowded));
     let vulkan_blends =
         shader.is_none() && e.blend.is_some_and(|b| !b.stores_source(e.pixel_format));
     if !vulkan_blends {
@@ -158,6 +159,31 @@ fn takes_input(cx: &SelectCx<'_>, color: u32) -> bool {
     cx.inputs.input_attachments.get(&color) == Some(&SampledType::Float)
         && !cx.inputs.tile_image_attachments
         && !cx.inputs.arrayed_fetches.contains(&color)
+}
+
+/// The color attachments the fragment function writes, as link counts them: its outputs of index
+/// 0 to an attachment the pipeline has, and the alpha plane of each `RGB10A8_2P_XR10` one.
+fn written_colors(cx: &SelectCx<'_>) -> usize {
+    use crate::air::abi::{AbiInt, OutputRole};
+    let unattached = &cx.inputs.unattached_colors;
+    (cx.entry.ep.outputs.iter())
+        .filter_map(|o| match o.role {
+            OutputRole::RenderTarget {
+                attachment: AbiInt::Const(color),
+                index: 0,
+                ..
+            } if !unattached.contains(&color) => Some(color),
+            _ => None,
+        })
+        .map(|color| {
+            1 + usize::from(
+                cx.inputs
+                    .held(color)
+                    .unorm()
+                    .is_some_and(|e| e.plane.is_some()),
+            )
+        })
+        .sum()
 }
 
 /// Plan how a linear XR shader blend at attachment `color` reads its destination (the module

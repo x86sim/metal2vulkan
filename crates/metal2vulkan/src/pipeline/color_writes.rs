@@ -129,7 +129,7 @@ fn color_form(
     }
     if metal::format::extended_unorm(pf) {
         let mut write = ExtendedUnormColor::new(pf);
-        (write.blend, write.plane) = (extended_unorm_blend(c, p), plane);
+        (write.blend, write.plane) = (extended_unorm_blend(c, false, p), plane);
         return ColorForm::Unorm(write);
     }
     if let Some(word) = word_color(color, c, alpha_to_coverage, p) {
@@ -148,13 +148,24 @@ fn color_form(
 
 /// How the color attachments `colors` of a render pipeline hold what the fragment stage `fragment`
 /// goes by of them: [`held_colors`]'s, each cut to what the lowering records for it
-/// (`StageIo::held_colors`).
+/// (`StageIo::held_colors`): no second output's lanes where one finds no room beside the colors
+/// the function writes (`extended_blend::no_second_output`).
 pub(crate) fn wanted(
     fragment: &FunctionArtifact,
     colors: &[Option<ColorAttachmentDescriptor>],
     modes: (bool, bool, TextureWriteRoundingMode),
     p: &DeviceProfile,
 ) -> BTreeMap<u32, HeldColor> {
+    let writes = written(fragment).count();
+    let crowded = |color: u32| {
+        colors
+            .get(color as usize)
+            .copied()
+            .flatten()
+            .is_some_and(|c| {
+                crate::pipeline::extended_blend::no_second_output(c.pixel_format, color, writes, p)
+            })
+    };
     let written = |color: u32, index: Option<u32>| {
         (fragment.interface.io.outputs.iter()).any(|v| {
             matches!(v.role, IoRole::Color { attachment, index: at }
@@ -187,7 +198,7 @@ pub(crate) fn wanted(
                     Default::default()
                 },
                 form,
-                factors: held.factors.filter(|_| first),
+                factors: held.factors.filter(|_| first && !crowded(color)),
             };
             (color, held)
         })
@@ -614,19 +625,23 @@ fn nearest_even(
     rules
 }
 
-/// Whether a render pipeline whose color attachments are `colors` stores nothing of what a fragment
-/// function writes to color `c`: it has no attachment there, or it blends a second output
-/// (dual-source blending, a `Source1` factor at some attachment) and `c`'s attachment, which blends
-/// none, takes an empty write mask, so Metal stores none of `c` (but color 0 under alpha to
-/// coverage, `alpha_to_coverage`, whose alpha the coverage reads). Vulkan admits no output past
+/// Whether a render pipeline whose color attachments are `colors` stores nothing on `p` of what a
+/// fragment function writes to color `c`: it has no attachment there, or it blends a second output
+/// (dual-source blending: Metal's own, a `Source1` factor at some attachment, or one the device's
+/// image of an attachment needs, [`second_output_lanes`]) and `c`'s attachment, which blends none,
+/// takes an empty write mask, so Metal stores none of `c` (but color 0 under alpha to coverage,
+/// `alpha_to_coverage`, whose alpha the coverage reads). Vulkan admits no output past
 /// `maxFragmentDualSrcAttachments` (1 on most devices, Direct3D 12's too) beside a second output
 /// (VUID-RuntimeSpirv-Fragment-06427), so such a color keeps no output variable
-/// (`LoweringInputs::unattached_colors`): QuartzCore's `path_blit_frag_lph` writes color 1 under
-/// an empty mask beside its blended second output at color 0.
+/// (`LoweringInputs::unattached_colors`): QuartzCore's `path_blit_frag_lph`,
+/// `buffer_image_blit_frag_lph` and `radial_2ep_frag_lph` write colors 1 and 2 under empty masks
+/// beside premultiplied alpha into `BGRA10_XR` at color 0, whose factors read the source's alpha
+/// from a second output on a device with `dualSrcBlend`.
 pub(crate) fn stored_nowhere(
     colors: &[Option<ColorAttachmentDescriptor>],
     alpha_to_coverage: bool,
     c: u32,
+    p: &DeviceProfile,
 ) -> bool {
     if alpha_to_coverage && c == 0 {
         return false;
@@ -634,8 +649,11 @@ pub(crate) fn stored_nowhere(
     let Some(a) = colors.get(c as usize).copied().flatten() else {
         return true;
     };
-    let dual = colors.iter().flatten().any(blends_second_output);
-    dual && a.write_mask.is_empty() && !blends_second_output(&a)
+    let second = |a: &ColorAttachmentDescriptor| {
+        blends_second_output(a) || second_output_lanes(a, p).is_some()
+    };
+    let dual = colors.iter().flatten().any(second);
+    dual && a.write_mask.is_empty() && !second(&a)
 }
 
 /// Whether Metal's blend at attachment `a` reads the fragment function's second output.
@@ -680,7 +698,7 @@ pub(crate) fn check(
     let rounding = r.texture_write_rounding_mode;
     let io = &fragment.interface.io;
     let unattached =
-        (io.unattached_colors.iter()).all(|&c| stored_nowhere(colors, alpha_to_coverage, c));
+        (io.unattached_colors.iter()).all(|&c| stored_nowhere(colors, alpha_to_coverage, c, p));
     let modes = (alpha_to_coverage, r.alpha_to_one, rounding);
     if wanted(fragment, colors, modes, p) == io.held_colors
         && (opaque && written(fragment).any(|c| c == 0)) == io.opaque_color
@@ -739,11 +757,17 @@ pub(crate) fn opaque_color(
     })
 }
 
-/// Whether the fragment function handles the blend `b` on `p`. This includes all blends
-/// on `BGR10_XR_sRGB` and the linear XR blends selected by `takes_shader_blend`.
-fn blends_in_function(pf: metal::PixelFormat, b: &ExtendedUnormBlend, p: &DeviceProfile) -> bool {
+/// Whether the fragment function handles the blend `b` on `p`, where a second output finds no room
+/// if `crowded` (`extended_blend::no_second_output`). This includes all blends on `BGR10_XR_sRGB`
+/// and the linear XR blends selected by `takes_shader_blend`.
+fn blends_in_function(
+    pf: metal::PixelFormat,
+    b: &ExtendedUnormBlend,
+    crowded: bool,
+    p: &DeviceProfile,
+) -> bool {
     pf == metal::PixelFormat::BGR10XRSRGB
-        || crate::pipeline::extended_blend::takes_shader_blend(pf, b, p).is_some()
+        || crate::pipeline::extended_blend::takes_shader_blend(pf, b, p, crowded).is_some()
 }
 
 /// The blend of extended UNORM attachment `c` on `p`. A blend the function computes
@@ -752,6 +776,7 @@ fn blends_in_function(pf: metal::PixelFormat, b: &ExtendedUnormBlend, p: &Device
 /// specialization bit keeps every channel, as in `metal::state::color_write_mask`.
 fn extended_unorm_blend(
     c: &ColorAttachmentDescriptor,
+    crowded: bool,
     p: &DeviceProfile,
 ) -> Option<ExtendedUnormBlend> {
     use metal::ColorWriteMask as M;
@@ -764,12 +789,17 @@ fn extended_unorm_blend(
         || metal::format::second_plane(c.pixel_format).is_some();
     let channels = if alpha { rgb.union(M::ALPHA) } else { rgb };
     let masked = (c.write_mask & channels).is_empty();
-    (!masked || !blends_in_function(c.pixel_format, &blend, p)).then_some(blend)
+    (!masked || !blends_in_function(c.pixel_format, &blend, crowded, p)).then_some(blend)
 }
 
-/// Whether this attachment blends by more than storing its source as it is, on `p`.
-pub(crate) fn extended_unorm_blended(c: &ColorAttachmentDescriptor, p: &DeviceProfile) -> bool {
-    extended_unorm_blend(c, p).is_some_and(|b| !b.stores_source(c.pixel_format))
+/// Whether this attachment blends by more than storing its source as it is, on `p`, `crowded` as
+/// [`blends_in_function`]'s.
+pub(crate) fn extended_unorm_blended(
+    c: &ColorAttachmentDescriptor,
+    crowded: bool,
+    p: &DeviceProfile,
+) -> bool {
+    extended_unorm_blend(c, crowded, p).is_some_and(|b| !b.stores_source(c.pixel_format))
 }
 
 /// The word view through which profile `p`'s device renders color attachment `index` of a
@@ -854,10 +884,12 @@ fn second_output_lanes(
     p: &DeviceProfile,
 ) -> Option<[FactorLane; 4]> {
     if metal::format::extended_unorm(c.pixel_format) {
-        if !extended_unorm_blended(c, p) {
+        // As if a second output fits: the function, which knows the colors it writes, leaves
+        // the lanes unused where it does not (`lower::stage_io::extended_unorm_color`).
+        if !extended_unorm_blended(c, false, p) {
             return None;
         }
-        return crate::pipeline::extended_blend::extended_blend(c, p)
+        return crate::pipeline::extended_blend::extended_blend(c, p, false)
             .ok()??
             .lanes;
     }
