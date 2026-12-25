@@ -59,7 +59,6 @@ use metal2vulkan::pipeline::{
     SECOND_PLANE_SET,
 };
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 /// A sampled element's view and the layout its image is in whenever work samples it.
