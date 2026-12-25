@@ -677,8 +677,16 @@ in its memory.
   none, `Refusal::ManagedCopyNotPrivate` for a Shared block, `Refusal::ManagedCopyExported` for an
   exported one). Either offset is any byte, and `gpu_address` is the block's address plus it. The
   copy's rest past its first `copied` bytes is zeroed in the upload, and those bytes are copied in
-  at the next commit, whatever its encoders name, as Metal's device copy holds a buffer's bytes from
-  its making. `Buffer::did_modify_range(start, length)` names a range changed
+  at the first commit whose encoders name the buffer, as a range named is (below), so the bytes a
+  program writes after the making and names no range of, which Metal's header leaves undefined,
+  reach the GPU whatever other commits came between. Metal's device copy holds a buffer's bytes from
+  its making, for a shader that reaches it at its address too: the next commit whose commands may
+  reach a resource so (an argument buffer's, an address loaded from memory, an indirect command
+  buffer's) copies the first bytes of every buffer made since the last such commit, and the commit
+  that names a buffer copies its again, unless a commit since its making had commands that may write
+  a resource so, as a copy after them could overwrite what they wrote. A buffer made again by
+  `Device::restore_managed_buffer` owes no first bytes. `Buffer::did_modify_range(start, length)`
+  names a range changed
   (`Refusal::ModifiedRange` past the buffer), merged with the buffer's others where they overlap or
   touch, and submits and allocates nothing. The first commit, on any queue, of a command buffer
   whose encoders name the buffer (a slot of any stage, `use_resource`, a blit, an index, indirect,
@@ -851,8 +859,8 @@ enables it (Chosen by a query, "Capture and replay"):
   otherwise); they read zero in every command buffer committed after it.
 - A Managed buffer with a device copy owes that copy what waits for a commit that names the
   buffer: the ranges `didModifyRange:` named and no commit took, or one took whose command buffer
-  ended without running, a new buffer's first bytes, and the copies back of the GPU's writes to
-  textures over the buffer in images of their own.
+  ended without running, the first bytes of a new buffer no commit has named, and the copies back
+  of the GPU's writes to textures over the buffer in images of their own.
   `Device::settle_managed_copies`, after `wait_idle` and before the blocks are read, makes them by
   one commit of its own that names every such buffer, waited for; it submits nothing where none is
   owed, and is refused while a command buffer is in flight (`Refusal::ContentsInFlight`). The device
@@ -2461,10 +2469,12 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   buffer's: one more command buffer in the submission that takes it
   (`Metrics::runtime_command_buffers`), and the barrier after its copies, a pair where textures
   over the ranges in images of their own take copies in (`Metrics::upload_barriers`). A commit
-  takes the ranges of the buffers its own encoders name, and the first bytes of the buffers made
-  since the last commit, so a program that names ranges of several buffers and commits command
-  buffers that each name some of them pays that command buffer and its barrier at each of those
-  commits, where one copy-in for all the ranges would take the same bytes.
+  takes the ranges of the buffers its own encoders name, with the first bytes of the new ones among
+  them (and, where its commands may reach a resource at an address, those of every buffer made since
+  the last such commit, which the commit that names each copies a second time), so a program that
+  names ranges of several buffers and commits command buffers that each name some of them pays that
+  command buffer and its barrier at each of those commits, where one copy-in for all the ranges
+  would take the same bytes.
 - For a range of a Managed buffer named with `Buffer::did_modify_range`, a copy-in copies more than
   the range: the whole buffer, up to `WHOLE_COPY_IN` bytes (64 KiB, the same on every device), while
   no command may have written its device copy (Memory blocks and buffers). Metal's documentation
@@ -4832,9 +4842,12 @@ same colour with the larger mantissas.
   texture or a block they hold
   submits them at once, with no wait, so its memory goes back once they complete, with no later
   call, as Metal frees a released resource once no work uses it: at most one submission more for
-  each upload that holds a released object. `Metrics::held_releases` and `held_release_bytes` count
-  every release they held, and `held_release_starts` those that were the first since they came to
-  hold the object, each a submission it started. While a queue has room on the device's `VkQueue`,
+  each upload that holds a released object. A block they hold for a Managed buffer's device copy
+  goes so where that buffer is gone at the block's release; where it lives, the release submits
+  nothing, the block goes back with a later submission, and its bytes count against the 64 MiB.
+  `Metrics::held_releases` and `held_release_bytes` count every release they held, and
+  `held_release_starts` those that were the first since they came to hold the object, each a
+  submission it started. While a queue has room on the device's `VkQueue`,
   each of its command buffers goes at once, in one submission with the command buffers of its
   queue already committed behind it whose waits are all met, each the next in commit order over
   every queue, as many as a group takes (below; no more than four while none of the queue's
@@ -6748,14 +6761,14 @@ creation was quiet is skipped until creation is quiet again
 (`Metrics::pipeline_cache_looks_skipped`), and a creation that begins during a look waits for that
 look alone (`Metrics::pipeline_cache_lock_waits` counts those waits,
 `pipeline_cache_lock_wait_nanos` their time and `pipeline_cache_lock_wait_max_nanos` the longest).
-The process's first compile runs alone, on whichever device. Until a creation that compiles a shader
-has ended, each creation first asks the driver to fail where it would compile
-(`VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`): what a cache answers is made by that
-call, beside any other, and what would compile is called again, one at a time until the first of them
-has ended, the wait counted the same way. After that every creation is one call and runs beside
-others. Vulkan lets threads create at once, but NVIDIA's Linux driver (615.71.09 and 620.85.02) has
-faulted inside `vkCreateGraphicsPipelines` where a process's first ones ran at once, and where only
-creations that a cache answered, the driver's own disk cache among them, had ended before.
+The process's first compile is a small kernel of the runtime's own, made alone before the first
+pipeline of the process that takes a shader, on whichever device, and destroyed at once. Its shader
+holds a constant new in each process and its creation names no pipeline cache, so no cache answers
+it and no file here holds it. The creation that makes it and those begun meanwhile wait for it, the
+waits counted the same way; after that creations run beside each other. Vulkan lets threads create at
+once, but NVIDIA's Linux driver (615.71.09 and 620.85.02) has faulted inside
+`vkCreateGraphicsPipelines` where a process's first ones ran at once, and where only creations that a
+cache answered, the driver's own disk cache among them, had ended before.
 The device's drop writes the open part once more where its size changed at all, and so does a quiesce
 before it, so a process that ends with `_exit` after a quiesce keeps what it made (Quiesce and
 exit). No creation waits for a write.
@@ -7043,15 +7056,10 @@ cache is answered compile-required on both.
 
 ### Known gaps of pipeline states
 
-- The process's first pipeline creation, a kernel's or a render pipeline's, runs alone, and one
-  begun meanwhile on another thread waits until it has ended (the pipeline cache, above). Metal
-  promises neither order nor time there. It costs about one creation's time, once for a process, and
-  only where several threads create at its start; behind a first pipeline that takes long to compile
-  the others wait as long. From the first device's making to the first and the tenth pipeline of ten
-  small kernels, in a new process with an empty driver cache, medians with and without the rule: on
-  an RTX 2080 (620.85.02), four threads 10.8 and 37.3 ms against 9.5 and 27.2 ms, one thread 11.8
-  and 77.2 ms against 12.0 and 77.4 ms; on an RX 7900 XTX (RADV, Mesa 26.3.2), four threads 3.2 and
-  8.7 ms against 2.9 and 6.1 ms, one thread 3.4 and 17.2 ms against 3.6 and 17.4 ms.
+- Before the process's first pipeline that takes a shader, the runtime makes and destroys a small
+  kernel of its own, alone (the pipeline cache, above). Metal makes none. It costs one small
+  creation's time, once for a process, and pipelines begun meanwhile on other threads wait for it.
+  Where the driver keeps a disk cache of its own, each process leaves that kernel's entry in it.
 - On an AMD Radeon RX 7900 XTX (RADV, Mesa 26.2.6, Linux 7.3.3), one guest compute kernel whose two
   small constant-space arguments are read through uniform buffers (Constant views) runs 4.0% slower
   in GPU time than through storage buffers (7.400 against 7.118 µs a dispatch); its compiled code is

@@ -3825,8 +3825,12 @@ const ALIKE: [&[&str]; 2] = [
 
 /// Each case that one card of a family of [`ALIKE`] answers as Metal and another of it does not, with
 /// that card. The RTX 5080 (NVIDIA 615.71.09) rounds the `half` of a 4:2:2 texel read at a slot, where
-/// the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and 121619.
-const AS_METAL: [(&str, &str); 1] = [("texture-routes-slots", "RTX 5080")];
+/// the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and 121619. So it does
+/// the `half` unpacked from an 8-bit code: jobs 123648 and 123903.
+const AS_METAL: [(&str, &str); 2] = [
+    ("texture-routes-slots", "RTX 5080"),
+    ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
+];
 
 /// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
 /// cards it leaves out but for [`AS_METAL`]'s.
@@ -5248,6 +5252,14 @@ fn the_runtime_side_states_each_field_as_itself() {
         alpha_test: Some(4),
         logic_operation: Some(10),
         open_gl_mode: true,
+        sample_coverage: Some(0.25_f32.to_bits()),
+        sample_coverage_invert: true,
+        depth_stencil_write_disabled: true,
+        clip_distance_enable_mask: Some(3),
+        point_coord_lower_left: true,
+        point_size_output_vs: true,
+        two_side: true,
+        fragment_depth_compare_clamp_mask: Some(5),
     };
 
     let made = pipeline_fields(&spec).expect("three attachments of eight");
@@ -5322,6 +5334,14 @@ fn the_runtime_side_states_each_field_as_itself() {
         (true, 10)
     );
     assert!(private.open_gl_mode_enabled);
+    assert_eq!(private.sample_coverage.to_bits(), 0.25_f32.to_bits());
+    assert_eq!(private.clip_distance_enable_mask, 3);
+    assert!(private.sample_coverage_invert);
+    assert!(private.depth_stencil_write_disabled);
+    assert!(private.point_coord_lower_left);
+    assert!(private.point_size_output_vs);
+    assert!(private.two_side_enabled);
+    assert_eq!(private.fragment_depth_compare_clamp_mask, 5);
 
     // A ninth colour attachment is refused rather than dropped.
     let nine = [Some(masked); 9];

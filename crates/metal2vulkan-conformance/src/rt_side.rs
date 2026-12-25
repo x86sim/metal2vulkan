@@ -44,6 +44,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+mod api_probes;
 mod compute;
 mod descriptors;
 mod events;
@@ -53,6 +54,7 @@ mod functions;
 mod heap_sizes;
 mod linked_runs;
 mod managed_naming;
+mod memory_probes;
 mod mesh;
 mod open_cl;
 mod queue_orders;
@@ -1699,6 +1701,18 @@ impl Side for RtSide<'_> {
         self.reflected_open_cl(library, entry)
     }
 
+    fn open_cl_source(&mut self, _source: &str, bitcode: &[u8]) -> Answer<Handle> {
+        self.library(&ShaderSource {
+            bitcode,
+            air_text: "",
+            entry: "",
+        })
+    }
+
+    fn open_cl_max_threads(&mut self, library: Handle, entry: &str) -> Answer<u64> {
+        self.open_cl_threads(library, entry)
+    }
+
     fn open_cl_dispatch(
         &mut self,
         library: Handle,
@@ -1989,8 +2003,24 @@ impl Side for RtSide<'_> {
         self.far_event_values_probe()
     }
 
+    fn memory_probe(
+        &mut self,
+        probe: crate::memory_probes::MemoryProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_memory(probe, library)
+    }
+
     fn held_times(&mut self) -> Answer<crate::queue_orders::HeldTimes> {
         self.held_times_probe()
+    }
+
+    fn api_probe(
+        &mut self,
+        probe: crate::api_probes::ApiProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_probe(probe, library)
     }
 
     fn argument_buffer(&mut self, slots: &[ArgumentSlot]) -> Answer<Handle> {
@@ -2180,6 +2210,10 @@ impl Side for RtSide<'_> {
         libraries: crate::managed_naming::Libraries,
     ) -> Answer<Vec<u8>> {
         self.managed_naming_run(way, libraries)
+    }
+
+    fn managed_first_bytes(&mut self, bytes: &[u8]) -> Answer<Vec<u8>> {
+        self.managed_first_bytes_run(bytes)
     }
 
     fn tiled_texture(

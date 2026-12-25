@@ -2111,6 +2111,14 @@ side! { pub trait Side {
         entry: &str,
     ) -> Answer<Vec<crate::function_bindings::BindingFacts>>;
 
+    /// The library of `source`, OpenCL C of our own: on Metal's side what Metal's compiler makes of
+    /// the text as Apple's OpenCL has it compiled, on the runtime's of `bitcode`, the module that
+    /// compiler made of it.
+    fn open_cl_source(&mut self, source: &str, bitcode: &[u8]) -> Answer<Handle>;
+
+    /// `maxTotalThreadsPerThreadgroup` of the pipeline of OpenCL mode of `library`'s `entry`.
+    fn open_cl_max_threads(&mut self, library: Handle, entry: &str) -> Answer<u64>;
+
     /// A pipeline of OpenCL mode of `library`'s kernel ([`crate::opencl_arguments`]), its arguments
     /// bound where the side's own reflection puts them, dispatched and waited for: the bytes each
     /// pointer's buffer holds after, in the kernel's order.
@@ -2152,6 +2160,11 @@ side! { pub trait Side {
         way: crate::managed_naming::Way,
         libraries: crate::managed_naming::Libraries,
     ) -> Answer<Vec<u8>>;
+
+    /// A Managed buffer of `bytes`' length, zeroed; a command buffer whose one blit fills another
+    /// buffer, committed and waited for; `bytes` written into the Managed buffer's `contents`, no
+    /// `didModifyRange:` after; then the bytes a blit copies out of it into a Shared buffer.
+    fn managed_first_bytes(&mut self, bytes: &[u8]) -> Answer<Vec<u8>>;
 
     /// The sequence of [`crate::tiled_textures`]'s `row`: a texture of a buffer's tiled form
     /// (`newTiledTextureWithDescriptor:offset:bytesPerRow:`, not in Metal's public headers), and
@@ -2440,6 +2453,22 @@ side! { pub trait Side {
     /// of one that is scheduled and still runs
     /// ([`crate::queue_orders::HeldTimes`]).
     fn held_times(&mut self) -> Answer<crate::queue_orders::HeldTimes>;
+
+    /// One of [`crate::memory_probes`]' programs over memory the host and the GPU both reach, its
+    /// functions of `library`.
+    fn memory_probe(
+        &mut self,
+        probe: crate::memory_probes::MemoryProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// One of [`crate::api_probes`]' programs over Metal's own objects, its functions of
+    /// `library`.
+    fn api_probe(
+        &mut self,
+        probe: crate::api_probes::ApiProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts>;
 
     /// `newHeapWithDescriptor:` of the automatic or placement heap `spec` names
     /// ([`crate::heap_query::HeapSpec`]).
@@ -2737,7 +2766,7 @@ impl RateMapLayer {
 
 /// How the descriptor a rate map is compiled from is **built**.
 ///
-/// Metal's descriptor is an object with four ways to reach the same state, and a program that
+/// Metal's descriptor is an object with several ways to reach the same state, and a program that
 /// reaches it one way must get the map it would have got another way. The runtime has no descriptor
 /// object — its [`RateMapDescriptor`](metal2vulkan::bind::RateMapDescriptor) is a plain struct a
 /// consumer fills — so a form is a **Metal-side construction path** whose answer the runtime's one
@@ -2771,6 +2800,19 @@ pub enum RateMapForm {
     /// `layerCount` Metal answers 0 for. The runtime's side builds a descriptor of **no** layers,
     /// which is what the case claims the two are.
     Holed,
+    /// [`RateMapForm::ScreenSizeThenSetLayer`], its layers made by `initWithSampleCount:` and
+    /// their samples written through `horizontalSampleStorage` and `verticalSampleStorage`.
+    SampleStorage,
+    /// [`RateMapForm::ScreenSizeThenSetLayer`], its layers made by `initWithSampleCount:` and
+    /// their samples written by subscript through `horizontal` and `vertical`
+    /// (`MTLRasterizationRateSampleArray`).
+    SampleSubscripts,
+    /// [`RateMapForm::SampleStorage`], its layers made with more samples an axis than they keep
+    /// and cut to their own with `setSampleCount:`.
+    SampleCountSet,
+    /// A descriptor made at another screen size, given its own with `setScreenSize:`, then its
+    /// layers as [`RateMapForm::ScreenSizeThenSetLayer`]'s.
+    ScreenSizeSet,
 }
 
 impl RateMapForm {
@@ -2792,6 +2834,10 @@ impl RateMapForm {
             RateMapForm::ScreenSizeLayerCountLayers => "form-with-layer-count-and-layers",
             RateMapForm::LayersSubscript => "form-layers-subscript",
             RateMapForm::Holed => "form-holed-at-index-zero",
+            RateMapForm::SampleStorage => "form-samples-through-storage",
+            RateMapForm::SampleSubscripts => "form-samples-by-subscript",
+            RateMapForm::SampleCountSet => "form-sample-count-set",
+            RateMapForm::ScreenSizeSet => "form-screen-size-set",
         }
     }
 }
@@ -3357,6 +3403,27 @@ impl MeshReflectionSpec<'_> {
     }
 }
 
+/// The stage a [`MeshStep::Range`] binds for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshStage {
+    Object,
+    Mesh,
+}
+
+/// What a [`MeshStep::Range`] binds, one entry a slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeshSlots {
+    /// `setObjectBuffers:offsets:withRange:` or `setMeshBuffers:offsets:withRange:`.
+    Buffers(Vec<(Handle, u64)>),
+    /// `setObjectTextures:withRange:` or `setMeshTextures:withRange:`.
+    Textures(Vec<Handle>),
+    /// `setObjectSamplerStates:withRange:` or `setMeshSamplerStates:withRange:`.
+    Samplers(Vec<Handle>),
+    /// `setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:` or
+    /// `setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:`.
+    ClampedSamplers(Vec<(Handle, LodClamp)>),
+}
+
 /// One command a case encodes into a render pass.
 ///
 /// The stage and scope fields are the raw `MTLRenderStages` and `MTLBarrierScope` bits, so the
@@ -3409,6 +3476,13 @@ pub enum MeshStep {
         clamp: Option<LodClamp>,
         index: u32,
     },
+    /// One of the object or the mesh stage's setters that take a range of slots ([`MeshSlots`]),
+    /// from slot `first`.
+    Range {
+        stage: MeshStage,
+        first: u32,
+        slots: MeshSlots,
+    },
     /// `setDepthStencilState:` of a state from [`Side::depth_stencil_state`].
     DepthStencilState(Handle),
     /// `setDepthBias:slopeScale:clamp:`.
@@ -3460,6 +3534,20 @@ impl MeshStep {
             MeshStep::MeshTexture { .. } => "setMeshTexture",
             MeshStep::ObjectSampler { .. } => "setObjectSamplerState",
             MeshStep::MeshSampler { .. } => "setMeshSamplerState",
+            MeshStep::Range { stage, slots, .. } => match (stage, slots) {
+                (MeshStage::Object, MeshSlots::Buffers(_)) => "setObjectBuffers",
+                (MeshStage::Object, MeshSlots::Textures(_)) => "setObjectTextures",
+                (MeshStage::Object, MeshSlots::Samplers(_)) => "setObjectSamplerStates",
+                (MeshStage::Object, MeshSlots::ClampedSamplers(_)) => {
+                    "setObjectSamplerStatesWithLodClamps"
+                }
+                (MeshStage::Mesh, MeshSlots::Buffers(_)) => "setMeshBuffers",
+                (MeshStage::Mesh, MeshSlots::Textures(_)) => "setMeshTextures",
+                (MeshStage::Mesh, MeshSlots::Samplers(_)) => "setMeshSamplerStates",
+                (MeshStage::Mesh, MeshSlots::ClampedSamplers(_)) => {
+                    "setMeshSamplerStatesWithLodClamps"
+                }
+            },
             MeshStep::DepthStencilState(_) => "setDepthStencilState",
             MeshStep::DepthBias(_) => "setDepthBias",
             MeshStep::DrawThreadgroups { .. } => "drawMeshThreadgroups",

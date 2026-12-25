@@ -37,12 +37,14 @@
 
 pub mod alpha_coverage_pairs;
 pub mod alpha_to_one_formats;
+pub mod api_probes;
 pub mod argument_encoder_crossings;
 pub mod argument_encoders;
 pub mod astc_textures;
 pub mod attached_depth_reads;
 pub mod attribute_formats;
 pub mod attribute_strides;
+pub mod bicubic_samples;
 pub mod bicubic_texel_classes;
 pub mod binary_archives;
 pub mod blend_interactions;
@@ -55,6 +57,7 @@ pub mod border_swizzles;
 pub mod buffer_bind_off_alignment;
 pub mod buffer_blits;
 pub mod buffer_depth_samples;
+pub mod buffer_hand_overs;
 pub mod buffer_sibling_reads;
 pub mod buffer_tails;
 pub mod buffer_target_clears;
@@ -88,14 +91,17 @@ pub mod depth_resolve_pairs;
 pub mod depth_stencil_copies;
 pub mod depth_stencil_space;
 pub mod depth_texel_reads;
+pub mod descriptor_array_writes;
 pub mod device_queries;
 pub mod discard_hoist;
 pub mod draw_facts;
 pub mod draw_state_changes;
+pub mod drawn_textures;
 pub mod drawn_words;
 pub mod dynamic_libraries;
 pub mod edge_functions;
 pub mod empty_command_buffers;
+pub mod encoder_defaults;
 pub mod etc_textures;
 pub mod event_orders;
 pub mod extended_range_blends;
@@ -144,14 +150,18 @@ pub mod int_attributes;
 pub mod integer_color_outputs;
 pub mod integer_storage_writes;
 pub mod kernel_words;
+pub mod late_aspect_stores;
 pub mod layered_attachment_reads;
 pub mod layered_targets;
 pub mod level_sizes;
 pub mod library_facts;
 pub mod line_multisample_coverage;
 pub mod linked_functions;
+pub mod managed_draws;
+pub mod managed_first_bytes;
 pub mod managed_naming;
 pub mod math_routines;
+pub mod memory_probes;
 pub mod mesh_barriers;
 pub mod mesh_clip_distances;
 pub mod mesh_commands;
@@ -169,10 +179,12 @@ pub mod mesh_resources;
 pub mod mesh_simd_groups;
 pub mod nan_integer_conversions;
 pub mod nearest_positions;
+pub mod nil_texture_slots;
 pub mod norm_storage_writes;
 pub mod one_level_filters;
 pub mod opencl_arguments;
 pub mod opencl_functions;
+pub mod opencl_kernels;
 pub mod opencl_types;
 pub mod padded_blends;
 pub mod padded_plane_handles;
@@ -195,6 +207,8 @@ pub mod pixel_samplers;
 pub mod primitive_places;
 pub mod primitive_type_crossings;
 pub mod private_render_state;
+pub mod programs;
+pub mod pull_model_reads;
 pub mod pvrtc_cpu_order;
 pub mod pvrtc_rows;
 pub mod quad_helpers;
@@ -258,6 +272,7 @@ pub mod storage_alias_writes;
 pub mod surface_fills;
 pub mod surface_textures;
 pub mod swizzled_storage;
+pub mod target_views;
 pub mod tessellation_crossings;
 pub mod tessellation_rendered;
 pub mod tessellation_sweeps;
@@ -296,12 +311,15 @@ pub mod vertex_formats;
 pub mod vertex_offset_misaligned;
 pub mod vertex_step_rate;
 pub mod vertex_stride_binds;
+pub mod vertex_unread_attributes;
 pub mod viewport_cuts;
 pub mod viewport_maps;
 pub mod visibility;
+pub mod visibility_counts;
 pub mod visibility_fetches;
 pub mod visibility_targets;
 pub mod visible_tables;
+pub mod whole_copy_pairs;
 pub mod wide_int_attributes;
 pub mod wide_points;
 pub mod write_after_read;
@@ -343,6 +361,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(function_bindings::all()),
         boxed(opencl_arguments::all()),
         boxed(opencl_functions::all()),
+        boxed(opencl_kernels::all()),
         boxed(opencl_types::all()),
         boxed(function_facts::all()),
         boxed(library_facts::all()),
@@ -438,7 +457,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([mesh_lines::MeshLines]),
         boxed([mesh_depth_bias::MeshDepthBias]),
         boxed([mesh_point_sizes::MeshPointSizes]),
-        boxed([mesh_resources::MeshResources]),
+        boxed(mesh_resources::all()),
         boxed([mesh_simd_groups::MeshSimdGroups]),
         boxed([mesh_clip_distances::MeshClipDistances]),
         boxed([mesh_ids_and_indices::MeshIdsAndIndices]),
@@ -472,6 +491,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(blend_sweeps::all()),
         boxed(blend_interactions::all()),
         boxed(visibility::all()),
+        boxed(visibility_counts::all()),
         boxed(visibility_fetches::all()),
         boxed(visibility_targets::all()),
         boxed(textures::all()),
@@ -504,6 +524,8 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(linked_functions::all()),
         boxed([debug_info_library::DebugInfoLibrary]),
         boxed(queue_orders::all()),
+        boxed(memory_probes::all()),
+        boxed(api_probes::all()),
         attribute_strides::all(),
         vertex_attribute_strides::all(),
         vertex_stride_binds::all(),
@@ -534,7 +556,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
         command_buffer_facts::all(),
         command_buffer_errors::all(),
         empty_command_buffers::all(),
+        managed_first_bytes::all(),
         managed_naming::all(),
+        boxed(managed_draws::all()),
         tiled_textures::all(),
         fresh_contents::all(),
         sample_positions::all(),
@@ -544,6 +568,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(srgb_fetch::all()),
         boxed(shader_handles::all()),
         boxed(shader_words::all()),
+        boxed(programs::all()),
         boxed(shader_calls::all()),
         boxed(drawn_words::all()),
         boxed([drawn_words::PackedPipelines]),
@@ -584,6 +609,17 @@ pub fn all() -> Vec<Box<dyn Case>> {
         stencil_beside_depth_samples::all(),
         stencil_resolved_sample::all(),
         boxed([resolve_one_aspect::ResolveOneAspect]),
+        boxed([late_aspect_stores::LateAspectStores]),
+        boxed(pull_model_reads::all()),
+        boxed([whole_copy_pairs::WholeCopyPairs]),
+        boxed([vertex_unread_attributes::VertexUnreadAttributes]),
+        target_views::all(),
+        drawn_textures::all(),
+        bicubic_samples::all(),
+        encoder_defaults::all(),
+        buffer_hand_overs::all(),
+        boxed([nil_texture_slots::NilTextureSlots]),
+        boxed([descriptor_array_writes::DescriptorArrayWrites]),
         layered_targets::all(),
         pass_attachment_pairs::all(),
         pass_bound_pairs::all(),

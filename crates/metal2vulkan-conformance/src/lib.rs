@@ -43,9 +43,11 @@
 //! runs on its own thread and is answered within the wait bound, so no wait in a case can hang.
 
 pub mod allowance;
+pub mod api_probes;
 pub mod archives;
 pub mod argument_encoders;
 pub mod attribute_coding;
+pub mod authored_names;
 pub mod buffer_texture;
 pub mod case;
 pub mod cases;
@@ -77,6 +79,7 @@ pub mod library_facts;
 pub mod linked_runs;
 pub mod managed_naming;
 pub mod measured;
+pub mod memory_probes;
 pub mod mesh_descriptors;
 pub mod opencl_arguments;
 pub mod pass_descriptors;
