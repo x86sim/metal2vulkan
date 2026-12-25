@@ -2052,7 +2052,8 @@ fn a_partial_threadgroup_s_exchanges_borrow_the_words_of_the_whole_workgroup() {
 }
 
 /// The barriers around borrowed words stand under `1 < N` as the exchange's own do: a threadgroup
-/// of one thread executes the kernel's own two barriers alone, and answers its own sum.
+/// of one thread executes the kernel's own two barriers alone, beside the one after its threads
+/// write its threadgroup memory's zeros (`LocalPlan::zeroed_by_threads`), and answers its own sum.
 #[test]
 fn a_threadgroup_of_one_thread_borrows_words_without_a_barrier() {
     let bc = assemble_text("full-arena-one", metal2vulkan_devtools::FULL_ARENA);
@@ -2061,7 +2062,7 @@ fn a_threadgroup_of_one_thread_borrows_words_without_a_barrier() {
     let (_, words) = link_and_validate(&a, &profile).expect("valid");
     let (inside, outside) = super::engine_identity::barrier_guards(&spirv_dis(&words));
     assert!(inside > 0, "the exchanges' barriers");
-    assert_eq!(outside, 2, "the kernel's own barriers");
+    assert_eq!(outside, 3, "the kernel's own barriers and the zeros'");
     let (plan, module) = typed_module(&bc, "full_arena", &profile).expect("full arena");
     // No thread stored thread 1's words: they read the zero a threadgroup's memory starts at.
     let got = run_all(&plan, &module, [1, 1, 1], SubgroupSize::W8, None);

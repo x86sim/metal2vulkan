@@ -76,7 +76,14 @@ fn a_bound_handle_or_an_argument_buffers_is_one_heap_handle() {
                 stated,
                 "{what}"
             );
+            // Without `robustImageAccess2` (optional on x86Sim's floor) a read checks its coordinates.
+            let robust = (p.fields().enabled.features)
+                .contains(&crate::device::VkFeature::RobustImageAccess2);
             for name in once {
+                let name = match (*name, robust) {
+                    ("texture.read.heap", false) => "texture.read_clamped.heap",
+                    (name, _) => name,
+                };
                 let n: u32 = (a.strategies.entries.iter())
                     .filter(|(k, _)| k.starts_with(name))
                     .map(|(_, u)| u.uses)

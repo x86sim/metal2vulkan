@@ -44,15 +44,21 @@ fn held(words: &[u32]) -> Held {
     const SHIFT: u32 = 194;
     const EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
     const UMIN: u32 = 38;
+    const STORE: u32 = crate::spv::Op::Store as u32;
+    const NULL: u32 = crate::spv::Op::ConstantNull as u32;
     let mut defs: BTreeMap<u32, (u32, Vec<u32>)> = BTreeMap::new();
+    let mut stores: Vec<(u32, u32)> = Vec::new();
     let mut at = 5;
     while at < words.len() {
         let (n, code) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
         let w = &words[at..(at + n.max(1)).min(words.len())];
         let read = [
-            TRUE, FALSE, CONSTANT, VARIABLE, LOAD, BITCAST, IADD, LOGICAL_OR, SELECT, SHIFT,
+            TRUE, FALSE, CONSTANT, NULL, VARIABLE, LOAD, BITCAST, IADD, LOGICAL_OR, SELECT, SHIFT,
             EXT_INST,
         ];
+        if code == STORE && w.len() >= 3 {
+            stores.push((w[1], w[2]));
+        }
         if (read.contains(&code) || CHAINS.contains(&code)) && w.len() >= 3 {
             defs.insert(w[2], (code, w[3..].to_vec()));
         }
@@ -86,14 +92,24 @@ fn held(words: &[u32]) -> Held {
         }
         false
     };
-    // The program's threadgroup memory: `Workgroup` variables with an initializer.
+    // The program's threadgroup memory: `Workgroup` variables, with a null initializer or, where a
+    // kernel's threads write its zeros (`LocalPlan::zeroed_by_threads`), none.
     let roots: BTreeSet<u32> = (defs.iter())
-        .filter(|(_, (c, ops))| *c == VARIABLE && ops.len() == 2 && ops[0] == 4)
+        .filter(|(_, (c, ops))| *c == VARIABLE && !ops.is_empty() && ops[0] == 4)
         .map(|(id, _)| *id)
         .collect();
+    // The chains the threads' zeros go through: every store through each is of a zero constant.
+    let zero = |v: u32| matches!(def(v), Some((NULL, _)) | Some((CONSTANT, [0])));
+    let zeroing = |id: u32| {
+        let through: Vec<u32> = (stores.iter())
+            .filter(|(p, _)| *p == id)
+            .map(|s| s.1)
+            .collect();
+        !through.is_empty() && through.into_iter().all(zero)
+    };
     let into: BTreeMap<u32, &[u32]> = (defs.iter())
-        .filter(|(_, (c, ops))| {
-            CHAINS.contains(c) && ops.first().is_some_and(|b| roots.contains(b))
+        .filter(|(id, (c, ops))| {
+            CHAINS.contains(c) && ops.first().is_some_and(|b| roots.contains(b)) && !zeroing(**id)
         })
         .map(|(id, (_, ops))| (*id, &ops[1..]))
         .collect();

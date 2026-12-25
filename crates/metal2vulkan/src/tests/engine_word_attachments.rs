@@ -221,9 +221,11 @@ fn each_committed_profile_holds_its_formats_as_words() {
     let held = |stem: &str| -> &[PixelFormat] {
         match stem {
             "amd-780m-hawkpoint-radv" | "amd-780m-radv" | "amd-rdna2-apu-radv" => &[],
-            "gate-lavapipe" | "gate-lavapipe-x86_64" | "lavapipe" | "runtime-floor" => {
-                &[RGB9E5Float]
-            }
+            "gate-lavapipe"
+            | "gate-lavapipe-x86_64"
+            | "lavapipe"
+            | "runtime-floor"
+            | "runtime-typical" => &[RGB9E5Float],
             "intel-arl-anv"
             | "intel-irisxe-anv"
             | "intel-irisxe-rplp-anv"

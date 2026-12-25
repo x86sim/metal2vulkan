@@ -4493,8 +4493,9 @@ fn a_storage_choice_reads_its_alias_from_the_run_and_a_declared_own_format_is_re
 /// enforce Metal's nil/unowned/freed resource contract even when real 1x1 stand-in descriptors
 /// occupy unowned array elements:
 /// - nil (index 0), unowned non-zero indices, and freed (previously owned, bit cleared) indices
-///   return 0 for size queries (not 1 from the 1x1 stand-in) and 0 for reads/atomics (not the
-///   stand-in's texels), and discard writes/atomics without mutating the stand-in image;
+///   return 0 for size queries (not 1 from the 1x1 stand-in, nor the size word the runtime pushes,
+///   `PushField::TextureSize`) and 0 for reads/atomics (not the stand-in's texels), and discard
+///   writes/atomics without mutating the stand-in image;
 /// - owned indices (bit set) read, query, write and atomically update normally;
 /// - on a device with native `nullDescriptor` (`lavapipe`), binding 7 is omitted completely.
 #[test]
@@ -4597,6 +4598,21 @@ fn occupancy_guards_nil_unowned_and_freed_slots_without_null_descriptor() {
                     }
                     PushField::ZeroAddress => {
                         push[o..o + 8].copy_from_slice(&ZERO_UNMAPPED.to_le_bytes());
+                    }
+                    // The runtime's word of the image the slot names (`Tables::texture_size`):
+                    // element 3 is 4x2 sampled and 5x2 storage, the others 1x1, and nil or an ID
+                    // past them names none. The guard answers 0 for a slot not owned.
+                    PushField::TextureSize(s) => {
+                        let (index, side) = match s.index {
+                            0 => (src_idx, 4u32),
+                            _ => (dst_idx, 5),
+                        };
+                        let size: u32 = match index {
+                            1..=2 => 1 | 1 << 16,
+                            3 => side | 2 << 16,
+                            _ => 0,
+                        };
+                        push[o..o + 4].copy_from_slice(&size.to_le_bytes());
                     }
                     other => panic!("unexpected field {other:?}"),
                 }

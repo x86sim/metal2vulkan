@@ -1346,7 +1346,7 @@ fn a_render_pipelines_stage_inputs_are_its_keys_without_a_plan_of_the_vertex_fun
     let (budget, variant) = (Budget::standard(), crate::cache::VariantKey::new());
     for (stem, dev) in [
         ("moltenvk-m3", device("moltenvk-m3")),
-        ("runtime-floor", device("runtime-floor")),
+        ("runtime-typical", device("runtime-typical")),
     ] {
         let keyed = |d: &RenderPipelineDescriptor| {
             let entries = StageEntries::new();

@@ -2377,9 +2377,14 @@ fn bgr10_xr_decoded_blends_read_only_the_destination_they_use() {
                         input,
                         samples,
                     );
+                    // Without rasterization order x86Sim reads the destination in place (iDroid's
+                    // restarted fetch, for Dozen): it asks for the colour's input attachment where
+                    // upstream refuses.
                     if read && !feedback && !ordered {
                         assert!(
-                            matches!(made, Err(Error::Unsupported(u)) if u.feature == Feature::FramebufferFetch)
+                            matches!(made, Err(Error::NeedsInput(_))),
+                            "{}",
+                            made.err().map(|e| e.to_string()).unwrap_or_default()
                         );
                         continue;
                     }

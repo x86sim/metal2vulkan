@@ -679,6 +679,7 @@ fn a_fetched_two_plane_attachment_reads_its_alpha_plane_through_input_attachment
     let mut inputs = fetch_inputs(&attachments, &p);
     inputs.input_attachments =
         crate::pipeline::color_writes::input_attachments(&attachments, false, &p);
+    crate::pipeline::color_writes::add_plane_inputs(&mut inputs);
     assert!(
         inputs.input_attachments.contains_key(&0) && inputs.input_attachments.contains_key(&3),
         "{stem}: expected input attachments 0 and 3, got {:?}",
@@ -713,6 +714,8 @@ fn a_fetched_two_plane_attachment_reads_its_alpha_plane_through_input_attachment
     four.push(attachments[2]);
     let mut past = fetch_inputs(&four, &p);
     past.input_attachments = crate::pipeline::color_writes::input_attachments(&four, false, &p);
+    crate::pipeline::color_writes::add_plane_inputs(&mut past);
+    assert!(!past.input_attachments.contains_key(&0));
     assert!(!past.input_attachments.contains_key(&4));
     needs_loop(&past);
     let a = compile_with(&blend, "exf_fetch_blend", &p, &inputs)
