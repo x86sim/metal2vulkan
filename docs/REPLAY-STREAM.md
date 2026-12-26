@@ -453,7 +453,9 @@ and the (name id, value) answer pairs.
     sets its own properties: `visibilityResultBuffer`, `visibilityResultType`,
     `renderTargetArrayLength`, `renderTargetWidth`, `renderTargetHeight`,
     `defaultRasterSampleCount`, `defaultColorSampleCount`, `rasterizationRateMap`,
-    `imageblockSampleLength`, `threadgroupMemoryLength`, `tileWidth`, `tileHeight`.
+    `imageblockSampleLength`, `threadgroupMemoryLength`, `tileWidth`, `tileHeight`,
+    `openGlModeEnabled` (Apple's; a bool, of which only `true` is written: a pass without it is not
+    in OpenGL mode).
     `m2v.setColorAttachment` (`[index, map]`), `m2v.setDepthAttachment` (`[map]`) and
     `m2v.setStencilAttachment` (`[map]`) set that attachment's: `texture`, `resolveTexture`,
     `level`, `slice`, `depthPlane`, `resolveLevel`, `resolveSlice`, `resolveDepthPlane`,
@@ -724,7 +726,7 @@ contract (below) where the surface is made, and each check matches where the sta
   the buffer's bytes are in, the rest being over a Managed buffer's device copy. Each frame's
   `rendering_interrupts` counts the renderings a render encoder ended and began again inside itself
   (`Metrics::rendering_interrupts`), its `early_passes_vertex_texture`, `early_passes_vertex_write`,
-  `early_passes_vertex_address`, `early_passes_execution`, `early_passes_visibility` and
+  `early_passes_vertex_address`, `early_passes_execution` and
   `early_passes_remembered` the passes that waited with every stage from their start, by cause
   (`Metrics::early_passes_vertex_texture`), its `renderings_before_first_draw` those ended before the
   encoder's first draw, and its `renderings_not_begun` the render encoders that began none (no draw,
@@ -895,8 +897,7 @@ contract (below) where the surface is made, and each check matches where the sta
     off a multiple of 8, or one the encoder took before), whose mode stays as it was
     (`skipped_render_commands`, and a line for each gap, or `Refused(KIND)` for each kind of
     refusal, with its first frame and call);
-  - blit commands that name a skipped object (`skipped_blits`), and by kind:
-    `synchronizeTexture:slice:level:` (`skipped_texture_syncs`), and the pieces of a copy from
+  - blit commands that name a skipped object (`skipped_blits`), and the pieces of a copy from
     the guest's RAM that are not whole 4-byte words at a 4-byte offset, into a buffer with no
     mapping (`skipped_guest_ram_writes`). `optimizeContentsForGPUAccess:`, a layout hint, plays
     as nothing, and `generateMipmapsForTexture:` as the runtime's `generate_mipmaps`.

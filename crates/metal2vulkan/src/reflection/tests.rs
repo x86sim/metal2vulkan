@@ -4,6 +4,7 @@
 //! on an M3 Max and an M4), rendered in the probe's format.
 
 mod encoder;
+mod self_pointing;
 
 use std::collections::BTreeMap;
 
@@ -13,7 +14,7 @@ use super::{
     FunctionReflection, PointerType, RenderPipelineReflection, StructType, TextureReferenceType,
 };
 use crate::budget::Budget;
-use crate::error::{Cause, DescriptorError, DiagName, Error, Feature, Needs, TessellationCause};
+use crate::error::{DescriptorError, DiagName, Error, Feature, RuntimeInput};
 use crate::library::{FunctionConstantValue, FunctionConstantValues, Library};
 use crate::metal::{
     AttributeFormat, DataType, PixelFormat, StepFunction, TextureType, VertexFormat,
@@ -197,11 +198,13 @@ fn binding(b: &Binding) -> String {
         p.push(format!("bufferDataType={}", x.buffer_data_type().as_raw()));
         p.push(format!(
             "bufferStructType={}",
-            x.buffer_struct_type().map_or("nil".to_owned(), structure)
+            x.buffer_struct_type()
+                .map_or("nil".to_owned(), |s| structure(&s))
         ));
         p.push(format!(
             "bufferPointerType={}",
-            x.buffer_pointer_type().map_or("nil".to_owned(), pointer)
+            x.buffer_pointer_type()
+                .map_or("nil".to_owned(), |q| pointer(&q))
         ));
     }
     if let Some(x) = b.texture() {
@@ -241,10 +244,9 @@ fn ns(v: u64) -> i64 {
     i64::from_ne_bytes(v.to_ne_bytes())
 }
 
-fn structure(s: &StructType) -> String {
+fn structure(s: &StructType<'_>) -> String {
     let members: Vec<String> = s
         .members()
-        .iter()
         .map(|m| {
             let mut p = vec![
                 format!("name={}", m.name()),
@@ -253,16 +255,16 @@ fn structure(s: &StructType) -> String {
                 format!("argumentIndex={}", m.argument_index()),
             ];
             if let Some(s) = m.struct_type() {
-                p.push(format!("struct={}", structure(s)));
+                p.push(format!("struct={}", structure(&s)));
             }
             if let Some(a) = m.array_type() {
-                p.push(format!("array={}", array(a)));
+                p.push(format!("array={}", array(&a)));
             }
             if let Some(t) = m.texture_reference_type() {
                 p.push(format!("texref={}", texref(t)));
             }
             if let Some(q) = m.pointer_type() {
-                p.push(format!("pointer={}", pointer(q)));
+                p.push(format!("pointer={}", pointer(&q)));
             }
             format!("({})", p.join(" "))
         })
@@ -270,7 +272,7 @@ fn structure(s: &StructType) -> String {
     format!("{{{}}}", members.join(","))
 }
 
-fn array(a: &ArrayType) -> String {
+fn array(a: &ArrayType<'_>) -> String {
     let mut p = vec![
         format!("elementType={}", a.element_type().as_raw()),
         format!("length={}", a.array_length()),
@@ -278,16 +280,16 @@ fn array(a: &ArrayType) -> String {
         format!("argumentIndexStride={}", a.argument_index_stride()),
     ];
     if let Some(s) = a.element_struct_type() {
-        p.push(format!("struct={}", structure(s)));
+        p.push(format!("struct={}", structure(&s)));
     }
     if let Some(e) = a.element_array_type() {
-        p.push(format!("array={}", array(e)));
+        p.push(format!("array={}", array(&e)));
     }
     if let Some(t) = a.element_texture_reference_type() {
         p.push(format!("texref={}", texref(t)));
     }
     if let Some(q) = a.element_pointer_type() {
-        p.push(format!("pointer={}", pointer(q)));
+        p.push(format!("pointer={}", pointer(&q)));
     }
     format!("[{}]", p.join(" "))
 }
@@ -302,7 +304,7 @@ fn texref(t: &TextureReferenceType) -> String {
     )
 }
 
-fn pointer(q: &PointerType) -> String {
+fn pointer(q: &PointerType<'_>) -> String {
     let mut p = vec![
         format!("elementType={}", q.element_type().as_raw()),
         format!("access={}", q.access().as_raw()),
@@ -311,10 +313,10 @@ fn pointer(q: &PointerType) -> String {
         format!("argumentBuffer={}", q.element_is_argument_buffer()),
     ];
     if let Some(s) = q.element_struct_type() {
-        p.push(format!("struct={}", structure(s)));
+        p.push(format!("struct={}", structure(&s)));
     }
     if let Some(a) = q.element_array_type() {
-        p.push(format!("array={}", array(a)));
+        p.push(format!("array={}", array(&a)));
     }
     format!("*<{}>", p.join(" "))
 }
@@ -430,6 +432,50 @@ fn a_metallib_function_answers_with_its_reflection_tag_only() {
     let untagged = make(&[]);
     assert_eq!(reflect(&untagged, "reflection_tables"), None);
     assert_eq!(reflect(&untagged, "reflection_visible"), None);
+}
+
+/// A visible and an intersection function answer their user annotation and no bindings, from a
+/// module and from a tagged metallib alike (Metal's answers: the conformance case
+/// `reflection-linked-functions`).
+#[test]
+fn a_linked_function_answers_its_annotation_alone() {
+    let bc = fixture("linked_annotations");
+    let module = Library::from_air(&bc).expect("a module of linked functions");
+    let functions = [
+        (
+            "reflection_annotated_visible",
+            4,
+            Some("visible annotation"),
+        ),
+        ("reflection_unannotated_visible", 4, None),
+        (
+            "reflection_annotated_intersection",
+            6,
+            Some("intersection annotation"),
+        ),
+        ("reflection_unannotated_intersection", 6, None),
+    ];
+    let metallib = Library::parse(&metallib(&functions.map(|(name, type_code, _)| {
+        MtlbFunction {
+            name,
+            type_code,
+            bitcode: wrap(&bc),
+            constants: vec![],
+            public: vec![],
+            tags: vec![(*b"RFLT", 0u64.to_le_bytes().to_vec())],
+        }
+    })))
+    .expect("metallib");
+    for (library, what) in [(&module, "module"), (&metallib, "metallib")] {
+        for (name, _, annotation) in functions {
+            let r = (library.function(name).expect("function"))
+                .reflection(&Budget::standard())
+                .unwrap_or_else(|e| panic!("{what}: {name}: {e:?}"))
+                .expect("an answer");
+            assert_eq!(r.user_annotation(), annotation, "{what}: {name}");
+            assert!(r.bindings().is_empty(), "{what}: {name}");
+        }
+    }
 }
 
 /// An argument of a type the MSL type grammar does not cover is refused, naming the type, never
@@ -1745,8 +1791,7 @@ fn module_function_properties_match_metal() {
 
 /// A raw module's post-tessellation function whose patch states no count (`[[patch(quad)]]`,
 /// `patch_any`, `types_quad_any` word for word) answers its metallib's properties from its AIR: a
-/// quad patch of no count. Its compile refuses `Tessellation` `NotImplemented`: the control stage
-/// compiles each patch's count in, and no pipeline is keyed on the draw's.
+/// quad patch of no count, whose compile asks for the vertex descriptor.
 #[test]
 fn a_module_patch_without_a_count_answers_as_its_metallib() {
     let bc = fixture("patch_any");
@@ -1764,20 +1809,15 @@ fn a_module_patch_without_a_count_answers_as_its_metallib() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert_eq!(constants, ["functionConstants count=0"]);
     assert!(f.function_constants_dictionary().expect("none").is_empty());
+    // Its control points are the vertex descriptor's to place, as any patch's.
     let device = lavapipe();
-    match device.compile_function(
+    let compiled = device.compile_function(
         &FunctionDescriptor::new(f),
         &crate::pipeline::LoweringInputs::new(),
         &Budget::standard(),
-    ) {
-        Err(Error::Unsupported(u)) => assert_eq!(
-            (u.feature, u.needs, u.cause),
-            (
-                Feature::Tessellation,
-                Needs::NotImplemented,
-                Some(Cause::Tessellation(TessellationCause::UncountedPatch))
-            )
-        ),
+    );
+    match compiled {
+        Err(Error::NeedsInput(RuntimeInput::VertexDescriptor { .. })) => {}
         other => panic!("{:?}", other.map(|_| ())),
     }
 }

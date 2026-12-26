@@ -725,7 +725,7 @@ fn plain_keys(
     ptr: Value,
     m: &mut Meter,
 ) -> Result<Option<Vec<LoadKey>>, Error> {
-    let Some(Repr::BufPtr { roots, wide }) = mp.repr(ptr) else {
+    let Some(Repr::BufPtr { roots, .. }) = mp.repr(ptr) else {
         return Ok(None);
     };
     let plain = |param: u32| {
@@ -740,9 +740,6 @@ fn plain_keys(
         .any(|root| matches!(root, Root::Param(param) if plain(*param)))
     {
         return Ok(None);
-    }
-    if wide {
-        return Err(refused(Abc::PointerRoots));
     }
     let mut params = Vec::with_capacity(roots.len());
     for root in roots {
@@ -980,11 +977,11 @@ fn within(
     depth: u64,
 ) -> Result<Vec<Within>, Error> {
     use crate::air::abi::{IndirectArg, MemberKind};
-    let Some(Repr::BufPtr { roots, wide }) = mp.repr(ptr) else {
+    let Some(Repr::BufPtr { roots, .. }) = mp.repr(ptr) else {
         return Err(refused(Abc::PointerRoots));
     };
-    match (mp.roots(roots), wide) {
-        ([Root::Dynamic], _) if depth < crate::budget::LAYOUT_NESTING => {
+    match mp.roots(roots) {
+        [Root::Dynamic] if depth < crate::budget::LAYOUT_NESTING => {
             let (from, from_align, offsets) = nested_address(e, &mp.layouts, body, ptr)
                 .ok_or_else(|| refused(Abc::NestedAddress))?;
             let outer = one(located(e, mp, body, from, from_align, depth + 1)?)?;
@@ -1007,10 +1004,19 @@ fn within(
                 offsets,
             }])
         }
+        // An address loaded from memory beside another root: no member is known.
+        roots if roots.len() > 1 && roots.contains(&Root::Dynamic) => {
+            Err(refused(Abc::PointerRoots))
+        }
         // Each parameter's slot, with the null root beside them or not (a select of a gated-off
         // argument buffer's member's address and a present one's, or of two present ones'): the
         // members of each slot are the members a load may read there.
-        (roots, false) => {
+        //
+        // A parameter whose address the function merges elsewhere with one loaded from memory (a
+        // `select` of an argument buffer's member's address and one of a buffer that member points
+        // to) is a device address in every pointer (`Repr::BufPtr`'s `wide`): the members are the
+        // same.
+        roots => {
             let offsets = match (mp.offset(ptr), mp.strided(ptr)) {
                 (Some(OffsetRange::Span { lo, hi }), _) => Offsets::Span { lo, hi },
                 (_, Some((base, strides))) => Offsets::Strided { base, strides },
@@ -1044,8 +1050,6 @@ fn within(
             }
             Ok(candidates)
         }
-        // A wide pointer.
-        _ => Err(refused(Abc::PointerRoots)),
     }
 }
 
@@ -1313,6 +1317,26 @@ impl HeapGroups {
     /// The group of the heap handle instruction `at` defines.
     pub fn group(&self, at: InstId) -> Option<u32> {
         self.group.get(&at).copied()
+    }
+
+    /// The heap array access of the texture whose resource ID load `at` of `body` reads: as a
+    /// handle, or as an integer an `inttoptr` makes one of ([`member_load`]).
+    pub fn loaded(&self, body: &Body, at: InstId) -> Option<ImageAccess> {
+        let made = |id: InstId| {
+            matches!(
+                body.insts.get(id).map(|inst| &inst.kind),
+                Some(InstKind::Cast {
+                    op: crate::air::ir::CastOp::IntToPtr,
+                    v: Value::Inst(l),
+                }) if *l == at
+            )
+        };
+        let group = self.group(at).or_else(|| {
+            (self.group.iter())
+                .find(|(id, _)| made(**id))
+                .map(|(_, group)| *group)
+        })?;
+        self.access(group)
     }
 
     /// The heap array access of group `g`.

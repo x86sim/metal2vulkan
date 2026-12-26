@@ -11,6 +11,8 @@ mod argument_sampling;
 mod argument_tier;
 mod arrays;
 mod astc;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod aside;
 mod attached_depth_reads;
 mod attachment_views;
 mod away_ranges;
@@ -55,6 +57,8 @@ mod cube_views;
 mod d3d11;
 mod d3d11_reads;
 mod deep_threadgroups;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod depth_copies;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_planes;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -109,6 +113,8 @@ mod function_tables;
 mod gpu_span;
 mod half_fma;
 mod half_simd_reductions;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod handler_lines;
 mod hazard;
 mod heap;
 mod heap_alias;
@@ -252,6 +258,8 @@ mod quad_control;
 mod query_only_textures;
 mod queue_stage_barriers;
 mod raster;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod reached_end;
 mod read_write_tier;
 mod readback;
 pub(crate) mod real_size;

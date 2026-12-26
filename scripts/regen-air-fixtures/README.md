@@ -12,7 +12,8 @@ constant-space reads that decide a kernel's uniform views, `repeated_frames/` th
 runtime's device tests draw over and over, `layer_reads/` the draws into one layer of a target that
 read another, `mesh_memory/` the mesh function whose outputs fill the device's output memory,
 `rows/` the textures that may be rows
-of their buffers and the uses that keep a texture its image, and `debug_info/` one source compiled
+of their buffers and the uses that keep a texture its image, `forms/` the forms of shader text only
+the conformance suite runs, and `debug_info/` one source compiled
 with and without full debug info, which the translator's fixture sweeps do not read.
 
 | Output | Produced by | Committed |
@@ -40,7 +41,11 @@ compiles. It compiles with the compiler's default fast math unless it has the li
 `air.compile.fast_math_disable`, the plain MSL names reach the precise `air` symbols, and no float
 operation carries a fast-math flag, so a lane whose input is a NaN, an infinity, or a signed zero
 asks a defined question (under `nnan` or `ninf` such an operand or result is poison, and under
-`nsz` either zero is correct). No other value is accepted. It compiles without debug info unless it
+`nsz` either zero is correct). No other value is accepted. It compiles with the compiler's default
+optimization unless it has the line `// metal-optimize: off`, which passes `-O0` and
+`-Xclang -disable-O0-optnone` to both compiles: every local of the source is then an `alloca`, each
+read and write of one is a load or a store, and no function is marked `optnone`, so what compiles
+the module may still optimize it. No other value is accepted. It compiles without debug info unless it
 has the line `// metal-debug-info: full`, which passes `-g` to both compiles: the module then
 describes the source's functions, types and locals, with calls to LLVM's debug markers
 (`llvm.dbg.*`) whose operands are metadata. Debug info records three host paths, and flags that go

@@ -53,11 +53,8 @@ fn the_threads_that_may_compile_have_the_compile_stack() {
     let handlers = (device.split_once("fn spawn(name"))
         .and_then(|(_, rest)| rest.split_once("start(builder"))
         .expect("a runtime thread's start");
-    assert!(handlers
-        .0
-        .contains("let hands_on = role == Role::Submit || role.completes();"));
-    assert!(handlers.0.contains("if hands_on {"));
-    assert!(handlers.0.contains("stack_size(COMPILE_STACK)"));
+    let stacked = (handlers.0.split_once("if role.completes() {")).expect("the handlers' threads");
+    assert!(stacked.1.contains("stack_size(COMPILE_STACK)"));
 }
 
 /// A buffer's, a texture's and a sampler state's handle is two words, the object and the device,
@@ -717,6 +714,10 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         // The list restart's, likewise.
         if device.core().capabilities.primitive_restart_in_lists {
             expected.extend(floor::LIST_RESTART_EXTENSIONS);
+        }
+        // The depth clip control's, likewise.
+        if device.core().capabilities.depth_clip_control {
+            expected.extend(floor::DEPTH_CLIP_CONTROL_EXTENSIONS);
         }
         // Unified image layouts', where the device reports its feature.
         if unified {

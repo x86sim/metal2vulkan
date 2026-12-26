@@ -71,9 +71,9 @@ pub(crate) mod on_device {
         Block, Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandBuffer,
         CommandQueue, ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType, Error,
         Event, FunctionDescriptor, HeapRange, IndexClass, Library, LoadAction, MemoryClass,
-        PixelFormat, PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor,
-        Resource, ResourceUsage, ScissorRect, StageSource, StorageMode, StoreAction, Texture,
-        TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        PixelFormat, PrimitiveType, Refusal, Region, RenderPassDescriptor,
+        RenderPipelineDescriptor, Resource, ResourceUsage, ScissorRect, StageSource, StorageMode,
+        StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
     use metal2vulkan_devtools::opencl_arguments::{arguments, module, THREADS};
     use metal2vulkan_devtools::{engine_dir, fixtures_dir, llvm_assemble_text};
@@ -1191,7 +1191,8 @@ pub(crate) mod on_device {
     /// its own cost, over 20 frames each held by an event: a frame that samples the texture copies
     /// nothing, as does one that writes another Managed buffer beside it; one that writes the
     /// buffer whole and then samples the texture takes one copy, in one command buffer or in two
-    /// that go together, with no submission more for it.
+    /// that go together, with no submission more for it. The two are untimed, on a queue of their own:
+    /// a queue sends timed ones one by one where each runs long, which a device's load decides.
     #[test]
     fn every_device_takes_a_managed_buffer_s_write_into_the_texture_over_it_once_a_frame() {
         let sampling = draw::descriptor(
@@ -1255,15 +1256,21 @@ pub(crate) mod on_device {
                 for _ in 0..FRAMES {
                     value += 1;
                     let byte = value as u8 | 0x80;
-                    let mut cb = queue.command_buffer().expect("a command buffer");
+                    let split = program.ends_with("the next command buffer");
+                    let pair = split.then(|| device.new_command_queue(2).expect("a queue"));
+                    let command_buffer = || match &pair {
+                        Some(pair) => pair.untimed_command_buffer(),
+                        None => queue.command_buffer(),
+                    };
+                    let mut cb = command_buffer().expect("a command buffer");
                     ok(cb.encode_wait_for_event(event.as_event(), value));
                     match program {
                         "samples alone" => {}
                         "writes another buffer and samples" => fill_with(&cb, &other, byte),
                         _ => fill_with(&cb, &buffer, byte),
                     }
-                    if program.ends_with("the next command buffer") {
-                        let next = queue.command_buffer().expect("a command buffer");
+                    if split {
+                        let next = command_buffer().expect("a command buffer");
                         ok(cb.commit());
                         cb = next;
                     }
@@ -1283,10 +1290,8 @@ pub(crate) mod on_device {
                     end.barriers - start.barriers,
                     end.passes - start.passes,
                 );
-                // A group goes before its second command buffer now and then, where the first's
-                // GPU run is not known yet or a long one: fewer than one frame in two.
-                let most = *alone.get_or_insert(submissions) + FRAMES / 2;
-                if (took, submissions < most, right) != (copied * FRAMES, true, true) {
+                let alike = *alone.get_or_insert(submissions) == submissions;
+                if (took, alike, right) != (copied * FRAMES, true, true) {
                     wrong.push((program, took, submissions, right));
                 }
             }
@@ -2214,7 +2219,8 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
     /// `didModifyRange:`, which the writer's commit copies in ahead of its commands. The writer is
     /// a blit with the synchronize in the same encoder, or a kernel in one command buffer with the
     /// synchronize in the next, as a program that writes and then reads back does; what is
-    /// synchronized is the texture or its buffer. The texture's synchronize copies its own bytes
+    /// synchronized is the texture or its buffer, the texture by its one slice and level in the
+    /// blit's encoder, where a slice or a level it lacks is refused. The texture's synchronize copies its own bytes
     /// alone: after the kernel, the consumer's bytes past its last texel, written by the host once
     /// the kernel completed and not announced, stay as the host wrote them. The buffer's copies
     /// the whole device copy: the bytes around the texels are those the copy-in took.
@@ -2283,7 +2289,22 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
                                 let size = [WIDTH, HEIGHT, 1];
                                 (encoder.copy_from_texture(&source, at, size, &texture, at))
                                     .expect("a copy");
-                                (encoder.synchronize_resource(resource)).expect("a synchronize");
+                                match of_texture {
+                                    true => encoder.synchronize_texture(&texture, 0, 0),
+                                    false => encoder.synchronize_resource(resource),
+                                }
+                                .expect("a synchronize");
+                                for (slice, level) in [(1, 0), (0, 1)] {
+                                    let refused =
+                                        encoder.synchronize_texture(&texture, slice, level);
+                                    assert!(
+                                        matches!(
+                                            refused,
+                                            Err(Error::Refused(Refusal::TextureRegion { .. }))
+                                        ),
+                                        "{what}: slice {slice}, level {level}: {refused:?}"
+                                    );
+                                }
                                 encoder.end_encoding();
                             });
                             texels(0x6B)

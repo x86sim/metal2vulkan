@@ -286,7 +286,9 @@ def sdk_keyed(leg: metal_leg.Leg, index, api: metal_leg.Api):
             continue
         found = sdk_item(index, api, call.receiver or call.item[0], call.item[1])
         if found is None:
-            unlisted.append(call.item)
+            # A selector the crate binds nowhere and the map does not list is an SPI.
+            if api.receivers(call.rust):
+                unlisted.append(call.item)
         else:
             keyed[id(call)] = found
     return keyed, sorted(set(unlisted))
@@ -507,7 +509,9 @@ def recordings(families: dict[str, dict]) -> list[dict]:
 
     A case's name is a literal of its own module, so the recording and the code it came from are
     joined by the name itself rather than by a table saying which is which. The `programs` family's
-    names are the first column of its list, `programs.tsv`.
+    names are the first column of its list, `programs.tsv`, and the `fixture_programs` and
+    `fixture_draws` families' the `case` of theirs, `fixture-kernels.jsonl` and
+    `fixture-draws.jsonl`.
     """
     # The literals of each module, read from the source as written: a case's name is a string, and
     # the blanking the rest of this derivation needs would take exactly the thing being looked up.
@@ -518,6 +522,13 @@ def recordings(families: dict[str, dict]) -> list[dict]:
     if "programs" in literals:
         rows = [line.split("\t") for line in (SUITE / "programs.tsv").read_text().splitlines()]
         literals["programs"] |= {row[0] for row in rows if row[-1] == "runs"}
+    for module, name in (
+        ("fixture_programs", "fixture-kernels.jsonl"),
+        ("fixture_draws", "fixture-draws.jsonl"),
+    ):
+        if module in literals:
+            lines = (SUITE / name).read_text().splitlines()
+            literals[module] |= {json.loads(line)["case"] for line in lines}
     refused = refusals(LEDGER.read_text())
     out = []
     for path in sorted((SUITE / "recordings").glob("*.json")):
@@ -647,7 +658,10 @@ def inventory():
             "bug in metal_leg.py rather than a Metal call:\n"
             + "\n".join(f"  {f}::{fn} sent {rust} to {ty}" for f, fn, rust, ty in sorted(set(leg.mistyped)))
         )
+    keyed, unlisted = sdk_keyed(leg, index, api)
     listed = {row["name"] for row in rows if row["status"] == "I"}
+    credited = {(call.file, call.function, call.rust) for call in leg.calls if id(call) in keyed}
+    leg.private = [site for site in leg.private if site[:3] not in credited]
     hidden = sorted({sel for _, _, _, sel in leg.private if sel in listed})
     if hidden:
         raise SystemExit(
@@ -656,7 +670,6 @@ def inventory():
             "Give the receiver a type the crate binds, or the map's row a container this can "
             "resolve:\n" + "\n".join(f"  {sel}" for sel in hidden)
         )
-    keyed, unlisted = sdk_keyed(leg, index, api)
     selves = self_named(rows)
     frees = free_functions(rows)
     messaged = messaged_rows(leg, api, selves)
@@ -706,7 +719,8 @@ def inventory():
         "selves": selves,
         "frees": frees,
         "messaged": messaged,
-        "unbound": unbound(rows, index, api),
+        # One the suite sends by hand all the same is reached.
+        "unbound": [key for key in unbound(rows, index, api) if key not in called],
         "unlisted": unlisted,
         "field_facts": field_facts(families),
         # The second axis. A module no answer of which Metal ran puts no value to Metal, which is the
@@ -819,13 +833,12 @@ def write_option_space(w, space) -> None:
         "code, not by this derivation, so the unknown is not small on the evidence."
     )
     w(
-        f"- **A value the suite reaches through a shared item rather than a spelling** — the "
-        "vocabulary read above is of enums, and a value a case reaches by naming a shared "
-        "**constant** or **function** is attributed to no case: `heap_facts` and `resource_facts` "
-        "sweep `MTLPurgeableState` through `heap_query`'s `purgeable_pairs()` and "
-        "`MTLCPUCacheMode` through its `CACHE_MODES`, and both read as *shared only* below. "
-        "Following a name to the item it imports is a resolution of the suite's text and not a "
-        "spelling of a value, so the two are kept apart and this one is not read."
+        "- **A value the suite reaches through a shared function that chooses.** The suite's own "
+        "enums are read, and so are its **tables**: a shared constant, or a function of no "
+        "argument, whose text names values (`heap_query`'s `CACHE_MODES` and `purgeable_pairs()`), "
+        "which a case that names it puts to Metal whole. A shared function that takes an argument "
+        "chooses among the values it names, so no case is credited with one, and such a value "
+        "reads as *shared only* below."
     )
     w(
         "- **A value a case states as a raw ordinal.** A case may hand the Metal leg an enum's "

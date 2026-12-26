@@ -304,9 +304,8 @@ impl Block {
     /// nothing and waits for nothing. Nothing for a block whose writes are not announced, whose
     /// textures take their bytes at every submission.
     ///
-    /// Err: [`Refusal::InScheduledHandler`] in a scheduled handler; [`Error::Quiesced`].
+    /// Err: [`Error::Quiesced`].
     pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error> {
-        crate::command::not_in_scheduled_handler()?;
         let (core, block) = self.held()?;
         if block.announced.load(std::sync::atomic::Ordering::Acquire) && start < end {
             core.work.private_changed(block.memory.id, (start, end));
@@ -330,9 +329,8 @@ impl Block {
     /// before its next use.
     ///
     /// Err: [`Refusal::NotExported`] for a block that is not exported;
-    /// [`Refusal::InScheduledHandler`] in a scheduled handler; [`Error::Quiesced`].
+    /// [`Error::Quiesced`].
     pub fn external_writes_done(&self) -> Result<(), Error> {
-        crate::command::not_in_scheduled_handler()?;
         let (core, block) = self.held()?;
         if !matches!(block.memory.own, Some(Own::Export { .. })) {
             return Err(Error::Refused(Refusal::NotExported { block: self.id }));
@@ -364,10 +362,9 @@ impl Block {
     /// submissions it waited for.
     ///
     /// Err: [`Refusal::NotExported`] for a block that is not exported;
-    /// [`Refusal::InScheduledHandler`] in a scheduled handler; [`Error::Quiesced`];
-    /// [`Error::Vulkan`] where the device is lost first or the progress semaphore cannot be read.
+    /// [`Error::Quiesced`]; [`Error::Vulkan`] where the device is lost first or the progress
+    /// semaphore cannot be read.
     pub fn wait_until_ready(&self) -> Result<(), Error> {
-        crate::command::not_in_scheduled_handler()?;
         let (core, _) = self.held()?;
         let Some(ready) = self.ready() else {
             return Err(Error::Refused(Refusal::NotExported { block: self.id }));

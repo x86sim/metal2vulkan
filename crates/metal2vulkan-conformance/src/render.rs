@@ -57,9 +57,10 @@
 //! multisample resolve filters by its raw ordinal on the Metal side, and reaches the runtime's
 //! descriptor unchanged. There is no second spelling to keep in step.
 
-use crate::case::Failure;
-use crate::case::Handle;
+use crate::case::{Answer, Failure, Handle};
+use crate::compute_pass::{ComputeStep, Dispatching};
 use crate::function_facts::ConstantValue;
+use crate::indirect_commands::RenderCommandStep;
 use crate::steps::{calls, steps};
 use crate::values::{
     LoadAction, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, SamplePosition,
@@ -172,6 +173,37 @@ pub struct OverBuffer {
     pub bytes_per_row: u64,
     /// One row of the target in bytes, which the case states.
     pub row_bytes: u64,
+    /// The plane, where the buffer stands for a surface of one plane
+    /// (`newTextureWithDescriptor:iosurface:plane:`): Metal's side makes one surface of the buffer's
+    /// bytes for every texture over it, and the runtime's keeps the buffer.
+    pub plane: Option<PlaneTexels>,
+    /// The surface and the plane of it, where the buffer stands for a surface of two planes. Metal's
+    /// side makes one surface of the buffer's bytes for every texture over either plane.
+    pub video: Option<VideoPlane>,
+}
+
+/// One plane of a 4:2:0 surface of two planes, luma first, that a buffer stands for from byte 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoPlane {
+    /// The surface's four-character OSType.
+    pub ostype: [u8; 4],
+    /// The picture's width and height, both even. Chroma has half of each.
+    pub size: [u32; 2],
+    /// The bytes of one code: 1, or 2 for a 10-bit surface.
+    pub code: u32,
+    /// Each plane's first byte and its `bytesPerRow`.
+    pub planes: [(u64, u64); 2],
+    /// The plane the texture lies over, 0 or 1.
+    pub plane: u32,
+}
+
+/// The plane of the surface a buffer stands for: its texels, which a texture over it need not be of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneTexels {
+    /// The plane's width and height in its own texels.
+    pub size: [u32; 2],
+    /// `kIOSurfaceBytesPerElement`.
+    pub texel: u32,
 }
 
 impl OverBuffer {
@@ -182,7 +214,27 @@ impl OverBuffer {
             offset,
             bytes_per_row,
             row_bytes,
+            plane: None,
+            video: None,
         }
+    }
+
+    /// The target over the plane `plane` of the surface the buffer stands for.
+    #[must_use]
+    pub const fn of_a_surface(mut self, plane: PlaneTexels) -> Self {
+        self.plane = Some(plane);
+        self
+    }
+
+    /// The target over plane `video.plane` of the two-plane surface `buffer` stands for, whole.
+    pub const fn of_a_video_surface(buffer: Handle, video: VideoPlane) -> Self {
+        let (offset, bytes_per_row) = video.planes[video.plane as usize];
+        // A row of luma has a code for each of the picture's columns, and one of chroma half as many
+        // pairs: the same bytes.
+        let row_bytes = (video.size[0] * video.code) as u64;
+        let mut over = Self::new(buffer, offset, bytes_per_row, row_bytes);
+        over.video = Some(video);
+        over
     }
 
     /// Why handing this backing to Metal would end the process, where it would.
@@ -208,6 +260,23 @@ impl OverBuffer {
         bytes.extend(self.offset.to_le_bytes());
         bytes.extend(self.bytes_per_row.to_le_bytes());
         bytes.extend(self.row_bytes.to_le_bytes());
+        if let Some(plane) = &self.plane {
+            bytes.extend(b"newTextureWithDescriptor:iosurface:plane:");
+            for word in [plane.size[0], plane.size[1], plane.texel] {
+                bytes.extend(word.to_le_bytes());
+            }
+        }
+        if let Some(video) = &self.video {
+            bytes.extend(b"newTextureWithDescriptor:iosurface:plane:");
+            bytes.extend(video.ostype);
+            for word in [video.size[0], video.size[1], video.code, video.plane] {
+                bytes.extend(word.to_le_bytes());
+            }
+            for (offset, row) in video.planes {
+                bytes.extend(offset.to_le_bytes());
+                bytes.extend(row.to_le_bytes());
+            }
+        }
         bytes
     }
 }
@@ -1105,6 +1174,8 @@ pub struct RenderPipelineSpec<'a> {
     /// ([`RenderPipelineSpec::assigning_arrays`]). The runtime's descriptor is a struct a caller
     /// fills, so this moves only Metal's leg: both ways must make one pipeline.
     pub assigned_arrays: bool,
+    /// `maxVertexAmplificationCount`: 1 is Metal's default.
+    pub amplification: u32,
 }
 
 /// The private fixed-function state of `MTLRenderPipelineDescriptor` OpenGL on Metal sets: Apple
@@ -1241,6 +1312,7 @@ impl<'a> RenderPipelineSpec<'a> {
             input_primitive_topology: PrimitiveTopologyClass::Unspecified,
             private: PrivateState::NONE,
             assigned_arrays: false,
+            amplification: 1,
         }
     }
 
@@ -1410,6 +1482,79 @@ impl<'a> RenderPipelineSpec<'a> {
         if self.assigned_arrays {
             bytes.push(0xf6);
         }
+        if self.amplification != 1 {
+            bytes.push(0xf5);
+            bytes.extend(self.amplification.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+/// A mesh render pipeline a case describes in [`RenderPipelineSpec`]'s terms, for a state
+/// [`crate::case::MeshFunctions`] cannot state: its functions may come from several libraries, each
+/// under constants of its own, and its attachments are of any format. Every other field is Metal's
+/// default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshPipelineSpec<'a> {
+    pub object: Option<StageFunction<'a>>,
+    pub mesh: StageFunction<'a>,
+    pub fragment: Option<StageFunction<'a>>,
+    /// The color attachments by index.
+    pub colors: &'a [ColorState],
+    /// `maxVertexAmplificationCount`, 1 by default.
+    pub max_amplification: u32,
+}
+
+impl<'a> MeshPipelineSpec<'a> {
+    /// The pipeline of `mesh` and `fragment` over `colors`.
+    pub const fn new(
+        mesh: StageFunction<'a>,
+        fragment: StageFunction<'a>,
+        colors: &'a [ColorState],
+    ) -> Self {
+        Self {
+            object: None,
+            mesh,
+            fragment: Some(fragment),
+            colors,
+            max_amplification: 1,
+        }
+    }
+
+    /// The pipeline with the object function `object`.
+    #[must_use]
+    pub const fn launched_by(mut self, object: StageFunction<'a>) -> Self {
+        self.object = Some(object);
+        self
+    }
+
+    /// The pipeline whose draws amplify by up to `count`.
+    #[must_use]
+    pub const fn amplified(mut self, count: u32) -> Self {
+        self.max_amplification = count;
+        self
+    }
+
+    /// The pipeline's functions, in the order of their stages.
+    pub fn stages(&self) -> impl Iterator<Item = StageFunction<'a>> {
+        [self.object, Some(self.mesh), self.fragment]
+            .into_iter()
+            .flatten()
+    }
+
+    /// The words a case's input fingerprint covers.
+    pub fn words(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for stage in [self.object, Some(self.mesh), self.fragment] {
+            match stage {
+                Some(stage) => bytes.extend(stage.words()),
+                None => bytes.push(0xff),
+            }
+        }
+        for color in self.colors {
+            bytes.extend(color.words());
+        }
+        bytes.extend(self.max_amplification.to_le_bytes());
         bytes
     }
 }
@@ -1941,6 +2086,8 @@ impl LodClamp {
 pub enum StepResource {
     Buffer(Handle),
     Texture(Handle),
+    /// An indirect command buffer a function of the pass encodes.
+    Commands(Handle),
 }
 
 impl StepResource {
@@ -1950,6 +2097,7 @@ impl StepResource {
         match self {
             StepResource::Buffer(_) => 0,
             StepResource::Texture(_) => 1,
+            StepResource::Commands(_) => 2,
         }
     }
 }
@@ -2093,6 +2241,13 @@ pub enum RenderStep {
         first: u64,
         count: u64,
     } => "executeCommandsInBuffer",
+    /// `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` of the range `range` holds at
+    /// `offset`, an `MTLIndirectCommandBufferExecutionRange`.
+    ExecuteCommandsOfRange {
+        commands: Handle,
+        range: Handle,
+        offset: u64,
+    } => "executeCommandsInBufferWithIndirectBuffer",
     /// `setScissorRect:`.
     Scissor(value: ScissorBox) => "setScissorRect",
     /// `setScissorRects:count:`. A draw reads the rectangle its `[[viewport_array_index]]` names,
@@ -2165,6 +2320,16 @@ pub enum RenderStep {
         samplers: Vec<(Handle, LodClamp)>,
         first: u32,
     } => "setFragmentSamplerStatesWithLodClamps",
+    /// `waitForFence:beforeStages:`.
+    WaitForFence {
+        fence: Handle,
+        before: RenderStages,
+    } => "waitForFence",
+    /// `updateFence:afterStages:`.
+    UpdateFence {
+        fence: Handle,
+        after: RenderStages,
+    } => "updateFence",
     /// `memoryBarrierWithScope:afterStages:beforeStages:`.
     BarrierScope {
         scope: BarrierScope,
@@ -2177,6 +2342,26 @@ pub enum RenderStep {
         after: RenderStages,
         before: RenderStages,
     } => "memoryBarrierWithResources",
+    /// `setTileBuffer:offset:atIndex:`.
+    TileBuffer {
+        buffer: Handle,
+        offset: u64,
+        index: u32,
+    } => "setTileBuffer",
+    /// `setTileTexture:atIndex:`.
+    TileTexture { texture: Handle, index: u32 } => "setTileTexture",
+    /// `setThreadgroupMemoryLength:offset:atIndex:`: where in the memory the pass gives each tile
+    /// a `[[threadgroup(n)]]` argument of its tile and fragment functions lies.
+    TileThreadgroupMemory {
+        length: u32,
+        offset: u32,
+        index: u32,
+    } => "setThreadgroupMemoryLength",
+    /// `dispatchThreadsPerTile:` of the tile pipeline set last ([`RenderStep::Pipeline`]).
+    DispatchThreadsPerTile(value: [u32; 3]) => "dispatchThreadsPerTile",
+    /// `setVertexAmplificationCount:viewMappings:`: a mapping an amplification, its viewport and
+    /// its render target slice added to those the vertex function chooses.
+    VertexAmplification(value: Vec<[u32; 2]>) => "setVertexAmplificationCount",
     /// `useResource:usage:`, Metal's deprecated form, which names every render stage.
     UseResource {
         resource: StepResource,
@@ -2309,6 +2494,9 @@ pub enum RenderStep {
         stride: u64,
         index: u32,
     } => "setVertexBufferOffsetAttributeStride",
+    /// `setColorAttachmentMap:` of a map that sends output `at` to `attachments[at]`, or of nil where
+    /// there is none. The runtime has no such call: a map changes nothing for the pipelines it makes.
+    ColorAttachmentMap { attachments: Vec<u8> } => "setColorAttachmentMap",
     /// `setLineWidth:`, Apple SPI: the width of the encoder's later lines, by its `f32` bits.
     LineWidth { bits: u32 } => "setLineWidth",
     /// `setProvokingVertexMode:`, Apple SPI: the vertex the flat inputs of the encoder's later draws
@@ -2330,6 +2518,29 @@ pub enum RenderStep {
     /// `drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` of a state of
     /// [`Side::mesh_pipeline`](crate::case::Side::mesh_pipeline) without an object function.
     DrawMeshThreadgroups { groups: [u32; 3], mesh: [u32; 3] } => "drawMeshThreadgroups",
+    /// [`RenderStep::DrawMeshThreadgroups`] of a state with an object function: `groups` object
+    /// threadgroups of `object` threads, which launch mesh threadgroups of `mesh`.
+    DrawObjectThreadgroups {
+        groups: [u32; 3],
+        object: [u32; 3],
+        mesh: [u32; 3],
+    } => "drawMeshThreadgroupsWithObjects",
+    /// `setObjectBuffer:offset:atIndex:`.
+    ObjectBuffer {
+        buffer: Handle,
+        offset: u64,
+        index: u32,
+    } => "setObjectBuffer",
+    /// `setMeshBuffer:offset:atIndex:`.
+    MeshBuffer {
+        buffer: Handle,
+        offset: u64,
+        index: u32,
+    } => "setMeshBuffer",
+    /// `setObjectTexture:atIndex:`.
+    ObjectTexture { texture: Handle, index: u32 } => "setObjectTexture",
+    /// `setMeshTexture:atIndex:`.
+    MeshTexture { texture: Handle, index: u32 } => "setMeshTexture",
 }
 }
 
@@ -2466,6 +2677,23 @@ pub struct RenderPass {
     /// `setOpenGLModeEnabled:` of the pass's descriptor, Apple SPI, sent where it is true: the
     /// indexed lists of its encoder restart as its strips do, and a `NO` turns restart off.
     pub opengl_mode: bool,
+    /// `supportColorAttachmentMapping`.
+    pub color_mapping: bool,
+    /// The pass's tiles, where it states them.
+    pub tiles: Option<Tiles>,
+    /// `rasterizationRateMap`.
+    pub rate_map: Option<Handle>,
+}
+
+/// What a pass states of its tiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tiles {
+    /// `tileWidth` and `tileHeight`.
+    pub size: [u32; 2],
+    /// `imageblockSampleLength`, in bytes.
+    pub imageblock_sample_length: u32,
+    /// `threadgroupMemoryLength`, in bytes.
+    pub threadgroup_memory_length: u32,
 }
 
 impl RenderPass {
@@ -2483,6 +2711,9 @@ impl RenderPass {
             positions: Vec::new(),
             raster_samples: 1,
             opengl_mode: false,
+            color_mapping: false,
+            tiles: None,
+            rate_map: None,
         }
     }
 
@@ -2499,6 +2730,13 @@ impl RenderPass {
     #[must_use]
     pub fn sampled(mut self, samples: u32) -> Self {
         self.raster_samples = samples;
+        self
+    }
+
+    /// The pass that asks for color attachment mapping (`supportColorAttachmentMapping`).
+    #[must_use]
+    pub fn mapping_colors(mut self) -> Self {
+        self.color_mapping = true;
         self
     }
 
@@ -2628,6 +2866,25 @@ impl RenderPass {
         if self.opengl_mode {
             bytes.extend(b"openGLModeEnabled");
         }
+        if self.color_mapping {
+            bytes.extend(b"supportColorAttachmentMapping");
+        }
+        if let Some(tiles) = self.tiles {
+            let lengths = [
+                tiles.imageblock_sample_length,
+                tiles.threadgroup_memory_length,
+            ];
+            bytes.extend(
+                tiles
+                    .size
+                    .into_iter()
+                    .chain(lengths)
+                    .flat_map(u32::to_le_bytes),
+            );
+        }
+        if self.rate_map.is_some() {
+            bytes.extend(b"rasterizationRateMap");
+        }
         bytes
     }
 }
@@ -2705,6 +2962,160 @@ impl ReadAt {
     }
 }
 
+/// One command buffer of [`crate::case::Side::render_on_queues`]: its work, and whether it is of the
+/// device's other queue ([`crate::case::Side::other_queue`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Queued {
+    pub other: bool,
+    pub work: Vec<RenderWork>,
+}
+
+/// When a call of several command buffers commits them ([`crate::case::Side::render_on_queues`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitsAt {
+    /// Once the last is encoded, so that the host's own writes among their work come before any runs.
+    AfterTheLast,
+    /// Each as soon as it is encoded, so that the next is encoded, and what the host writes for it
+    /// written, while the ones before may run.
+    AsEncoded,
+}
+
+/// A command whose encoder waits for a fence, updates it, or both ([`RenderWork::Fenced`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fenced {
+    /// The fence, from [`crate::case::Side::fence`].
+    pub fence: Handle,
+    /// Whether the encoder waits for it ahead of the command.
+    pub waits: bool,
+    /// Whether it updates it behind the command.
+    pub updates: bool,
+    pub command: Box<RenderWork>,
+}
+
+impl Fenced {
+    /// Whether the sides encode `command` beside a fence: a dispatch and the three copies between a
+    /// buffer and a buffer or a texture's first texel.
+    pub const fn takes(command: &RenderWork) -> bool {
+        matches!(
+            command,
+            RenderWork::Dispatch(_)
+                | RenderWork::CopyBuffer { .. }
+                | RenderWork::ReadTexture { .. }
+                | RenderWork::WriteTexture { .. }
+        )
+    }
+
+    /// Why a side encodes no such command beside a fence.
+    pub fn refusal(&self) -> Failure {
+        Failure::named(
+            "NotFenced",
+            format!("{} beside a fence", self.command.call()),
+        )
+    }
+}
+
+/// An object a program lets go of ([`RenderWork::Release`]). Its handle then names a new object of
+/// the side's, which takes the memory the old one left where a device gives that out again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Released {
+    /// A shared buffer: the new one is as long, every byte 0xff.
+    Buffer(Handle),
+    /// A 2D texture of one level: the new one is of its size, format, usage and storage, with
+    /// nothing loaded.
+    Texture(Handle),
+    /// A sampler state: the new one is a default descriptor's.
+    Sampler(Handle),
+    /// A depth/stencil state: the new one is a default descriptor's.
+    DepthState(Handle),
+    /// A render pipeline state: the handle then names `other`, one the case made.
+    Pipeline { released: Handle, other: Handle },
+}
+
+/// Pipelines a program makes between the commands of a command buffer
+/// ([`RenderWork::MakePipelines`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewPipelines {
+    /// Each made on a thread of its own, all of them at once; else one behind the other.
+    pub at_once: bool,
+    pub pipelines: Vec<NewPipeline>,
+}
+
+/// One pipeline of [`NewPipelines`]. Its handle names it from then on, and the program lets go of the
+/// pipeline the handle named before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewPipeline {
+    /// One of the case's pipelines of the same kind.
+    pub into: Handle,
+    pub library: Handle,
+    /// The functions but a vertex one are made with this as their constant 0, a `uint`.
+    pub constant: u32,
+    pub functions: NewFunctions,
+}
+
+/// The functions of a [`NewPipeline`], which declare no sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewFunctions {
+    Render {
+        vertex: &'static str,
+        fragment: &'static str,
+        color: ColorState,
+    },
+    Kernel(&'static str),
+}
+
+impl NewPipelines {
+    /// The words a case's input fingerprint covers.
+    pub fn words(&self) -> Vec<u8> {
+        let mut words = vec![u8::from(self.at_once)];
+        for new in &self.pipelines {
+            words.extend(new.constant.to_le_bytes());
+            match &new.functions {
+                NewFunctions::Render {
+                    vertex,
+                    fragment,
+                    color,
+                } => {
+                    for entry in [vertex, fragment] {
+                        words.extend(entry.as_bytes());
+                        words.push(0);
+                    }
+                    words.extend(color.words());
+                }
+                NewFunctions::Kernel(entry) => words.extend(entry.as_bytes()),
+            }
+        }
+        words
+    }
+}
+
+/// What each of `makers` answers: each on a thread of its own where `at_once`, else in order.
+pub(crate) fn all_made<T: Send>(
+    at_once: bool,
+    makers: Vec<impl FnOnce() -> Answer<T> + Send>,
+) -> Answer<Vec<T>> {
+    if !at_once {
+        return makers.into_iter().map(|make| make()).collect();
+    }
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (makers.into_iter()).map(|make| scope.spawn(make)).collect();
+        (threads.into_iter())
+            .map(|thread| {
+                (thread.join())
+                    .unwrap_or_else(|_| Err(Failure::named("ThreadPanicked", String::new())))
+            })
+            .collect()
+    })
+}
+
+/// The object `handle` names in `pool`, whose last object takes its place and its handle.
+pub(crate) fn let_go<T>(pool: &mut Vec<T>, handle: Handle) -> Answer<T> {
+    let at = handle.0 as usize;
+    if at + 1 >= pool.len() {
+        return Err(Failure::named("NoSuchHandle", format!("object {at}")));
+    }
+    Ok(pool.swap_remove(at))
+}
+
 calls! {
 /// One piece of the work a command buffer holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -2750,6 +3161,43 @@ pub enum RenderWork {
         size: [u32; 2],
         texture: Handle,
     } => "copyFromBufferToTexture",
+    /// [`RenderWork::WriteTexture`] with the region's origin in the texture.
+    WriteTextureAt {
+        from: Handle,
+        offset: u64,
+        row_pitch: u32,
+        size: [u32; 2],
+        texture: Handle,
+        origin: [u32; 2],
+    } => "copyFromBufferToTextureAt",
+    /// `copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:
+    /// destinationSlice:destinationLevel:destinationOrigin:options:` of `size` texels to the origin
+    /// of the texture's level and slice `at`: the whole texel, or one plane of a combined
+    /// depth/stencil texture.
+    WriteTexturePlane {
+        from: Handle,
+        offset: u64,
+        row_pitch: u32,
+        size: [u32; 2],
+        texture: Handle,
+        plane: Plane,
+        at: ReadAt,
+    } => "copyFromBufferToTextureWithOptions",
+    /// `copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:
+    /// destinationLevel:destinationOrigin:` of `size` texels between the first levels and slices of
+    /// two textures, which may be one where the two regions share no texel.
+    CopyTexture {
+        from: Handle,
+        from_origin: [u32; 2],
+        size: [u32; 2],
+        into: Handle,
+        into_origin: [u32; 2],
+    } => "copyFromTextureToTexture",
+    /// `encodeWaitForEvent:value:` of the shared event [`crate::case::Side::render_on_queues`]
+    /// makes.
+    WaitForEvent(value: u64) => "encodeWaitForEvent",
+    /// `encodeSignalEvent:value:` of the same event.
+    SignalEvent(value: u64) => "encodeSignalEvent",
     /// One compute dispatch.
     Dispatch(value: Dispatch) => "dispatchThreads",
     /// `copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:`.
@@ -2775,14 +3223,46 @@ pub enum RenderWork {
         length: u64,
         value: u8,
     } => "fillBuffer",
-    /// `bytes` written by the host into a managed buffer's `contents` from `offset`, and their range
-    /// named by `didModifyRange:`, at this place of the list: after the pieces before it are encoded
-    /// and before the command buffer is committed.
+    /// `bytes` written by the host into a buffer's `contents` from `offset`, and a managed buffer's
+    /// range of them named by `didModifyRange:`, at this place of the list: after the pieces before it
+    /// are encoded and before the command buffer is committed.
     ModifyBuffer {
         buffer: Handle,
         offset: u64,
         bytes: Vec<u8>,
     } => "didModifyRange",
+    /// `replaceRegion:mipmapLevel:withBytes:bytesPerRow:` of `size` texels at `origin` of a 2D
+    /// texture's level 0, called at this place of the list: after the pieces before it are encoded
+    /// and before the command buffer is committed.
+    ReplaceRegion {
+        texture: Handle,
+        origin: [u32; 2],
+        size: [u32; 2],
+        row_pitch: u32,
+        bytes: Vec<u8>,
+    } => "replaceRegion",
+    /// [`RenderWork::ReplaceRegion`] of the first `size` texels of the level and slice `at` names, as
+    /// `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`.
+    ReplaceSlice {
+        texture: Handle,
+        at: ReadAt,
+        size: [u32; 2],
+        row_pitch: u32,
+        bytes: Vec<u8>,
+    } => "replaceRegionOfSlice",
+    /// One blit encoder holding `synchronizeResource:` of a managed texture: the host reads what the
+    /// GPU wrote there once the command buffer completes.
+    SynchronizeTexture(value: Handle) => "synchronizeResource",
+    /// `command` with `waitForFence:` ahead of it in its encoder, `updateFence:` behind it, or both:
+    /// one of [`Fenced::takes`]. A pass states its own, in its steps
+    /// ([`RenderStep::WaitForFence`]).
+    Fenced(value: Fenced) => "fenced",
+    /// The program lets go of its one reference to an object the pieces before this one encoded,
+    /// before the command buffer is committed ([`Released`]).
+    Release(value: Released) => "release",
+    /// The program makes pipelines here, behind the commands before this one and ahead of those
+    /// that use them ([`NewPipelines`]).
+    MakePipelines(value: NewPipelines) => "newRenderPipelineState",
     /// One compute encoder that makes every buffer of `used` resident (`useResource:usage:`) and
     /// then runs `count` of an indirect command buffer's commands from `first`
     /// (`executeCommandsInBuffer:withRange:`).
@@ -2798,6 +3278,20 @@ pub enum RenderWork {
         /// The buffers the commands' functions reach, and whether they are written.
         used: Vec<(Handle, bool)>,
     } => "executeCommandsInBuffer",
+    /// One compute encoder of `steps`, ended.
+    Compute {
+        dispatching: Dispatching,
+        steps: Vec<ComputeStep>,
+    } => "computeCommandEncoder",
+    /// One compute encoder that sets `pipeline` and binds `buffers` from index 0, and then runs
+    /// `count` of an indirect command buffer's commands from `first`, which inherit both.
+    InheritedComputeCommands {
+        pipeline: Handle,
+        buffers: Vec<(Handle, u64)>,
+        commands: Handle,
+        first: u64,
+        count: u64,
+    } => "executeCommandsInBufferInheriting",
     /// One blit encoder holding `resetCommandsInBuffer:withRange:` over `count` of an indirect
     /// command buffer's commands from `first`, which puts them back as a fresh buffer's **as the
     /// command buffer runs**.
@@ -2822,6 +3316,9 @@ pub enum RenderWork {
         into: Handle,
         into_index: u64,
     } => "copyIndirectCommandBuffer",
+    /// One blit encoder holding `generateMipmapsForTexture:`: every level past the first made again
+    /// from the one before it, in every slice.
+    GenerateMipmaps(value: Handle) => "generateMipmapsForTexture",
     /// One blit encoder holding `optimizeIndirectCommandBuffer:withRange:` over `count` of a
     /// buffer's commands from `first`.
     ///
@@ -2833,6 +3330,14 @@ pub enum RenderWork {
         first: u64,
         count: u64,
     } => "optimizeIndirectCommandBuffer",
+    /// `indirectRenderCommandAtIndex:` of command `index`, and `steps` made on it by the host at
+    /// this place of the list: after the pieces before it are encoded and before the command buffer
+    /// is committed.
+    EncodeCommand {
+        commands: Handle,
+        index: u32,
+        steps: Vec<RenderCommandStep>,
+    } => "indirectRenderCommandAtIndex",
 }
 }
 

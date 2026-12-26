@@ -162,7 +162,8 @@ format held rotated (`ARGB8Unorm`) reads red from the color's green, green from 
 its alpha and alpha from its red; a depth or stencil format reads as red, green and blue, alpha 1.
 Bits 13-15 are 0 for every format but a two-plane YCbCr one held as its planes
 (`metal::format::plane_formats`: `YCBCR10_420_2P`, `RGB10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`,
-`RGB8_444_2P`, `YCBCR8_444_2P`), whose format code scopes them:
+`RGB8_444_2P`, `YCBCR8_444_2P`, and the `_sRGB` twins of the `YCBCR` ones), whose format code scopes
+them:
 `TextureWord::of_ycbcr(pixelFormat, swizzle, range, matrix)` takes the surface's range and matrix
 beside the descriptor, as Metal makes such a texture only over a surface, and
 `TextureWord::ycbcr_conversion` reads them back, refusing the reserved matrix value 3
@@ -179,18 +180,21 @@ function's lookup is flagged, the word's out-of-bounds alpha in bit 31. Where th
 lowered for the textures that need it, the load replaces the word's bits with marks its readers
 test. The marks are the translator's own, formed in the shader from the word; no ID carries them.
 
-| Texture | Bits 28-30 | Bits 16-22 |
+| Texture | Bits 28-30 | Bits 16-23 |
 |---|---|---|
 | 4:2:2 (`LoweringInputs::chroma_handles`) | 29 | 16: `BGRG422`; the rest 0 |
 | `BGR10_XR`, `BGRA10_XR` | 30; 28 is the word's bit 12 | the word's bits 0-13 in bits 16-29 |
 | `RGB10A8_2P_XR10` | 29 and 30 | the word's bits 0-12 in bits 16-28 |
 | `R10UnormX6`, `RG10UnormX12` (`LoweringInputs::padded_handles`) | 30, 28 as in the word | 21 for the two-channel form, bits 22-24 hold `010` |
+| a storage image's, stored through a view of another format (`LoweringInputs::alias_handles`) | 29 | 16-19: which way it is stored, a number of the module's own; the rest 0 |
 | `BGR10_XR_sRGB` (`LoweringInputs::xr_srgb_handles`) | 28, 29 and 30 | the word's bits 0-11 in bits 16-27 |
-| two-plane, held as its planes (`LoweringInputs::two_plane_handles`) | 28 and 29 | 16: full range; 17-18: the matrix as the word's bits 14-15; 19-22: the shape |
+| two-plane, held as its planes (`LoweringInputs::two_plane_handles`) | 28 and 29 | 16: full range; 17-18: the matrix as the word's bits 14-15; 19-23: the shape |
 
 The shape bits of a two-plane format: 19, its codes are bytes (else the high 10 bits of 16-bit
 words); 20, its chroma plane holds a pair for each luma row (4:2:2, 4:4:4); 21, for each luma
-column (4:4:4); 22, its texels read the codes themselves (`RGB*_2P`), not converted.
+column (4:4:4); 22, its texels read the codes themselves (`RGB*_2P`), not converted; 23, its
+texels go through the sRGB curve (the `_sRGB` twins), which only a function lowered under
+`two_plane_srgb` marks and tells.
 
 A function lowered under `padded_handles` tests bit 30 set, bit 29 clear and bits 22-24 equal to
 `010` before using an unsigned image for a padded plane. These are the blue channel's border
@@ -208,7 +212,8 @@ whole 64-bit `gpuResourceID`.
 Each reader tests as many of the marks as the function's other handles make it:
 
 - a two-plane reader tests bits 28-30 together, never bit 28 alone, which is the word's bit 12 in
-  a handle of a format without alpha, and its format's shape bits with them (mask `0x7078_0000`);
+  a handle of a format without alpha, and its format's shape bits with them (mask `0x7078_0000`,
+  under `two_plane_srgb` `0x70f8_0000`);
 - a 4:2:2 reader tests bit 29 alone, and bits 28-30 together, 29 set and the others clear, in a
   function lowered under `two_plane_handles` or `xr_srgb_handles`;
 - an `RGB10A8_2P_XR10` reader tests bits 29 and 30, both set, and under `xr_srgb_handles` bit 28
@@ -228,6 +233,9 @@ word's bits, bit 30 clear, and its reads answer the image's raw UNORM fields. Th
 | `RGB8_420_2P` (540) | `0x3049_0005` |
 | `RGB8_444_2P` (542) | `0x3079_0005` |
 | `YCBCR8_444_2P` (503) | `0x3039_0005` |
+| `YCBCR10_420_2P_sRGB` (525) | `0x3081_0005` |
+| `YCBCR8_420_2P_sRGB` (520) | `0x3089_0005` |
+| `YCBCR8_444_2P_sRGB` (523) | `0x30b9_0005` |
 
 ## The texture buffer word
 
@@ -314,12 +322,13 @@ only from the push:
   word = IN_PLACE | color << 24 | index      IN_PLACE = 1 << 31
   ```
 
-  with `color` the colour attachment (0 to 3, below `IN_PLACE_COLORS`) whose input the slot's
+  with `color` the colour attachment (0 to 7, below `IN_PLACE_COLORS`) whose input the slot's
   texel reads read, and `index` the texture's own index, which the slot's size, level and
   sample-count queries still read (bits 0 to 23). A consumer pushes it only for a texture whose
   image, first level and layer, format (held as itself, so its view's components are the
-  attachment view's), identity components, 2D type and single sample are the attachment's, of a colour the pass renders as its own input attachment: every texel read of
-  such a slot is a fetch at level 0 of its pixel, which is then the attachment's texel there.
+  attachment view's), identity components, 2D type and single sample are the attachment's, of a
+  colour the pass renders as its own input attachment: every texel read of such a slot is a fetch at
+  level 0 of its pixel, which is then the attachment's texel there.
   With bit 31 clear the word is the plain index, as everywhere else.
 - A colour read (`[[color(n)]]`, `StageInterface::in_place_colors`): its pushed word
   (`PushField::FetchedColor`) is `IN_PLACE` alone, and the read takes colour `n`'s input; with bit

@@ -107,7 +107,7 @@ mod serde_round_trips {
             viewport_fold: true,
             indirect_records: true,
             pulled_attributes: true,
-            input_attachments: true,
+            input_attachments: 8,
             tile_image_attachments: true,
         });
         round_trip(&ArtifactError::WrongDevice);
@@ -156,6 +156,7 @@ mod serde_round_trips {
             render_target_array_index_varying: true,
             primitive_id_varying: true,
             indirect_range: true,
+            alias_handles: true,
             held_colors: BTreeMap::from([
                 (
                     0,
@@ -269,6 +270,7 @@ mod serde_round_trips {
             indirect_records: true,
             push_base: 24,
             word_bound_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 2)]),
+            stated_alignments: true,
             uniform_constant_buffers: true,
             storage_constant_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 3)]),
             arrayed_fetches: BTreeSet::from([1]),
@@ -276,6 +278,7 @@ mod serde_round_trips {
             chroma_handles: true,
             two_plane_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 3)]),
             two_plane_handles: true,
+            two_plane_srgb: true,
             xr_srgb_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 4)]),
             xr_srgb_state: crate::pipeline::XrSrgbState {
                 channels: true,

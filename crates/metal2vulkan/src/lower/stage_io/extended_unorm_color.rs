@@ -193,7 +193,8 @@ fn written_colors(cx: &SelectCx<'_>) -> usize {
 /// whose module requires that feature, so a consumer renders it only in a subpass that orders its
 /// input reads within a draw; elsewhere a barrier orders them between draws alone.
 /// `NeedsInput(OrderedColorInput)` where the inputs give the colour no input attachment of its
-/// numeric class to read in place (tile images, which only the loop's devices take, among them).
+/// numeric class to read in place (tile images, which only the loop's devices take, and an arrayed
+/// fetch, whose element alone reads an array, among them).
 /// Refused (`FramebufferFetch`, at the attachment, naming the loop) without the loop for a colour
 /// from `IN_PLACE_COLORS` on, which no subpass takes as its input.
 fn blend_read(cx: &mut SelectCx<'_>, color: u32) -> Result<(), Error> {

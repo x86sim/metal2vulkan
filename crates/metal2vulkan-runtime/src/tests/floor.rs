@@ -8,9 +8,9 @@ use crate::floor::{
     choose, creation_extensions, decide, flag_names, limits, vulkan_name, BelowFloor, DriverBug,
     Features, Group, IndirectCommandForm, IndirectCommandLimits, MemoryTypes, Missing, Queried,
     ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS,
-    BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES, CALIBRATED_TIMESTAMP_EXTENSIONS,
-    DEVICE_EXTENSIONS, GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS, INSTANCE_EXTENSIONS,
-    LINE_EXTENSIONS, LIST_RESTART, LIST_RESTART_EXTENSIONS, MEMORY_FLAG_NAMES, MESH_EXTENSIONS,
+    BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES, CALIBRATED_TIMESTAMP_EXTENSIONS, DEPTH_CLIP_CONTROL,
+    DEPTH_CLIP_CONTROL_EXTENSIONS, DEVICE_EXTENSIONS, GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS,
+    INSTANCE_EXTENSIONS, LINE_EXTENSIONS, LIST_RESTART, LIST_RESTART_EXTENSIONS, MEMORY_FLAG_NAMES, MESH_EXTENSIONS,
     MESH_STAGES, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_LIBRARIES,
     PIPELINE_LIBRARY_EXTENSIONS, PIPELINE_ROBUSTNESS, PORTABILITY, PORTABILITY_STATED,
     PRIVATE_MEMORY, PROMOTED, PROMOTED_DYNAMIC_STATES, PROVOKING_VERTEX,
@@ -524,6 +524,7 @@ fn a_device_at_the_floor_is_above_it() {
     assert!(!capabilities.provoking_vertex_last);
     assert!(!capabilities.primitive_restart_index);
     assert!(!capabilities.primitive_restart_in_lists);
+    assert!(!capabilities.depth_clip_control);
     assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
     assert_eq!(capabilities.queue_family, 0);
     assert_eq!(
@@ -1974,6 +1975,33 @@ fn lists_restart_with_a_restart_index_or_without() {
     );
 }
 
+/// The depth clip control takes its extension and its feature: a device that lacks either enables
+/// neither.
+#[test]
+fn a_depth_clip_control_takes_its_extension_and_its_feature() {
+    let offering = || {
+        let mut device = at_the_floor();
+        (device.extensions).push(DEPTH_CLIP_CONTROL_EXTENSIONS[0].to_owned());
+        device.features.depth_clip_control.depth_clip_control = vk::TRUE;
+        device
+    };
+    let answer = |device: &Queried| {
+        let capabilities = decide(device).unwrap_or_else(|below| panic!("{below}"));
+        [
+            capabilities.depth_clip_control,
+            (capabilities.extensions).contains(&DEPTH_CLIP_CONTROL_EXTENSIONS[0]),
+            capabilities.features.depth_clip_control.depth_clip_control == vk::TRUE,
+        ]
+    };
+    assert_eq!(answer(&offering()), [true; 3], "both offered");
+    let mut device = offering();
+    device.extensions.pop();
+    assert_eq!(answer(&device), [false; 3], "without the extension");
+    let mut device = offering();
+    device.features.depth_clip_control.depth_clip_control = vk::FALSE;
+    assert_eq!(answer(&device), [false; 3], "without depthClipControl");
+}
+
 /// A set layout the created device does not support is named by its set.
 #[test]
 fn a_set_layout_the_device_does_not_support_is_named() {
@@ -2192,6 +2220,11 @@ fn the_readme_states_the_floor() {
                 .iter()
                 .map(|name| (name, "device, where it is reported with its feature")),
         )
+        .chain(
+            DEPTH_CLIP_CONTROL_EXTENSIONS
+                .iter()
+                .map(|name| (name, "device, where it is reported with its feature")),
+        )
         .chain(RASTER_ORDER_EXTENSIONS.iter().map(|name| {
             (
                 name,
@@ -2250,7 +2283,7 @@ fn the_readme_states_the_floor() {
         "Maintenance feature",
         "Reported feature",
     ];
-    let tables: [(&[&str], &[crate::floor::Feature]); 18] = [
+    let tables: [(&[&str], &[crate::floor::Feature]); 19] = [
         (&["Bresenham-line feature"], BRESENHAM_LINES),
         (&["Feature"], REQUIRED),
         (&["Optional feature"], OPTIONAL),
@@ -2265,6 +2298,7 @@ fn the_readme_states_the_floor() {
         (&["Mesh-stage feature"], MESH_STAGES),
         (&["Restart-index feature"], RESTART_INDEX),
         (&["List-restart feature"], LIST_RESTART),
+        (&["Depth-clip-control feature"], DEPTH_CLIP_CONTROL),
         (&["Indirect-draw feature"], INDIRECT_DRAWS),
         (&["Unified-layout feature"], UNIFIED_LAYOUTS),
         (&["Pipeline-library feature"], PIPELINE_LIBRARIES),
@@ -2766,6 +2800,24 @@ fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration
     assert!(!no_loop.tile_image_color_read);
 }
 
+/// A device reads in place as many colours as its input attachment limits take, at most Metal's
+/// eight.
+#[test]
+fn in_place_colors_follow_the_input_attachment_limits() {
+    let colors = |stage: u32, set: u32| {
+        let mut device = at_the_floor();
+        let limits = &mut device.properties.limits;
+        limits.max_per_stage_descriptor_input_attachments = stage;
+        limits.max_descriptor_set_input_attachments = set;
+        (decide(&device).expect("above the floor")).in_place_colors
+    };
+    assert_eq!(colors(4, 4), 4);
+    assert_eq!(colors(7, 64), 7);
+    assert_eq!(colors(1 << 20, 7), 7);
+    assert_eq!(colors(8, 8), 8);
+    assert_eq!(colors(1 << 20, 1 << 20), 8);
+}
+
 #[test]
 fn fetch_elements_follows_available_descriptor_headroom() {
     use crate::floor::{
@@ -2785,15 +2837,9 @@ fn fetch_elements_follows_available_descriptor_headroom() {
     };
     let colors = at_the_floor().properties.limits.max_color_attachments;
     let base = at_the_floor();
-    assert_eq!(
-        fetch_elements(&base.vulkan12, colors, false, 0, false, 0),
-        0
-    );
+    assert_eq!(fetch_elements(&base.vulkan12, colors, false, 0, 0, 0), 0);
     let exact_set2 = with_limits(3 * TEXTURES + PLANE_ELEMENTS, colors);
-    assert_eq!(
-        fetch_elements(&exact_set2.vulkan12, colors, true, 0, false, 0),
-        0
-    );
+    assert_eq!(fetch_elements(&exact_set2.vulkan12, colors, true, 0, 0, 0), 0);
 
     let drop_each: [fn(&mut vk::PhysicalDeviceVulkan12Properties); 4] = [
         |v| v.max_per_stage_descriptor_update_after_bind_sampled_images -= 1,
@@ -2805,43 +2851,43 @@ fn fetch_elements_follows_available_descriptor_headroom() {
         let fetched = sampled + FETCH_ELEMENTS;
         let fit = with_limits(fetched, colors);
         assert_eq!(
-            fetch_elements(&fit.vulkan12, colors, tp, 0, false, 0),
+            fetch_elements(&fit.vulkan12, colors, tp, 0, 0, 0),
             FETCH_ELEMENTS
         );
         for drop_one in drop_each {
             let mut tight = with_limits(fetched, colors);
             drop_one(&mut tight.vulkan12);
-            assert_eq!(fetch_elements(&tight.vulkan12, colors, tp, 0, false, 0), 0);
+            assert_eq!(fetch_elements(&tight.vulkan12, colors, tp, 0, 0, 0), 0);
         }
     }
 
     // Set 3 input attachments (`IN_PLACE_COLORS`) count against fragment per-stage resources.
     let mut with_inputs = with_limits(3 * TEXTURES + FETCH_ELEMENTS, colors + IN_PLACE_COLORS);
     assert_eq!(
-        fetch_elements(&with_inputs.vulkan12, colors, false, 0, true, 0),
+        fetch_elements(&with_inputs.vulkan12, colors, false, 0, IN_PLACE_COLORS, 0),
         FETCH_ELEMENTS
     );
     with_inputs
         .vulkan12
         .max_per_stage_update_after_bind_resources -= 1;
     assert_eq!(
-        fetch_elements(&with_inputs.vulkan12, colors, false, 0, true, 0),
+        fetch_elements(&with_inputs.vulkan12, colors, false, 0, IN_PLACE_COLORS, 0),
         0
     );
     assert_eq!(
-        fetch_elements(&with_inputs.vulkan12, colors, false, 0, false, 0),
+        fetch_elements(&with_inputs.vulkan12, colors, false, 0, 0, 0),
         FETCH_ELEMENTS
     );
 
     let bufs = 2 * KERNEL_BUFFER_BINDINGS;
     let mut with_bufs = with_limits(3 * TEXTURES + FETCH_ELEMENTS, bufs);
     assert_eq!(
-        fetch_elements(&with_bufs.vulkan12, colors, false, bufs, true, 0),
+        fetch_elements(&with_bufs.vulkan12, colors, false, bufs, IN_PLACE_COLORS, 0),
         FETCH_ELEMENTS
     );
     with_bufs.vulkan12.max_per_stage_update_after_bind_resources -= 1;
     assert_eq!(
-        fetch_elements(&with_bufs.vulkan12, colors, false, bufs, true, 0),
+        fetch_elements(&with_bufs.vulkan12, colors, false, bufs, IN_PLACE_COLORS, 0),
         0
     );
 }

@@ -889,6 +889,14 @@ pub struct AccessPlan {
     /// heap handle carries the marks [`heap_extended`](Self::heap_extended)'s do
     /// (`lower::texture::PADDED_MARK`).
     pub heap_padded: bool,
+    /// A `float` write of a storage image through a handle stores the texel as its texture's format
+    /// is held (`LoweringInputs::alias_handles`): each handle of [`stored_handles`] carries which
+    /// where its word names such a format (`lower::texture::alias`).
+    ///
+    /// [`stored_handles`]: Self::stored_handles
+    pub heap_aliased: bool,
+    /// Under `LoweringInputs::alias_handles`, the loads that define a storage image's handle.
+    pub stored_handles: BTreeSet<ValueId>,
     /// With [`heap_extended`](Self::heap_extended), the function is lowered under
     /// `LoweringInputs::chroma_handles`: each heap handle carries whether its texture is of a
     /// 4:2:2 format (`lower::texture::chroma::HANDLE_CHROMA`), and each such access through a
@@ -900,6 +908,9 @@ pub struct AccessPlan {
     /// surface's range and matrix, and each such access through a handle reads Metal's texel where
     /// it is.
     pub heap_two_plane: bool,
+    /// With [`heap_two_plane`](Self::heap_two_plane), such a texture may be of an `_sRGB` format
+    /// (`LoweringInputs::two_plane_srgb`).
+    pub heap_srgb_planes: bool,
     /// With [`heap_extended`](Self::heap_extended), the function is lowered under
     /// `LoweringInputs::xr_srgb_handles`: each heap handle carries whether its texture is of
     /// `BGR10_XR_sRGB` (`lower::texture::extended_unorm::HANDLE_SRGB`), and each such access through a
@@ -923,6 +934,7 @@ impl AccessPlan {
         self.heap_extended = true;
         self.heap_chroma = inputs.chroma_handles;
         self.heap_two_plane = inputs.two_plane_handles;
+        self.heap_srgb_planes = inputs.two_plane_handles && inputs.two_plane_srgb;
         self.heap_xr_srgb = inputs.xr_srgb_handles;
         self.heap_uncoded =
             inputs.no_extended_handles && !self.heap_two_plane && !self.heap_xr_srgb;
@@ -1385,7 +1397,9 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
 }
 
 /// The alignment (2, 4, 8 or 16) the consumer holds a device-address slot's address to under the
-/// identity domains: its argument's `air.arg_type_align_size`, at most 16. Metal's API validation
+/// identity domains: its argument's `air.arg_type_align_size`, at most 16, or what its accesses
+/// state where that is wider and the function holds it to that ([`SelectCx::holds_stated`]).
+/// Metal's API validation
 /// refuses a buffer bound at an offset that is not a multiple of its argument type's alignment
 /// ("must be a multiple of 4 but was set to 2" for a `uint *` argument, "of 16 ... 8" for a
 /// `float4 *`, "of 2 ... 1" for a `ushort *`; `probes/vector_access_placement.m` in the conformance
@@ -1400,9 +1414,10 @@ fn address_alignment(cx: &SelectCx<'_>, plan: &SlotPlan) -> Option<u32> {
     if plan.element.is_some() || plan.argument_buffer {
         return None;
     }
-    let twos = cx
-        .memory
-        .base_twos(cx.entry, Root::Param(plan.param))
+    // A slot bound below what its accesses state is held to its argument's.
+    let stated = cx.holds_stated() && !cx.inputs.word_bound_buffers.contains(&plan.slot);
+    let twos = (cx.memory)
+        .base_twos(cx.entry, Root::Param(plan.param), stated)
         .min(4);
     Some(1 << twos)
 }
@@ -1513,6 +1528,28 @@ fn plan_regions(cx: &mut SelectCx<'_>, sources: &[SlotRef]) -> Result<(), Error>
     Ok(())
 }
 
+/// The three threadgroup counts at `address` (Metal's `MTLDispatchThreadgroupsIndirectArguments`,
+/// three `u32`s at a multiple of 4).
+pub(crate) fn group_counts(fb: &mut FunctionBuilder<'_>, address: SValue) -> BResult<[SValue; 3]> {
+    let u32_ = fb.uint_ty(32)?;
+    let access = crate::spirv::ir::MemAccess {
+        aligned: Some(4),
+        ..crate::spirv::ir::MemAccess::default()
+    };
+    let mut count = |at: u64| {
+        let place = match at {
+            0 => address,
+            at => {
+                let offset = fb.u64_value(4 * at)?;
+                fb.binary(crate::spirv::ir::BinOp::IAdd, address, offset)?
+            }
+        };
+        let place = fb.device_place(place, u32_)?;
+        fb.load(place, access)
+    };
+    Ok([count(0)?, count(1)?, count(2)?])
+}
+
 /// The `DispatchRegion` value (`array<uvec4, 2>`) of a folded object function's draw: its own
 /// field, as the draw pushed it (its threadgroup size `L`, and its threads per grid and partial
 /// flag where the draw states them), whose first `xyz`, a region base no folded function reads,
@@ -1522,23 +1559,8 @@ fn plan_regions(cx: &mut SelectCx<'_>, sources: &[SlotRef]) -> Result<(), Error>
 pub fn object_region(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
     let pushed = cx.held_push_field(fb, PushField::DispatchRegion)?;
     let address = cx.push_field(fb, PushField::GroupCountsAddress)?;
+    let mut words = group_counts(fb, address)?.to_vec();
     let u32_ = fb.uint_ty(32)?;
-    let mut words = Vec::with_capacity(4);
-    for at in 0..3u64 {
-        let at = match at {
-            0 => address,
-            at => {
-                let offset = fb.u64_value(4 * at)?;
-                fb.binary(crate::spirv::ir::BinOp::IAdd, address, offset)?
-            }
-        };
-        let place = fb.device_place(at, u32_)?;
-        let access = crate::spirv::ir::MemAccess {
-            aligned: Some(4),
-            ..crate::spirv::ir::MemAccess::default()
-        };
-        words.push(fb.load(place, access)?);
-    }
     let first = fb.composite_extract(pushed, &[0])?;
     words.push(fb.composite_extract(first, &[3])?);
     let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
@@ -1807,7 +1829,7 @@ fn select_access(
 ) -> Result<Access, Error> {
     let roots = blob_roots(cx, ptr, value.is_some(), m)?;
     let align = align.map_or(1, |a| a.bytes());
-    let proven = cx.memory.proven_align(cx.entry, ptr);
+    let proven = cx.proven_align(ptr);
     let leaf = leaf::leaf_of(cx.entry, cx.profile, &cx.memory.layouts, ty, align, proven)?;
     let access = access_with_leaf(cx, ptr, leaf, roots, (value.is_some(), speculative))?;
     Ok(Access {

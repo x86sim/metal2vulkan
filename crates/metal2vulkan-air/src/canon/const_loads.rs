@@ -29,7 +29,7 @@
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::ir::{Arena, CastOp, Const, ConstExpr, ConstId, ConstTable, Constant};
-use crate::ir::{Body, Global, GlobalId, InstKind, ModuleParts, Type, TypeId, TypeTable, Value};
+use crate::ir::{Global, GlobalId, Type, TypeId, TypeTable, Value};
 
 use super::fold::Folder;
 
@@ -103,42 +103,6 @@ pub(super) fn member_type(types: &TypeTable, mut t: TypeId, path: &[u64]) -> Opt
         .to_owned();
     }
     Some(t)
-}
-
-// x86Sim: `global_binding`'s reader of a field's address.
-/// The constant global `v` addresses a field of, and the member indices of that field below the
-/// global (empty for the global itself): `@g`, a `getelementptr` over the field's type at
-/// constant indices whose first is 0 (an instruction of `body` or a constant expression), through
-/// no-op pointer casts. `None` for any other address.
-pub(super) fn field_address(
-    body: &Body,
-    parts: &ModuleParts,
-    v: Value,
-) -> Option<(GlobalId, Vec<u64>)> {
-    let (types, consts, globals) = (&parts.types, &parts.consts, &parts.globals);
-    match v {
-        Value::Inst(i) => match &body.insts.get(i)?.kind {
-            InstKind::Gep {
-                src_ty,
-                base,
-                indices,
-                ..
-            } => {
-                let outer = field_address(body, parts, *base)?;
-                let mut idx = Vec::with_capacity(indices.len());
-                for x in indices.iter() {
-                    let Value::Const(k) = *x else {
-                        return None;
-                    };
-                    idx.push(k);
-                }
-                stepped(types, consts, globals, outer, *src_ty, &idx)
-            }
-            _ => None,
-        },
-        Value::Const(c) => const_field(types, consts, globals, c),
-        Value::Arg(_) => None,
-    }
 }
 
 /// SCCP's address of a field ([module docs](self)): the `getelementptr` over `src_ty` whose base

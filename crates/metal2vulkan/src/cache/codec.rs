@@ -69,9 +69,9 @@ use crate::pipeline::vertex::{
     PulledAttribute, VertexAttribute, VertexBinding, VertexInputState, VertexStride,
 };
 use crate::reflection::{
-    ArrayType, Binding as ReflectionBinding, BindingKind, BufferBinding, ObjectPayloadBinding,
-    PointerType, StageReflection, StructMember, StructType, TextureBinding, TextureReferenceType,
-    ThreadgroupBinding, TypeDetail,
+    ArrayBody, Binding as ReflectionBinding, BindingKind, BufferBinding, MemberBody,
+    ObjectPayloadBinding, PointerBody, StageReflection, StructBody, TextureBinding,
+    TextureReferenceType, ThreadgroupBinding, TypeDetail,
 };
 use crate::spirv::serialize::{RelocatableModule, ENTRY_NAME};
 use crate::vk;
@@ -856,7 +856,7 @@ codec_enum! {
     PushField {
         DispatchRegion,
         SlotBindOffset(f0), SlotGuestBase(f0), VertexBufferStride(f0), StageInRegion,
-        TessellationFactorInstanceStride, TessellationFactorScale,
+        TessellationFactorInstanceStride, TessellationFactorScale, PatchControlPoints,
         TextureLevels(f0), InstanceCount(f0),
         ViewportCount, RenderTargetArrayLength,
         StageInStride(f0),
@@ -931,7 +931,7 @@ codec_enum! {
         ShaderStorageBufferArrayNonUniformIndexing, ShaderUniformTexelBufferArrayNonUniformIndexing,
         ShaderStorageTexelBufferArrayNonUniformIndexing, SubgroupSizeControl, ComputeFullSubgroups,
         ShaderSubgroupExtendedTypes, ShaderMaximalReconvergence, ShaderSubgroupUniformControlFlow,
-        ComputeDerivativeGroupLinear, Maintenance4, Synchronization2, ExtendedDynamicState,
+        Maintenance4, Synchronization2, ExtendedDynamicState,
         ShaderUniformBufferArrayDynamicIndexing, ShaderSampledImageArrayDynamicIndexing,
         ShaderStorageBufferArrayDynamicIndexing, ShaderStorageImageArrayDynamicIndexing,
         ShaderUniformTexelBufferArrayDynamicIndexing, ShaderStorageTexelBufferArrayDynamicIndexing,
@@ -956,7 +956,7 @@ codec_enum! {
         ExtExtendedDynamicState, ExtMutableDescriptorType, ExtDescriptorBuffer, ExtMeshShader,
         KhrShaderTerminateInvocation, KhrShaderMaximalReconvergence,
         KhrShaderSubgroupUniformControlFlow, KhrFragmentShaderBarycentric,
-        KhrComputeShaderDerivatives, KhrZeroInitializeWorkgroupMemory, KhrDynamicRenderingLocalRead,
+        KhrZeroInitializeWorkgroupMemory, KhrDynamicRenderingLocalRead,
         KhrVertexAttributeDivisor, KhrPushDescriptor, KhrMaintenance4, KhrSynchronization2,
         KhrShaderUntypedPointers, KhrCooperativeMatrix, KhrShaderBfloat16, KhrRayQuery,
         QcomTileShading, KhrMaintenance8, KhrMaintenance5, ExtTextureCompressionAstcHdr,
@@ -1015,7 +1015,7 @@ codec_enum! {
         KhrTerminateInvocation, ExtDemoteToHelperInvocation, ExtFragmentShaderInterlock,
         KhrFragmentShaderBarycentric, ExtShaderStencilExport, ExtShaderViewportIndexLayer,
         ExtShaderAtomicFloatAdd, ExtShaderAtomicFloatMinMax, ExtShaderImageInt64,
-        KhrWorkgroupMemoryExplicitLayout, KhrComputeShaderDerivatives,
+        KhrWorkgroupMemoryExplicitLayout,
         KhrSubgroupUniformControlFlow, KhrMaximalReconvergence, KhrFloatControls,
         KhrVulkanMemoryModel, KhrShaderDrawParameters, KhrPhysicalStorageBuffer,
         ExtDescriptorIndexing, ExtShaderAtomicFloat16Add, KhrSubgroupRotate, KhrRayQuery, KhrFma,
@@ -1167,14 +1167,14 @@ codec_struct! {
     }
     StageReflection { bindings, attributes }
     ReflectionBinding { name, binding_type, access, index, used, argument, kind }
-    BufferBinding { alignment, data_size, data_type, struct_type, pointer_type }
+    BufferBinding { alignment, data_size, data_type, pointer, structs }
     ThreadgroupBinding { alignment, data_size }
     ObjectPayloadBinding { alignment, data_size }
     TextureBinding { texture_type, data_type, depth, array_length }
-    StructType { members }
-    StructMember { name, offset, data_type, argument_index, detail }
-    ArrayType { element_type, array_length, stride, argument_index_stride, element }
-    PointerType { element_type, access, alignment, data_size, element_is_argument_buffer, element }
+    StructBody { members }
+    MemberBody { name, offset, data_type, argument_index, detail }
+    ArrayBody { element_type, array_length, stride, argument_index_stride, element }
+    PointerBody { element_type, access, alignment, data_size, element_is_argument_buffer, element }
     TextureReferenceType { data_type, texture_type, access, depth }
     KernelFacts {
         max_total_threads, work_group_size, flat_local_size, static_threadgroup_bytes,

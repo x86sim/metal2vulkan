@@ -5,8 +5,9 @@ use super::{waited_for, RtSide};
 use crate::case::Answer;
 use crate::event_orders::{Status, COMPLETION, HELD_FOR};
 use crate::queue_orders::{
-    DuringAHandler, EnqueueOrder, FarEventValues, HeldTimes, Told, BOUND, FAR_VALUES, FILL, FILLS,
-    FILLS_AHEAD, RUNNING_BYTES, RUNNING_FILLS, RUNNING_TRIES,
+    BehindAHandler, DuringAHandler, EncodersTime, EnqueueOrder, FarEventValues, HeldTimes, Met,
+    Told, BOUND, ENCODERS, FAR_VALUES, FILL, FILLS, FILLS_AHEAD, PAUSE, RUNNING_BYTES,
+    RUNNING_FILLS, RUNNING_TRIES,
 };
 use metal2vulkan_runtime as rt;
 use std::sync::mpsc;
@@ -49,6 +50,48 @@ impl RtSide<'_> {
             second_before_the_first_commit,
             handlers: log.names(),
             bytes: read(&bytes, FILL)?,
+        })
+    }
+
+    /// [`crate::case::Side::status_behind_a_handler`].
+    pub(super) fn status_behind_a_handler_probe(&mut self) -> Answer<BehindAHandler> {
+        let queue = self.own_queue()?;
+        let bytes = self.scratch(rt::MemoryClass::Shared, FILL)?;
+        let event = self.on.device.new_shared_event().map_err(of_rt)?;
+        let first = queue.command_buffer().map_err(of_rt)?;
+        fill(&first, &bytes, 0..FILL, 1)?;
+        let (entered, entering) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        (first.add_completed_handler(move |own: &rt::CommandBuffer| {
+            let _ = entered.send(status(own));
+            let _ = released.recv_timeout(COMPLETION);
+        }))
+        .map_err(of_rt)?;
+        let second = queue.command_buffer().map_err(of_rt)?;
+        fill(&second, &bytes, 0..FILL, 2)?;
+        (second.encode_signal_event(event.as_event(), 1)).map_err(of_rt)?;
+        let (called, calls) = mpsc::channel();
+        (second.add_completed_handler(move |_: &rt::CommandBuffer| {
+            let _ = called.send(());
+        }))
+        .map_err(of_rt)?;
+        first.commit().map_err(of_rt)?;
+        let first_in_its_handler =
+            (entering.recv_timeout(COMPLETION)).unwrap_or(Status::NeverSettled);
+        second.commit().map_err(of_rt)?;
+        let signalled = (event.wait_until_signaled_value(1, BOUND)).map_err(of_rt)?;
+        let ran = signalled && read(&bytes, FILL)? == vec![2; FILL as usize];
+        std::thread::sleep(HELD_FOR);
+        let while_held = status(&second);
+        let handler_called = calls.try_recv().is_ok();
+        let _ = release.send(());
+        settled(&second, COMPLETION);
+        Ok(BehindAHandler {
+            first_in_its_handler,
+            ran,
+            while_held,
+            handler_called,
+            released: status(&second),
         })
     }
 
@@ -181,5 +224,47 @@ impl RtSide<'_> {
             in_the_scheduled_handler,
             while_running,
         })
+    }
+
+    /// [`crate::case::Side::encoders_time`].
+    pub(super) fn encoders_time_probe(&mut self) -> Answer<EncodersTime> {
+        let queue = self.own_queue()?;
+        let bytes = self.scratch(rt::MemoryClass::Private, FILL)?;
+        let half = |command_buffer: &rt::CommandBuffer| -> Answer<()> {
+            (0..ENCODERS / 2).try_for_each(|_| fill(command_buffer, &bytes, 0..FILL, 1))
+        };
+        let moment_amid = |pause| {
+            std::thread::sleep(pause);
+            let moment = rt::host_time();
+            std::thread::sleep(pause);
+            moment
+        };
+        let met = |command_buffer: &rt::CommandBuffer, moment| {
+            settled(command_buffer, COMPLETION);
+            Met {
+                start: command_buffer.gpu_start_time(),
+                end: command_buffer.gpu_end_time(),
+                moment,
+            }
+        };
+        let reached = self.on.device.new_shared_event().map_err(of_rt)?;
+        let go_on = self.on.device.new_shared_event().map_err(of_rt)?;
+        let held = queue.command_buffer().map_err(of_rt)?;
+        half(&held)?;
+        (held.encode_signal_event(reached.as_event(), 1)).map_err(of_rt)?;
+        (held.encode_wait_for_event(go_on.as_event(), 1)).map_err(of_rt)?;
+        half(&held)?;
+        held.commit().map_err(of_rt)?;
+        let raise = Raise(&go_on);
+        (reached.wait_until_signaled_value(1, COMPLETION)).map_err(of_rt)?;
+        let moment = moment_amid(HELD_FOR / 2);
+        drop(raise);
+        let held = met(&held, moment);
+        let paused = queue.command_buffer().map_err(of_rt)?;
+        half(&paused)?;
+        let moment = moment_amid(PAUSE);
+        half(&paused)?;
+        paused.commit().map_err(of_rt)?;
+        Ok(EncodersTime::of(held, met(&paused, moment)))
     }
 }

@@ -409,6 +409,34 @@ fn values_for_undeclared_constants_are_ignored() {
     );
 }
 
+/// A module with no container tag tells an `int` constant from a `uint` one, and a `bool` from a
+/// `uchar`, by the type its metadata spells, and a value of another type is refused, as Metal
+/// refuses it (the conformance case `function-constants-of-other-types`).
+#[test]
+fn a_value_of_another_type_of_the_same_bits_is_refused() {
+    let bc = engine_fixture("unspecialized_stage_functions");
+    let library = Library::from_air(&bc).expect("library");
+    let f = library.function("unspecialized_guarded").expect("function");
+    let dev = device("moltenvk-m3");
+    let compile = |index, ty, bytes: &[u8]| {
+        let mut fd = FunctionDescriptor::new(f.clone());
+        let value = FunctionConstantValue::new(ty, bytes.to_vec());
+        fd.constants = FunctionConstantValues::defaults().with_index(index, value);
+        let compiled = dev.compile_function(&fd, &LoweringInputs::new(), &Budget::standard());
+        compiled.map(|_| ())
+    };
+    let seven = 7u32.to_le_bytes();
+    assert_eq!(compile(0, metal::DataType::UInt, &seven), Ok(()));
+    assert_eq!(compile(1, metal::DataType::Bool, &[1]), Ok(()));
+    let refused = |index| {
+        Err(Error::InvalidDescriptor(
+            DescriptorError::FunctionConstantType { index },
+        ))
+    };
+    assert_eq!(compile(0, metal::DataType::Int, &seven), refused(0));
+    assert_eq!(compile(1, metal::DataType::UChar, &[1]), refused(1));
+}
+
 /// A constant given both by index and by name takes the value given by index, as Metal answers in
 /// the conformance cases `function-constant-setters-index-then-name` and `-name-then-index`.
 #[test]
@@ -691,6 +719,22 @@ fn function_keys_cover_their_inputs() {
         i.xr_srgb_handles = xr;
         a.function_compile_key(&fd, &i)
     };
+    // So is whether a texture held as its planes may be of an `_sRGB` format, where the function
+    // reads one held so at all, at a slot or through a handle.
+    let planes = |slots: &[u32], handles, srgb| {
+        let mut i = LoweringInputs::new();
+        i.two_plane_slots = (slots.iter())
+            .map(|&index| crate::pipeline::sym::SlotRef {
+                stage: crate::pipeline::sym::Stage::Vertex,
+                class: crate::pipeline::sym::SlotClass::Texture,
+                index,
+            })
+            .collect();
+        i.two_plane_handles = handles;
+        i.two_plane_srgb = srgb;
+        a.function_compile_key(&fd, &i)
+    };
+    assert_eq!(planes(&[], false, true), with_true);
     let mut uncoded = LoweringInputs::new();
     uncoded.no_extended_slots = true;
     let mut unhandled = LoweringInputs::new();
@@ -705,6 +749,10 @@ fn function_keys_cover_their_inputs() {
         xr_srgb(&[0], true),
         state(&[0], common),
         state(&[0], unfiltered),
+        planes(&[0], false, false),
+        planes(&[0], false, true),
+        planes(&[], true, false),
+        planes(&[], true, true),
         a.function_compile_key(&fd, &uncoded),
         a.function_compile_key(&fd, &unhandled),
     ];
@@ -1399,9 +1447,10 @@ fn a_render_pipelines_stage_inputs_are_its_keys_without_a_plan_of_the_vertex_fun
     }
 }
 
-/// The key on `Device::from_queries`' path is the same for an equal descriptor and on another
-/// device of the same profile, and differs from the descriptor's where one field group of it
-/// changes: the stages, the vertex descriptor, a colour attachment's every field, the depth and
+/// The key on `Device::from_queries`' path is the same for an equal descriptor, whose key writes no
+/// lowering inputs again, and on another device of the same profile, and differs from the
+/// descriptor's where one field group of it changes: the stages, the vertex descriptor,
+/// a colour attachment's every field, the depth and
 /// stencil formats, the sample and rasterization state, the topology class and amplification,
 /// tessellation, indirect command buffers, the call-stack depths, binary functions, buffer
 /// mutability, the rounding mode, each private field group, and the profile.
@@ -1424,7 +1473,10 @@ fn a_queried_render_descriptor_key_covers_each_field_group() {
         metal::PixelFormat::RGBA8Unorm,
     ));
     let key = dev.queried_render_descriptor_key(&d);
+    let written = || crate::pipeline::compile::key::WRITTEN.with(std::cell::Cell::get);
+    let before = written();
     assert_eq!(dev.queried_render_descriptor_key(&d.clone()), key);
+    assert_eq!(written(), before, "a later key writes no inputs");
     assert_eq!(device("moltenvk-m3").queried_render_descriptor_key(&d), key);
     assert_ne!(
         device("runtime-floor").queried_render_descriptor_key(&d),

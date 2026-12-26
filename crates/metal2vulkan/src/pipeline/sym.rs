@@ -466,7 +466,11 @@ pub enum PushField {
     /// object function's grid in threadgroups (`lower::dispatch`'s folded groups), which it reads
     /// there, its threadgroup size, its threads per grid where the draw states them, and its
     /// partial flag in its [`PushField::DispatchRegion`]. An indirect buffer holds counts in this
-    /// layout. Placed after the region, so the push window always holds it.
+    /// layout. Placed after the region, so the push window always holds it. A kernel with a private
+    /// arena past the floor (`RuntimeFact::PrivateArena`) takes one too: 0 for a dispatch the
+    /// consumer counts, whose workgroups are its threadgroups, and for an indirect one the
+    /// address of its counts, whose threadgroups the kernel's workgroups run in rounds
+    /// (`RuntimeFact::PrivateArena` states the dispatch).
     GroupCountsAddress,
     /// Residual bind offset of a descriptor-form slot: the bind offset minus the descriptor base,
     /// modulo 2^32. A kernel's uniform view of a constant-space argument has none: its descriptor
@@ -514,8 +518,16 @@ pub enum PushField {
     /// The tessellation factor buffer's `instanceStride` (`u32`), a field of a tessellation
     /// pipeline's synthesized control stage.
     TessellationFactorInstanceStride,
-    /// The encoder's tessellation factor scale rounded to `half` (`float`), a control-stage field.
+    /// The tessellation factor scale as the control stage multiplies by it (`float`,
+    /// `bind::tessellation_factor_scale`), a control-stage field: the encoder's under
+    /// `tessellationFactorScaleEnabled`, and in a pipeline made for indirect command buffers the
+    /// command's ([`IndirectDrawLayout::factor_scale`](crate::pipeline::IndirectDrawLayout::factor_scale)),
+    /// 1 for a direct draw.
     TessellationFactorScale,
+    /// The draw's `numberOfPatchControlPoints` (`u32`), at least 1 and at most 32: a control-stage
+    /// field of a function that states no count of control points (`[[patch(quad)]]`), whose patches
+    /// are the draw's.
+    PatchControlPoints,
     /// The mipmap level count (`u32`) of the storage texture bound to the slot, 0 where the slot's
     /// resource ID is nil.
     TextureLevels(SlotRef),

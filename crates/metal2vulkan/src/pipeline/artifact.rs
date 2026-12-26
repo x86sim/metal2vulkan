@@ -449,10 +449,9 @@ pub enum PrecisionNote {
     /// Metal's placement of it is not known. The module keeps the operation ahead of the discard
     /// and counts a quad the discard drops whole, which Metal's may leave out.
     QuadsCountedBeforeDiscard,
-    /// A texel offset on a repeating or mirrored axis, in a bicubic filter of an argument buffer's
-    /// texture. Metal drops it by the base-level size of the texture a view was made from, and the
-    /// module reads the bound view's, so on some views it keeps an offset Metal drops and reads the
-    /// footprint one offset away.
+    /// A texel offset on a repeating or mirrored axis, in a bicubic filter. Metal drops it by the
+    /// base-level size of the texture a view was made from, and the module reads the bound view's, so
+    /// on some views it keeps an offset Metal drops and reads the footprint one offset away.
     ViewBaseTexelOffset,
     /// A color the device converts to a format's codes or small floats: a fragment function's
     /// output or blend, a storage texture's write, and the runtime's clears, fills and stores of
@@ -695,11 +694,12 @@ pub enum PrecisionNote {
     /// decides it.
     SwizzledOpaqueBlackBorder,
     /// A draw of lines, a mesh function's among them, covers the pixels of Vulkan's Bresenham rule,
-    /// or of the device's default rule under alpha to coverage or alpha to one, where Metal covers
-    /// the pixels whose diamond a line exits. A fragment may lie up to one pixel apart, and the count
-    /// differ by one. A line wider or narrower than one pixel, which Metal draws as the
-    /// parallelogram of its width, covers a whole number of pixels across, at least one and at most
-    /// the widest of the device's `lineWidthRange`, or one without `wideLines`. The runtime's draw of
+    /// where Metal covers the pixels whose diamond a line exits. A fragment may lie up to one pixel
+    /// apart, and the count differ by one. A line wider or narrower than one pixel, which Metal draws
+    /// as the parallelogram of its width, covers a whole number of pixels across, at least one and at
+    /// most the widest of the device's `lineWidthRange`, or one without `wideLines`. At more than one
+    /// sample a pixel, where Metal covers the samples inside that parallelogram, and under alpha to
+    /// coverage or alpha to one, the line covers the device's default rule's. The runtime's draw of
     /// lines carries it.
     DeviceLineRasterization,
     /// A fragment function that writes memory, in a multisampled pipeline, runs as many times per
@@ -770,7 +770,8 @@ pub enum PrecisionNote {
     /// Apple documents them, where Metal's store on an Apple M3 Max writes ones. No read of the
     /// format sees them, only the texture's bytes.
     ExtendedRangeDocumentedPadding,
-    /// A thread pointer converted to an integer is its offset in the thread's own memory, where
+    /// A thread or threadgroup pointer converted to an integer, or a threadgroup pointer kept in
+    /// memory threads share, is its offset in the thread's or the threadgroup's own memory, where
     /// Metal's is an address of its own. The round trip, equality, distances inside one object, an
     /// object's alignment and null's 0 are Metal's; the number is not.
     ThreadPointerBits,

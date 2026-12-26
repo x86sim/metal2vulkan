@@ -718,16 +718,11 @@ pub enum Feature {
     /// Simdgroup width 32 is not achievable for this usage, stage, and device.
     SimdWidth,
     /// A kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) that the
-    /// lowering cannot make, its cause named (`PartialThreadgroupsCause`): a tile function, one
-    /// with compute derivatives, a body whose uniform barriers need a vote word that the stage's workgroup memory cannot hold beside its
-    /// static arena, or an object function asked for it. The
-    /// kernel's dispatches keep the plain module's exact split.
+    /// lowering cannot make, its cause named (`PartialThreadgroupsCause`): a tile function, or an
+    /// object function asked for it. The kernel's dispatches keep the plain module's exact split.
     PartialThreadgroups,
-    /// An irreducible region containing a convergent instruction.
-    IrreducibleConvergent,
-    /// Compute derivatives in a flattened simd tier.
-    ComputeDerivativesWithSimd,
-    /// Derivatives outside fragment without compute-derivative support.
+    /// A derivative outside a fragment function: in a kernel or a vertex function, where Metal's
+    /// compiler refuses it, or in an object or mesh function.
     ComputeDerivatives,
     /// Quad operations in a stage without quad support.
     QuadOperations,
@@ -779,8 +774,6 @@ pub enum Feature {
     Format,
     /// Divergent implicit-LOD sampling or LOD query through a multi-candidate handle.
     DivergentImplicitLod,
-    /// Implicit-LOD sampling outside fragment.
-    ImplicitLodOutsideFragment,
     /// `min_lod_clamp` without `shaderResourceMinLod`.
     MinLodClamp,
     /// A texel offset the device cannot apply: outside its range, dynamic without the features
@@ -841,27 +834,8 @@ pub enum Feature {
     /// lowered: an interpolant read other than as the interpolant of one of its functions (chosen
     /// at run time, stored or passed on), or one a mesh function writes per primitive. On a device
     /// without `sampleRateShading` (which the `InterpolationFunction` capability needs), refused as
-    /// needing it. A read at a sample or an offset where some of the quad may have left is
-    /// [`Feature::DivergentInterpolation`].
+    /// needing it.
     PullModelInterpolation,
-    /// Metal's pull-model interpolation at a sample or an offset (`interpolate_at_sample`,
-    /// `interpolate_at_offset`) outside the fragment function's first block, or after a
-    /// `discard_fragment` in it, where some of the quad's invocations may have left the control
-    /// flow, in a form not lowered, on any device: at a run-time offset, or at a run-time sample
-    /// index of an interpolant that is not a whole variable. In a function that loops over its
-    /// covered samples, whose body runs once the helper invocations have left, so is one in the
-    /// first block, at any offset or at any sample of such an interpolant. A device's
-    /// `InterpolateAtSample` and `InterpolateAtOffset` may read the quad's other invocations, and
-    /// RADV's read values that are not the input's there, measured on the Radeon RX 7900 XTX (RADV
-    /// NAVI31, Mesa 26.2.6): in full quads of an 8x8 target, a read in a branch the odd columns
-    /// take or in a loop whose trip count differs by column (`four_branch` read `[0.0, 0.469,
-    /// 0.0]` where `[0.4375, 0.469, 0.094]` is the colour), and in a 1x1 target, whose quad holds
-    /// three helpers, a read in a loop over `[[sample_mask]]` or a branch the helpers skip (values
-    /// to `1e34`). So such a read is made in the function's first block, where every invocation of
-    /// the quad runs: at a constant sample or offset there, at a run-time sample index at every
-    /// sample of the pipeline there, the site taking its sample's; an operand the first block
-    /// cannot have is this gap.
-    DivergentInterpolation,
     /// The pixel's coverage (`[[sample_mask]]` read) in a fragment function that runs once per
     /// sample: Metal hands every invocation the whole pixel's coverage, while a Vulkan invocation
     /// under sample shading sees only the bits of the samples it shades, and nothing gathers a
@@ -979,9 +953,6 @@ pub enum Feature {
     /// shaped structs of other names). A call at a function type whose arguments differ from the
     /// parameters in count or shape is `InvalidInput(Canon(CallTypeMismatch))`.
     DirectCall,
-    /// A switch case literal wider than 32 bits: the structurizer emits 32-bit `OpSwitch`
-    /// selectors.
-    WideSwitchLiteral,
     /// An instruction, intrinsic, or interface element of a lowering family that the family does
     /// not lower, where no other feature names it.
     Lowering(LowerFamily),
@@ -1010,7 +981,7 @@ pub enum Feature {
     /// output is unobserved.
     FunctionConstantArgument,
     /// A use of Metal's bicubic filter that no Metal reading establishes: `min_lod_clamp` (Apple's
-    /// device compiler fails to build the pipeline), `mirrored_repeat`, a dynamic offset, a
+    /// device compiler fails to build the pipeline), a dynamic offset, a
     /// comparison, an LOD query, a 3D, cube, depth, integer, or heap texture, min/max reduction, or
     /// anisotropy; at bind time, a bound pixel format of no measured family. Every other bicubic
     /// sample is Metal's measured filter emulated by fetches (`lower::sampler::bicubic`).
@@ -1071,14 +1042,8 @@ pub enum Feature {
     /// Metal's) set to a value whose effect the translation has not built: the property it names
     /// ([`PrivateRenderField`]). Metal's answer for each was measured; building it is open work.
     PrivateRenderState(PrivateRenderField),
-    /// A texture, a sampler or threadgroup memory bound at program scope (MSL 3.2's
-    /// `!air.global_bindings`), one or an array, that the entry reads: only a bound buffer becomes
-    /// a parameter. Metal takes each: an Apple M3 Max under macOS 27.0.1 runs kernels that read a
-    /// bound texture and sampler, a bound sampler array and bound threadgroup memory.
-    /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
-    ProgramScopeResource,
-    /// A buffer bound at program scope at a slot that a parameter of the entry, or another binding
-    /// it reads, binds with another role or type. Metal takes it: on an Apple M3 Max under macOS
+    /// An argument bound at program scope (MSL 3.2's `!air.global_bindings`) at a slot that a
+    /// parameter of the entry, or another binding it reads, binds with another role or type. Metal takes it: on an Apple M3 Max under macOS
     /// 27.0.1, a `device float *` and a `constant uint *` bound at one index read the one buffer
     /// bound there.
     /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
@@ -1089,9 +1054,10 @@ pub enum Feature {
     /// stage binds at the global's index.
     /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
     ProgramScopeLinked,
-    /// A read of a buffer bound at program scope other than a load of the pointer its global
-    /// holds. `xcrun metal` 32023.922 writes every read so, `&p` included, so only other AIR reaches
-    /// it.
+    /// A read of an argument bound at program scope other than a load of the pointer or handle its
+    /// global holds (`xcrun metal` 32023.928 writes every read as one, `&p` and a copied array of
+    /// textures included), a read of an acceleration structure or a function table bound there, and
+    /// one of an argument whose index a function constant sets.
     ProgramScopeRead,
     /// A generic pointer (MSL 4.1's `addrspace(8)`) that canonicalization cannot make a pointer of
     /// one address space, by how it comes to hold a space only the run knows
@@ -1176,9 +1142,9 @@ pub enum GenericPointer {
     /// taking it apart into a pointer of each does not cover: it is stored, held in an aggregate,
     /// passed to a call, made an integer or ordered against another.
     TwoSpaces,
-    /// It is loaded from memory other than a thread allocation whose every use the translation
-    /// sees and whose generic pointers no other write may overlap, or is an atomic operation's
-    /// old value.
+    /// It is loaded from thread memory other than an allocation whose every use the translation
+    /// sees and whose generic pointers no other write may overlap, or from shared memory a copy of
+    /// thread memory may have left it in, or is an atomic operation's old value.
     Memory,
     /// It is held in an aggregate or a vector value the translation does not follow element by
     /// element: one an instruction makes other than `insertvalue`, `extractvalue`,

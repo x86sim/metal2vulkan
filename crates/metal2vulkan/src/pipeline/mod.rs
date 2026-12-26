@@ -132,7 +132,7 @@ pub use lower_inputs::{
 };
 pub use own::{
     own_draw, own_kernel, own_level_draw, own_ycbcr_draw, AstcDecodeBlock, ConvertedLayout,
-    ConvertedPlanes, ExecutionCounts, LevelBlock, OwnDrawModules, OwnKernel, SampleAspect,
+    ConvertedPlanes, ExecutionCounts, LevelBlock, LevelSource, OwnDrawModules, OwnKernel, SampleAspect,
     SampleBytes, SampleWrite, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw,
     YCbCrStoreBlock,
 };

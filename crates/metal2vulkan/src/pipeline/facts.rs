@@ -54,7 +54,8 @@ pub enum RuntimeFact {
     /// word with the arena's static part and `[[threadgroup(n)]]` lengths against
     /// `maxComputeSharedMemorySize`, and the reflected static threadgroup length includes it. A
     /// kernel in the emulated tier votes in its scratch instead
-    /// (`RuntimeFact::SimdgroupEmulation`).
+    /// (`RuntimeFact::SimdgroupEmulation`), and one whose static arena leaves no room for the word
+    /// in the arena's first, which it saves and restores: neither states this fact.
     PredicationVote,
     /// The stage recurses through visible functions on a call stack sized for its pipeline's
     /// `maxCallStackDepth` for it, `depth` (`LoweringInputs::max_call_stack_depth`, at least 1):
@@ -97,12 +98,14 @@ pub enum RuntimeFact {
     RegionViewports,
     /// Under the identity domains, the buffer slot's address, its buffer's `gpuAddress` plus the
     /// bind offset, is a multiple of `align` (2, 4, 8 or 16): its argument's alignment
-    /// (`air.arg_type_align_size`, at most 16). Metal's API validation refuses a bind offset that
-    /// is not a multiple of it ("must be a multiple of 4 but was set to 2" for a `uint *` argument,
-    /// `probes/vector_access_placement.m` in the conformance crate), and the runtime refuses a
-    /// dispatch at such an address. Where `align` is at least 4 the function reaches the slot from
-    /// that address as it is: no access rounds it to a word, and an 8- or 16-byte access at an
-    /// offset proven a multiple of its size is one `uvec2` or `uvec4`.
+    /// (`air.arg_type_align_size`, at most 16), or the wider one its accesses state
+    /// (`LoweringInputs::stated_alignments`). Metal's API validation refuses a bind offset that is
+    /// not a multiple of the argument's ("must be a multiple of 4 but was set to 2" for a `uint *`
+    /// argument, `probes/vector_access_placement.m` in the conformance crate). The runtime runs a
+    /// dispatch at an address off `align` but at a multiple of 4 through the function lowered for
+    /// it (`LoweringInputs::word_bound_buffers`) and refuses any other. Where `align` is at least 4
+    /// the function reaches the slot from that address as it is: no access rounds it to a word, and
+    /// an 8- or 16-byte access at an offset proven a multiple of its size is one `uvec2` or `uvec4`.
     AddressAlignment { slot: SlotRef, align: u32 },
     /// The kernel's partial-threadgroups variant (`VariantKey::partial_threadgroups`) runs its
     /// grid in tiles: a kernel that does not observe its threadgroup partition, on a profile that
@@ -120,8 +123,12 @@ pub enum RuntimeFact {
     /// `slot_bytes` (a multiple of 16) for each invocation of a dispatch, at the address it pushes
     /// (`PushField::PrivateArenaAddress`, which says which slot an invocation takes). A dispatch
     /// whose invocations' slots pass what the runtime keeps runs as several dispatches, each of
-    /// them in its own slots' memory or ordered after the last one that used it. The kernel's own
-    /// bytes decide it, never a device fact.
+    /// them in its own slots' memory or ordered after the last one that used it. A dispatch whose
+    /// counts the GPU holds alone is one of `D` by 1 by 1 workgroups, `D` as many as the runtime
+    /// keeps slots for and at most 65,535, that pushes the counts' address
+    /// (`PushField::GroupCountsAddress`): the kernel's workgroup `w` runs threadgroups `w`,
+    /// `w + D`, `w + 2D` and on of those counts, up to 2^32 - 2^16 of them, each as Metal starts
+    /// it. The kernel's own bytes decide it, never a device fact.
     PrivateArena { slot_bytes: u32 },
     /// The fragment function writes `[[stencil]]` on a profile without
     /// `VK_EXT_shader_stencil_export` (`FragmentCaps::stencil_export`): it stores no stencil

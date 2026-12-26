@@ -133,9 +133,7 @@
 //! (Vulkan 9.5.2), so at every size of 4 lanes or more each quad is four lanes of one subgroup;
 //! the kernel's simdgroup builtins derive from the linear index (`lower::dispatch`), whatever the
 //! size. Such a kernel pins nothing, so the widest mode is not weighed for it. A threadgroup that
-//! is not a multiple of the largest size runs the emulated variant, as a pinned kernel's does. A
-//! kernel with compute derivatives keeps the tier its class takes: their quads need its
-//! two-dimensional local size, which the flattened tiers do not keep.
+//! is not a multiple of the largest size runs the emulated variant, as a pinned kernel's does.
 //!
 //! **Partly live groups on subgroups**. On `Direct`, `PartialFragment` and `Cluster32`, an
 //! operation that reads another lane's value by its index (a matrix or AGX multiply-add's cells; a
@@ -240,6 +238,9 @@
 //! where the profile has no maximal reconvergence (`reentry`). The pass proves no loop uniform
 //! whose exit differs between invocations, even where a threadgroup barrier on every path through
 //! it makes every invocation run it as often: a group operation in such a loop keeps the mode.
+//! The mode keeps together the invocations of one selector value alone in an `OpSwitch` arm, so a
+//! switch with a group operation in an arm several values take is on the arm's index instead
+//! ([`SimdPlan::apart`]).
 
 pub mod agx;
 pub mod divergent;
@@ -257,7 +258,9 @@ use std::collections::BTreeSet;
 
 use crate::air::error::IntrinsicError;
 use crate::air::intrinsics::{AirIntrinsic, Elem, Group, GroupOp, GroupScope, LlvmIntrinsic, Sign};
-use crate::air::ir::{BlockId, Call, Callee, FastMath, Inst, InstId, InstKind, Value, ValueId};
+use crate::air::ir::{
+    Block, BlockId, Call, Callee, FastMath, Inst, InstId, InstKind, Value, ValueId,
+};
 use crate::budget::Meter;
 use crate::device::metal::apple_gpu;
 use crate::device::requirements::VkFeature;
@@ -397,6 +400,10 @@ pub struct SimdPlan {
     /// inside a selection ([`reentry::settle`]). Elsewhere it states no mode and its
     /// reconvergence is guaranteed.
     pub reentry: Option<(ReconvergenceMode, bool)>,
+    /// The blocks that hold a tangled instruction which depends on reconvergence and which its
+    /// invocations may reach apart: a switch arm that runs one of them, and that several selector
+    /// values take, is chosen by its index (`structurize::emit`).
+    pub apart: BTreeSet<BlockId>,
     /// In the `Emulated` tier, the words each lane publishes to the scratch in the widest
     /// exchange of the function; 0 when no operation exchanges values.
     pub exchange_words: u32,
@@ -747,7 +754,7 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     let together = together(cx, m)?;
     let barriers = &cx.families.barrier;
     let fragment = cx.stage == Stage::Fragment;
-    let (mut others, mut reached) = (false, false);
+    let (mut others, mut reached) = (BTreeSet::new(), false);
     for &v in &cx.tangled {
         if (fragment && cx.derivatives.contains(&v))
             || barriers.threadgroup.contains(&v)
@@ -755,10 +762,18 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
         {
             reached = true;
         } else {
-            others = true;
+            others.insert(v);
         }
     }
-    if others || reached {
+    let holds = |(b, block): (BlockId, &Block)| {
+        let mut values = block.inst_ids().filter_map(|id| cx.values.inst(id));
+        values.any(|v| others.contains(&v)).then_some(b)
+    };
+    let apart = match others.is_empty() {
+        true => BTreeSet::new(),
+        false => cx.body.blocks.iter().filter_map(holds).collect(),
+    };
+    if !others.is_empty() || reached {
         let model = &cx.profile.fields().subgroup;
         let (mode, defined) = if model.maximal_reconvergence {
             (ReconvergenceMode::Maximal, false)
@@ -767,9 +782,10 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
         } else {
             (ReconvergenceMode::None, true)
         };
-        if others {
+        if !others.is_empty() {
             cx.families.simd.mode = mode;
             cx.families.simd.implementation_defined = defined;
+            cx.families.simd.apart = apart;
         } else {
             cx.families.simd.reentry = Some((mode, defined));
         }
@@ -873,10 +889,10 @@ pub fn declare(
             vote: None,
         });
     }
-    // Outside the emulated tier a predicated kernel votes in a word of its own, and only a
-    // simdgroup or quad operation reads the lane.
+    // Outside the emulated tier a predicated kernel votes in a word of its own or of its arena,
+    // and only a simdgroup or quad operation reads the lane.
     let vote = match &simd.predication {
-        Some(p) if p.vote_word => Some(workgroup::declare_vote(mb)?),
+        Some(p) if p.vote == divergent::Vote::Own => Some(workgroup::declare_vote(mb)?),
         _ => None,
     };
     if !simd.groups {

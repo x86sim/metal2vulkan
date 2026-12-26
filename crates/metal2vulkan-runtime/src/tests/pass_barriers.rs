@@ -223,12 +223,13 @@ enum Ordered {
 /// Every function of the runtime that records a write outside a pass's rendering, by its file.
 const WRITES: &[(&str, &str, Ordered)] = &[
     ("blit.rs", "record_texture_copies", Ordered::Ended),
+    ("blit.rs", "copy_through_a_block", Ordered::Ended),
     // A run of copies between buffers, which the encoder closes with its barrier.
     ("blit.rs", "copy_beside", Ordered::Marked),
     ("blit.rs", "copy_into", Ordered::Marked),
     // Ahead of the segment, whose copies there end in a barrier (`crate::joined`).
     ("blit.rs", "copy_ahead", Ordered::Caller),
-    ("blit.rs", "record_buffer_copies", Ordered::Ended),
+    ("blit.rs", "record_buffer_copy", Ordered::Ended),
     ("blit.rs", "write_commands", Ordered::Ended),
     ("blit.rs", "generate_mipmaps", Ordered::Ended),
     // A synchronize's copy, between two barriers of the caller's (`crate::agreed`).
@@ -281,7 +282,11 @@ const WRITES: &[(&str, &str, Ordered)] = &[
 /// notes the rendering's writes with, for the next barrier: its attachments' and resolves' images,
 /// and memory where a draw wrote some.
 const ENDS: &[(&str, &str, &[&str])] = &[
-    ("render_encoder.rs", "interrupt", &["rendered(building,"]),
+    (
+        "render_encoder.rs",
+        "interrupt_inner",
+        &["rendered(building,"],
+    ),
     (
         "render_encoder.rs",
         "end",

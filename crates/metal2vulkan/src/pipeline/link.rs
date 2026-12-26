@@ -310,7 +310,7 @@ fn check_push_base(ifaces: &[&StageInterface]) -> Result<(), Error> {
     if vertex.stage != Stage::Vertex || fragment.stage != Stage::Fragment {
         return Ok(());
     }
-    let vertex_end = crate::lower::push::fragment_base(&vertex.push, vertex.tessellation.is_some());
+    let vertex_end = crate::lower::push::fragment_base(&vertex.push, vertex.tessellation);
     match fragment.push.push_range {
         Some((start, _)) if start < vertex_end => {
             Err(Error::InvalidDescriptor(DescriptorError::PushBase {
@@ -337,12 +337,15 @@ pub fn link(
     let plan = match (inputs, ifaces.first().and_then(|i| i.tessellation)) {
         (LinkInputs::Render(r), Some(stage)) => {
             tessellation::check_fragment(ifaces.get(1).copied())?;
-            let records = (ifaces.first()).is_some_and(|i| {
-                (i.push.fields.iter()).any(|f| f.field == PushField::IndirectRecords)
-            });
+            let reads = |field| {
+                (ifaces.first()).is_some_and(|i| i.push.fields.iter().any(|f| f.field == field))
+            };
+            // Only a vertex function made for indirect command buffers reads an execution range.
+            let commands = reads(PushField::IndirectRange);
+            let records = reads(PushField::IndirectRecords);
             Some(tessellation::control_plan(
                 r.tessellation.as_ref(),
-                (stage, records),
+                (stage, commands, records),
                 r.max_vertex_amplification_count,
                 p,
             )?)
@@ -842,10 +845,11 @@ pub const SECOND_PLANE_SET: u32 = 2;
 pub const INPUT_ATTACHMENT_SET: u32 = 3;
 
 /// The colour attachments a render pass object takes as input attachments of their own index
-/// (`VariantKey::input_attachments`): colours 0 to 3. Four is Vulkan's least
-/// `maxPerStageDescriptorInputAttachments` and `maxDescriptorSetInputAttachments`, so every device
-/// holds them and no limit decides it; a colour past them is read as without the input.
-pub const IN_PLACE_COLORS: u32 = 4;
+/// (`VariantKey::input_attachments`), at the most: every colour of a Metal render pass,
+/// `[[color(0)]]` to `[[color(7)]]`, and a two-plane colour's alpha plane below 8. A device whose
+/// `maxPerStageDescriptorInputAttachments` or `maxDescriptorSetInputAttachments` is less takes as
+/// many as that.
+pub const IN_PLACE_COLORS: u32 = 8;
 
 /// Bit 31 of a word a consumer pushes for an in-place read (`StageInterface::in_place_colors`,
 /// `StageInterface::in_place_textures`): set, the read takes the input attachment of its colour

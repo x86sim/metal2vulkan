@@ -135,14 +135,13 @@ impl RenderCommandEncoder {
     /// Err: [`Error::Vulkan`] where a heap's textures need a segment the command buffer cannot
     /// begin.
     fn carry(&mut self, from: &mut RenderCommandEncoder) -> Result<(), Error> {
-        let (Some(building), Some(before)) =
-            (self.building.as_deref_mut(), from.building.as_deref_mut())
-        else {
+        let Some(before) = from.building.as_deref_mut() else {
             return Ok(());
         };
         for &heap in &from.declared.heaps {
-            building.reads_unmoved(heap, true)?;
+            self.read_heap(heap)?;
         }
+        let building = super::recording(&mut self.building);
         self.declared = carried(&from.declared, building);
         let mut bytes = false;
         for (table, held) in self.tables.iter_mut().zip(from.tables.iter()) {
@@ -158,7 +157,9 @@ impl RenderCommandEncoder {
         });
         self.factor_stride = from.factor_stride;
         self.factor_scale = from.factor_scale;
+        self.patch_control_points = from.patch_control_points;
         self.past = from.past;
+        self.past_open_gl = from.past_open_gl;
         self.mapped = from.mapped;
         self.tests = from.tests;
         self.viewports = from.viewports;
@@ -176,6 +177,7 @@ impl RenderCommandEncoder {
         self.depth_bias = from.depth_bias;
         if let Some(state) = &from.base {
             self.renders_into = from.renders_into;
+            self.set_failed = from.set_failed;
             // SAFETY: as above.
             let lent = unsafe { building.lend_render_pipeline(state) };
             (self.command_buffer).bound(state.inner.tag.load(Relaxed), true);

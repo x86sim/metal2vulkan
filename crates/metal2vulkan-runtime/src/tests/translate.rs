@@ -40,8 +40,7 @@ mod on_device {
     use crate::{
         host_time, Block, Buffer, ComputePipelineDescriptor, ComputePipelineState, Device,
         DeviceOptions, DispatchType, Error, FunctionDescriptor, Gap, Gauges, Instance, Library,
-        Limit, MemoryClass, PartialThreadgroupsSite, PrecisionNote, Refusal, Region, StageSource,
-        MAX_BUFFER_LENGTH,
+        Limit, MemoryClass, PrecisionNote, Refusal, Region, StageSource, MAX_BUFFER_LENGTH,
     };
     use crate::{ComputeCommandEncoder, StageInKind};
     use metal2vulkan::device::{DeviceDescription, VkFeature};
@@ -873,7 +872,7 @@ mod on_device {
     #[test]
     fn every_device_names_its_slowest_pipelines_by_their_functions() {
         use crate::counters::{OWN, SLOW_PIPELINES};
-        use crate::Dispatch;
+        use crate::{Dispatch, PipelinePart};
 
         let (tiling, observing) = (
             descriptor("a1_bool_from_float"),
@@ -948,10 +947,11 @@ mod on_device {
             // The ninth: a sleep in place of a driver's call, since no pipeline can be made to take
             // longer than the slowest at will.
             let longer = std::time::Duration::from_nanos(full[0].driver_nanos + 1);
-            let (made, compiled, _) = crate::pipeline::timed_creation(device.core(), &OWN, |_| {
-                std::thread::sleep(longer);
-                Err((Vec::new(), ash::vk::Result::ERROR_UNKNOWN))
-            });
+            let (made, compiled, _) =
+                crate::pipeline::timed_creation(device.core(), (&OWN, PipelinePart::Whole), |_| {
+                    std::thread::sleep(longer);
+                    Err((Vec::new(), ash::vk::Result::ERROR_UNKNOWN))
+                });
             assert!(made.is_err(), "{name}");
             assert_eq!(
                 compiled, 0,
@@ -3043,85 +3043,6 @@ attributes #1 = { convergent nounwind willreturn }
         }
     }
 
-    /// `scan_static` ([`scan_kernel`]) over declared threadgroup memory of the device's
-    /// `maxComputeSharedMemorySize`, whose partial-threadgroups variant the translator refuses for
-    /// its vote word: a device on a cache directory keeps the refusal with its reason (the
-    /// directory holds the vote word's marker), and a device on the directory after it lowers
-    /// nothing, reads the refusal from the directory, and still names the vote word as the site
-    /// of its ragged grid's refusal, with the kernel's static bytes and the limit.
-    #[test]
-    fn every_device_names_the_vote_word_site_from_the_cache_directory() {
-        let instance = crate::tests::validation::instance(&[]);
-        let devices = devices_of_the_cfgs_kind(&instance);
-        assert!(!devices.is_empty(), "no device of this cfg's kind");
-        for (name, physical) in &devices {
-            let dir = std::env::temp_dir().join(format!("m2v-rt-vote-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            for round in 0..2 {
-                let device = on_directory(name, physical, &dir);
-                let limit = device.core().limits.max_shared_memory;
-                let bitcode =
-                    metal2vulkan_devtools::llvm_assemble_text(&scan_kernel(Some(limit / 4)));
-                let library = Library::from_air(&bitcode).expect("the library");
-                let function = library.function("scan_static").expect("the kernel");
-                let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
-                    FunctionDescriptor::new(function),
-                ));
-                let counters = device.counters();
-                let state = state(name, &device, &descriptor);
-                let metrics = counters.metrics();
-                if round == 1 {
-                    assert_eq!(
-                        metrics.translations, 0,
-                        "{name}: the second device lowers nothing"
-                    );
-                    assert!(
-                        metrics.translations_loaded > 0,
-                        "{name}: the second device reads the directory"
-                    );
-                }
-                {
-                    let queue = device.new_command_queue(1).expect("a queue");
-                    let mut buffers = Buffers::new(&device, 1 << 16);
-                    let out = buffers.buffer(4 * 1024);
-                    let command_buffer = queue.command_buffer().expect("a command buffer");
-                    let mut encoder = command_buffer
-                        .compute_command_encoder(DispatchType::Serial)
-                        .expect("an encoder");
-                    encoder.set_compute_pipeline_state(&state).expect("a state");
-                    encoder.set_buffer(Some(&out), 0, 0).expect("a buffer");
-                    match encoder.dispatch_threads([25, 1, 1], [1024, 1, 1]) {
-                        Err(Error::Unsupported(Gap::PartialThreadgroups {
-                            site: PartialThreadgroupsSite::VoteWord { static_length, max },
-                            ..
-                        })) if static_length == limit && max == limit => {}
-                        other => panic!("{name}: device {round} on the directory: {other:?}"),
-                    }
-                    encoder.end_encoding();
-                    command_buffer.commit().expect("a commit");
-                    finished(name, &command_buffer);
-                }
-                drop(state);
-                drop(device);
-                // The teardown ends once the reaper wrote what it was given.
-                within("the teardown", || counters.gauges() == Gauges::default());
-                if round == 0 {
-                    let marker = crate::cache::REFUSED_VOTE;
-                    let kept = (files(&dir).iter()).any(|(file, len, _)| {
-                        *len == marker.len() as u64
-                            && std::fs::read(dir.join(file)).is_ok_and(|bytes| bytes == marker)
-                    });
-                    assert!(kept, "{name}: the directory keeps the vote word's refusal");
-                }
-            }
-            let _ = std::fs::remove_dir_all(&dir);
-            println!(
-                "{name}: the vote word named as the site by a first and a second device on the \
-                 directory, the second lowering nothing"
-            );
-        }
-    }
-
     /// What a state of a kernel module answers, and what a dispatch checks of it, beside the
     /// dispatch's own module: for [`every_device_s_observers_answer_the_same_on_their_variant`].
     #[derive(Debug, PartialEq)]
@@ -3139,7 +3060,6 @@ attributes #1 = { convergent nounwind willreturn }
         formatless: Vec<u32>,
         unbound: [bool; 3],
         has_effects: bool,
-        stage_in_region: bool,
         private_arena: Option<u32>,
         threadgroups: Vec<u32>,
         threads: [u32; 2],
@@ -3183,7 +3103,6 @@ attributes #1 = { convergent nounwind willreturn }
                     interface.unbound_storage,
                 ],
                 has_effects: interface.has_effects,
-                stage_in_region: interface.stage_in_region,
                 private_arena: interface.private_arena,
                 threadgroups: interface.threadgroups,
                 threads: [
@@ -3434,6 +3353,8 @@ attributes #1 = { convergent nounwind willreturn }
                 // device binds them so (`Core::constant_views`), as the state sets them.
                 let mut inputs = descriptor.lowering_inputs();
                 inputs.uniform_constant_buffers = second.core().constant_views;
+                // Each buffer held to what its accesses state, as the state sets it.
+                inputs.stated_alignments = true;
                 // No texture whose codes need the map has been made on the device.
                 (inputs.no_extended_slots, inputs.no_extended_handles) = (true, true);
                 let plain = translator
@@ -4643,98 +4564,108 @@ attributes #1 = { convergent nounwind willreturn }
     /// and with `a` alone 4 bytes past one and `b` at 0, all four buffers hold Metal's words
     /// afterwards, byte for byte from their first byte: the conformance crate's
     /// `vector-word-phases-*` cases hold the answer an Apple M3 Max recorded equal to the same
-    /// words. Each run prints how many of its two dispatches ran with their buffers bound
-    /// (`Metrics::bound_dispatches`, on a device whose profile binds kernel buffers) and how many
-    /// at their addresses (`Metrics::address_dispatches`).
+    /// words. So does `sal_vec16` in `vwp_vec16`'s place, whose `float *` arguments' alignment is 4
+    /// and whose accesses state 16: on a device that binds a
+    /// kernel's buffers its state holds them to 16 (`LoweringInputs::stated_alignments`), and it
+    /// too lowers a variant at the binds off one alone; on another it lowers none. Each run prints
+    /// how many of its two dispatches ran with their buffers bound (`Metrics::bound_dispatches`, on
+    /// a device whose profile binds kernel buffers) and how many at their addresses (`Metrics::address_dispatches`).
     #[test]
     fn every_device_places_each_vector_access_at_its_own_address() {
         use metal2vulkan_devtools::vector_word_phases::{
-            answer_at, inputs, vec16_offsets, FIXTURE, OFFSETS, THREADS, VEC16, VEC16_AT_WORDS,
-            WORDS,
+            answer_at, inputs, vec16_offsets, FIXTURE, OFFSETS, STATED, STATED_FIXTURE, THREADS,
+            VEC16, VEC16_AT_WORDS, WORDS,
         };
-        let (phased, aligned) = (descriptor_of(FIXTURE, WORDS), descriptor_of(FIXTURE, VEC16));
+        let phased = descriptor_of(FIXTURE, WORDS);
+        let aligned = [
+            descriptor_of(FIXTURE, VEC16),
+            descriptor_of(STATED_FIXTURE, STATED),
+        ];
         each_device(|name, _, device| {
-            let before = inputs();
-            let (phased, aligned) = (
-                state(name, &device, &phased),
-                state(name, &device, &aligned),
-            );
-            let mut buffers = Buffers::new(&device, 64 * 1024);
-            let held: Vec<(Buffer, Vec<u8>)> = [before.src, before.dst, before.a, before.b]
-                .into_iter()
-                .map(|bytes| (buffers.buffer(bytes.len() as u64), bytes))
-                .collect();
-            let queue = device.new_command_queue(4).expect("a queue");
-            let lowered = || device.counters().metrics().translations;
-            let runs: Vec<(u64, (u64, u64))> = (OFFSETS.into_iter())
-                .map(|offset| (offset, vec16_offsets(offset)))
-                .chain([(0, VEC16_AT_WORDS), (0, (VEC16_AT_WORDS.0, 0))])
-                .collect();
-            let mut forms = Vec::new();
-            for &(offset, (a_at, b_at)) in &runs {
-                for (buffer, bytes) in &held {
-                    write(buffer, 0, bytes);
-                }
-                let start = lowered();
-                let counted = device.counters().metrics();
-                let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = command_buffer
-                    .compute_command_encoder(DispatchType::Serial)
-                    .expect("an encoder");
-                for (state, binds) in [
-                    (&phased, [(0, offset), (1, offset)]),
-                    (&aligned, [(2, a_at), (3, b_at)]),
-                ] {
-                    encoder.set_compute_pipeline_state(state).expect("a state");
-                    for (index, (buffer, at)) in binds.into_iter().enumerate() {
-                        encoder
-                            .set_buffer(Some(&held[buffer].0), at, index as u32)
-                            .expect("a buffer");
+            for (second, aligned) in [VEC16, STATED].into_iter().zip(&aligned) {
+                let name = &format!("{name}, {second}");
+                let binds = device.translator().profile().binds_kernel_buffers();
+                let held_to_16 = second == VEC16 || binds;
+                let before = inputs();
+                let (phased, aligned) =
+                    (state(name, &device, &phased), state(name, &device, aligned));
+                let mut buffers = Buffers::new(&device, 64 * 1024);
+                let held: Vec<(Buffer, Vec<u8>)> = [before.src, before.dst, before.a, before.b]
+                    .into_iter()
+                    .map(|bytes| (buffers.buffer(bytes.len() as u64), bytes))
+                    .collect();
+                let queue = device.new_command_queue(4).expect("a queue");
+                let lowered = || device.counters().metrics().translations;
+                let runs: Vec<(u64, (u64, u64))> = (OFFSETS.into_iter())
+                    .map(|offset| (offset, vec16_offsets(offset)))
+                    .chain([(0, VEC16_AT_WORDS), (0, (VEC16_AT_WORDS.0, 0))])
+                    .collect();
+                let mut forms = Vec::new();
+                for &(offset, (a_at, b_at)) in &runs {
+                    for (buffer, bytes) in &held {
+                        write(buffer, 0, bytes);
                     }
-                    encoder
-                        .dispatch_threadgroups([1, 1, 1], [THREADS, 1, 1])
-                        .expect("a dispatch");
-                }
-                encoder.end_encoding();
-                ran(name, &command_buffer);
-                // Only the binds off a multiple of 16 run a variant, lowered at their dispatch.
-                assert_eq!(
-                    lowered() > start,
-                    a_at % 16 != 0,
-                    "{name}: vec16 at {a_at} and {b_at}: a variant lowered"
-                );
-                let after = device.counters().metrics();
-                forms.push((
-                    (offset, (a_at, b_at)),
-                    after.bound_dispatches - counted.bound_dispatches,
-                    after.address_dispatches - counted.address_dispatches,
-                ));
-                let want = answer_at(offset, (a_at, b_at));
-                for ((buffer, bytes), (which, want)) in held.iter().zip([
-                    ("src", &want.src),
-                    ("dst", &want.dst),
-                    ("a", &want.a),
-                    ("b", &want.b),
-                ]) {
-                    let got = words(buffer, 0, bytes.len() / 4);
-                    let want: Vec<u32> = want
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|w| u32::from_le_bytes(*w))
-                        .collect();
-                    let first = got.iter().zip(&want).position(|(x, y)| x != y);
+                    let start = lowered();
+                    let counted = device.counters().metrics();
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    let mut encoder = command_buffer
+                        .compute_command_encoder(DispatchType::Serial)
+                        .expect("an encoder");
+                    for (state, binds) in [
+                        (&phased, [(0, offset), (1, offset)]),
+                        (&aligned, [(2, a_at), (3, b_at)]),
+                    ] {
+                        encoder.set_compute_pipeline_state(state).expect("a state");
+                        for (index, (buffer, at)) in binds.into_iter().enumerate() {
+                            encoder
+                                .set_buffer(Some(&held[buffer].0), at, index as u32)
+                                .expect("a buffer");
+                        }
+                        encoder
+                            .dispatch_threadgroups([1, 1, 1], [THREADS, 1, 1])
+                            .expect("a dispatch");
+                    }
+                    encoder.end_encoding();
+                    ran(name, &command_buffer);
+                    // Only the binds off a multiple of 16 run a variant, lowered at their dispatch.
                     assert_eq!(
-                        first, None,
-                        "{name}: offset {offset}, vec16 at {a_at} and {b_at}: {which} differs \
-                         from Metal's words"
+                        lowered() > start,
+                        a_at % 16 != 0 && held_to_16,
+                        "{name}: vec16 at {a_at} and {b_at}: a variant lowered"
                     );
+                    let after = device.counters().metrics();
+                    forms.push((
+                        (offset, (a_at, b_at)),
+                        after.bound_dispatches - counted.bound_dispatches,
+                        after.address_dispatches - counted.address_dispatches,
+                    ));
+                    let want = answer_at(offset, (a_at, b_at));
+                    for ((buffer, bytes), (which, want)) in held.iter().zip([
+                        ("src", &want.src),
+                        ("dst", &want.dst),
+                        ("a", &want.a),
+                        ("b", &want.b),
+                    ]) {
+                        let got = words(buffer, 0, bytes.len() / 4);
+                        let want: Vec<u32> = want
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|w| u32::from_le_bytes(*w))
+                            .collect();
+                        let first = got.iter().zip(&want).position(|(x, y)| x != y);
+                        assert_eq!(
+                            first, None,
+                            "{name}: offset {offset}, vec16 at {a_at} and {b_at}: {which} differs \
+                         from Metal's words"
+                        );
+                    }
                 }
-            }
-            println!(
+                println!(
                 "{name}: Metal's words at bind offsets, with the dispatches bound and at addresses: \
                  {forms:?}"
             );
+            }
         });
     }
 
@@ -4967,12 +4898,13 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
     /// (`[[grid_origin]]` and `[[grid_size]]` as `ushort2`s, with no `[[stage_in]]`), stores at
     /// each thread `(origin.xy, size.xy)` of the region the encoder set before its dispatch: two
     /// dispatches under two regions store each its own, and nothing past the grid. A dispatch of
-    /// it before any region is set is `Gap::NoStageInRegion`.
+    /// it before any region is set stores zeros.
     #[test]
     fn every_device_pushes_the_stage_in_region_a_kernel_reads() {
         let descriptor = descriptor_of("kernel_stage_in", "stage_in_region_short");
         const THREADS: u32 = 8;
         let regions = [
+            Region::default(),
             Region {
                 origin: [3, 5, 7],
                 size: [11, 13, 1],
@@ -4986,18 +4918,16 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
             let state = state(name, &device, &descriptor);
             let mut buffers = Buffers::new(&device, 4096);
             // An element, 8 bytes, a thread, and a spare one past the grid.
-            let outs: Vec<Buffer> = (0..2)
+            let outs: Vec<Buffer> = (0..regions.len())
                 .map(|_| buffers.buffer(8 * u64::from(THREADS + 1)))
                 .collect();
             dispatched(name, &device, &state, |encoder| {
-                encoder.set_buffer(Some(&outs[0]), 0, 0)?;
-                match encoder.dispatch_threads([THREADS, 1, 1], [4, 1, 1]) {
-                    Err(Error::Unsupported(Gap::NoStageInRegion)) => {}
-                    other => panic!("{name}: a dispatch before any region: {other:?}"),
-                }
-                for (out, &region) in outs.iter().zip(&regions) {
+                for (at, (out, &region)) in outs.iter().zip(&regions).enumerate() {
                     encoder.set_buffer(Some(out), 0, 0)?;
-                    encoder.set_stage_in_region(region);
+                    // The first dispatch comes before any region is set.
+                    if at > 0 {
+                        encoder.set_stage_in_region(region);
+                    }
                     encoder.dispatch_threads([THREADS, 1, 1], [4, 1, 1])?;
                 }
                 Ok(())
@@ -6703,12 +6633,10 @@ declare i32 @air.atomic.global.add.u.i32(ptr addrspace(1), i32, i32, i32, i32, i
     /// threadgroup, and `data` holds every thread's word: the answers a release fence before an
     /// atomic and an acquire fence after one that reads its value promise (MSL §6.16.3, with
     /// §6.16.1.2's release-acquire visibility), computed here. Which thread is last is the
-    /// device's; the answer does not depend on it. The fences are MSL 4.1's release and acquire:
-    /// a `memory_order_seq_cst` fence, the one order `atomic_thread_fence` takes before MSL 4.1,
-    /// is refused on every device, its state `Error::Translation` of `Unsupported` not
-    /// implemented `IdentityDomains`, naming "a sequentially consistent fence" (the translator
-    /// orders it through a status word the identity domains do not reach), a known gap the
-    /// runtime's README records.
+    /// device's; the answer does not depend on it. The fences are MSL 4.1's release and acquire. The
+    /// one order `atomic_thread_fence` takes before MSL 4.1, `memory_order_seq_cst`, is those two and
+    /// an add to the device's fence word (the translator's `lower::sync::barrier`), which orders two
+    /// such fences besides.
     #[test]
     fn every_device_gathers_every_simd_groups_word_past_a_fence_and_an_atomic_count() {
         const GROUPS: u32 = 16;
@@ -7052,14 +6980,15 @@ $REGION_META!4 = !{i32 $OUT, !"air.buffer", !"air.location_index", i32 0, i32 1,
     }
 
     /// Two observers whose threadgroup memory is within the device's `maxComputeSharedMemorySize`
-    /// on their plain module and past it by the 4-byte vote word on their partial-threadgroups
-    /// variant ([`VOTE_WORD`]): `vote_static`, whose declared array of the limit's bytes less 12
+    /// on their plain module, with no room for a 4-byte vote word beside it on their
+    /// partial-threadgroups variant ([`VOTE_WORD`]): `vote_static`, whose declared array of the limit's bytes less 12
     /// Metal reports as the limit to the byte (`staticThreadgroupMemoryLength` rounds up to 16), and
     /// `vote_length`, whose region the encoder sets at the limit. Each one's whole grid,
     /// threadgroup dispatch and indirect dispatch run on its plain module, as no dispatch of the
     /// variant can, uncounted in `Metrics::partial_variant_whole_grids`, and answer the program's
-    /// words; its ragged grid, which only the variant runs, is refused
-    /// (`Limit::ThreadgroupMemory`). `vote_static`'s state at `requiredThreadsPerThreadgroup` 64
+    /// words. Of its ragged grid, which only the variant runs, `vote_static`'s answers the words
+    /// too, its walk voting in a word of the kernel's own memory, which the variant counts none
+    /// for, and `vote_length`'s is refused (`Limit::ThreadgroupMemory`). `vote_static`'s state at `requiredThreadsPerThreadgroup` 64
     /// makes the plain module's pipeline with the state, which its three dispatches run, making
     /// nothing and waiting for nothing.
     #[test]
@@ -7097,8 +7026,9 @@ $REGION_META!4 = !{i32 $OUT, !"air.buffer", !"air.location_index", i32 0, i32 1,
                         compiled.whole.interface.memory.vote,
                         partial.interface.memory.vote,
                     ),
-                    (0, 4),
-                    "{name}: {kernel}: the vote word, the variant's alone"
+                    (0, if declared.is_some() { 0 } else { 4 }),
+                    "{name}: {kernel}: the vote word, the variant's alone, and none where it has \
+                     no room"
                 );
                 assert_eq!(
                     state.static_threadgroup_memory_length(),
@@ -7108,8 +7038,8 @@ $REGION_META!4 = !{i32 $OUT, !"air.buffer", !"air.location_index", i32 0, i32 1,
                 if declared.is_some() {
                     assert_eq!(
                         made.pipelines_created - before.pipelines_created,
-                        1,
-                        "{name}: {kernel}: the plain module's pipeline, made by finish_pipeline"
+                        2,
+                        "{name}: {kernel}: the plain module's pipeline and the ragged grids',                          made by finish_pipeline"
                     );
                 }
                 let queue = device.new_command_queue(4).expect("a queue");
@@ -7167,8 +7097,10 @@ $REGION_META!4 = !{i32 $OUT, !"air.buffer", !"air.location_index", i32 0, i32 1,
                     (encoder.set_threadgroup_memory_length(length, 0)).expect("a length");
                 }
                 let out = buffers.buffer(4 * 256);
+                write(&out, 0, &le_bytes(&[0xEEEE_EEEE; 256]));
                 encoder.set_buffer(Some(&out), 0, 0).expect("a buffer");
                 match encoder.dispatch_threads([200, 1, 1], [64, 1, 1]) {
+                    Ok(()) if declared.is_some() => {}
                     Err(Error::Limit(Limit::ThreadgroupMemory {
                         length,
                         max,
@@ -7187,11 +7119,24 @@ $REGION_META!4 = !{i32 $OUT, !"air.buffer", !"air.location_index", i32 0, i32 1,
                     answer => panic!("{name}: {kernel}: a ragged grid: {answer:?}"),
                 }
                 encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
+                ran(&format!("{name}: {kernel}: a ragged grid"), &command_buffer);
+                let ragged = device.counters().metrics().partial_variant_ragged_grids
+                    - after.partial_variant_ragged_grids;
+                assert_eq!(ragged, u64::from(declared.is_some()), "{name}: {kernel}");
+                if declared.is_some() {
+                    // The last threadgroup's 8 threads read words of threads it does not have, so
+                    // the three whole ones are compared, and what no thread writes.
+                    let out = words(&out, 0, 256);
+                    assert_eq!(out[..192], want[..192], "{name}: {kernel}: a ragged grid");
+                    assert_eq!(
+                        out[200..],
+                        [0xEEEE_EEEE; 56],
+                        "{name}: {kernel}: past the grid"
+                    );
+                }
                 println!(
                     "{name}: {kernel}: at the limit of {limit} bytes, a whole grid, threadgroups \
-                     and an indirect dispatch ran on the plain module; a ragged grid refused"
+                     and an indirect dispatch ran on the plain module; ragged grids run: {ragged}"
                 );
             }
         });
@@ -7303,9 +7248,8 @@ $REGION_META!3 = !{i32 $OUT, !"air.buffer", !"air.location_index", i32 0, i32 1,
     /// `(t + 1)(t + 2) / 2` for thread `t` of its threadgroup, and each ragged grid that runs adds
     /// one to `Metrics::partial_variant_ragged_grids`, which a whole grid or a refused one leaves
     /// alone, so the count is above zero at the end. At 32 KiB, where the bytes and the
-    /// word pass the device's limit, the ragged grids are refused, `scan_static`'s as
-    /// `Gap::PartialThreadgroups` at the vote word (the translator refuses the variant), naming
-    /// its static bytes and the limit, and `scan_length`'s as `Limit::ThreadgroupMemory` of the
+    /// word pass the device's limit, `scan_static`'s runs too, its walk voting in a word of the
+    /// kernel's own memory, and `scan_length`'s is refused as `Limit::ThreadgroupMemory` of the
     /// bytes and the word, naming no static bytes; the whole grids run on the plain module and
     /// answer the sums. Each outcome is printed; the test fails on any other.
     #[test]
@@ -7379,15 +7323,7 @@ $REGION_META!3 = !{i32 $OUT, !"air.buffer", !"air.location_index", i32 0, i32 1,
                             && command_buffer.error().is_none()
                             && words(&out, 0, grid as usize) == want;
                         let expected = match (past && grid == 25, declared) {
-                            (false, _) => sums,
-                            (true, Some(_)) => matches!(
-                                dispatched,
-                                Err(Error::Unsupported(Gap::PartialThreadgroups {
-                                    threads_per_grid: [25, 1, 1],
-                                    threads_per_threadgroup: [1024, 1, 1],
-                                    site: PartialThreadgroupsSite::VoteWord { static_length, max },
-                                })) if static_length == bytes && max == limit
-                            ),
+                            (false, _) | (true, Some(_)) => sums,
                             (true, None) => matches!(
                                 dispatched,
                                 Err(Error::Limit(Limit::ThreadgroupMemory {

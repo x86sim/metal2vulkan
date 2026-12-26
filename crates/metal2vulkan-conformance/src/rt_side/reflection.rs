@@ -8,16 +8,22 @@
 //! consumer's to decide, and a refused field here. `MTLPipelineOptionNone`, which asks for none, is
 //! refused whole.
 
+use super::fields::{stage_input_descriptor, tessellation_descriptor, vertex_descriptor};
 use super::RtSide;
 use crate::case::{Answer, Failure, Field, Handle, MeshReflectionSpec};
 use crate::function_bindings::{
     ArrayFacts, BindingFacts, BufferFacts, MemberFacts, PayloadFacts, PointerFacts, ReferenceFacts,
     StageBindings, StageReflection, StructFacts, TextureFacts, ThreadgroupFacts, TypeFacts, DEPTH,
 };
+use crate::function_facts::{constant_values, ConstantValue};
 use crate::pipeline_option_reflection::UnderOptions;
 use crate::pipeline_options::{OptionOutcome, FRAGMENT_STAGE, KERNEL_STAGE, VERTEX_STAGE};
+use crate::reflected_programs::{
+    LibraryReflection, ProgramReflection, ReflectedProgram, ATTACHMENT,
+};
 use crate::values::PipelineOption;
 use metal2vulkan::metal::{BindingAccess, PixelFormat, RenderStages};
+use metal2vulkan::pipeline::TileRenderPipelineDescriptor;
 use metal2vulkan::{reflection, Budget};
 use metal2vulkan_runtime as rt;
 
@@ -68,6 +74,89 @@ impl RtSide<'_> {
         descriptor.fragment = Some(self.kernel(library, fragment)?);
         descriptor.color_attachments[0] = Some(rt::ColorAttachmentDescriptor::new(attachment));
         Ok(descriptor)
+    }
+
+    /// [`crate::case::Side::library_function_reflections`]: the translator's function of the
+    /// library, as a consumer asks it.
+    pub(super) fn library_reflections(
+        &self,
+        library: Handle,
+        entries: &[&str],
+    ) -> Answer<Vec<Option<LibraryReflection>>> {
+        let library = self.held_library(library)?;
+        (entries.iter())
+            .map(|entry| {
+                let held = (library.function(entry))
+                    .and_then(|function| function.reflection(&Budget::standard()))
+                    .map_err(|error| self.on.translation_failure(&error))?;
+                Ok(held.map(|held| LibraryReflection {
+                    user_annotation: held.user_annotation().map(str::to_owned),
+                    bindings: all(held.bindings()),
+                }))
+            })
+            .collect()
+    }
+
+    /// [`crate::case::Side::program_reflection`]: the reflection of the pipeline descriptor the
+    /// program states. A tile pipeline's descriptor is the translator's: the runtime makes no
+    /// state of one, and its consumer reads the reflection there.
+    pub(super) fn reflected_program(
+        &self,
+        library: Handle,
+        program: &ReflectedProgram,
+    ) -> Answer<ProgramReflection> {
+        let made = |entry: &str, constants: &[ConstantValue]| -> Answer<rt::StageSource> {
+            let mut stage = self.kernel(library, entry)?;
+            if let rt::StageSource::Function(function) = &mut stage {
+                function.constants = constant_values(constants);
+            }
+            Ok(stage)
+        };
+        let budget = Budget::standard();
+        let failed = |error: metal2vulkan::error::Error| self.on.translation_failure(&error);
+        match program {
+            ReflectedProgram::Kernel {
+                entry,
+                constants,
+                stage_input,
+            } => {
+                let mut descriptor = rt::ComputePipelineDescriptor::new(made(entry, constants)?);
+                descriptor.stage_input = stage_input.as_ref().map(stage_input_descriptor);
+                let held = descriptor.reflection(&budget).map_err(failed)?;
+                Ok(ProgramReflection::Kernel(all(held.bindings())))
+            }
+            ReflectedProgram::Drawing {
+                vertex,
+                fragment,
+                constants,
+                inputs,
+                tessellation,
+            } => {
+                let mut descriptor = rt::RenderPipelineDescriptor::new(made(vertex, constants)?);
+                descriptor.fragment = fragment
+                    .map(|fragment| self.kernel(library, fragment))
+                    .transpose()?;
+                descriptor.vertex_descriptor = inputs.as_ref().map(vertex_descriptor);
+                descriptor.tessellation = tessellation.as_ref().map(tessellation_descriptor);
+                descriptor.color_attachments[0] =
+                    Some(rt::ColorAttachmentDescriptor::new(ATTACHMENT));
+                let held = descriptor.reflection(&budget).map_err(failed)?;
+                Ok(ProgramReflection::Stages(stage_bindings(&held)))
+            }
+            ReflectedProgram::Tile(spec) => {
+                let mut descriptor =
+                    TileRenderPipelineDescriptor::new(self.kernel(library, spec.entry)?);
+                for (slot, &format) in
+                    (descriptor.color_attachment_formats.iter_mut()).zip(spec.attachments)
+                {
+                    *slot = Some(format);
+                }
+                descriptor.threadgroup_size_matches_tile_size =
+                    spec.threadgroup_size_matches_tile_size;
+                let held = descriptor.reflection(&budget).map_err(failed)?;
+                Ok(ProgramReflection::Stages(stage_bindings(&held)))
+            }
+        }
     }
 
     /// [`crate::case::Side::compute_pipeline_bindings`].
@@ -157,6 +246,20 @@ impl RtSide<'_> {
         Ok(StageReflection::reflected(stage_bindings(&held)))
     }
 
+    /// [`crate::case::Side::render_pipeline_bindings`]: the runtime's state is made too, whose
+    /// refusal is this call's.
+    pub(super) fn drawing_bindings(
+        &mut self,
+        library: Handle,
+        spec: &crate::render::RenderPipelineSpec<'_>,
+    ) -> Answer<StageReflection> {
+        crate::case::Side::render_pipeline(self, library, spec)?;
+        let held = (self.descriptor_of(library, spec)?)
+            .reflection(&Budget::standard())
+            .map_err(|error| self.on.translation_failure(&error))?;
+        Ok(StageReflection::reflected(stage_bindings(&held)))
+    }
+
     /// [`crate::case::Side::render_pipeline_with_reflection`]: the runtime's state, and the
     /// reflection of its descriptor kept beside it for [`RtSide::reflected_accesses`].
     pub(super) fn reflected_drawing(
@@ -235,10 +338,10 @@ fn binding_facts(binding: &reflection::Binding) -> BindingFacts {
             data_type: buffer.buffer_data_type(),
             struct_type: buffer
                 .buffer_struct_type()
-                .map(|held| struct_facts(held, DEPTH)),
+                .map(|held| struct_facts(&held, DEPTH)),
             pointer_type: buffer
                 .buffer_pointer_type()
-                .map(|pointer| pointer_facts(pointer, DEPTH)),
+                .map(|pointer| pointer_facts(&pointer, DEPTH)),
         }),
         threadgroup: binding.threadgroup().map(|threadgroup| ThreadgroupFacts {
             alignment: threadgroup.threadgroup_memory_alignment(),
@@ -269,21 +372,20 @@ fn stage_bindings(held: &reflection::RenderPipelineReflection) -> StageBindings 
 }
 
 /// The members of a struct type, and whether `member_by_name` finds each of them.
-fn struct_facts(held: &reflection::StructType, depth: u32) -> StructFacts {
+fn struct_facts(held: &reflection::StructType<'_>, depth: u32) -> StructFacts {
     StructFacts {
         members: held
             .members()
-            .iter()
-            .map(|member| member_facts(member, depth))
+            .map(|member| member_facts(&member, depth))
             .collect(),
-        found_by_name: held.members().iter().all(|member| {
+        found_by_name: held.members().all(|member| {
             held.member_by_name(member.name())
                 .is_some_and(|found| found.name() == member.name())
         }),
     }
 }
 
-fn member_facts(member: &reflection::StructMember, depth: u32) -> MemberFacts {
+fn member_facts(member: &reflection::StructMember<'_>, depth: u32) -> MemberFacts {
     MemberFacts {
         name: member.name().to_owned(),
         offset: member.offset(),
@@ -304,17 +406,17 @@ fn member_facts(member: &reflection::StructMember, depth: u32) -> MemberFacts {
 
 /// Which of the four type getters answered, in the order Metal declares them.
 fn type_facts(
-    held_struct: Option<&reflection::StructType>,
-    held_array: Option<&reflection::ArrayType>,
+    held_struct: Option<reflection::StructType<'_>>,
+    held_array: Option<reflection::ArrayType<'_>>,
     held_reference: Option<&reflection::TextureReferenceType>,
-    held_pointer: Option<&reflection::PointerType>,
+    held_pointer: Option<reflection::PointerType<'_>>,
     depth: u32,
 ) -> TypeFacts {
     if let Some(held) = held_struct {
-        return TypeFacts::Struct(struct_facts(held, depth));
+        return TypeFacts::Struct(struct_facts(&held, depth));
     }
     if let Some(held) = held_array {
-        return TypeFacts::Array(Box::new(array_facts(held, depth)));
+        return TypeFacts::Array(Box::new(array_facts(&held, depth)));
     }
     if let Some(held) = held_reference {
         return TypeFacts::TextureReference(ReferenceFacts {
@@ -325,12 +427,12 @@ fn type_facts(
         });
     }
     if let Some(held) = held_pointer {
-        return TypeFacts::Pointer(Box::new(pointer_facts(held, depth)));
+        return TypeFacts::Pointer(Box::new(pointer_facts(&held, depth)));
     }
     TypeFacts::Plain
 }
 
-fn array_facts(held: &reflection::ArrayType, depth: u32) -> ArrayFacts {
+fn array_facts(held: &reflection::ArrayType<'_>, depth: u32) -> ArrayFacts {
     ArrayFacts {
         element_type: held.element_type(),
         array_length: held.array_length(),
@@ -349,7 +451,7 @@ fn array_facts(held: &reflection::ArrayType, depth: u32) -> ArrayFacts {
     }
 }
 
-fn pointer_facts(held: &reflection::PointerType, depth: u32) -> PointerFacts {
+fn pointer_facts(held: &reflection::PointerType<'_>, depth: u32) -> PointerFacts {
     PointerFacts {
         element_type: held.element_type(),
         access: held.access(),

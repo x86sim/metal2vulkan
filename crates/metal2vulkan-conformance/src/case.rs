@@ -25,7 +25,7 @@ use metal2vulkan::metal::state::DepthStencilDescriptor;
 use metal2vulkan::metal::{
     AttributeFormat, BindingAccess, CompareFunction, IndexType, IndirectCommandType, PixelFormat,
     RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter,
-    SamplerReductionMode, StepFunction,
+    SamplerReductionMode, StepFunction, TextureSwizzleChannels,
 };
 
 /// A shader as both sides can take it.
@@ -169,6 +169,14 @@ pub enum ArgumentSlot {
     Address { buffer: Handle, offset: u64 },
     /// Eight bytes of the struct's plain members, or its padding.
     Plain(u64),
+    /// An indirect command buffer's `gpuResourceID`, a `command_buffer` member's value. A dispatch
+    /// that binds the buffer makes the commands resident for writing; a render pass states it
+    /// ([`crate::render::StepResource::Commands`]).
+    Commands(Handle),
+    /// A render pipeline state's `gpuResourceID`, a `render_pipeline_state` member's value.
+    RenderPipeline(Handle),
+    /// A compute pipeline state's `gpuResourceID`, a `compute_pipeline_state` member's value.
+    ComputePipeline(Handle),
 }
 
 /// A sampler state a case makes: `MTLSamplerDescriptor`'s facts a sampled case states.
@@ -516,10 +524,6 @@ impl Failure {
                 error: metal2vulkan::error::Error::Unsupported(unsupported),
                 ..
             } => device_gap_of(unsupported),
-            // A threadgroup Metal runs and this device's limits for the kernel do not.
-            metal2vulkan_runtime::Error::Limit(
-                metal2vulkan_runtime::Limit::ThreadgroupThreads { .. },
-            ) => Some(error.to_string()),
             _ => None,
         };
         Self {
@@ -795,8 +799,19 @@ pub struct Linking<'a> {
     pub library: Handle,
     /// `MTLLinkedFunctions.functions`, by name, in order.
     pub functions: &'a [&'a str],
+    /// The functions of a second library after them, where the kernel calls some of one.
+    pub and: Option<(Handle, &'a [&'a str])>,
     /// `maxCallStackDepth`: how deep the kernel's calls go.
     pub depth: u32,
+    /// The values the kernel is made with; `None` makes it by name alone.
+    pub constants: Option<&'a [crate::function_facts::ConstantValue]>,
+}
+
+impl<'a> Linking<'a> {
+    /// Each library's functions, in the order they are linked.
+    pub fn parts(&self) -> impl Iterator<Item = (Handle, &'a [&'a str])> {
+        [(self.library, self.functions)].into_iter().chain(self.and)
+    }
 }
 
 /// One line of `side!` as the trait declares it. A `required` call has no default and a call with
@@ -970,6 +985,11 @@ side! { pub trait Side {
     fn managed_buffer(&mut self, length: usize) -> Answer<Handle>
         = "newBufferWithLength:options: of MTLStorageModeManaged";
 
+    /// `newBufferWithLength:options:` of private storage. The host reaches none of its bytes, so a
+    /// case writes and reads one by commands.
+    fn private_buffer(&mut self, length: usize) -> Answer<Handle>
+        = "newBufferWithLength:options: of MTLStorageModePrivate";
+
     /// `newBufferWithBytesNoCopy:length:options:deallocator:` over pages **the side maps**, every
     /// byte the spec's pattern ([`crate::host_pages::HostBufferSpec`]).
     ///
@@ -1044,6 +1064,19 @@ side! { pub trait Side {
         before: &[u8],
     ) -> Answer<Vec<u8>>;
 
+    /// `getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:` of the first `size` texels
+    /// of the level and slice `at` names, at `row_pitch` bytes a row.
+    fn read_texture_slice(
+        &mut self,
+        texture: Handle,
+        at: crate::render::ReadAt,
+        size: [u32; 2],
+        row_pitch: u32,
+    ) -> Answer<Vec<u8>> {
+        let _ = (texture, at, size, row_pitch);
+        Err(Failure::unavailable("getBytes:fromRegion:mipmapLevel:slice:"))
+    };
+
     /// `newRenderPipelineStateWithDescriptor:options:reflection:error:` of `library`'s `vertex` and
     /// `fragment` functions, over one color attachment of `attachment`, asking for binding info.
     ///
@@ -1096,6 +1129,11 @@ side! { pub trait Side {
     /// `allowGPUOptimizedContents`, a swizzle, or a block-compressed format whose rows are blocks,
     /// states the whole descriptor here instead.
     fn texture(&mut self, request: &crate::texture::TextureRequest<'_>) -> Answer<Handle>;
+
+    /// `newFence`.
+    fn fence(&mut self) -> Answer<Handle> {
+        Err(Failure::unavailable("newFence"))
+    };
 
     /// `newSamplerStateWithDescriptor:` of the state the case describes ([`SamplerSpec`]).
     fn sampler(&mut self, spec: &SamplerSpec) -> Answer<Handle>;
@@ -1201,6 +1239,23 @@ side! { pub trait Side {
         library: Handle,
         entry: &str,
     ) -> Answer<Vec<crate::function_bindings::BindingFacts>>;
+
+    /// `reflectionForFunctionWithName:` of each of `entries`, on the library as Metal's compiler
+    /// driver links it, since its linker writes the reflection a library answers from; `None` is
+    /// Metal's nil.
+    fn library_function_reflections(
+        &mut self,
+        library: Handle,
+        entries: &[&str],
+    ) -> Answer<Vec<Option<crate::reflected_programs::LibraryReflection>>>;
+
+    /// The reflection of the pipeline `program` describes, asked for at its creation with
+    /// `MTLPipelineOptionBindingInfo` ([`crate::reflected_programs`]).
+    fn program_reflection(
+        &mut self,
+        library: Handle,
+        program: &crate::reflected_programs::ReflectedProgram,
+    ) -> Answer<crate::reflected_programs::ProgramReflection>;
 
     /// Run an archive-and-dynamic-library program ([`crate::archives::Program`]), answering one
     /// observation a step in the step order.
@@ -1694,17 +1749,19 @@ side! { pub trait Side {
     ///
     /// The buffer stands for the surface with its planes where the surface's lie, which is how the
     /// probe wrote these cases: a host without CoreVideo then runs them unchanged, and the bytes a
-    /// fill wrote are the buffer's own.
+    /// fill wrote are the buffer's own. A texture over a surface takes `swizzle` too.
     fn texture_over_planes(
         &mut self,
         buffer: Handle,
         over: &PlaneTexture,
         usage: metal2vulkan::metal::TextureUsage,
+        swizzle: TextureSwizzleChannels,
     ) -> Answer<Handle>;
 
     /// [`Side::texture_over_planes`] of a texture shaders read.
     fn plane_texture(&mut self, buffer: Handle, over: &PlaneTexture) -> Answer<Handle> {
-        self.texture_over_planes(buffer, over, metal2vulkan::metal::TextureUsage::SHADER_READ)
+        let read = metal2vulkan::metal::TextureUsage::SHADER_READ;
+        self.texture_over_planes(buffer, over, read, TextureSwizzleChannels::DEFAULT)
     };
 
     /// [`plane_texture`](Side::plane_texture) of a texture over a surface's planes that a render
@@ -1723,7 +1780,7 @@ side! { pub trait Side {
                 "a render target over the buffer itself is not plane_target's".to_owned(),
             ));
         }
-        self.texture_over_planes(buffer, over, usage.usage())
+        self.texture_over_planes(buffer, over, usage.usage(), TextureSwizzleChannels::DEFAULT)
     };
 
     /// [`Side::plane_texture`] over a surface's planes (`over.ostype` named), with the
@@ -1739,7 +1796,7 @@ side! { pub trait Side {
                 "plane_texture_of_usage of a texture over the buffer itself",
             ));
         }
-        self.texture_over_planes(buffer, over, usage)
+        self.texture_over_planes(buffer, over, usage, TextureSwizzleChannels::DEFAULT)
     };
 
     /// `usage` of the texture `texture` names, by its raw `MTLTextureUsage`.
@@ -2217,6 +2274,29 @@ side! { pub trait Side {
         spec: &crate::render::RenderPipelineSpec<'_>,
     ) -> Answer<Handle>;
 
+    /// `newRenderPipelineStateWithMeshDescriptor:options:reflection:error:` of the pipeline `spec`
+    /// describes ([`MeshPipelineSpec`]), the functions of `library` but where a stage names its own.
+    ///
+    /// [`MeshPipelineSpec`]: crate::render::MeshPipelineSpec
+    fn mesh_render_pipeline(
+        &mut self,
+        library: Handle,
+        spec: &crate::render::MeshPipelineSpec<'_>,
+    ) -> Answer<Handle>;
+
+    /// Take turns between two command queues of the device: the command buffers after this call are
+    /// of the other one, which the first call makes.
+    fn other_queue(&mut self) -> Answer<()>;
+
+    /// `newRenderPipelineStateWithDescriptor:options:reflection:error:` of the pipeline `spec`
+    /// describes, and the stage lists its reflection answers, asked for its bindings and the types
+    /// of their buffers. The state is kept by neither side.
+    fn render_pipeline_bindings(
+        &mut self,
+        library: Handle,
+        spec: &crate::render::RenderPipelineSpec<'_>,
+    ) -> Answer<crate::function_bindings::StageReflection>;
+
     /// `newDepthStencilStateWithDescriptor:` of the state `spec` names.
     ///
     /// The descriptor is `MTLDepthStencilDescriptor` as the translator's public API already names
@@ -2252,6 +2332,16 @@ side! { pub trait Side {
     fn read_plane(&mut self, target: Handle) -> Answer<Vec<u8>>;
 
     fn render(&mut self, work: &[crate::render::RenderWork]) -> Answer<PassOutcome>;
+
+    /// A command buffer for each of `queued`, committed in their order when `commits` says and none
+    /// waited for before the last is committed, then all of them waited for. What orders two of them is their queue and the
+    /// one shared event of the call ([`crate::render::RenderWork::WaitForEvent`]). An answer for each,
+    /// in their order.
+    fn render_on_queues(
+        &mut self,
+        queued: &[crate::render::Queued],
+        commits: crate::render::CommitsAt,
+    ) -> Answer<Vec<PassOutcome>>;
 
     /// What a wait made from a command buffer's own handler, for that same command buffer,
     /// answered ([`crate::handler_waits`]).
@@ -2427,15 +2517,35 @@ side! { pub trait Side {
         spec: &crate::visible_tables::TableSpec<'_>,
     ) -> Answer<crate::visible_tables::TableOutcome>;
 
+    /// Render passes whose draws call visible functions through a table of each stage
+    /// ([`crate::table_draws`]): `spec`'s pipeline states of `caller`'s two functions, each stage
+    /// linking functions of `functions`, their tables, and one waited-for command buffer a pass,
+    /// under which tables, entries and states change as its steps say. The answer is each pass's
+    /// status and target.
+    fn table_draws(
+        &mut self,
+        caller: Handle,
+        functions: Handle,
+        spec: &crate::table_draws::TableDraws,
+    ) -> Answer<Vec<crate::table_draws::TablePass>>;
+
     /// The compute state of `run`'s kernel of `caller`, with the functions it links of `caller`
-    /// and of `functions`, and what one dispatch of it wrote ([`crate::linked_runs`]). A creation
+    /// and of `functions`, the first library and the second a case has, and what one dispatch of it wrote ([`crate::linked_runs`]). A creation
     /// Metal refuses is an answer, not an error.
     fn linked_run(
         &mut self,
         caller: Handle,
-        functions: Handle,
+        functions: &[Handle],
         run: &crate::linked_runs::LinkedRun,
     ) -> Answer<crate::linked_runs::LinkedOutcome>;
+
+    /// `newLibraryWithStitchedDescriptor:error:` of `graphs` over the stitchable functions of
+    /// `library`: a library of one visible function a graph.
+    fn stitched_library(
+        &mut self,
+        library: Handle,
+        graphs: &[metal2vulkan_devtools::stitched::Graph<'_>],
+    ) -> Answer<Handle>;
 
     /// Two command buffers of one queue, enqueued in one order (`enqueue`) and committed in the
     /// other ([`crate::queue_orders::EnqueueOrder`]).
@@ -2444,6 +2554,10 @@ side! { pub trait Side {
     /// Which waits answer while a command buffer's completed handler runs
     /// ([`crate::queue_orders::DuringAHandler`]).
     fn waits_during_a_handler(&mut self) -> Answer<crate::queue_orders::DuringAHandler>;
+
+    /// What a queue's second command buffer shows while the first one's completed handler holds
+    /// ([`crate::queue_orders::BehindAHandler`]).
+    fn status_behind_a_handler(&mut self) -> Answer<crate::queue_orders::BehindAHandler>;
 
     /// GPU signals and waits of shared-event values far apart
     /// ([`crate::queue_orders::FarEventValues`]).
@@ -2467,6 +2581,66 @@ side! { pub trait Side {
     fn api_probe(
         &mut self,
         probe: crate::api_probes::ApiProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// One of [`crate::refusals`]' programs: creations past their memory's end, or host waits that
+    /// end with nothing signalled.
+    fn refusal_probe(
+        &mut self,
+        probe: crate::refusals::RefusalProbe,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// One of [`crate::surface_turns`]' programs over IOSurfaces, its functions of `library`.
+    fn surface_turns(
+        &mut self,
+        turns: crate::surface_turns::Turns,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// What `GPUStartTime` and `GPUEndTime` count of a command buffer of several encoders
+    /// ([`crate::queue_orders::EncodersTime`]).
+    fn encoders_time(&mut self) -> Answer<crate::queue_orders::EncodersTime>;
+
+    /// One of [`crate::consumers_calls`]' programs over calls the runtime does not have.
+    fn consumers_call(
+        &mut self,
+        call: crate::consumers_calls::ConsumersCall,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// One of [`crate::handler_probes`]' programs over a queue's handlers.
+    fn handler_probe(
+        &mut self,
+        probe: crate::handler_probes::HandlerProbe,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// One of [`crate::resource_probes`]' programs over heaps, argument buffers and a compute
+    /// encoder's state, its kernels of `library`.
+    fn resource_probe(
+        &mut self,
+        probe: crate::resource_probes::ResourceProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// One of [`crate::order_probes`]' programs over queues, events and indirect commands, its
+    /// functions of `library`.
+    fn order_probe(
+        &mut self,
+        probe: crate::order_probes::OrderProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// One of [`crate::program_probes`]' programs, its functions of `library`.
+    fn program_probe(
+        &mut self,
+        probe: crate::program_probes::ProgramProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts>;
+
+    /// One of [`crate::chain_probes`]' programs, its functions of `library`.
+    fn chain_probe(
+        &mut self,
+        probe: crate::chain_probes::ChainProbe,
         library: Handle,
     ) -> Answer<crate::api_probes::Facts>;
 
@@ -3774,6 +3948,13 @@ pub trait Case {
     /// many runs actually produced.
     fn record_runs(&self) -> u32 {
         crate::run::RECORD_RUNS
+    }
+
+    /// Whether an `Err` of Metal's is an answer the case asks for, as where it asks which pipelines
+    /// Metal makes. Everywhere else record mode takes one for a fault of the case's own Metal leg
+    /// and writes no recording ([`crate::record::record`]).
+    fn asks_for_errors(&self) -> bool {
+        false
     }
 
     /// Whether the case may answer another thing at each run by design: Metal orders the work it

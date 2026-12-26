@@ -196,7 +196,7 @@ pub enum FormatEmulation {
     /// renders a texture held as its planes through such an image of its own and stores it into
     /// the texture's two planes at the pass's end: an `RGB8_444_2P` or `RGB8_420_2P` texture by
     /// its draws ([`YCbCrDraw`](crate::pipeline::YCbCrDraw)), a `YCBCR8_420_2P`, `YCBCR8_444_2P`
-    /// or `YCBCR10_420_2P` texture by its store kernel
+    /// or `YCBCR10_420_2P` texture, or one of an `_sRGB` twin of these, by its store kernel
     /// ([`OwnKernel::YCbCrStore`](crate::pipeline::OwnKernel::YCbCrStore)). Of the
     /// others it holds `RGB10_420_2P` alone as its planes ([`plane_formats`]), whose reads it builds
     /// and whose pass it refuses at its start, and it makes no texture of the rest. Admitted for
@@ -2039,9 +2039,10 @@ pub fn second_plane_attachments(formats: &[Option<PixelFormat>]) -> Vec<(u32, u3
 /// `444v` surfaces, no matrix and BT.709; the consumer's run of the same probe on an Apple M3 Max
 /// under macOS 26.7: the M4's bytes in every case; the same M4: every byte of the 10-bit formats'
 /// draws and clears over `x420`, `xf20`, `x422`, `xf22`, `x444` and `xf44`; an Apple M3 Max under
-/// macOS 27.0.1: every byte of the code formats' draws), and the 4:4:4 `_sRGB` twins,
-/// `YCBCR8_444_2P_sRGB` and `YCBCR10_444_2P_sRGB`, each texel's channels through the sRGB curve
-/// first (an Apple M3 Max under macOS 27.0.1: clears over `444v` and `x444`, no matrix).
+/// macOS 27.0.1: every byte of the code formats' draws), and the 4:2:0 and 4:4:4 `_sRGB` twins,
+/// `YCBCR8_420_2P_sRGB`, `YCBCR8_444_2P_sRGB`, `YCBCR10_420_2P_sRGB` and `YCBCR10_444_2P_sRGB`,
+/// each texel's channels through the sRGB curve first (the same M3 Max: draws, clears, loads and
+/// blends over `420v`, `420f`, `444v`, `444f` and `x420`, and a clear over `x444`).
 /// Such an attachment renders into `R16G16B16A16_SFLOAT` ([`FormatEmulation::YCbCrRendered`]),
 /// whose texels hold each red, green and blue written there as the `half` nearest to it, ties to
 /// even, as Metal's tile holds it: a fragment function's output (`write_conversion`), the
@@ -2062,12 +2063,13 @@ pub fn second_plane_attachments(formats: &[Option<PixelFormat>]) -> Vec<(u32, u3
 /// ([`PrecisionNote::DeviceColorConversion`](crate::pipeline::PrecisionNote::DeviceColorConversion)),
 /// over the box a loaded
 /// pass's draws cover where Metal stores the 32 x 32 tiles they touch (`docs/API.md`'s accepted
-/// differences). A pipeline takes any write mask and any blend into such an attachment but an
-/// `_sRGB` twin's: Metal's blend into one and its load of one are not measured (whether its
-/// tile holds the texels' linear values or their encoding), so a pipeline that blends into one is
-/// refused at the attachment and a pass that loads one at its start (`NotImplemented(Format)`).
-/// Not the 4:2:0 and 4:2:2 `_sRGB` twins, nor the packed formats, whose stores no rule matches
-/// yet (a packed one's pass is refused, [`ycbcr_pass_refused`]).
+/// differences); and their `_sRGB` twins by the same rule on the colours' encoded steps, the
+/// inverse of the curve their reads decode by (`bind::ycbcr_store`). A pipeline takes any write
+/// mask and any blend into such an attachment: a twin's tile holds linear `half`s, which Metal
+/// blends as they are (the conformance case `ycbcr-converted-targets-420f-601-srgb-blend`) and
+/// which a load fills with the planes' decoded colours, each rounded to the nearest `half`, a tie
+/// up. Not the 4:2:2 `_sRGB` twins, whose stores are not measured, nor the packed formats, whose
+/// stores no rule matches yet (a packed one's pass is refused, [`ycbcr_pass_refused`]).
 pub fn ycbcr_renders(pf: PixelFormat) -> bool {
     // Every such layout is held ([`ycbcr`]), whose representation asks this.
     ycbcr_format(pf).is_some_and(|f| {
@@ -2075,7 +2077,7 @@ pub fn ycbcr_renders(pf: PixelFormat) -> bool {
             && matches!(f.bits, 8 | 10)
             && match f.reads {
                 YCbCrReads::Converted | YCbCrReads::Codes => true,
-                YCbCrReads::Srgb => f.subsampling == ChromaSubsampling::Chroma444,
+                YCbCrReads::Srgb => f.subsampling != ChromaSubsampling::Chroma422,
                 _ => false,
             }
     })
@@ -2670,6 +2672,50 @@ pub fn storage_image_choice(
     profile: &DeviceProfile,
 ) -> Result<StorageImageChoice, Error> {
     storage_choice(pf, StorageUse::READ_WRITE_TEXTURE, profile)
+}
+
+/// How a texture's storage image holds its texels where its storage element is a view of another
+/// format than its own ([`stored_forms`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoredForm {
+    /// The class of the format's storage choice, and whether it is an RGBX format ([`x_channel`]).
+    Choice(StorageImageClass, bool),
+    /// The raw codes of a format held as the UNORM codes of its bits ([`ExtendedRange::of_codes`]).
+    Codes(ExtendedRange),
+}
+
+impl StoredForm {
+    /// Whether the view is of an unsigned integer format, which holds the texel's words.
+    pub(crate) fn words(self) -> bool {
+        matches!(
+            self,
+            StoredForm::Codes(_) | StoredForm::Choice(StorageImageClass::SharedExponentBits, _)
+        )
+    }
+}
+
+/// The pixel formats of `float` texels a texture of which is stored through a view of another
+/// format on a device of `profile`, or converted by the shader, by how: what a write through a
+/// resource ID makes of them (`LoweringInputs::alias_handles`).
+pub(crate) fn stored_forms(profile: &DeviceProfile) -> Vec<(StoredForm, Vec<PixelFormat>)> {
+    let mut forms: Vec<(StoredForm, Vec<PixelFormat>)> = Vec::new();
+    for &pf in PixelFormat::ALL {
+        let form = match (ExtendedRange::of_codes(pf), sampled_type(pf)) {
+            (Some(codes), _) => StoredForm::Codes(codes),
+            (None, Some(SampledType::Float)) => match storage_image_choice(pf, profile) {
+                Ok(choice) if choice.through_alias() => {
+                    StoredForm::Choice(choice.class, choice.x_channel)
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        match forms.iter_mut().find(|(held, _)| *held == form) {
+            Some((_, formats)) => formats.push(pf),
+            None => forms.push((form, vec![pf])),
+        }
+    }
+    forms
 }
 
 /// How a storage texture or texture buffer of format `pf` is declared in the shader and viewed

@@ -10,7 +10,7 @@
 //!
 //! A two-plane surface declaring reads, writes and rendering also has no storage
 //! element. For both the converted and the RGB format the read returns Metal's texel
-//! and the write fails with `Gap::StorageElement`.
+//! and the write leaves the planes' bytes as they were, as Metal's does.
 //!
 //! And a texture an argument buffer reaches by its resource ID, through an owned kernel that writes
 //! an argument buffer's `texture2d<float, write>` and one that reads an argument buffer's
@@ -19,17 +19,16 @@
 //! shader-write usage, and on every device:
 //!
 //! - after `use_resource` with a write usage, the writing kernel's dispatch is
-//!   `Gap::StorageElement` with no slot and the texture's format, exactly where the texture has
-//!   no storage element at its resource ID's index (`StorageElementCase::SlotAlias` where it is
-//!   written through its storage alias, `StorageElementCase::Absent` elsewhere), and dispatches
-//!   where it has one; the reading kernel's dispatch in the same encoder runs either way;
+//!   `Gap::StorageElement` (`StorageElementCase::Absent`) with no slot and the texture's format,
+//!   exactly where the texture has neither a storage element of its own nor a storage alias, and
+//!   dispatches elsewhere; the reading kernel's dispatch in the same encoder runs either way;
 //! - the same texture placed in a heap and reached after `use_heap` alone is not refused.
 //!
 //! And the same textures reached by a draw, through `colored_vertex` and an owned fragment function
 //! that writes an argument buffer's `texture2d<float, write>`, on every device: after the render
 //! encoder's `use_resource` with a write usage, the encoder's next draw is `Gap::StorageElement`
-//! with no slot and the texture's format exactly where the texture has no storage element, though
-//! the same draw before the declaration drew; a draw of `colored_fragment`, which reaches no
+//! with no slot and the texture's format exactly where the texture has neither, though the same
+//! draw before the declaration drew; a draw of `colored_fragment`, which reaches no
 //! texture beyond its slots, draws after it.
 //!
 //! And an `RGBA8Unorm` view of the first texture, made plainly and over a Shared buffer, written by
@@ -151,8 +150,8 @@ pub(crate) mod on_device {
     /// render target, and for shader write alone (the conformance cases `two-plane-usage-*`, an
     /// Apple M3 Max, macOS 27.0.1). Its reads answer as a read-only texture's: on an M4 Pro the
     /// same codes on a 420f surface give the converted channels in steps of 1/2048 and the RGB
-    /// channels in steps of 1/255. A shader write through a slot is refused at its dispatch, as
-    /// its planes hold no storage element; Metal's API validation stops that dispatch too.
+    /// channels in steps of 1/255. A shader write through a slot runs and changes no byte of the
+    /// surface, as on plain Metal, whose API validation stops that dispatch.
     fn plane_usages(
         name: &str,
         device: &Device,
@@ -197,19 +196,12 @@ pub(crate) mod on_device {
                 let got = unsafe { got.cast::<[f32; 4]>().as_ptr().read() };
                 assert_eq!(got, want, "{name}: {pf:?} read");
             }
-            let answer = dispatch(device, &write, &texture, out);
-            assert!(
-                matches!(
-                    answer,
-                    Err(Error::Unsupported(Gap::StorageElement {
-                        slot: Some(0),
-                        pixel_format,
-                        case: StorageElementCase::Absent,
-                        ..
-                    })) if pixel_format == pf
-                ),
-                "{name}: {pf:?} of {usage:?}: {answer:?}"
-            );
+            dispatch(device, &write, &texture, out)
+                .unwrap_or_else(|e| panic!("{name}: {pf:?} of {usage:?}: {e}"));
+            let held = surface.contents().expect("a Shared buffer");
+            // SAFETY: the 192-byte Shared buffer is alive and the dispatch finished.
+            let held = unsafe { held.cast::<[u8; 192]>().as_ptr().read() };
+            assert_eq!(held, bytes, "{name}: {pf:?} of {usage:?} written");
         }
     }
 
@@ -423,7 +415,7 @@ declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr add
             let mut refused = Vec::new();
             for (case, texture) in &cases {
                 place_id(&argument, texture);
-                let unstored = texture.unstored();
+                let unstored = texture.unstored().filter(|_| texture.alias().is_none());
                 let answered = encoded(&device, |encoder| {
                     encoder.use_resource(Resource::Texture(texture), ResourceUsage::WRITE)?;
                     encoder.set_buffer(Some(&argument), 0, 0)?;
@@ -605,7 +597,7 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
             );
             let mut refused = Vec::new();
             for (case, texture) in &cases {
-                let unstored = texture.unstored();
+                let unstored = texture.unstored().filter(|_| texture.alias().is_none());
                 let answered = rendered(name, &device, &color, |encoder| {
                     encoder.use_resource(Resource::Texture(&written), ResourceUsage::WRITE)?;
                     encoder.set_vertex_buffer(Some(&positions), 0, 0)?;
@@ -662,7 +654,7 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
                     });
                     assert_eq!(
                         answered.is_err(),
-                        texture.unstored().is_some(),
+                        unstored.is_some(),
                         "{name}: {case}, declared after its parent: {answered:?}"
                     );
                 }

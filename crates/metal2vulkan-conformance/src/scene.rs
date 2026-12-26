@@ -11,16 +11,22 @@
 //! fingerprint.
 
 use crate::allowance::Allowance;
+use crate::buffer_texture::BufferTextureRequest;
 use crate::case::{
-    Abort, Answer, Case, Handle, Input, MeshFunctions, MetalSource, SamplerSpec, Side,
+    Abort, Answer, ArgumentSlot, Case, Handle, Input, MeshFunctions, MetalSource, PlaneTexture,
+    SamplerSpec, Side, SurfaceTexture, TargetUsage,
 };
+use crate::compute_pass::{ComputePass, ComputeStep, Dispatching};
 use crate::degradation::Degradation;
 use crate::fixture::{Fixture, OPENCL_C_TEXT, RUNTIME_TEXT};
+use crate::function_facts::ConstantValue;
+use crate::heap_query::{HeapBufferSpec, HeapSpec};
 use crate::indirect_commands::{EncodedCommand, IcbDescriptor};
 use crate::opencl_arguments::{OpenClArgument, OpenClDispatch, OpenClRange};
 use crate::recording::ShaderRef;
 use crate::render::{
-    Dispatch, Plane, ReadAt, RenderPipelineSpec, RenderStep, RenderWork, TargetSpec,
+    CommitsAt, Dispatch, MeshPipelineSpec, Plane, Queued, ReadAt, Released, RenderPipelineSpec,
+    RenderStep, RenderWork, StageFunction, TargetSpec,
 };
 use crate::texture::TextureRequest;
 use crate::texture_views::ViewRequest;
@@ -35,6 +41,8 @@ pub struct Scene {
     pub build: fn(&mut Bench<'_>),
     /// The static notes the scene's work announces on the runtime, past the suite's native ones.
     pub notices: &'static [Degradation],
+    /// The values another device may answer beside Metal's, each with what justifies it.
+    pub alternatives: fn() -> Vec<Allowance>,
 }
 
 impl Scene {
@@ -44,6 +52,7 @@ impl Scene {
             name,
             build,
             notices: &[],
+            alternatives: Vec::new,
         }
     }
 
@@ -51,6 +60,13 @@ impl Scene {
     #[must_use]
     pub const fn announcing(mut self, notices: &'static [Degradation]) -> Self {
         self.notices = notices;
+        self
+    }
+
+    /// The scene whose sites may hold `alternatives` too.
+    #[must_use]
+    pub const fn or(mut self, alternatives: fn() -> Vec<Allowance>) -> Self {
+        self.alternatives = alternatives;
         self
     }
 
@@ -100,6 +116,7 @@ impl Case for Scene {
     fn allowances(&self) -> Vec<Allowance> {
         (self.notices.iter())
             .map(|kind| crate::replay::notice_allowance(kind.code()))
+            .chain((self.alternatives)())
             .collect()
     }
 
@@ -362,6 +379,28 @@ impl Bench<'_> {
         }
     }
 
+    /// Note that a pipeline runs `stage`, a function of `fixture` where it names no library.
+    fn runs_stage(&mut self, (fixture, library): (&'static str, Handle), stage: StageFunction<'_>) {
+        let of = stage.library.unwrap_or(library);
+        let named = (self.libraries.iter()).find_map(|(name, held)| (*held == of).then_some(*name));
+        self.runs(named.unwrap_or(fixture), stage.entry.to_owned());
+    }
+
+    /// The mesh render pipeline `spec`, its functions as [`Bench::pipeline`]'s.
+    pub fn mesh_pipeline_of(
+        &mut self,
+        fixture: &'static str,
+        spec: &MeshPipelineSpec<'_>,
+    ) -> Result<Handle, Abort> {
+        let library = self.library(fixture)?;
+        for stage in spec.stages() {
+            self.runs_stage((fixture, library), stage);
+        }
+        self.make("mesh-render-pipeline", &spec.words(), Handle(0), |side| {
+            side.mesh_render_pipeline(library, spec)
+        })
+    }
+
     /// The render pipeline `spec` of `fixture`'s functions, but for a stage that names the library
     /// of another ([`Bench::library`]).
     pub fn pipeline(
@@ -371,14 +410,32 @@ impl Bench<'_> {
     ) -> Result<Handle, Abort> {
         let library = self.library(fixture)?;
         for stage in [Some(spec.vertex), spec.fragment].into_iter().flatten() {
-            let of = stage.library.unwrap_or(library);
-            let named =
-                (self.libraries.iter()).find_map(|(name, held)| (*held == of).then_some(*name));
-            self.runs(named.unwrap_or(fixture), stage.entry.to_owned());
+            self.runs_stage((fixture, library), stage);
         }
         self.make("render-pipeline", &spec.words(), Handle(0), |side| {
             side.render_pipeline(library, spec)
         })
+    }
+
+    /// Emit at `name` what the reflection of the render pipeline `spec` of `fixture`'s functions
+    /// says of each stage's bindings.
+    pub fn shows_pipeline_bindings(
+        &mut self,
+        name: &str,
+        fixture: &'static str,
+        spec: &RenderPipelineSpec<'_>,
+    ) -> Result<(), Abort> {
+        let library = self.library(fixture)?;
+        for stage in [Some(spec.vertex), spec.fragment].into_iter().flatten() {
+            self.runs(fixture, stage.entry.to_owned());
+        }
+        let reflection = self.make("pipeline-bindings", &spec.words(), None, |side| {
+            side.render_pipeline_bindings(library, spec).map(Some)
+        })?;
+        if let (Some(reflection), On::Side { held, .. }) = (reflection, &mut self.on) {
+            held.push(reflection.node(name));
+        }
+        Ok(())
     }
 
     /// The mesh render pipeline of `fixture`'s `functions`.
@@ -388,6 +445,14 @@ impl Bench<'_> {
         functions: &MeshFunctions<'_>,
     ) -> Result<Handle, Abort> {
         let library = self.library(fixture)?;
+        let words = self.mesh_words(fixture, functions);
+        self.make("mesh-pipeline", &words, Handle(0), |side| {
+            side.mesh_pipeline(library, functions)
+        })
+    }
+
+    /// The words `functions` of `fixture` fingerprint as, each noted as run.
+    fn mesh_words(&mut self, fixture: &'static str, functions: &MeshFunctions<'_>) -> Vec<u8> {
         let MeshFunctions {
             object,
             mesh,
@@ -406,9 +471,7 @@ impl Bench<'_> {
         for value in constants.unwrap_or_default() {
             words.extend(value.words());
         }
-        self.make("mesh-pipeline", &words, Handle(0), |side| {
-            side.mesh_pipeline(library, functions)
-        })
+        words
     }
 
     /// Emit whether the side makes the render pipeline `spec` of `fixture`'s functions, and answer
@@ -439,6 +502,91 @@ impl Bench<'_> {
         self.runs(fixture, entry.to_owned());
         self.make("compute-pipeline", entry.as_bytes(), Handle(0), |side| {
             side.compute_pipeline(library, entry)
+        })
+    }
+
+    /// [`Bench::kernel`] of `entry` made with `constants`, as Metal asks of a function whose library
+    /// declares any it reaches.
+    pub fn kernel_with(
+        &mut self,
+        fixture: &'static str,
+        entry: &str,
+        constants: &[ConstantValue],
+    ) -> Result<Handle, Abort> {
+        let library = self.library(fixture)?;
+        self.runs(fixture, entry.to_owned());
+        let mut words = entry.as_bytes().to_vec();
+        for value in constants {
+            words.extend(value.words());
+        }
+        let what = "compute-pipeline-with-constants";
+        self.make(what, &words, Handle(0), |side| {
+            side.compute_pipeline_with_constants(library, entry, constants)
+        })
+    }
+
+    /// The compute pipeline of `fixture`'s kernel `entry` whose descriptor sets
+    /// `supportIndirectCommandBuffers`.
+    pub fn kernel_for_commands(
+        &mut self,
+        fixture: &'static str,
+        entry: &str,
+    ) -> Result<Handle, Abort> {
+        let library = self.library(fixture)?;
+        self.runs(fixture, entry.to_owned());
+        let what = "compute-pipeline-for-commands";
+        self.make(what, entry.as_bytes(), Handle(0), |side| {
+            side.compute_pipeline_for_commands(library, entry, None)
+        })
+    }
+
+    /// [`Bench::mesh_pipeline`] whose descriptor sets `supportIndirectCommandBuffers`.
+    pub fn mesh_pipeline_for_commands(
+        &mut self,
+        fixture: &'static str,
+        functions: &MeshFunctions<'_>,
+    ) -> Result<Handle, Abort> {
+        let library = self.library(fixture)?;
+        let words = self.mesh_words(fixture, functions);
+        let what = "mesh-pipeline-for-commands";
+        self.make(what, &words, Handle(0), |side| {
+            side.mesh_pipeline_for_commands(library, functions)
+        })
+    }
+
+    /// Emit at `name` whether the side makes the state `make` asks for: the fact alone, as
+    /// [`Bench::whether_made`] does.
+    pub fn shows_whether_made(
+        &mut self,
+        name: &str,
+        make: impl FnOnce(&mut Self) -> Result<Handle, Abort>,
+    ) -> Result<(), Abort> {
+        match make(self) {
+            Ok(_) => self.shows_value(name, Value::Bool(true)),
+            Err(why) if why.failure.lacks.is_some() => return Err(why),
+            Err(_) => self.shows_value(name, Value::Bool(false)),
+        }
+        Ok(())
+    }
+
+    /// The argument buffer of `slots`, eight bytes each.
+    pub fn arguments(&mut self, slots: &[ArgumentSlot]) -> Result<Handle, Abort> {
+        let mut words = Vec::new();
+        for slot in slots {
+            let (kind, word) = match *slot {
+                ArgumentSlot::Texture(_) => (0, 0),
+                ArgumentSlot::Sampler(_) => (1, 0),
+                ArgumentSlot::Address { buffer: _, offset } => (2, offset),
+                ArgumentSlot::Plain(word) => (3, word),
+                ArgumentSlot::Commands(_) => (4, 0),
+                ArgumentSlot::RenderPipeline(_) => (5, 0),
+                ArgumentSlot::ComputePipeline(_) => (6, 0),
+            };
+            words.push(kind);
+            words.extend(word.to_le_bytes());
+        }
+        self.make("argument-buffer", &words, Handle(0), |side| {
+            side.argument_buffer(slots)
         })
     }
 
@@ -490,6 +638,14 @@ impl Bench<'_> {
         Ok(buffer)
     }
 
+    /// A private buffer of `length` bytes, which commands alone write and read.
+    pub fn private(&mut self, length: usize) -> Result<Handle, Abort> {
+        let words = (length as u64).to_le_bytes();
+        self.make("private", &words, Handle(0), |side| {
+            side.private_buffer(length)
+        })
+    }
+
     /// The render target `spec`.
     pub fn target(&mut self, spec: &TargetSpec) -> Result<Handle, Abort> {
         self.make("target", &spec.words(), Handle(0), |side| side.target(spec))
@@ -500,6 +656,78 @@ impl Bench<'_> {
         self.make("texture", &request.words(), Handle(0), |side| {
             side.texture(request)
         })
+    }
+
+    /// The texture `request` over a buffer of its own, by whether it is made: the handle names
+    /// nothing.
+    pub fn buffer_texture(&mut self, request: &BufferTextureRequest) -> Result<Handle, Abort> {
+        self.make("buffer-texture", &request.words(), Handle(0), |side| {
+            side.buffer_texture(request).map(|_| Handle(0))
+        })
+    }
+
+    /// The texture over one plane of the surface `spec` lays out.
+    pub fn surface_texture(&mut self, spec: &SurfaceTexture) -> Result<Handle, Abort> {
+        let mut words = spec.ostype.to_vec();
+        words.push(spec.planar.into());
+        for plane in &spec.planes {
+            words.extend(plane.format.as_raw().to_le_bytes());
+            words.extend(plane.size.map(u32::to_le_bytes).concat());
+            let laid = [plane.texel, plane.offset, plane.bytes_per_row];
+            words.extend(laid.map(u64::to_le_bytes).concat());
+        }
+        words.extend(spec.length.to_le_bytes());
+        words.extend(spec.plane.to_le_bytes());
+        self.make("surface-texture", &words, Handle(0), |side| {
+            side.surface_texture(spec)
+        })
+    }
+
+    /// A texture over the planes of the surface that `buffer` stands for, which a pass attaches and
+    /// shaders read ([`Side::plane_target`]).
+    pub fn plane_target(&mut self, buffer: Handle, over: &PlaneTexture) -> Result<Handle, Abort> {
+        let mut words = over.ostype.unwrap_or_default().to_vec();
+        for word in [over.format, over.size[0], over.size[1], over.plane] {
+            words.extend(word.to_le_bytes());
+        }
+        for (offset, bytes_per_row) in over.planes {
+            words.extend(offset.to_le_bytes());
+            words.extend(bytes_per_row.to_le_bytes());
+        }
+        words.extend(format!("{:?}", over.conversion).bytes());
+        self.make("plane-target", &words, Handle(0), |side| {
+            side.plane_target(buffer, over, TargetUsage::RenderTarget)
+        })
+    }
+
+    /// Emit at `name` every byte of the surface `target` lies over
+    /// ([`Side::read_plane`]), `across` a row.
+    pub fn shows_surface(&mut self, name: &str, target: Handle, across: u32) -> Result<(), Abort> {
+        let bytes = match &mut self.on {
+            On::Paper(_) => return Ok(()),
+            On::Side { side, .. } => side.read_plane(target),
+        };
+        let bytes = bytes.map_err(|failure| self.stopped(name, failure))?;
+        self.shows(name, bytes, Element::U8, across);
+        Ok(())
+    }
+
+    /// The heap `spec`.
+    pub fn heap(&mut self, spec: &HeapSpec) -> Result<Handle, Abort> {
+        self.make("heap", &spec.words(), Handle(0), |side| side.heap(spec))
+    }
+
+    /// A buffer of `length` bytes at `offset` of the placement heap `heap`.
+    pub fn heap_buffer(&mut self, heap: Handle, offset: u64, length: u64) -> Result<Handle, Abort> {
+        let words = [offset, length].map(u64::to_le_bytes).concat();
+        self.make("heap-buffer", &words, Handle(0), |side| {
+            side.heap_buffer(heap, &HeapBufferSpec::at(offset, length))
+        })
+    }
+
+    /// A new fence.
+    pub fn fence(&mut self) -> Result<Handle, Abort> {
+        self.make("fence", &[], Handle(0), |side| side.fence())
     }
 
     /// The view `request` of `texture`.
@@ -536,11 +764,62 @@ impl Bench<'_> {
         })
     }
 
+    /// Emit at `name` the `size` of an indirect command buffer: the commands it holds.
+    pub fn shows_command_count(&mut self, name: &str, commands: Handle) -> Result<(), Abort> {
+        let size = match &mut self.on {
+            On::Paper(_) => return Ok(()),
+            On::Side { side, .. } => side.indirect_commands_size(commands),
+        };
+        let size = size.map_err(|failure| self.stopped(name, failure))?;
+        self.shows_value(name, Value::Uint(size));
+        Ok(())
+    }
+
     /// One command buffer of `work`, committed and waited for: a piece the side refused ends the
     /// row, and so does a status other than `Completed`.
     pub fn render(&mut self, work: &[RenderWork]) -> Result<(), Abort> {
         let (status, error) = self.ending(work)?;
-        if matches!(self.on, On::Paper(_)) || status == Value::unit_variant("Completed") {
+        self.completed(&status, error)
+    }
+
+    /// One command buffer of one serial compute pass of `steps`, committed and waited for, ending the
+    /// row as [`Bench::render`] does.
+    pub fn compute(&mut self, steps: &[ComputeStep]) -> Result<(), Abort> {
+        self.compute_pass("compute-pass", Dispatching::Serial, steps)
+    }
+
+    /// One command buffer of one compute pass of `steps`, dispatched as `dispatching` says, ending the
+    /// row as [`Bench::render`] does.
+    pub fn compute_as(
+        &mut self,
+        dispatching: Dispatching,
+        steps: &[ComputeStep],
+    ) -> Result<(), Abort> {
+        self.compute_pass("compute", dispatching, steps)
+    }
+
+    /// The compute pass of `steps` the row states as `what`.
+    fn compute_pass(
+        &mut self,
+        what: &str,
+        dispatching: Dispatching,
+        steps: &[ComputeStep],
+    ) -> Result<(), Abort> {
+        let pass = ComputePass { dispatching, steps };
+        let ended = (Value::Absent, None);
+        let (status, error) = self.make(what, &pass.words(), ended, |side| {
+            let outcome = side.compute_pass(&pass)?;
+            match outcome.first_refusal() {
+                Some((_, failure)) => Err(failure.clone()),
+                None => Ok((outcome.status, outcome.error)),
+            }
+        })?;
+        self.completed(&status, error)
+    }
+
+    /// Ends the row where a command buffer's `status` is another than `Completed`.
+    fn completed(&self, status: &Value, error: Option<Value>) -> Result<(), Abort> {
+        if matches!(self.on, On::Paper(_)) || *status == Value::unit_variant("Completed") {
             return Ok(());
         }
         Err(Abort {
@@ -550,6 +829,48 @@ impl Bench<'_> {
                 format!("{status:?}, the error {error:?}"),
             ),
         })
+    }
+
+    /// A command buffer for each of `queued`, committed in their order with none waited for between
+    /// ([`Side::render_on_queues`]): a piece the side refused ends the row, and so does a status other
+    /// than `Completed`.
+    pub fn render_on_queues(&mut self, queued: &[Queued]) -> Result<(), Abort> {
+        self.queued(queued, CommitsAt::AfterTheLast)
+    }
+
+    /// [`Bench::render_on_queues`] with each command buffer committed as soon as it is encoded: what
+    /// the host writes among the work of a later one is written while the earlier ones may run, so a
+    /// case writes nothing they use. A command buffer may wait for one before it alone.
+    pub fn render_as_encoded(&mut self, queued: &[Queued]) -> Result<(), Abort> {
+        self.queued(queued, CommitsAt::AsEncoded)
+    }
+
+    fn queued(&mut self, queued: &[Queued], commits: CommitsAt) -> Result<(), Abort> {
+        let mut words = match commits {
+            CommitsAt::AfterTheLast => Vec::new(),
+            CommitsAt::AsEncoded => b"committed-as-encoded".to_vec(),
+        };
+        for Queued { other, work } in queued {
+            words.push(u8::from(*other));
+            words.extend((work.len() as u32).to_le_bytes());
+            for piece in work {
+                piece_words(piece, &mut words);
+            }
+        }
+        let outcomes = self.make("render-on-queues", &words, Vec::new(), |side| {
+            let mut ended = Vec::new();
+            for outcome in side.render_on_queues(queued, commits)? {
+                match outcome.refused.into_iter().flatten().next() {
+                    Some(failure) => return Err(failure),
+                    None => ended.push((outcome.status, outcome.error)),
+                }
+            }
+            Ok(ended)
+        })?;
+        for (status, error) in outcomes {
+            self.completed(&status, error)?;
+        }
+        Ok(())
     }
 
     /// One command buffer of `work`, committed and waited for: its status and its error.
@@ -581,6 +902,49 @@ impl Bench<'_> {
                 })
             }
         }
+    }
+
+    /// The command buffers after this are of the device's other queue ([`Side::other_queue`]).
+    pub fn on_the_other_queue(&mut self) -> Result<(), Abort> {
+        self.make("other-queue", &[], (), |side| side.other_queue())
+    }
+
+    /// Emit at `name` of the row what `getBytes:` reads of level 0 of `texture`, `size` texels of
+    /// `lanes` `element`s.
+    pub fn shows_host_texels(
+        &mut self,
+        name: &str,
+        texture: Handle,
+        size: [u32; 2],
+        element: Element,
+        lanes: u32,
+    ) -> Result<(), Abort> {
+        let pitch = size[0] * lanes * element.size();
+        let before = vec![0; (pitch * size[1]) as usize];
+        let texels = self.make("get-bytes", &pitch.to_le_bytes(), Vec::new(), |side| {
+            side.read_texture_over(texture, size, pitch, &before)
+        })?;
+        self.shows(name, texels, element, size[0] * lanes);
+        Ok(())
+    }
+
+    /// [`Bench::shows_host_texels`] of the level and slice `at` names.
+    pub fn shows_host_slice(
+        &mut self,
+        name: &str,
+        (texture, at): (Handle, ReadAt),
+        size: [u32; 2],
+        element: Element,
+        lanes: u32,
+    ) -> Result<(), Abort> {
+        let pitch = size[0] * lanes * element.size();
+        let mut words = at.words();
+        words.extend(pitch.to_le_bytes());
+        let texels = self.make("get-bytes-of-slice", &words, Vec::new(), |side| {
+            side.read_texture_slice(texture, at, size, pitch)
+        })?;
+        self.shows(name, texels, element, size[0] * lanes);
+        Ok(())
     }
 
     /// Emit `value` at `name` of the row.
@@ -731,6 +1095,57 @@ fn piece_words(piece: &RenderWork, words: &mut Vec<u8>) {
                 words.extend(number.to_le_bytes());
             }
         }
+        RenderWork::WriteTextureAt {
+            from: _,
+            offset,
+            row_pitch,
+            size,
+            texture: _,
+            origin,
+        } => {
+            words.extend(offset.to_le_bytes());
+            for number in [*row_pitch, size[0], size[1], origin[0], origin[1]] {
+                words.extend(number.to_le_bytes());
+            }
+        }
+        RenderWork::WriteTexturePlane {
+            from: _,
+            offset,
+            row_pitch,
+            size,
+            texture: _,
+            plane,
+            at,
+        } => {
+            words.extend(offset.to_le_bytes());
+            for number in [*row_pitch, size[0], size[1]] {
+                words.extend(number.to_le_bytes());
+            }
+            words.extend(format!("{plane:?}").as_bytes());
+            words.extend(at.words());
+        }
+        RenderWork::CopyTexture {
+            from: _,
+            from_origin,
+            size,
+            into: _,
+            into_origin,
+        } => {
+            for number in from_origin.iter().chain(size).chain(into_origin) {
+                words.extend(number.to_le_bytes());
+            }
+        }
+        RenderWork::GenerateMipmaps(_) => {}
+        RenderWork::WaitForEvent(value) | RenderWork::SignalEvent(value) => {
+            words.extend(value.to_le_bytes());
+        }
+        RenderWork::Compute { dispatching, steps } => {
+            let pass = ComputePass {
+                dispatching: *dispatching,
+                steps,
+            };
+            words.extend(pass.words());
+        }
         RenderWork::Dispatch(dispatch) => {
             for (_, offset) in &dispatch.buffers {
                 words.extend(offset.to_le_bytes());
@@ -772,9 +1187,69 @@ fn piece_words(piece: &RenderWork, words: &mut Vec<u8>) {
             }
             words.extend(bytes);
         }
+        RenderWork::EncodeCommand {
+            commands: _,
+            index,
+            steps,
+        } => {
+            words.extend(index.to_le_bytes());
+            words.extend(EncodedCommand::Render(steps.clone()).words());
+        }
+        RenderWork::ReplaceRegion {
+            texture: _,
+            origin,
+            size,
+            row_pitch,
+            bytes,
+        } => {
+            for number in origin.iter().chain(size).chain([row_pitch]) {
+                words.extend(number.to_le_bytes());
+            }
+            words.extend(bytes);
+        }
+        RenderWork::ReplaceSlice {
+            texture: _,
+            at,
+            size,
+            row_pitch,
+            bytes,
+        } => {
+            words.extend(at.words());
+            for number in size.iter().chain([row_pitch]) {
+                words.extend(number.to_le_bytes());
+            }
+            words.extend(bytes);
+        }
+        RenderWork::SynchronizeTexture(_) => {}
+        RenderWork::Fenced(fenced) => {
+            words.extend([fenced.waits, fenced.updates].map(u8::from));
+            piece_words(&fenced.command, words);
+        }
+        RenderWork::Release(released) => words.extend(match released {
+            Released::Buffer(_) => b"buffer".as_slice(),
+            Released::Texture(_) => b"texture",
+            Released::Sampler(_) => b"sampler",
+            Released::DepthState(_) => b"depth-state",
+            Released::Pipeline { .. } => b"pipeline",
+        }),
+        RenderWork::MakePipelines(new) => words.extend(new.words()),
         RenderWork::ComputeCommands { first, count, .. }
         | RenderWork::ResetCommands { first, count, .. }
         | RenderWork::OptimizeCommands { first, count, .. } => {
+            for number in [first, count] {
+                words.extend(number.to_le_bytes());
+            }
+        }
+        RenderWork::InheritedComputeCommands {
+            pipeline: _,
+            buffers,
+            commands: _,
+            first,
+            count,
+        } => {
+            for (_, offset) in buffers {
+                words.extend(offset.to_le_bytes());
+            }
             for number in [first, count] {
                 words.extend(number.to_le_bytes());
             }

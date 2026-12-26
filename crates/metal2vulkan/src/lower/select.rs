@@ -85,7 +85,8 @@ pub enum SelectorForm {
     /// An `i8`/`i16`: zero-extended (case literals are zero-extended bit patterns).
     ZeroExtend,
     /// An `i64`: its low word when the high word is 0, else `miss`, a `u32` that is no case
-    /// literal of any switch on the value (literals fit 32 bits, WideSwitchLiteral).
+    /// literal of any switch on the value (literals fit 32 bits: `air::canon` numbers the cases
+    /// of a switch whose do not).
     Narrow64 { miss: u32 },
 }
 
@@ -465,6 +466,23 @@ pub struct SelectCx<'a> {
 }
 
 impl<'a> SelectCx<'a> {
+    /// Whether the function holds its buffers to what its accesses state
+    /// (`LoweringInputs::stated_alignments`): a kernel on a device that binds its buffers, where
+    /// the view of a bound buffer has one element size, so an access of 16 bytes is one only where
+    /// its address is proven a multiple of 16.
+    pub fn holds_stated(&self) -> bool {
+        self.inputs.stated_alignments
+            && stage_of(self.entry) == Stage::Kernel
+            && self.profile.binds_kernel_buffers()
+    }
+
+    /// The alignment proven for every byte offset at which pointer value `v` reaches its word
+    /// memory ([`MemoryPlan::proven_align`]), a buffer's bind address held to what its accesses
+    /// state where [`holds_stated`](Self::holds_stated).
+    pub fn proven_align(&self, v: Value) -> u64 {
+        (self.memory).proven_align(self.entry, v, self.holds_stated())
+    }
+
     /// The workgroup uniformity of the entry's body, which no selection changes: worked out where
     /// it is first asked for, and on the ledger until the selection ends.
     pub(crate) fn uniformity(&self, m: &mut Meter) -> Result<&'a Uniformity, Error> {
@@ -806,6 +824,7 @@ fn route_air(cx: &SelectCx<'_>, op: &AirIntrinsic, decl: FuncId) -> Route {
         ),
         // And every one of these its arithmetic.
         A::OpenClMath(_) => Route::Refuse(invariant("a maths function survived canonicalization")),
+        A::PatchControlPoints => Route::Family(LowerFamily::Tessellation),
         // Canonicalization answers every space query of a generic pointer (`canon::generic`).
         A::PointerSpace(_) => Route::Refuse(invariant(
             "a generic pointer's space query survived canonicalization",
@@ -1005,7 +1024,7 @@ fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
 }
 
 /// The smallest `u32` that is no literal of `literals`. One exists whenever fewer than 2^32
-/// literals fit 32 bits (the structurizer refuses wider ones, `WideSwitchLiteral`).
+/// literals fit 32 bits (`air::canon` leaves no wider one).
 pub fn miss_literal(literals: &BTreeSet<u64>) -> Option<u32> {
     let mut miss = 0u64;
     for &l in literals {
@@ -1523,7 +1542,6 @@ fn finish(
     simd::whole_quads(&mut cx, &sel.strategy, m)?;
     simd::finish(&mut cx, m)?;
     tessellation::finish(&mut cx)?;
-    sync::barrier::finish(&mut cx)?;
     sync::memory_model::finish(&mut cx)?;
     arith::finish(&mut cx, m)?;
 
@@ -1556,12 +1574,9 @@ fn finish(
     let variant = cx.inputs.emulated_simdgroups && stage == Stage::Kernel;
     // A kernel whose every cross-lane operation stays inside its quad takes its quads from the
     // subgroup at the size the device gives, where the device's narrowest size is below 32: no
-    // pin, so no widest mode to weigh. One with compute derivatives keeps the tier its class
-    // takes: a flattened local size has no derivative quads (`dispatch::plan_kernel`).
-    let quad_free = !variant
-        && !cx.families.barrier.compute_derivatives
-        && simd::quad_only(&sel.strategy)
-        && subgroup::quad_free(&cx.simd, stage, model);
+    // pin, so no widest mode to weigh.
+    let quad_free =
+        !variant && simd::quad_only(&sel.strategy) && subgroup::quad_free(&cx.simd, stage, model);
     let widest = !variant
         && !quad_free
         && widest_pin == simd::WidestPin::Weighed
@@ -1754,6 +1769,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::IndirectLayout => true,
         PushField::TessellationFactorInstanceStride
         | PushField::TessellationFactorScale
+        | PushField::PatchControlPoints
         | PushField::InstanceCount(_)
         | PushField::TessellationFactorAddress
         | PushField::PatchIndexAddress

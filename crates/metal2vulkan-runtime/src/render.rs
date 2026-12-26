@@ -38,7 +38,9 @@
 //! the strides of the descriptor's layouts ([`FieldValue::Word`]), the factor buffer's instance
 //! stride ([`FieldValue::TessellationFactorStride`]) and the encoder's factor scale
 //! ([`FieldValue::TessellationFactorScale`]). A state made for indirect command buffers with either
-//! of the last two is refused ([`RenderPipelineKind::Tessellation`]), as no command carries them.
+//! of the last two is refused ([`RenderPipelineKind::Tessellation`]), as Metal makes none with the
+//! scale and no command carries the stride; its control stage reads each command's own scale
+//! ([`FieldValue::CommandFactorScale`]).
 //!
 //! A mesh render pipeline state (`Device::new_mesh_render_pipeline_state`) is a content of its own,
 //! compiled at each creation (`Device::compile_mesh_pipeline`), as the translator gives no key of a
@@ -53,15 +55,14 @@
 
 use crate::cache::{self, Key, Lowerings};
 use crate::constants::Constants;
-use crate::counters::{
-    Counters, FirstUse, Gauge, LibraryPart, Metric, Origin, TranslatorCall, OWN,
-};
+use crate::counters::{Counters, FirstUse, Gauge, LibraryPart, Metric, Origin, TranslatorCall};
 use crate::depth_stencil::EVERY_FRAGMENT;
 use crate::device::{lock, Core};
 use crate::encoder::{BUFFER_SLOTS, SAMPLER_SLOTS, TEXTURE_SLOTS};
 use crate::error::{
     DrawInputCause, Error, Gap, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
 };
+use crate::fault::{Held, PipelinePart};
 use crate::hazard::Access;
 use crate::kernel_map::{under_bindings, Aliases, Chroma, KernelKey, MadeFor, MEMO_ENTRIES};
 use crate::last_used::LastUsed;
@@ -796,6 +797,12 @@ pub(crate) struct RenderCompiled {
     /// take in a pipeline that rasterizes at custom sample locations
     /// (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`).
     interpolates_at_sample: bool,
+    /// The raster state the content's main `VkPipeline`s are made under: the default one, in a pass
+    /// in OpenGL mode where the descriptor's `openGLModeEnabled` flag says that it draws in such
+    /// passes and the device draws them. The pass decides, so a draw in a pass of the other mode
+    /// takes another `VkPipeline`, made at the first one. Each new state of a draw is compared with
+    /// it, so it is held as that one word.
+    usual: Raster,
     /// The fragment function reads a flat input or `[[barycentric_coord]]`
     /// (`metal2vulkan::pipeline::GraphicsState::reads_flat_input`,
     /// `metal2vulkan::pipeline::GraphicsState::reads_barycentric_coord`), where the provoking
@@ -1024,16 +1031,54 @@ impl Polygon {
     }
 }
 
+/// How a draw's depth is clipped: Metal's depth clip mode, in a pass in OpenGL mode or not. One
+/// value of both, so that a [`Raster`] is one 32-bit word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum DepthClip {
+    /// `MTLDepthClipModeClip`: at `z = 0` and `z = w`.
+    #[default]
+    Clip,
+    /// `MTLDepthClipModeClamp`: nowhere, the depth clamped to the viewport's (`depthClampEnable`).
+    Clamp,
+    /// `Clip` in a pass in OpenGL mode whose draws' viewports take it
+    /// (`RenderCommandEncoder::clip_open_gl`): at `z = -w` and `z = w`, the viewport state chaining
+    /// `VkPipelineViewportDepthClipControlCreateInfoEXT` with `negativeOneToOne`.
+    OpenGlClip,
+    /// `Clamp` in such a pass, its depths mapped from `z = -w`.
+    OpenGlClamp,
+}
+
+impl DepthClip {
+    pub(crate) fn of(clamp: bool, open_gl: bool) -> DepthClip {
+        match (clamp, open_gl) {
+            (false, false) => DepthClip::Clip,
+            (true, false) => DepthClip::Clamp,
+            (false, true) => DepthClip::OpenGlClip,
+            (true, true) => DepthClip::OpenGlClamp,
+        }
+    }
+
+    pub(crate) fn clamps(self) -> bool {
+        matches!(self, DepthClip::Clamp | DepthClip::OpenGlClamp)
+    }
+
+    pub(crate) fn open_gl(self) -> bool {
+        matches!(self, DepthClip::OpenGlClip | DepthClip::OpenGlClamp)
+    }
+}
+
 /// What the render encoder sets that a `VkPipeline` bakes: `setDepthClipMode:`,
 /// `setTriangleFillMode:` and `setProvokingVertexMode:`, in
 /// `VkPipelineRasterizationStateCreateInfo`, which only `VK_EXT_extended_dynamic_state3` makes
 /// dynamic, and the floor does not require it, and whether its pass sets sample positions, which
-/// only a pipeline made with `sampleLocationsEnable` takes. The default is Metal's, `Clip`, `Fill`
-/// and the first vertex, at the default positions.
+/// only a pipeline made with `sampleLocationsEnable` takes, and whether its pass is in OpenGL mode.
+/// The default is Metal's, `Clip`, `Fill` and the first vertex, at the default positions, in a pass
+/// that is not. Four fields of a byte each, one 32-bit word: each state a program sets and each new
+/// state of a draw compares and copies it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Raster {
-    /// `MTLDepthClipModeClamp`: `depthClampEnable`.
-    pub(crate) clamp: bool,
+    /// `setDepthClipMode:`, and whether the pass is in OpenGL mode.
+    pub(crate) clip: DepthClip,
     /// `MTLTriangleFillMode`: `polygonMode`, of triangles and patches alone.
     pub(crate) polygon: Polygon,
     /// The pass rasterizes at positions of its own (`crate::positions`): the pipeline chains
@@ -1157,9 +1202,9 @@ impl Part {
 /// them. At most 84: a front for each module set (the plain modules and the words twin's) and
 /// form at each class's raster states, which are 12 of the triangle or patch class, four of the
 /// line class and two of the point class (72), and a back for each module set, form and positions
-/// (8). Without a fragment function no state reads the provoking vertex, so a front for six, two
-/// and two raster states and for each positions (80), and a back for each form and positions
-/// (4). The lock is held only to find or enter a cell, never across a make, as in
+/// (8); and as many fronts again of a content drawn in passes in OpenGL mode and in others. Without
+/// a fragment function no state reads the provoking vertex, so a front for six, two and two raster
+/// states and for each positions (80), and a back for each form and positions (4). The lock is held only to find or enter a cell, never across a make, as in
 /// [`Cells::later_cell`].
 #[derive(Default)]
 struct Parts(Mutex<Vec<(Part, Arc<Main>)>>);
@@ -1757,15 +1802,7 @@ impl crate::Device {
         descriptor: &RenderPipelineDescriptor,
         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
     ) -> Result<RenderPipelineState, Error> {
-        let core = self.core();
-        let stages = || std::iter::once(&descriptor.vertex).chain(&descriptor.fragment);
-        // A state made for indirect command buffers, whose commands' draws take no content of
-        // their own, holds the map of extended-range textures from the start.
-        let lowers = !descriptor.support_indirect_command_buffers
-            && stages().any(|stage| matches!(stage, StageSource::Function(_)));
-        let made_for = MadeFor::of(Chroma::own(core.extended(lowers)));
-        render_pipeline_state(core, descriptor, made_for, Asked::default(), sampler_ids)
-            .map_err(|error| error.of_stages(stages()))
+        render_state_of(self.core(), descriptor, sampler_ids)
     }
 
     /// `newRenderPipelineStateWithMeshDescriptor:options:reflection:error:`, without reflection.
@@ -1850,7 +1887,23 @@ impl crate::Device {
 }
 
 /// [`Device::new_render_pipeline_state`](crate::Device::new_render_pipeline_state) of `core`'s
-/// device, its translator's error naming no function; with `arrays` (bit `i` colour `i`), the
+/// device.
+pub(crate) fn render_state_of(
+    core: &Arc<Core>,
+    descriptor: &RenderPipelineDescriptor,
+    sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+) -> Result<RenderPipelineState, Error> {
+    let stages = || std::iter::once(&descriptor.vertex).chain(&descriptor.fragment);
+    // A state made for indirect command buffers, whose commands' draws take no content of
+    // their own, holds the map of extended-range textures from the start.
+    let lowers = !descriptor.support_indirect_command_buffers
+        && stages().any(|stage| matches!(stage, StageSource::Function(_)));
+    let made_for = MadeFor::of(Chroma::own(core.extended(lowers)));
+    render_pipeline_state(core, descriptor, made_for, Asked::default(), sampler_ids)
+        .map_err(|error| error.of_stages(stages()))
+}
+
+/// [`render_state_of`], its translator's error naming no function; with `arrays` (bit `i` colour `i`), the
 /// content whose fragment
 /// function fetches those colours through an element holding a 2D array view
 /// (`LoweringInputs::arrayed_fetches`), and with `words` (bit `i` the vertex function's buffer
@@ -2000,10 +2053,13 @@ fn state_of(
 }
 
 /// Whether a content's lines are drawn by the device's default rule rather than Bresenham's:
-/// its state enables alpha to coverage or alpha to one, which Vulkan's Bresenham mode does not
-/// take (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`).
+/// - its state takes more than one sample a pixel, where Metal covers the samples inside the shape
+///   half a pixel to either side of the line, and Bresenham's rule every sample of a pixel or none;
+///   or
+/// - it enables alpha to coverage or alpha to one, which Vulkan's Bresenham mode does not take
+///   (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`).
 fn lines_by_device_rule(fixed: &Fixed) -> bool {
-    fixed.alpha_to_coverage || fixed.alpha_to_one
+    fixed.samples != vk::SampleCountFlags::TYPE_1 || fixed.alpha_to_coverage || fixed.alpha_to_one
 }
 
 /// The samplers a state of a content numbers and the constexpr samplers its functions sample
@@ -2246,7 +2302,13 @@ fn draws(
                 }
                 PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
                 PushField::TessellationFactorInstanceStride => FieldValue::TessellationFactorStride,
-                PushField::TessellationFactorScale => FieldValue::TessellationFactorScale,
+                PushField::TessellationFactorScale => {
+                    match pushes(pipeline, PushField::IndirectRange) {
+                        true => FieldValue::CommandFactorScale,
+                        false => FieldValue::TessellationFactorScale,
+                    }
+                }
+                PushField::PatchControlPoints => FieldValue::PatchControlPoints,
                 PushField::PatchIndexAddress => FieldValue::PatchIndices,
                 PushField::ControlPointIndexAddress => FieldValue::ControlPointIndices,
                 // The encoder's reference, which a fragment function under the private alpha test
@@ -2435,7 +2497,8 @@ fn draws(
         first_instance_zero: divided && !nonzero_first_instance,
         patches: pipeline.graphics.tessellation.is_some(),
         factor_stride: pushes(pipeline, PushField::TessellationFactorInstanceStride),
-        factor_scale: pushes(pipeline, PushField::TessellationFactorScale),
+        factor_scale: pushes(pipeline, PushField::TessellationFactorScale)
+            && !pushes(pipeline, PushField::IndirectRange),
         control_point_index_type: (pipeline.graphics.tessellation.as_ref())
             .map_or(TessellationControlPointIndexType::None, |t| {
                 t.control_point_index_type
@@ -2555,21 +2618,23 @@ fn pushes(pipeline: &RenderPipeline, field: PushField) -> bool {
 /// What the translator's pipeline states that the runtime does not build, where it states one;
 /// `enabled` is what device creation enabled, `mesh` whether it is a mesh render pipeline, whose
 /// stages are a task stage (the object function's or its launcher), the mesh stage and the
-/// fragment stage, and `indirect` whether the state is made for indirect command buffers
-/// (`supportIndirectCommandBuffers`).
+/// fragment stage, `indirect` whether the state is made for indirect command buffers
+/// (`supportIndirectCommandBuffers`), and `scaled` whether its descriptor enables the encoder's
+/// factor scale (`tessellationFactorScaleEnabled`).
 fn unbuilt(
     pipeline: &RenderPipeline,
     enabled: &EnabledCaps,
-    (mesh, indirect): (bool, bool),
+    (mesh, indirect, scaled): (bool, bool, bool),
 ) -> Option<RenderPipelineKind> {
     use metal2vulkan::vk::ShaderStage;
     let g = &pipeline.graphics;
     let requirements = &pipeline.requirements;
-    // What the control stage reads beside the factors' address, which no command of an indirect
-    // command buffer carries: the instance stride of a per-instance step function, or the scale.
+    // What the control stage reads of the encoder's beside the factors' address, with which no
+    // command of an indirect command buffer draws: the instance stride of a per-instance step
+    // function, or the scale.
     let tessellated = indirect
         && (pushes(pipeline, PushField::TessellationFactorInstanceStride)
-            || pushes(pipeline, PushField::TessellationFactorScale));
+            || (scaled && g.tessellation.is_some()));
     // A post-tessellation function's pipeline: its synthesized vertex and control stages, and the
     // function's evaluation stage.
     let stages: &[ShaderStage] = match (g.tessellation, mesh) {
@@ -2841,7 +2906,9 @@ pub(crate) fn lowered_content(
     variant.viewport_fold = fold.viewport();
     variant.pulled_attributes = fold.pulled();
     variant.indirect_records = reads_records(core, descriptor);
-    variant.input_attachments = inputs && !core.capabilities.feedback_loop;
+    if inputs && !core.capabilities.feedback_loop {
+        variant.input_attachments = core.capabilities.in_place_colors as u8;
+    }
     variant.tile_image_attachments = core.capabilities.tile_image_color_read;
     let mut stages = translating(core, TranslatorCall::Render, |budget| {
         (core.translator).render_stage_inputs(descriptor, &variant, budget, entries)
@@ -2936,12 +3003,16 @@ struct Content {
     class: PrimitiveTopologyClass,
     /// Its `supportIndirectCommandBuffers`.
     indirect: bool,
+    /// Its `tessellationFactorScaleEnabled`; false for a mesh descriptor, which has none.
+    scaled: bool,
     /// What the content is made for beside its descriptor ([`RenderCompiled::content`]): the map of
     /// extended-range textures alone for a mesh descriptor's.
     made_for: MadeFor,
     /// Whether its fragment function may read `[[position]]`'s z or w
     /// ([`RenderCompiled::reads_position_depth`]).
     reads_position_depth: bool,
+    /// Its descriptor's `openGLModeEnabled`.
+    open_gl: bool,
     /// A mesh descriptor's threadgroups; `None` for a render pipeline descriptor's.
     mesh: Option<MeshThreads>,
 }
@@ -3035,7 +3106,9 @@ impl RenderCompiled {
             colors,
             class,
             indirect: lowered.support_indirect_command_buffers,
+            scaled: (lowered.tessellation).is_some_and(|t| t.factor_scale_enabled),
             made_for: content,
+            open_gl: lowered.private.open_gl_mode_enabled,
             // Lowered, the fragment function is compiled (`lower_stages`, `recorded`).
             reads_position_depth: match &lowered.fragment {
                 None => false,
@@ -3063,7 +3136,9 @@ impl RenderCompiled {
             colors: (d.color_attachments).map(|color| color.map(|c| c.pixel_format)),
             class: PrimitiveTopologyClass::Unspecified,
             indirect: d.support_indirect_command_buffers,
+            scaled: false,
             made_for: MadeFor::of(Chroma::EXTENDED),
+            open_gl: false,
             // A mesh state lowers no function apart from its compile, so a fragment function of
             // its AIR is taken to read it.
             reads_position_depth: match &d.fragment {
@@ -3095,7 +3170,7 @@ impl RenderCompiled {
     ) -> Result<RenderCompiled, Error> {
         let translator = &core.translator;
         let mesh = content.mesh;
-        let made = (mesh.is_some(), content.indirect);
+        let made = (mesh.is_some(), content.indirect, content.scaled);
         if let Some(kind) = unbuilt(pipeline, translator.profile().enabled(), made) {
             return Err(Error::Unsupported(Gap::RenderPipeline { kind }));
         }
@@ -3202,7 +3277,7 @@ impl RenderCompiled {
         }
         Ok(RenderCompiled {
             core: Arc::clone(core),
-            origin: OWN,
+            origin: Origin::unnamed(),
             own,
             bare: no_inputs,
             fixed,
@@ -3212,6 +3287,13 @@ impl RenderCompiled {
             rasterizes_points: pipeline.graphics.writes_point_size
                 || content.class == PrimitiveTopologyClass::Point,
             interpolates_at_sample: pipeline.graphics.interpolates_at_sample,
+            usual: Raster {
+                clip: DepthClip::of(
+                    false,
+                    content.open_gl && core.capabilities.depth_clip_control,
+                ),
+                ..Raster::default()
+            },
             shows_vertex_order: pipeline.graphics.reads_flat_input
                 || pipeline.graphics.reads_barycentric_coord,
             reads_position_depth: content.reads_position_depth,
@@ -3252,7 +3334,7 @@ impl RenderCompiled {
         let named = self.named.map(|list| (list, &cells.named));
         let mut failed = None;
         for (class, main) in std::iter::once(primary).chain(named) {
-            match main.make_ahead(|| self.make_formed(class, Raster::default(), true)) {
+            match main.make_ahead(|| self.make_formed(class, self.usual, true)) {
                 Ok(Some(nanos)) => self.core.counters.finished(nanos),
                 Ok(None) => {}
                 Err(error) => failed = failed.or(Some(error)),
@@ -3310,12 +3392,27 @@ impl RenderCompiled {
     /// or patches in fill mode `Lines`. Each is known as the pipeline is made: the class and the
     /// fill mode are part of what it is made for.
     pub(crate) fn takes_line_width(&self, topology: vk::PrimitiveTopology, raster: Raster) -> bool {
+        self.core.capabilities.wide_lines
+            && !self.fixed.discard
+            && self.draws_lines(topology, raster)
+    }
+
+    /// Whether the content's `VkPipeline` for draws of `topology` under `raster` draws lines: of
+    /// the line class, of a mesh function that emits them, or of the edges of triangles or patches
+    /// in fill mode `Lines`.
+    fn draws_lines(&self, topology: vk::PrimitiveTopology, raster: Raster) -> bool {
         use vk::PrimitiveTopology as T;
-        if !self.core.capabilities.wide_lines || self.fixed.discard {
-            return false;
-        }
         let drawn = self.drawn(self.class(topology));
         drawn == T::LINE_LIST || raster.polygon == Polygon::Edges && drawn != T::POINT_LIST
+    }
+
+    /// Whether a draw of the content reaches one of `viewports`, bit `i` viewport `i`: the first, or
+    /// any where the vertex function selects one.
+    pub(crate) fn reaches(&self, viewports: u16) -> bool {
+        match self.draws.selects_viewport {
+            true => viewports != 0,
+            false => viewports & 1 != 0,
+        }
     }
 
     /// Whether the fragment function may read `[[position]]`'s z or w (`reads_position_depth`),
@@ -3382,7 +3479,7 @@ impl RenderCompiled {
         let raster = match raster == Raster::default() {
             true => raster,
             false => Raster {
-                clamp: raster.clamp,
+                clip: raster.clip,
                 polygon: self.polygon(class, raster.polygon),
                 positions: raster.positions,
                 last: raster.last && self.shows_vertex_order && self.drawn(class) != T::POINT_LIST,
@@ -3450,13 +3547,14 @@ impl RenderCompiled {
         use vk::PrimitiveTopology as T;
         let polygons = matches!(class, T::TRIANGLE_LIST | T::PATCH_LIST);
         let counters = (&self.core.counters, &self.origin);
-        if polygons && raster == Raster::default() {
+        let usual = raster == self.usual;
+        if polygons && usual {
             return (cells.primary).pipeline(counters, FirstUse::Unfinished, make);
         }
-        if self.named == Some(class) && raster == Raster::default() {
+        if self.named == Some(class) && usual {
             return (cells.named).pipeline(counters, FirstUse::Unfinished, make);
         }
-        let site = match (class, raster == Raster::default()) {
+        let site = match (class, usual) {
             (T::LINE_LIST, true) => FirstUse::Lines,
             (T::POINT_LIST, true) => FirstUse::Points,
             _ => FirstUse::Raster,
@@ -3577,7 +3675,7 @@ impl RenderCompiled {
         (class, raster): (vk::PrimitiveTopology, Raster),
         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
     ) -> Result<(), Error> {
-        match (class, raster == Raster::default()) {
+        match (class, raster == self.usual) {
             (vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::PATCH_LIST, true) => {
                 cells.primary.make_ahead(make).map(drop)
             }
@@ -3865,24 +3963,30 @@ impl RenderCompiled {
     ) -> Key {
         use vk::GraphicsPipelineLibraryFlagsEXT as L;
         let Raster {
-            clamp,
+            clip,
             polygon,
             positions,
             last,
         } = raster;
         let lines = polygon == Polygon::Edges;
-        let bits = [clamp, lines, positions, inputs];
+        let bits = [clip.clamps(), lines, positions, inputs];
         let bits = (bits.iter()).fold(0, |all, &bit| all << 1 | u64::from(bit));
         let whole = subset.is_empty();
         let front = whole || subset.contains(L::PRE_RASTERIZATION_SHADERS);
         let back = whole || subset.contains(L::FRAGMENT_OUTPUT_INTERFACE);
         // Set for a pipeline that takes the line width alone, so any other keeps the key it has
         // on a device without `wideLines`, for one of the last vertex alone, so one of the
-        // first keeps the key it has on a device without that mode, and for one of `Points`.
+        // first keeps the key it has on a device without that mode, for one of `Points`, for one
+        // of a pass in OpenGL mode, and for one that draws its lines by the device's rule, which
+        // the states past the rasterizer decide (`lines_by_device_rule`): its front is not that of
+        // a state of Bresenham's.
         let line_width = front && self.takes_line_width(topology, raster);
+        let device_lines =
+            front && lines_by_device_rule(&self.fixed) && self.draws_lines(topology, raster);
         let points = polygon == Polygon::Vertices;
         let bits = bits | u64::from(line_width) << 4 | u64::from(last) << 5;
-        let bits = bits | u64::from(points) << 6;
+        let bits = bits | u64::from(points) << 6 | u64::from(clip.open_gl()) << 7;
+        let bits = bits | u64::from(device_lines) << 8;
         let mut taken = (stages.iter())
             .filter(|module| takes(subset, module.stage))
             .peekable();
@@ -3935,7 +4039,12 @@ impl RenderCompiled {
         let tessellation = vk::PipelineTessellationStateCreateInfo::default()
             .patch_control_points(fixed.patch_control_points);
         // The draw sets its viewports and scissors with their count (`VIEWPORT_WITH_COUNT`).
-        let viewport = vk::PipelineViewportStateCreateInfo::default();
+        let mut viewport = vk::PipelineViewportStateCreateInfo::default();
+        let mut depth_clip =
+            vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(true);
+        if raster.clip.open_gl() {
+            viewport = viewport.push_next(&mut depth_clip);
+        }
         // `Clamp` keeps what lies past the near and far planes and clamps its depth to the
         // viewport's range, as Vulkan's depth clamp does (`depthClamp`, Floor); `Lines` draws each
         // triangle's edges as lines and `Points` its vertices as points (`fillModeNonSolid`, which
@@ -3943,13 +4052,14 @@ impl RenderCompiled {
         // A content that folds the depth range clips by its clip distances, and clamps its depth
         // to the viewport's `[0, 1]` (`Fixed::fold`), under the `Clip` mode alone (the encoder).
         let mut rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(raster.clamp || fixed.fold)
+            .depth_clamp_enable(raster.clip.clamps() || fixed.fold)
             .polygon_mode(raster.polygon.mode())
             .rasterizer_discard_enable(fixed.discard)
             .line_width(1.0);
         // Lines, of the line class or a mesh function that emits them, or a triangle's edges under
-        // `Lines`, draw by Bresenham's rule, Metal's (`bresenhamLines`, Floor), except under alpha
-        // to coverage or alpha to one, which Vulkan's Bresenham mode does not take
+        // `Lines`, draw by Bresenham's rule, Metal's at one sample a pixel (`bresenhamLines`,
+        // Floor), except at more, whose samples Metal covers one by one, and under alpha to
+        // coverage or alpha to one, which Vulkan's Bresenham mode does not take
         // (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`; the runtime enables no
         // sample shading, the third it names): such a state draws its lines by the device's default
         // rule (`lines_by_device_rule`), as every state does on a device without `bresenhamLines`
@@ -4130,7 +4240,8 @@ impl RenderCompiled {
         }
         let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
         let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
-        created_through_cache(core, &self.origin, key, CREATE, |cache, feedback| {
+        let of = (&self.origin, PipelinePart::Library);
+        created_through_cache(core, of, key, CREATE, |cache, feedback| {
             let info = info.push_next(feedback);
             // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
             // libraries (`floor::Capabilities::pipeline_libraries`), whose subset this is.
@@ -5059,6 +5170,11 @@ impl RenderInner {
         &self.compiled.core
     }
 
+    /// The descriptor the state was made of; none for a mesh state.
+    pub(crate) fn descriptor(&self) -> Option<&RenderPipelineDescriptor> {
+        self.descriptor.as_ref()
+    }
+
     /// The functions the state's function of `stage` links; none for a stage it has none of.
     pub(crate) fn linked(&self, stage: Stage) -> Option<&LinkedFunctions> {
         if let Some(linked) = &self.mesh_linked {
@@ -5082,6 +5198,14 @@ impl RenderInner {
 impl Drop for RenderInner {
     fn drop(&mut self) {
         self.numbered.release(&self.compiled.core);
+    }
+}
+
+impl RenderCompiled {
+    /// The content's functions, and the last driver calls that made its pipelines and their
+    /// libraries, for a loss ([`crate::HeldPipeline`]).
+    pub(crate) fn held(&self) -> Held {
+        (self.origin.functions, self.origin.creations())
     }
 }
 
