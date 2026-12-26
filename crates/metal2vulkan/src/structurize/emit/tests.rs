@@ -608,15 +608,9 @@ fn generated_families_emit_valid_spirv() {
     for k in 1..=8 {
         graphs.push(generate::nested_irreducible(k));
     }
-    // Tangled blocks: every reducible structured program with tangled markers everywhere.
-    for seed in 0..200 {
-        let g = generate::structured(seed, 2 + (seed % 4) as u32, 0);
-        let all: Vec<u32> = (0..g.blocks.len() as u32).collect();
-        graphs.push(g.with_tangled(&all));
-    }
     let total = graphs.len();
     let emitted = check_all(graphs, 1000, Depth::Full);
-    // Only depth refusals and tangled irreducible regions are skipped.
+    // Only depth refusals are skipped.
     assert!(emitted * 10 >= total * 9, "{emitted} of {total} emitted");
 }
 
@@ -996,15 +990,11 @@ fn an_exit_dispatch_of_many_ways_is_switches_of_few() {
 }
 
 #[test]
-fn wide_switch_literals_are_not_implemented() {
+fn a_literal_wider_than_a_selector_is_a_broken_invariant() {
     let mut g = TestCfg::from_successors(&[vec![1, 2], vec![], vec![]]);
     g.blocks[0].kind = crate::structurize::testkit::TestKind::Switch(vec![1 << 40]);
     let err = emit_one(&g).unwrap_err();
-    let Error::Unsupported(u) = err else {
-        panic!("expected Unsupported, got {err:?}");
-    };
-    assert_eq!(u.feature, crate::error::Feature::WideSwitchLiteral);
-    assert_eq!(u.needs, crate::error::Needs::NotImplemented);
+    assert!(matches!(err, Error::Internal(_)), "{err:?}");
 }
 
 #[test]

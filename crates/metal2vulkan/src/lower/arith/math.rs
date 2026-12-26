@@ -10,9 +10,11 @@
 //! away from zero from `Trunc` (`GLSL.std.450 Round` leaves the direction to the device), `fract`
 //! is bounded below one (Metal's `fmin(x - floor(x), 0x1.fffffep-1)`), `median3` is
 //! `min(max(c, min(a, b)), max(a, b))` of `NMin` and `NMax`, `pow` and `atan2` answer C99 Annex
-//! F's special cases around `Pow` and `Atan2` (which `GLSL.std.450` leaves undefined there), and
-//! float-to-integer `air.convert` saturates (NaN to 0, out-of-range to the bound, measured on
-//! Apple GPUs) with the clamp applied before the conversion so no conversion is out of range.
+//! F's special cases around `Pow` and `Atan2` (which `GLSL.std.450` leaves undefined there), `sign`
+//! answers `+0` to a NaN and a zero, as Metal does, around `FSign` (which may answer a NaN any of
+//! `±1` and `±0`) unless the call's `nnan` rules a NaN out, and float-to-integer `air.convert`
+//! saturates (NaN to 0, out-of-range to the bound, measured on Apple GPUs) with the clamp applied
+//! before the conversion so no conversion is out of range.
 //! Exact integer sequences stand where `GLSL.std.450` differs from Metal: `clz`/`ctz` from
 //! `FindUMsb`/`FindILsb` with the zero case, `rotate` and the funnel shifts with an in-range second
 //! shift (`(x >> 1) >> (N - 1 - s)`). A function no instruction is takes a composition of the
@@ -780,8 +782,13 @@ pub enum FloatFn {
     /// `air.fast_fract` on `float`: the device's `Fract`, which Metal's fast function does not
     /// bound (`fast::fract(-1e-10)` is `1.0`).
     FastFract,
-    /// Metal's `sign`, with and without fast math: the device's `FSign`.
+    /// Metal's `sign` of an operand that may be a NaN: `+0` of a NaN, as MSL defines it (section
+    /// 6.2), and of either zero, as Metal answers it, and the device's `FSign` of any other, which
+    /// may answer a NaN any of `±1` and `±0`.
     Sign,
+    /// Metal's `sign` in a call that carries `nnan`, which LLVM lets assume no operand is a NaN:
+    /// the device's `FSign`.
+    FastSign,
     /// Metal's `saturate`, `clamp(x, +0, 1)`: the device's `NClamp(x, 0, 1)`.
     Saturate,
     /// `fmin` (`air.fmin`, `air.fast_fmin`, `air.min`; `llvm.minnum` where [`FloatFn::MinNum`]
@@ -1035,6 +1042,7 @@ impl FloatFn {
                 | F::Round
                 | F::Fmod
                 | F::Sign
+                | F::FastSign
                 | F::FastSqrt
                 | F::Saturate
                 | F::Fract
@@ -1086,7 +1094,12 @@ impl FloatFn {
     pub fn native_instruction(self) -> bool {
         matches!(
             self,
-            FloatFn::FastSqrt | FloatFn::Abs | FloatFn::Sign | FloatFn::Fract | FloatFn::FastFract
+            FloatFn::FastSqrt
+                | FloatFn::Abs
+                | FloatFn::Sign
+                | FloatFn::FastSign
+                | FloatFn::Fract
+                | FloatFn::FastFract
         )
     }
 
@@ -1100,10 +1113,9 @@ impl FloatFn {
     }
 
     /// Whether the lowering on lanes of format `fmt` records no NaN note of its own: `saturate`,
-    /// which answers a number for one, `copysign`, which moves bits, `sign`, whose NaN answer is
-    /// its instruction's
-    /// ([`FloatFn::native_instruction`]), the device's picks, `median3` and, on `float` and
-    /// `half`, `fmin`, `fmax`, `min3`, `max3`, and `clamp`, which return an operand (two NaNs'
+    /// which answers a number for one, `copysign`, which moves bits, `sign`, whose answer to a NaN
+    /// is `+0`, or no value where the call's `nnan` rules one out, the device's picks, `median3` and,
+    /// on `float` and `half`, `fmin`, `fmax`, `min3`, `max3`, and `clamp`, which return an operand (two NaNs'
     /// answer is the device's pick, noted `PrecisionNote::NativeMinMax`), and `ldexp` on `float`, whose lowering on the bits answers a NaN operand itself,
     /// bit for bit, as Metal does ([`ldexp_bits`]; `nan::NanAnswer::Operand`) on every device.
     pub fn metal_nans(self, fmt: FloatFmt) -> bool {
@@ -1114,7 +1126,10 @@ impl FloatFn {
         if self == F::Ldexp {
             return fmt == FloatFmt::F32;
         }
-        matches!(self, F::Sign | F::Saturate | F::Median3 | F::CopySign)
+        matches!(
+            self,
+            F::Sign | F::FastSign | F::Saturate | F::Median3 | F::CopySign
+        )
     }
 
     /// Whether the function divides by a device division besides its [`FloatFn::precision`]
@@ -1147,6 +1162,7 @@ impl FloatFn {
                 | F::Round
                 | F::Rint
                 | F::Sign
+                | F::FastSign
                 | F::Saturate
                 | F::Min
                 | F::Max
@@ -1173,13 +1189,16 @@ impl FloatFn {
             // The truncation, the difference's test against one half and the step away from zero.
             FloatFn::Round => 112,
             // The device's function and the operands' tests where Metal answers NaN, the precise
-            // sign's on the bits, each operand classified once.
-            FloatFn::Powr => 208,
+            // sign's on the bits, each operand classified once, and the infinity of a zero base to
+            // a negative exponent.
+            FloatFn::Powr => 232,
             // And the infinite product's tests and select, on the same classification
             // (`fast_powr_special`).
             FloatFn::FastPowr => 208 + INFINITE_PRODUCT_WORDS,
             // The device's four picks.
             FloatFn::Median3 => 64,
+            // The operand's magnitude, its comparison with zero, the select and the device's `FSign`.
+            FloatFn::Sign => 64,
             // Metal's pick: the operands' NaN tests (the bits, 6 instructions each, where the
             // entry does not preserve NaNs), the comparison, and two selects per step, and each
             // operand's flush test.
@@ -1417,7 +1436,23 @@ fn float_fn_core(
         }
         F::Fract => fract_below_one(fb, f, a),
         F::FastFract => g1(fb, GlslOp::Fract),
-        F::Sign => g1(fb, GlslOp::FSign),
+        F::Sign => {
+            // MSL's `sign` "returns 0.0 if x is a NaN", where `FSign` may answer `±1` too: the
+            // instruction reads `+0` in the place of a NaN, which no ordered comparison takes, and
+            // of a zero. MSL states `-0.0` for `-0.0`; an Apple M3 Max answers `+0`, in `float` and
+            // `half` (the conformance cases `edge-functions-float` and `edge-functions-half`), and
+            // the module answers as it does. The entry declares `SignedZeroInfNanPreserve` for the
+            // operand's width where the device has it (`fp_env`), so the comparison is IEEE's. It is
+            // the magnitude's, one comparison on every device: Mesa writes `FOrdNotEqual` as an
+            // unordered one and a test of the operand against itself, which llvmpipe on a processor
+            // without F16C makes of a widened `half`'s 16 bits, as a module LLVM crashes on.
+            let z = fsplat(fb, f, 0.0)?;
+            let magnitude = glsl(fb, GlslOp::FAbs, &[a])?;
+            let number = bin(fb, BinOp::FOrdGreaterThan, magnitude, z)?;
+            let a = fb.select(number, a, z)?;
+            glsl(fb, GlslOp::FSign, &[a])
+        }
+        F::FastSign => g1(fb, GlslOp::FSign),
         // Metal's `clamp(x, +0, 1)`: the device's `NClamp`, noted `PrecisionNote::NativeMinMax`, as
         // the minimum and maximum functions below.
         F::Saturate => {
@@ -1629,8 +1664,8 @@ fn has_bits(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, bits: u64) -> BResu
 /// 32-bit container) that its special cases read, each told once and shared by every rule that
 /// reads it: `y`'s bits and each operand's magnitude's, whether it is a zero by the device's comparison
 /// ([`is_zero`]: an `f32` denormal is one where the device reads it so), whether it is an infinity
-/// of either sign and whether `x` is one, the last two by integer comparisons of the bits, which
-/// no float mode folds.
+/// of either sign (or a NaN too, where the rule asks for that: [`PowrOperands::of`]) and whether
+/// `x` is one, the last two by integer comparisons of the bits, which no float mode folds.
 struct PowrOperands {
     x_magnitude: Value,
     x_zero: Value,
@@ -1643,7 +1678,14 @@ struct PowrOperands {
 }
 
 impl PowrOperands {
-    fn of(fb: &mut FunctionBuilder<'_>, f: Form, x: Value, y: Value) -> BResult<Self> {
+    /// The classes of `x` and `y`, an infinity told by comparing its magnitude's bits with an
+    /// infinity's by `infinite`: `IEqual`, or `UGreaterThanEqual`, which a NaN passes too.
+    fn of(
+        fb: &mut FunctionBuilder<'_>,
+        f: Form,
+        [x, y]: [Value; 2],
+        infinite: BinOp,
+    ) -> BResult<Self> {
         let u = u32_form(f);
         let ut = ty(fb, u)?;
         let magnitude = splat(fb, u, 0x7FFF_FFFF)?;
@@ -1652,7 +1694,7 @@ impl PowrOperands {
             let b = fb.convert(ConvOp::Bitcast, v, ut)?;
             let m = bin(fb, BinOp::BitwiseAnd, b, magnitude)?;
             let zero = is_zero(fb, f, v)?;
-            let is_inf = bin(fb, BinOp::IEqual, m, inf)?;
+            let is_inf = bin(fb, infinite, m, inf)?;
             Ok([b, m, zero, is_inf])
         };
         let [x_bits, x_magnitude, x_zero, x_inf] = class(fb, x)?;
@@ -1683,7 +1725,7 @@ impl PowrOperands {
         bin(fb, BinOp::ULessThanEqual, larger, inf)
     }
 
-    /// Metal's NaN where `exp2(y · log2(x))` is one for operands that are not NaNs ([`powr_nan`]),
+    /// Metal's NaN where `exp2(y · log2(x))` is one whatever the instruction answers ([`powr_nan`]),
     /// `negative` where `x` is below zero as the mode reads it: `0 · inf` (`y` a zero, `log2(x)`
     /// infinite) and `inf · 0` (`y` infinite, `x` one).
     fn nan(
@@ -1711,15 +1753,20 @@ impl PowrOperands {
     }
 }
 
-/// `powr(x, y)`'s result `r` (floats of form `f`) with a quiet NaN where MSL's `powr`, `exp2(y *
-/// log2(x))` for `x >= 0`, is a NaN for operands that are not NaNs: `x` below zero (`-inf`
-/// included), `y` zero with `x` a zero or an infinity (`0 * inf`), and `y` infinite with `x` one
-/// (`inf * 0`). Devices answer `0` or `1` there (`GLSL.std.450 Pow` leaves `x < 0` and `x = 0,
-/// y <= 0` undefined), so the NaN is a capability the device lacks, not an answer it gives
-/// otherwise. The operands are classed once ([`PowrOperands`]), by the device's comparisons: an
-/// `f32` denormal is a zero, or below zero, as the device reads it (`PrecisionNote::DeviceDenormals`,
-/// the call's static note). `float` and `half`; `bfloat` keeps `r`
-/// (not measured).
+/// `powr(x, y)`'s result `r` (floats of form `f`) with `+inf` where `x` is a zero and `y` below
+/// zero, and with a quiet NaN where MSL's `powr`, `exp2(y * log2(x))` for `x >= 0`, is a NaN
+/// whatever the device's `Pow` answers: `x` below zero (`-inf` included), `y` zero with `x` a zero
+/// or an infinity (`0 * inf`), `y` infinite with `x` one (`inf * 0`), and those two with a NaN in
+/// the infinity's place, which C's `pow` answers `1` and RADV's `Pow` with it (Metal's
+/// `powr(1, NaN)` is a NaN, `float` and `half`).
+///
+/// `GLSL.std.450 Pow` is poison for `x < 0`, and for `x = 0` with `y <= 0`, so these are no answers of
+/// the device's own: no lane keeps the poison, since a negative `x` and a zero `y` are the NaN's and
+/// a zero `x` with a negative `y` the infinity's. That one is `exp2(+inf)` for both zeros: `log2(x)`
+/// is `-inf` at each. Lavapipe answers `0` for `x = -0`. The operands are classed once
+/// ([`PowrOperands`]), by the device's comparisons: an `f32` denormal is a zero, or below zero, as
+/// the device reads it (`PrecisionNote::DeviceDenormals`, the call's static note). `float` and
+/// `half`; `bfloat` keeps `r` (not measured).
 pub(super) fn powr_nan(
     fb: &mut FunctionBuilder<'_>,
     f: Form,
@@ -1730,7 +1777,11 @@ pub(super) fn powr_nan(
     if !matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half)) {
         return Ok(r);
     }
-    let c = PowrOperands::of(fb, f, x, y)?;
+    let c = PowrOperands::of(fb, f, [x, y], BinOp::UGreaterThanEqual)?;
+    let y_negative = below_zero(fb, f, y)?;
+    let infinite = bin(fb, BinOp::LogicalAnd, c.x_zero, y_negative)?;
+    let inf = wide_splat(fb, f, f64::INFINITY)?;
+    let r = fb.select(infinite, inf, r)?;
     let negative = below_zero(fb, f, x)?;
     let log_infinite = c.log_infinite(fb)?;
     let nan = c.nan(fb, negative, log_infinite)?;
@@ -1760,7 +1811,7 @@ pub(super) fn fast_powr_special(
     if !matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half)) {
         return Ok(r);
     }
-    let c = PowrOperands::of(fb, f, x, y)?;
+    let c = PowrOperands::of(fb, f, [x, y], BinOp::IEqual)?;
     let negative = below_zero(fb, f, x)?;
     let log_infinite = c.log_infinite(fb)?;
     let nan = c.nan(fb, negative, log_infinite)?;
@@ -2010,7 +2061,7 @@ pub(super) fn infinite_product(
     if !matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half)) {
         return Ok(r);
     }
-    let c = PowrOperands::of(fb, f, x, y)?;
+    let c = PowrOperands::of(fb, f, [x, y], BinOp::IEqual)?;
     // `log2(x)` infinite; then a nonzero `y` makes the product infinite.
     let log_infinite = c.log_infinite(fb)?;
     let y_nonzero = fb.unary(UnOp::LogicalNot, c.y_zero)?;

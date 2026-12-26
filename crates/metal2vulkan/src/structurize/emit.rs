@@ -8,7 +8,7 @@
 //! | `Seq` | the items in order, in the open block |
 //! | `Code(b)` | [`CodeEmitter::block`] (the block's instructions, demotion loads/stores included) |
 //! | `If(c, a, b)` | `if_` on [`CodeEmitter::cond`]; an empty `b` is the header's edge to the merge, both empty drop the `If` |
-//! | `Switch` | `switch_` on [`CodeEmitter::selector`], one arm per target, the default arm last |
+//! | `Switch` | `switch_` on [`CodeEmitter::selector`], one arm per target, the default arm last; on the arm's index where several selector values take an arm that runs a tangled instruction ([`arm_index`]) |
 //! | `Dispatch(sel, arms)` | `switch_` on the loaded selector: case `i` is `arms[i]`, the last arm is the default (a single arm is inlined); past [`DISPATCH_WAYS`] arms, a switch over runs of them, each its own switch |
 //! | `Loop(body)` | `loop_`, whose `exit_sel` is the selector of the `Dispatch` that follows the loop |
 //! | `Break` / `Continue` | `break_` / `continue_` of the innermost loop |
@@ -20,7 +20,7 @@
 //!
 //! Before anything is emitted, one metered pass over the arena checks what the builder cannot:
 //! the tree is P7 output (no `Block`/`Jump`), selector indices are in range, switch literals fit
-//! the 32-bit selector (wider ones are `Unsupported{NotImplemented}`), and the construct nesting
+//! the 32-bit selector, and the construct nesting
 //! depth is within `Limit::ConstructNesting`. The builder nests constructs by closure scope, so
 //! emission recurses once per nested construct; that cap bounds the stack (a `Seq` inside a `Seq`
 //! is walked with an explicit stack and costs nothing).
@@ -35,7 +35,7 @@
 
 use crate::air::ir::{BlockId, InstId, ValueId};
 use crate::budget::{Growth, Meter, CONSTRUCT_NESTING};
-use crate::error::{invariant, Error, Feature, Limit, Unsupported};
+use crate::error::{invariant, Error, Limit};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopCtx, LoopFn, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::{BResult, BuildError, ControlRule};
@@ -73,6 +73,12 @@ pub trait CodeEmitter {
     /// Terminate the open block with the entry's return of `v` (predication's `if discarded
     /// { kill }` lives here).
     fn on_return(&mut self, v: Option<ValueId>, fb: &mut FunctionBuilder<'_>) -> BResult<()>;
+
+    /// Whether block `b` holds an instruction whose result depends on which invocations run it
+    /// together, and which they may not all reach together.
+    fn tangled(&self, _b: BlockId) -> bool {
+        false
+    }
 
     // The predicated walk ([`predicate`]). An emitter that does not predicate keeps the defaults,
     // and P8 walks its tree plainly.
@@ -257,8 +263,9 @@ fn check_tree(s: &Structured, meter: &mut Meter) -> Result<(), Error> {
                         .iter()
                         .any(|(lits, _)| lits.iter().any(|&l| l > u64::from(u32::MAX))) =>
                 {
-                    return Err(Error::Unsupported(Unsupported::not_implemented(
-                        Feature::WideSwitchLiteral,
+                    // `air::canon` numbers the cases of such a switch.
+                    return Err(invariant(format!(
+                        "{id:?}: a literal wider than its selector"
                     )));
                 }
                 _ => {}
@@ -286,7 +293,7 @@ fn check_tree(s: &Structured, meter: &mut Meter) -> Result<(), Error> {
 /// allocated, after each block's code and inside it ([`Poll`]), so an oversized module is refused
 /// while it grows, and returned when the walk ends: the caller owns the builder and charges what
 /// it holds. A refusal from the pre-pass
-/// (`Limit:: ConstructNesting`, `Unsupported`) leaves `fb` untouched; a builder error aborts the
+/// (`Limit::ConstructNesting`) leaves `fb` untouched; a builder error aborts the
 /// function (the builder is not rolled back).
 pub fn emit(
     s: &Structured,
@@ -308,6 +315,9 @@ pub fn emit(
     }
     c.bind(&vars)?;
     let u32_ty = u32_type(fb.module())?;
+    let table = s.tree.len().saturating_mul(std::mem::size_of::<bool>());
+    meter.charge(table)?;
+    let tangled = tangled_stmts(&s.tree, c, meter)?;
     // The builder's growth during this walk, its variables first, is charged as it grows and
     // returned when the walk ends: the builder is the caller's, who charges what it holds.
     let mut cx = Cx {
@@ -315,6 +325,7 @@ pub fn emit(
         c,
         vars: &vars,
         u32_ty,
+        tangled,
         poll: Poll {
             meter,
             growth: Growth::from_charged(start),
@@ -328,6 +339,7 @@ pub fn emit(
         .map_err(Error::from)
         .and_then(|()| walk(&mut cx, fb, s));
     cx.poll.meter.release(cx.poll.growth.charged() - start);
+    cx.poll.meter.release(table);
     if let Some(fault) = cx.poll.fault {
         return Err(fault);
     }
@@ -336,6 +348,25 @@ pub fn emit(
         return Err(BuildError::Control(ControlRule::UnterminatedBlock(open)).into());
     }
     Ok(vars)
+}
+
+/// For each statement of `tree`, whether it runs a [`CodeEmitter::tangled`] block, itself or in a
+/// statement it contains.
+fn tangled_stmts(
+    tree: &StructTree,
+    c: &impl CodeEmitter,
+    meter: &mut Meter,
+) -> Result<Vec<bool>, Error> {
+    let mut tangled: Vec<bool> = Vec::with_capacity(tree.len());
+    // Children stand before their parents.
+    for (_, st) in tree.stmts() {
+        meter.tick(1)?;
+        let own = matches!(st, Stmt::Code(b) if c.tangled(*b));
+        let within = |s: StmtId| tangled.get(s.index()).copied().unwrap_or(false);
+        let any = own || st.children().any(within);
+        tangled.push(any);
+    }
+    Ok(tangled)
 }
 
 /// The walk of `s`'s tree, from the store of `pending`'s initial value.
@@ -415,6 +446,8 @@ struct Cx<'e, E> {
     c: &'e mut E,
     vars: &'e StructVars,
     u32_ty: TypeId,
+    /// Of each statement, whether it runs a tangled block ([`tangled_stmts`]).
+    tangled: Vec<bool>,
     poll: Poll<'e>,
 }
 
@@ -675,19 +708,62 @@ fn emit_switch<E: CodeEmitter>(
         return Err(BuildError::Control(ControlRule::NoCurrentBlock));
     };
     let s = cx.c.selector(*sel, fb)?;
+    let tangled = |a: StmtId| cx.tangled.get(a.index()).copied().unwrap_or(false);
+    let apart = tangled(*default) || (cases.iter()).any(|(lits, a)| lits.len() > 1 && tangled(*a));
     let arms = cases
         .iter()
-        .map(|(lits, a)| {
-            let lits = lits
-                .iter()
-                .map(|&l| u32::try_from(l))
-                .collect::<Result<Vec<u32>, _>>()
-                .map_err(|_| BuildError::Control(ControlRule::CaseLiterals))?;
+        .enumerate()
+        .map(|(i, (lits, a))| {
+            let lits = match apart {
+                true => u32::try_from(i).map(|i| vec![i]),
+                false => lits.iter().map(|&l| u32::try_from(l)).collect(),
+            };
+            let lits = lits.map_err(|_| BuildError::Control(ControlRule::CaseLiterals))?;
             Ok((lits, arm(*a, lc)))
         })
         .collect::<BResult<Vec<_>>>()?;
+    let s = match apart {
+        true => arm_index(cx, fb, s, cases)?,
+        false => s,
+    };
     fb.switch_(cx, s, arms, arm(*default, lc))?;
     Ok(())
+}
+
+/// The index in `cases` of the arm selector value `sel` takes, or their count for the default arm.
+///
+/// Metal's threads that take one arm of a switch run it together. An `OpSwitch` promises that only
+/// for invocations of one selector value: "Invocations with different 'Selector' values executing
+/// the same 'case construct' *may* be partitioned into the same tangle"
+/// (`SPV_KHR_maximal_reconvergence`, "Divergence"). So where a group operation stands in an arm
+/// that several values take, the default arm among them, the switch is on this index, which has
+/// one value an arm.
+fn arm_index<E: CodeEmitter>(
+    cx: &mut Cx<'_, E>,
+    fb: &mut FunctionBuilder<'_>,
+    sel: Value,
+    cases: &[(Box<[u64]>, StmtId)],
+) -> BResult<Value> {
+    let number =
+        |n: u64| u32::try_from(n).map_err(|_| BuildError::Control(ControlRule::CaseLiterals));
+    let mut index = cx.konst(fb, number(cases.len() as u64)?)?;
+    for (i, (lits, _)) in cases.iter().enumerate() {
+        let mut taken = None;
+        for &l in lits {
+            let l = cx.konst(fb, number(l)?)?;
+            let is = fb.binary(BinOp::IEqual, sel, l)?;
+            taken = Some(match taken {
+                Some(t) => fb.binary(BinOp::LogicalOr, t, is)?,
+                None => is,
+            });
+            cx.poll.count(fb)?;
+        }
+        if let Some(taken) = taken {
+            let i = cx.konst(fb, number(i as u64)?)?;
+            index = fb.select(taken, i, index)?;
+        }
+    }
+    Ok(index)
 }
 
 #[inline(never)]

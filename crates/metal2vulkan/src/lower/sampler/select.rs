@@ -2,7 +2,7 @@
 //! operand legality per profile, and the texture's use.
 
 use crate::air::abi::{AddressMode, Coordinates, Filter, MipFilter, SamplerState};
-use crate::air::intrinsics::{ImageDim, ImageShape, LodMode, TexOp, TexRole, Texture};
+use crate::air::intrinsics::{ImageDim, LodMode, TexOp, TexRole, Texture};
 use crate::air::ir::{BinOp, Const, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::device::requirements::{VkFeature, VkLimit};
@@ -231,37 +231,12 @@ pub(crate) fn argument_form(
     Ok(Some((words, super::constexpr::word(words)?)))
 }
 
-/// Refuse an LOD query outside a fragment function where Metal's answer was not measured: in a
-/// stage other than a kernel or a vertex function, or of a texture other than a 2D, 2D-array, 3D,
-/// or cube one of `float` texels.
-fn query_level_measured(cx: &SelectCx<'_>, shape: ImageShape, integer: bool) -> Result<(), Error> {
-    let stage = matches!(cx.stage, Stage::Kernel | Stage::Vertex);
-    let texture = !shape.depth
-        && !shape.ms
-        && !integer
-        && match shape.dim {
-            ImageDim::D2 | ImageDim::D3 => true,
-            ImageDim::Cube => !shape.array,
-            ImageDim::D1 | ImageDim::Buffer => false,
-        };
-    if stage && texture {
-        Ok(())
-    } else {
-        Err(Unsupported::not_implemented(Feature::ImplicitLodOutsideFragment).into())
-    }
-}
-
 /// The level a clamped LOD query outside a fragment function answers through `sampler` before the
 /// texture's last level bounds it: a constexpr sampler's from its state, a runtime slot's by the
-/// word of its pushed resource ID ([`MinLevel::Slot`]). An argument buffer's sampler states its clamp in no table the
-/// function reads, so its query is not implemented.
-fn query_min_level(
-    cx: &mut SelectCx<'_>,
-    shape: ImageShape,
-    integer: bool,
-    sampler: SamplerArg,
-) -> Result<MinLevel, Error> {
-    query_level_measured(cx, shape, integer)?;
+/// word of its pushed resource ID ([`MinLevel::Slot`]). An argument buffer's sampler states its
+/// clamp in no table the function reads: its query answers the first level, one of the answers MSL
+/// leaves open.
+fn query_min_level(cx: &SelectCx<'_>, sampler: SamplerArg) -> Result<MinLevel, Error> {
     match sampler {
         SamplerArg::Static(SamplerRef::Constexpr(words), _) => Ok(MinLevel::Const(
             super::constexpr::query_min_level(&super::state_of(words)?)?,
@@ -272,9 +247,7 @@ fn query_min_level(
                 false => Err(cx.invariant("an unplanned sampler slot")),
             }
         }
-        SamplerArg::Heap(_) => {
-            Err(Unsupported::not_implemented(Feature::ImplicitLodOutsideFragment).into())
-        }
+        SamplerArg::Heap(_) => Ok(MinLevel::Const(0)),
     }
 }
 
@@ -1285,8 +1258,7 @@ fn select_extended(
         if form.bfloat() || form.padded() || gather.is_some() || shape.array || volume {
             return Err(bicubic_refused());
         }
-        super::bicubic::check(&s, shape.dim, (false, false, false), true)?;
-        super::bicubic::check_offset(&s, offset.as_deref())?;
+        super::bicubic::check(&s, shape.dim, (false, false, false))?;
         return Err(crate::lower::select::refuse_texture_state(slot));
     }
     // The one slot the identity arrays hold an element of (`texture::identity_class`).
@@ -1350,10 +1322,9 @@ fn select_extended(
     if level.at().is_some_and(LevelAt::takes_slopes) {
         cx.precision.insert(PrecisionNote::DeviceSampleLevel);
     }
-    // An offset on an axis that may repeat or mirror is placed by Metal's rule, which reads a
-    // view's parent's base-level size, state of the bound texture the identity domains refuse
-    // (`SlotPlan::offset_base`).
-    let offset_base = offset.as_deref().is_some_and(|o| {
+    // An offset on an axis that may repeat or mirror is placed by Metal's rule, which reads the
+    // base-level size of a view's parent, and the module the bound view's (`sampler::position`).
+    let wrapped = offset.as_deref().is_some_and(|o| {
         o.iter().enumerate().any(|(a, k)| {
             *k != 0
                 && match &state {
@@ -1368,7 +1339,9 @@ fn select_extended(
     if let Some(s) = cx.families.texture.slots.get_mut(&index) {
         s.observe(shape, Some(class))?;
         s.uses.read = true;
-        s.offset_base |= offset_base;
+    }
+    if wrapped {
+        cx.precision.insert(PrecisionNote::ViewBaseTexelOffset);
     }
     cx.families.arith.converts(form);
     // A linear filter's sum of the decoded taps, and a linear mip filter's blend of two levels, are
@@ -1534,12 +1507,7 @@ fn select_one(
     // Metal's bicubic filter: every operation through such a sampler passes its checks.
     let bicubic = sampler.bicubic()?;
     if let Some(b) = &bicubic {
-        let sample = matches!(
-            t.op,
-            TexOp::Sample { compare: false, .. } | TexOp::SampleGrad { compare: false, .. }
-        );
-        let kind = (shape.depth, integer, image.heap());
-        super::bicubic::check(b, shape.dim, kind, sample)?;
+        super::bicubic::check(b, shape.dim, (shape.depth, integer, image.heap()))?;
     }
     let nearest = nearest_pixel(sampler, shape.dim, integer)?;
     // The consumer makes every sampler normalized, and the shader scales a pixel sampler's
@@ -1750,14 +1718,12 @@ fn select_one(
             }
             (SampleOp::Lod { clamped }, None, None, true)
         }
-        // MSL leaves `calculate_*_lod` undefined outside a fragment function (MSL 6.13); Metal's
-        // answer was measured, and is the query's own level.
+        // MSL leaves `calculate_*_lod` undefined outside a fragment function (MSL 6.13), of every
+        // texture; the answer is the one Metal gives.
         TexOp::CalculateLod { clamped } => {
-            let min = if clamped {
-                Some(query_min_level(cx, shape, integer, sampler)?)
-            } else {
-                query_level_measured(cx, shape, integer)?;
-                None
+            let min = match clamped {
+                true => Some(query_min_level(cx, sampler)?),
+                false => None,
             };
             (SampleOp::QueryLevel { min }, None, None, false)
         }
@@ -2047,22 +2013,11 @@ fn select_one(
     if shape.depth && compare {
         crate::lower::texture::depth_comparison(cx);
     }
-    // A texel offset the module places by Metal's rule on an axis that may repeat or mirror
-    // reads the base-level size of a view's parent: a slot's access reads it as state of the bound
-    // texture, which the identity domains refuse (`SlotPlan::offset_base`); a heap element's reads
-    // the bound view's alone (the residue). A bicubic filter's footprint is the one the module
-    // places so.
-    let wrapped = places_wrapped_offset(&op);
-    match image {
-        ImageRef::Slot(index) if wrapped => {
-            if let Some(s) = cx.families.texture.slots.get_mut(&index) {
-                s.offset_base = true;
-            }
-        }
-        ImageRef::Heap { .. } if wrapped => {
-            cx.precision.insert(PrecisionNote::ViewBaseTexelOffset);
-        }
-        _ => {}
+    // Metal places a texel offset on an axis that may repeat or mirror by the base-level size of a
+    // view's parent, and the module by the bound view's. A bicubic filter's footprint is the one
+    // the module places so.
+    if places_wrapped_offset(&op) {
+        cx.precision.insert(PrecisionNote::ViewBaseTexelOffset);
     }
     // A cube's explicit gradients handed to the device in a form other than Metal's own: the
     // footprint's note.

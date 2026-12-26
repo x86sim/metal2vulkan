@@ -622,8 +622,8 @@ pub(crate) fn vertex_push_end(
                     let analyzed = analyze_one(r, p, m)?;
                     let widest = crate::lower::simd::WidestPin::Weighed;
                     let (plan, _) = analyzed.select(p, widest, m)?;
-                    let tessellated = crate::lower::tessellation::interface(&plan).is_some();
-                    Ok(crate::lower::push::fragment_base(&plan.push, tessellated))
+                    let tessellation = crate::lower::tessellation::interface(&plan);
+                    Ok(crate::lower::push::fragment_base(&plan.push, tessellation))
                 })
             },
         )
@@ -2130,7 +2130,16 @@ impl<'a> Request<'a> {
 /// ignored, as `newFunctionWithName:constantValues:` ignores it ("values that do not correspond
 /// to a function constant in the named function are ignored", Metal Programming Guide, Function
 /// Specialization).
-fn constant_values(abi: &AirAbi, consts: &FunctionConstantValues) -> BTreeMap<u32, ConstValue> {
+///
+/// Refused as canonicalization refuses a value of another type than the metallib's `CNST` tag names
+/// (`DescriptorError::FunctionConstantType`): where no container states the constant's
+/// `MTLDataType`, one of another type than the metadata's MSL name, the one place a module tells
+/// an `int` from a `uint` and a `bool` from a `uchar`. A name outside the MSL type grammar decides
+/// nothing.
+fn constant_values(
+    abi: &AirAbi,
+    consts: &FunctionConstantValues,
+) -> Result<BTreeMap<u32, ConstValue>, Error> {
     let declared = &abi.function_constants;
     let named = consts.by_name.iter().filter_map(|(name, v)| {
         let decl = declared.iter().find(|c| c.name.to_string() == *name)?;
@@ -2140,7 +2149,7 @@ fn constant_values(abi: &AirAbi, consts: &FunctionConstantValues) -> BTreeMap<u3
         .filter(|(index, _)| declared.iter().any(|c| c.index == **index))
         .map(|(index, v)| (*index, v));
     // The later of two values for one index stays: the one given by index.
-    named
+    let values: BTreeMap<u32, ConstValue> = named
         .chain(indexed)
         .map(|(index, v)| {
             let value = ConstValue {
@@ -2149,7 +2158,18 @@ fn constant_values(abi: &AirAbi, consts: &FunctionConstantValues) -> BTreeMap<u3
             };
             (index, value)
         })
-        .collect()
+        .collect();
+    let mistyped = declared.iter().find(|c| {
+        let stated = || crate::reflection::msl_data_type(&c.type_name.to_string());
+        c.data_type.is_none()
+            && (values.get(&c.index)).is_some_and(|v| stated().is_some_and(|t| t != v.ty))
+    });
+    match mistyped {
+        Some(c) => Err(Error::InvalidDescriptor(
+            DescriptorError::FunctionConstantType { index: c.index },
+        )),
+        None => Ok(values),
+    }
 }
 
 /// The linked functions the references of the module with ABI `abi` reach, by module: the function
@@ -2212,7 +2232,7 @@ fn linked_modules(
     // Lists the function `key` of module `l`, with its table word.
     let list = |l: &mut LinkedModule, key: &LinkedKey<'_>, handle, m: &mut Meter| {
         let constants = match &l.code {
-            Ok(code) => constant_values(&code.abi, key.constants),
+            Ok(code) => constant_values(&code.abi, key.constants)?,
             // Refused for the module's code first.
             Err(_) => BTreeMap::new(),
         };
@@ -2368,7 +2388,7 @@ pub(crate) fn spec_request(
     };
     Ok(SpecRequest {
         entry: name,
-        constants: constant_values(&decoded.abi, consts),
+        constants: constant_values(&decoded.abi, consts)?,
         call_stack_depth: 1,
         open_cl_mode: false,
     })
@@ -2594,14 +2614,16 @@ pub(crate) fn fragment_inputs(
         d.texture_write_rounding_mode,
     );
     out.held_colors = crate::pipeline::color_writes::held_colors(d.color_attachments, modes, p);
-    if v.input_attachments || v.tile_image_attachments {
+    let inputs = u32::from(v.input_attachments);
+    if inputs > 0 || v.tile_image_attachments {
         out.input_attachments = crate::pipeline::color_writes::input_attachments(
             d.color_attachments,
             d.alpha_to_coverage,
             p,
         );
         if !v.tile_image_attachments {
-            crate::pipeline::color_writes::add_plane_inputs(&mut out);
+            out.input_attachments.retain(|&color, _| color < inputs);
+            crate::pipeline::color_writes::add_plane_inputs(&mut out, inputs);
         }
         out.tile_image_attachments = v.tile_image_attachments;
     }
@@ -3139,7 +3161,7 @@ fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Anal
         &ordered.entry,
         r.consts,
         &p.fingerprint(),
-        &inputs,
+        &key::InputsKey::of(&inputs),
         (&linked, &r.dynamic.key()),
     );
     let analysis = match cache {
@@ -3229,6 +3251,7 @@ fn lower_bounded<K>(
             merged,
             fence_words,
             held,
+            ..
         },
         entry_weight,
         own_pixel,

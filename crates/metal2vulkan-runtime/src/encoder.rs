@@ -323,8 +323,8 @@ pub struct ComputeCommandEncoder {
     over: bool,
     /// What a dispatch of the pipeline state reaches of the bound resources.
     facts: DispatchFacts,
-    /// The stage-in region set ([`ComputeCommandEncoder::set_stage_in_region`]).
-    stage_in_region: Option<Region>,
+    /// The stage-in region set ([`ComputeCommandEncoder::set_stage_in_region`]), all zeros before.
+    stage_in_region: Region,
 }
 
 /// What a dispatch of the encoder's pipeline state reaches of its bound resources and
@@ -655,7 +655,7 @@ impl CommandBuffer {
             wrote: false,
             over: false,
             facts: DispatchFacts::default(),
-            stage_in_region: None,
+            stage_in_region: Region::default(),
         })
     }
 }
@@ -1012,10 +1012,11 @@ impl ComputeCommandEncoder {
     /// over the step rate, clamped to the region's size less 1 (a size of 0 clamps nothing); an
     /// indexed step's is the origin plus the index its index buffer holds at that clamped quotient.
     /// A thread past the region, whose fetch Metal leaves undefined, so reads the region's last
-    /// element. A dispatch of a kernel that reads the region on an encoder that set none is
-    /// [`Gap::NoStageInRegion`].
+    /// element. An encoder that set none has a region of zeros, as Metal's has (an Apple M3 Max, the
+    /// recordings of `stage-in-region-unset` and `stage-in-region-reads`): the thread's own element,
+    /// clamped to nothing, and `[[grid_origin]]` and `[[grid_size]]` of 0.
     pub fn set_stage_in_region(&mut self, region: Region) {
-        self.stage_in_region = Some(region);
+        self.stage_in_region = region;
     }
 
     /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`: a stage-in region the GPU
@@ -1258,22 +1259,31 @@ impl ComputeCommandEncoder {
     /// The command buffer keeps the block until it retires, as it keeps a buffer, and so its
     /// block, for [`use_resource`](Self::use_resource), so a heap the consumer gives back while the work
     /// runs stays valid under it. Metal states no retention for `useHeap:`; keeping is the safe
-    /// reading. It declares no access: a dispatch touches its bound slots and the `use_resource`
+    /// reading. It declares no access of its resources but the reads below: a dispatch touches its bound slots and the `use_resource`
     /// declarations, and a kernel that reaches a heap's resources through addresses outside its
     /// slots already orders against every write since the last barrier, and every dispatch that
     /// writes after it before the next barrier orders against it. It is a read of each texture
     /// of the heap placed over another resource's bytes and not yet moved from the undefined
     /// layout it is made in (`crate::alias`), which a kernel may reach next through an address:
     /// its move goes here, after every earlier command of the command buffer that read the bytes
-    /// it may change.
+    /// it may change. It is a declared read, too, of each texture made before it over a buffer
+    /// placed in the heap ([`Device::new_heap_buffer`](crate::Device::new_heap_buffer)) that takes
+    /// copies of the buffer's bytes, one in an image of its own
+    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)) or a tiled one, so the dispatches after
+    /// it find the bytes there.
     ///
     /// Err: [`Error::NoSuchBlock`] for a number no handle names.
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
         let building = self.building();
         let block = building.device.block(heap)?;
         building.keep_block(&block);
-        building.reads_unmoved(heap, false)?;
+        building.declare_heap(heap)?;
         self.heaps = true;
+        let building = recording(&mut self.building);
+        // SAFETY: as in `use_resource`.
+        if unsafe { self.declared.add_heap(building, heap) }.0 {
+            self.changed();
+        }
         Ok(())
     }
 
@@ -1469,12 +1479,14 @@ impl ComputeCommandEncoder {
         // one lives on the device, and so for a texture held in two planes, one of
         // `BGR10_XR_sRGB`, one of another extended-range format and, where it may write one too, a
         // padded 10-bit plane: a change of any decides the content again, but for the last
-        // extended-range one's end, as a draw's does.
+        // extended-range one's end, as a draw's does. One that may write a texture through a handle
+        // runs its content for one written through its storage alias once one is declared written.
         let interface = &inner.whole.interface;
         let (reads, writes) = (interface.handle_float_images, interface.handle_float_writes);
         let mut kinds = Kinds::default();
         if reads || writes {
-            kinds = Kinds::reached(&self.core.counters, reads, writes);
+            let aliased = self.declared.alias_write.is_some();
+            kinds = Kinds::reached(&self.core.counters, reads, writes, aliased);
             if !kinds.reads_under(self.facts.chroma.kinds) {
                 self.facts.aligned = false;
                 self.facts.moved = 0;
@@ -1548,6 +1560,8 @@ impl ComputeCommandEncoder {
             let mut extended = state.extended() || kinds.maps();
             // - whether a slot it writes is bound to a view through its image's extended usage;
             let mut extended_view = false;
+            // - whether one held in two planes is of an `_sRGB` format;
+            let mut srgb_planes = false;
             // - and the slots whose textures have rows and lie over a Managed buffer's device copy.
             let mut managed_rows = 0u128;
             for (slot, access) in asked(table, interface, &interface.textures) {
@@ -1566,7 +1580,8 @@ impl ComputeCommandEncoder {
                         // format.
                         let formatless = interface.formatless.contains(&slot);
                         let writes = formatless && access.writes();
-                        if let Some(gap) = texture.storage_gap(writes, formatless && read) {
+                        let gap = texture.storage_gap(writes, formatless && read);
+                        if let Some(gap) = gap.filter(|_| read || !texture.discards_writes()) {
                             return Err(gap.refused(Some(slot)));
                         }
                     }
@@ -1577,11 +1592,13 @@ impl ComputeCommandEncoder {
                 let srgb = texture.xr_srgb();
                 slots |= u128::from(srgb || texture.chroma_pairs()) << slot;
                 planes |= u128::from(srgb || texture.two_plane()) << slot;
+                srgb_planes |= texture.srgb_planes();
                 extended |= interface.extended_slots >> slot & 1 == 1 && texture.codes();
                 extended_view |= access.writes() && texture.extended_view();
                 let managed = texture.texel_rows().is_some() && texture.managed_over().is_some();
                 managed_rows |= u128::from(managed) << slot;
             }
+            let kinds = kinds.srgb_planes(srgb_planes);
             let chroma = Chroma {
                 slots: [slots, 0],
                 planes: [planes, 0],
@@ -1645,6 +1662,9 @@ impl ComputeCommandEncoder {
                         }
                         if chroma.xr_srgb() {
                             return Err(crate::texture::undecoded_xr_srgb());
+                        }
+                        if let (true, Some(gap)) = (kinds.aliased(), self.declared.alias_write) {
+                            return Err(gap.refused(None));
                         }
                         match first {
                             Some(error) => return Err(error),
@@ -1725,10 +1745,6 @@ impl ComputeCommandEncoder {
         if variant.is_some() && self.facts.chroma.two_plane() {
             recording(&mut self.building).count(Metric::TwoPlaneLaunches);
         }
-        // What a kernel reads of a stage-in region the encoder never set is not established.
-        if inner.whole.interface.stage_in_region && self.stage_in_region.is_none() {
-            return Err(Error::Unsupported(Gap::NoStageInRegion));
-        }
         if let Grid::Indirect(buffer, _) = &grid {
             recording(&mut self.building).keep(buffer);
             if buffer.used() {
@@ -1748,18 +1764,8 @@ impl ComputeCommandEncoder {
             lengths: &self.threadgroup_lengths,
             imageblock: self.imageblock,
         };
-        let (choice, module, kernel) = decide(
-            inner,
-            direct,
-            size,
-            limits.max_shared_memory,
-            Need::Dispatch(state.descriptor()),
-        )?;
-        // A private arena is sized and split by the dispatch's counts, which an indirect
-        // dispatch's GPU reads alone (`crate::arena`).
-        if kernel.interface.private_arena.is_some() && direct.is_none() {
-            return Err(Error::Unsupported(Gap::IndirectPrivateArena));
-        }
+        let (choice, module, kernel) =
+            decide(inner, direct, size, Need::Dispatch(state.descriptor()))?;
         let Choice {
             local,
             nominal,
@@ -2040,11 +2046,7 @@ impl ComputeCommandEncoder {
                     Some(slot_bytes) => {
                         let piece = limit.iter().map(|&n| u64::from(n)).product::<u64>();
                         let need = piece * invocations() * u64::from(slot_bytes);
-                        let (block, fresh) = arena::take(&self.core, need, core.arena_budget())?;
-                        let building = recording(&mut self.building);
-                        building.keep_block(&block);
-                        building.count(Metric::PrivateArenaDispatches);
-                        Some((block.memory.address, fresh))
+                        Some(slots(&self.core, recording(&mut self.building), need)?)
                     }
                 };
                 let mut first = true;
@@ -2054,7 +2056,7 @@ impl ComputeCommandEncoder {
                         std::array::from_fn(|axis| limit[axis].min(groups[axis] - base[axis]));
                     let region = region(base, threads, ragged)?;
                     let address = arena.map_or(0, |(address, _)| address);
-                    let regions = (&region, self.stage_in_region.as_ref(), address);
+                    let regions = (&region, &self.stage_in_region, [address, 0]);
                     self.parameters.fill(
                         (interface, self.facts.filled),
                         (table, self.facts.nil, align, self.facts.rows),
@@ -2104,18 +2106,38 @@ impl ComputeCommandEncoder {
             }
             (None, Grid::Indirect(buffer, offset)) => {
                 let region = region([0; 3], [0; 3], false)?;
-                let regions = (&region, self.stage_in_region.as_ref(), 0);
+                let (reached, at) = buffer.device_range();
+                let mut launch = Launch::Indirect(reached, at + offset);
+                let mut own = [0; 2];
+                // Its workgroups share out the threadgroups the counts name, which the kernel
+                // reads there (`arena::counted`).
+                if let Some(slot_bytes) = interface.private_arena {
+                    let max = limits.max_group_count[0];
+                    let groups =
+                        arena::counted(invocations(), slot_bytes, core.arena_budget(), max);
+                    let need = u64::from(groups) * invocations() * u64::from(slot_bytes);
+                    let building = recording(&mut self.building);
+                    let (address, fresh) = slots(&self.core, building, need)?;
+                    if !fresh {
+                        building.owe(Owed::ArenaPiece);
+                    }
+                    building.count(Metric::PrivateArenaPieces);
+                    launch = Launch::Direct([groups, 1, 1]);
+                    own = [address, BufferObject::gpu_address(buffer) + offset];
+                }
+                let regions = (&region, &self.stage_in_region, own);
                 let facts = (table, self.facts.nil, align, self.facts.rows);
                 self.parameters
                     .fill((interface, self.facts.filled), facts, past, ids, regions);
                 self.facts.filled = true;
-                let (reached, at) = buffer.device_range();
-                recording(&mut self.building).record_dispatch(
-                    core,
-                    (vk_pipeline, interface.planes),
-                    &mut self.parameters,
-                    &Launch::Indirect(reached, at + offset),
-                )
+                let building = recording(&mut self.building);
+                let pipeline = (vk_pipeline, interface.planes);
+                building.record_dispatch(core, pipeline, &mut self.parameters, &launch)?;
+                // As behind a direct one's pieces.
+                if interface.private_arena.is_some() {
+                    building.mark_dispatch(interface, &accesses);
+                }
+                Ok(())
             }
             (None, Grid::Direct(_)) => return Ok(()),
         };
@@ -2187,6 +2209,15 @@ impl ComputeCommandEncoder {
     }
 }
 
+/// The address of a dispatch's slots of the private arena, `need` bytes of a block `building` keeps
+/// (`crate::arena`), and whether the dispatch took the block new.
+fn slots(core: &Arc<Core>, building: &mut Building, need: u64) -> Result<(u64, bool), Error> {
+    let (block, fresh) = arena::take(core, need, core.arena_budget())?;
+    building.keep_block(&block);
+    building.count(Metric::PrivateArenaDispatches);
+    Ok((block.memory.address, fresh))
+}
+
 /// Metal's check of a dispatch's threadgroup `size` against a state's whole module `interface`,
 /// then the device's.
 pub(crate) fn size_checked(interface: &Interface, size: [u32; 3]) -> Result<(), Error> {
@@ -2211,8 +2242,7 @@ pub(crate) fn short(interface: &Interface, local: [u32; 3]) -> Option<u32> {
 }
 
 /// What a dispatch at threadgroup size `size`, direct over `direct` or indirect, of the content
-/// `compiled` runs, on a device of `max` bytes of threadgroup memory, decided once for the
-/// dispatch and for [`ComputePipelineState::prepare_dispatch`] (`need`): [`choose`]'s choice,
+/// `compiled` runs, decided once for the dispatch and for [`ComputePipelineState::prepare_dispatch`] (`need`): [`choose`]'s choice,
 /// then its module: an observer's partial-threadgroups variant for a ragged grid, the emulated
 /// variant for a threadgroup that is not whole groups of a module that runs only whole ones, and
 /// for a ragged grid at a threadgroup that is not whole groups of the partial-threadgroups
@@ -2223,7 +2253,6 @@ pub(crate) fn decide<'a>(
     compiled: &'a Compiled,
     direct: Option<Direct>,
     size: [u32; 3],
-    max: u32,
     need: Need<'_>,
 ) -> Result<(Choice, Module, &'a Kernel), Error> {
     let choice = choose(&compiled.form, direct, size);
@@ -2236,10 +2265,6 @@ pub(crate) fn decide<'a>(
     };
     let refused = |why: VariantRefusal| {
         partial_threadgroups(match why {
-            VariantRefusal::VoteWord => PartialThreadgroupsSite::VoteWord {
-                static_length: compiled.static_length(),
-                max,
-            },
             VariantRefusal::Structure(cause) => PartialThreadgroupsSite::Structure { cause },
             VariantRefusal::Translator => PartialThreadgroupsSite::Translator,
         })
@@ -2568,8 +2593,7 @@ pub(crate) fn next_piece(
 impl Parameters {
     /// Fills the push window and the ring block of one launch of `kernel` with `table`, the
     /// encoder's argument table, whose regions are `region`, the `DispatchRegion` push field's
-    /// bytes, and `stage_in`, the `StageInRegion` field's region where the encoder set one (a
-    /// kernel that reads it has one: the dispatch checked first), and whose state gave its
+    /// bytes, and `stage_in`, the `StageInRegion` field's region, and whose state gave its
     /// numbered samplers `sampler_ids`. Only a kernel that reads the stage-in region copies it.
     /// The block's address is written by [`Building::record_dispatch`] once the block is in the
     /// ring. A buffer argument bound to nothing takes `nil`, the nil buffer's address, and bounds
@@ -2589,7 +2613,7 @@ impl Parameters {
         facts: (&Tables, (u64, u64), Bases, u128),
         past: Option<&Slots>,
         sampler_ids: &[u32],
-        regions: (&[u8; 32], Option<&Region>, u64),
+        regions: (&[u8; 32], &Region, [u64; 2]),
     ) {
         if filled {
             self.write(
@@ -2671,7 +2695,13 @@ impl Parameters {
             {
                 if has(slot) {
                     // None of these reads the samplers or what the dispatch gives.
-                    self.write(from_ref(field), interface, facts, &[], (&[0; 32], None, 0));
+                    self.write(
+                        from_ref(field),
+                        interface,
+                        facts,
+                        &[],
+                        (&[0; 32], &Region::default(), [0; 2]),
+                    );
                 }
             }
         }
@@ -2697,7 +2727,7 @@ impl Parameters {
         facts: (&Tables, (u64, u64), Bases, u128),
         past: Option<&Slots>,
         sampler_ids: &[u32],
-        regions: (&[u8; 32], Option<&Region>, u64),
+        regions: (&[u8; 32], &Region, [u64; 2]),
     ) {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let wrote = WROTE_SLOTS.get();
@@ -2722,7 +2752,7 @@ impl Parameters {
         interface: &Interface,
         (table, (nil, zero), align, rows): (&Tables, (u64, u64), Bases, u128),
         sampler_ids: &[u32],
-        (region, stage_in, arena): (&[u8; 32], Option<&Region>, u64),
+        (region, stage_in, [arena, counts]): (&[u8; 32], &Region, [u64; 2]),
     ) {
         for field in fields {
             #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2796,16 +2826,15 @@ impl Parameters {
                 }
                 FieldValue::DispatchRegion => bytes[at..at + 32].copy_from_slice(region),
                 FieldValue::PrivateArena => bytes[at..at + 8].copy_from_slice(&arena.to_le_bytes()),
+                FieldValue::GroupCounts => bytes[at..at + 8].copy_from_slice(&counts.to_le_bytes()),
                 FieldValue::ConstantData => {
                     let address = (interface.constant_data.as_ref()).map_or(0, Constants::address);
                     bytes[at..at + 8].copy_from_slice(&address.to_le_bytes());
                 }
                 FieldValue::StageInRegion => {
-                    if let Some(stage_in) = stage_in {
-                        let [[x, y, z], [w, h, d]] = [stage_in.origin, stage_in.size];
-                        let words = [x, y, z, 0, w, h, d, 0].map(u32::to_le_bytes);
-                        bytes[at..at + 32].copy_from_slice(words.as_flattened());
-                    }
+                    let [[x, y, z], [w, h, d]] = [stage_in.origin, stage_in.size];
+                    let words = [x, y, z, 0, w, h, d, 0].map(u32::to_le_bytes);
+                    bytes[at..at + 32].copy_from_slice(words.as_flattened());
                 }
                 FieldValue::StageInStride(slot) => {
                     let stride = attribute_stride(table.stride(slot));
@@ -2829,6 +2858,8 @@ impl Parameters {
                 | FieldValue::TessellationFactors
                 | FieldValue::TessellationFactorStride
                 | FieldValue::TessellationFactorScale
+                | FieldValue::CommandFactorScale
+                | FieldValue::PatchControlPoints
                 | FieldValue::PatchIndices
                 | FieldValue::ControlPointIndices
                 | FieldValue::AlphaTestReference
@@ -2843,8 +2874,7 @@ impl Parameters {
                 | FieldValue::IndirectSequence
                 | FieldValue::IndirectBase
                 | FieldValue::IndirectRecords
-                | FieldValue::IndirectLayout
-                | FieldValue::GroupCounts => {}
+                | FieldValue::IndirectLayout => {}
             }
         }
     }

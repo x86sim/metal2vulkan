@@ -1771,6 +1771,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (
+                    "public/linked/api_intersections.ll",
+                    vec![
+                        "api_triangle".to_string(),
+                        "api_box".to_string(),
+                        "_GLOBAL__sub_I__".to_string()
+                    ]
+                ),
+                (
                     "public/linked/mps_postfix_primary_4xf_to_last_buffer.ll",
                     vec!["postfixPrimary_4xf".to_string()]
                 ),
@@ -1788,6 +1796,10 @@ mod tests {
                 (
                     "public/linked/ubh_visible_handles.ll",
                     vec!["ubh_shade".to_string(), "ubh_store".to_string()]
+                ),
+                (
+                    "public/linked/visible_function_add_one.ll",
+                    vec!["visible_function_add_one".to_string()]
                 ),
                 (
                     "public/linked/visible_table_ops.ll",
@@ -1823,7 +1835,7 @@ mod tests {
         // A retained module is never public, whatever it holds.
         assert!(!row("define void @f() { ret void }", &"11".repeat(32)).is_public());
 
-        let secondary = &modules[1];
+        let secondary = &modules[2];
         let mut resolved_modules = HashMap::new();
         let mut names = HashMap::new();
         let mut errors = Vec::new();

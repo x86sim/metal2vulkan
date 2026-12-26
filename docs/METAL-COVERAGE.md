@@ -10,12 +10,12 @@ Every public item of the macOS 27.3 SDK (Xcode 27.3, 27C47)'s Metal headers, by 
 
 | Status | Items | Of which deprecated |
 |---|---|---|
-| implemented | 730 | 29 |
-| missing | 981 | 34 |
-| out of scope | 424 | 5 |
+| implemented | 741 | 30 |
+| missing | 964 | 33 |
+| out of scope | 430 | 5 |
 | all | 2135 | 68 |
 
-Implemented by the runtime: 363; by the translator's values: 367. Missing by size: S 181, M 189, L 235, XL 376.
+Implemented by the runtime: 374; by the translator's values: 367. Missing by size: S 176, M 183, L 229, XL 376.
 
 ## Missing, in build order
 
@@ -32,7 +32,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | a buffer made with bytes | S | 1 | `MTLDevice.newBufferWithBytes:length:options:` |
 | pipeline creation forms (from a function, with a completion handler) | S | 7 | `MTLDevice.newRenderPipelineStateWithDescriptor:options:completionHandler:`, `MTLDevice.newComputePipelineStateWithFunction:error:`, `MTLDevice.newComputePipelineStateWithFunction:options:reflection:error:`, ... |
 | render pass descriptor fields | S/M/L | 4 | `MTLRenderPassAttachmentDescriptor.storeActionOptions`, `MTLRenderPassDescriptor.imageblockSampleLength`, `MTLRenderPassDescriptor.threadgroupMemoryLength`, ... |
-| encoder calls (stride setters, indirect draws, store action options, a render encoder's heap uses) | S/M/L | 10 | `MTLBlitCommandEncoder.synchronizeTexture:slice:level:`, `MTLBlitCommandEncoder.optimizeContentsForGPUAccess:`, `MTLBlitCommandEncoder.optimizeContentsForGPUAccess:slice:level:`, ... |
+| encoder calls (stride setters, indirect draws, store action options, a render encoder's heap uses) | S/M/L | 5 | `MTLRenderCommandEncoder.setVertexAmplificationCount:viewMappings:`, `MTLRenderCommandEncoder.setColorStoreActionOptions:atIndex:`, `MTLRenderCommandEncoder.setDepthStoreActionOptions:`, ... |
 | `textureBarrier` | S | 1 | `MTLRenderCommandEncoder.textureBarrier` |
 | a pipeline state's reflection after creation | S | 2 | `MTLComputePipelineState.reflection`, `MTLRenderPipelineState.reflection` |
 | more values of a rasterization rate map | S | 3 | `MTLRasterizationRateMap.physicalGranularity`, `MTLRasterizationRateMap.parameterBufferSizeAndAlign`, `MTLRasterizationRateMap.mapPhysicalToScreenCoordinates:forLayer:` |
@@ -53,13 +53,12 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | argument encoders | M | 24 | `MTLArgumentEncoder`, `MTLArgumentEncoder.device`, `MTLArgumentEncoder.encodedLength`, ... |
 | the resource state encoder | M | 8 | `MTLCommandBuffer.resourceStateCommandEncoder`, `MTLResourceStateCommandEncoder`, `MTLResourceStateCommandEncoder.updateTextureMappings:mode:regions:mipLevels:slices:numRegions:`, ... |
 | indirect command buffers | L | 40 | `MTLArgumentEncoder.setIndirectCommandBuffer:atIndex:`, `MTLArgumentEncoder.setIndirectCommandBuffers:withRange:`, `MTLComputeCommandEncoder.executeCommandsInBuffer:withRange:`, ... |
-| tile functions' function tables, binary functions and dynamic libraries | L | 12 | `MTLComputePipelineState.functionHandleWithBinaryFunction:`, `MTLComputePipelineState.newComputePipelineStateWithBinaryFunctions:error:`, `MTLComputePipelineState.newComputePipelineStateWithAdditionalBinaryFunctions:error:`, ... |
+| tile functions' function tables, binary functions and dynamic libraries | L | 6 | `MTLComputePipelineState.functionHandleWithBinaryFunction:`, `MTLComputePipelineState.newComputePipelineStateWithBinaryFunctions:error:`, `MTLRenderCommandEncoder.setTileVisibleFunctionTable:atBufferIndex:`, ... |
 | render passes through a rasterization rate map | L | 1 | `MTLDevice.supportsRasterizationRateMapWithLayerCount:` |
 | mesh render pipelines and their encoder calls | M | 1 | `MTLRenderCommandEncoder.setObjectThreadgroupMemoryLength:atIndex:` |
 | tile render pipelines and their encoder calls | L | 20 | `MTLDevice.newRenderPipelineStateWithTileDescriptor:options:reflection:error:`, `MTLDevice.newRenderPipelineStateWithTileDescriptor:options:completionHandler:`, `MTLRenderCommandEncoder.tileWidth`, ... |
 | counter sample buffers | M | 54 | `MTLBlitCommandEncoder.sampleCountersInBuffer:atSampleIndex:withBarrier:`, `MTLBlitCommandEncoder.resolveCounters:inRange:destinationBuffer:destinationOffset:`, `MTLBlitPassSampleBufferAttachmentDescriptor`, ... |
 | residency sets | M | 25 | `MTLCommandBuffer.useResidencySet:`, `MTLCommandBuffer.useResidencySets:count:`, `MTLCommandQueue.addResidencySet:`, ... |
-| color attachment mapping | M | 6 | `MTLRenderCommandEncoder.setColorAttachmentMap:`, `MTLRenderPassDescriptor.supportColorAttachmentMapping`, `MTLLogicalToPhysicalColorAttachmentMap`, ... |
 | texture view pools | M | 14 | `MTLDevice.newTextureViewPoolWithDescriptor:error:`, `MTLResourceViewPoolDescriptor`, `MTLResourceViewPoolDescriptor.resourceViewCount`, ... |
 | shader logging | M | 20 | `MTLCommandBufferDescriptor.logState`, `MTLCommandBuffer.logs`, `MTLCommandQueueDescriptor.logState`, ... |
 | device hot-plug notifications | M | 2 | `MTLCopyAllDevicesWithObserver`, `MTLRemoveDeviceObserver` |
@@ -1038,7 +1037,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 |---|---|---|---|
 | `MTLBlitCommandEncoder` | protocol | implemented | `BlitCommandEncoder` (runtime) |
 | `MTLBlitCommandEncoder.synchronizeResource:` (deprecated) | method | implemented | `BlitCommandEncoder::synchronize_resource` (runtime) |
-| `MTLBlitCommandEncoder.synchronizeTexture:slice:level:` (deprecated) | method | missing | S: one slice and level of `BlitCommandEncoder::synchronize_resource` |
+| `MTLBlitCommandEncoder.synchronizeTexture:slice:level:` (deprecated) | method | implemented | `BlitCommandEncoder::synchronize_texture` (runtime) |
 | `MTLBlitCommandEncoder.copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:` | method | implemented | `BlitCommandEncoder::copy_from_texture` (runtime) |
 | `MTLBlitCommandEncoder.copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:` | method | implemented | `BlitCommandEncoder::copy_from_buffer` (runtime) |
 | `MTLBlitCommandEncoder.copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:` | method | implemented | `BlitCommandEncoder::copy_from_buffer_with_options` (runtime): but for `MTLBlitOptionRowLinearPVRTC` |
@@ -1053,10 +1052,10 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLBlitCommandEncoder.waitForFence:` | method | implemented | `BlitCommandEncoder::wait_for_fence` (runtime) |
 | `MTLBlitCommandEncoder.getTextureAccessCounters:region:mipLevel:slice:resetCounters:countersBuffer:countersBufferOffset:` (deprecated) | method | missing | L: not scheduled: Metal's counts are its texture hardware's units, nondeterministic, and differ between an M3 Max and an M4, so no exact answer exists |
 | `MTLBlitCommandEncoder.resetTextureAccessCounters:region:mipLevel:slice:` (deprecated) | method | missing | L: as `getTextureAccessCounters:...` |
-| `MTLBlitCommandEncoder.optimizeContentsForGPUAccess:` | method | missing | S: an encoder call metal2vulkan-runtime does not build |
-| `MTLBlitCommandEncoder.optimizeContentsForGPUAccess:slice:level:` | method | missing | S: an encoder call metal2vulkan-runtime does not build |
-| `MTLBlitCommandEncoder.optimizeContentsForCPUAccess:` | method | missing | S: an encoder call metal2vulkan-runtime does not build |
-| `MTLBlitCommandEncoder.optimizeContentsForCPUAccess:slice:level:` | method | missing | S: an encoder call metal2vulkan-runtime does not build |
+| `MTLBlitCommandEncoder.optimizeContentsForGPUAccess:` | method | implemented | `BlitCommandEncoder::optimize_contents_for_gpu_access` (runtime) |
+| `MTLBlitCommandEncoder.optimizeContentsForGPUAccess:slice:level:` | method | implemented | `BlitCommandEncoder::optimize_contents_for_gpu_access_of_level` (runtime) |
+| `MTLBlitCommandEncoder.optimizeContentsForCPUAccess:` | method | implemented | `BlitCommandEncoder::optimize_contents_for_cpu_access` (runtime) |
+| `MTLBlitCommandEncoder.optimizeContentsForCPUAccess:slice:level:` | method | implemented | `BlitCommandEncoder::optimize_contents_for_cpu_access_of_level` (runtime) |
 | `MTLBlitCommandEncoder.resetCommandsInBuffer:withRange:` | method | implemented | `BlitCommandEncoder::reset_commands_in_buffer` (runtime) |
 | `MTLBlitCommandEncoder.copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:` | method | implemented | `BlitCommandEncoder::copy_indirect_command_buffer` (runtime) |
 | `MTLBlitCommandEncoder.optimizeIndirectCommandBuffer:withRange:` | method | implemented | `BlitCommandEncoder::optimize_indirect_command_buffer` (runtime): records nothing |
@@ -1318,7 +1317,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLComputePipelineState.supportIndirectCommandBuffers` | property | implemented | `ComputePipelineState::support_indirect_command_buffers` (runtime) |
 | `MTLComputePipelineState.gpuResourceID` | property | missing | S: a query or call metal2vulkan-runtime does not answer |
 | `MTLComputePipelineState.functionHandleWithFunction:` | method | implemented | `ComputePipelineState::function_handle` (runtime) |
-| `MTLComputePipelineState.newComputePipelineStateWithAdditionalBinaryFunctions:error:` | method | missing | L: tile functions' function tables, binary functions and dynamic libraries |
+| `MTLComputePipelineState.newComputePipelineStateWithAdditionalBinaryFunctions:error:` | method | implemented | `ComputePipelineState::new_compute_pipeline_state_with_additional_binary_functions` (runtime) |
 | `MTLComputePipelineState.newVisibleFunctionTableWithDescriptor:` | method | implemented | `ComputePipelineState::new_visible_function_table` (runtime) |
 | `MTLComputePipelineState.newIntersectionFunctionTableWithDescriptor:` | method | out of scope | ray tracing |
 | `MTLComputePipelineState.shaderValidation` | property | missing | L: shader validation (not scheduled) |
@@ -2135,7 +2134,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLRenderCommandEncoder.memoryBarrierWithScope:afterStages:beforeStages:` | method | implemented | `RenderCommandEncoder::memory_barrier` (runtime): one global memory barrier |
 | `MTLRenderCommandEncoder.memoryBarrierWithResources:count:afterStages:beforeStages:` | method | implemented | `RenderCommandEncoder::memory_barrier` (runtime): one global memory barrier |
 | `MTLRenderCommandEncoder.sampleCountersInBuffer:atSampleIndex:withBarrier:` | method | missing | M: counter sample buffers |
-| `MTLRenderCommandEncoder.setColorAttachmentMap:` | method | missing | M: color attachment mapping |
+| `MTLRenderCommandEncoder.setColorAttachmentMap:` | method | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1) |
 
 ### MTLRenderPass.h
 
@@ -2192,7 +2191,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLRenderPassDescriptor.rasterizationRateMap` | property | missing | L: rasterization rate maps |
 | `MTLRenderPassDescriptor.sampleBufferAttachments` | property | missing | M: counter sample buffers |
 | `MTLRenderPassDescriptor.visibilityResultType` | property | implemented | `RenderPassDescriptor.visibility_result_type` (runtime) |
-| `MTLRenderPassDescriptor.supportColorAttachmentMapping` | property | missing | M: color attachment mapping |
+| `MTLRenderPassDescriptor.supportColorAttachmentMapping` | property | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1) |
 | `MTLClearColorMake` | function | implemented | `ClearColor::new` (runtime) |
 
 ### MTLRenderPipeline.h
@@ -2209,10 +2208,10 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLRenderPipelineColorAttachmentDescriptor.destinationAlphaBlendFactor` | property | implemented | `ColorAttachmentDescriptor.destination_alpha_blend_factor` (translator) |
 | `MTLRenderPipelineColorAttachmentDescriptor.alphaBlendOperation` | property | implemented | `ColorAttachmentDescriptor.alpha_blend_operation` (translator) |
 | `MTLRenderPipelineColorAttachmentDescriptor.writeMask` | property | implemented | `ColorAttachmentDescriptor.write_mask` (translator) |
-| `MTLLogicalToPhysicalColorAttachmentMap` | class | missing | M: color attachment mapping |
-| `MTLLogicalToPhysicalColorAttachmentMap.setPhysicalIndex:forLogicalIndex:` | method | missing | M: color attachment mapping |
-| `MTLLogicalToPhysicalColorAttachmentMap.getPhysicalIndexForLogicalIndex:` | method | missing | M: color attachment mapping |
-| `MTLLogicalToPhysicalColorAttachmentMap.reset` | method | missing | M: color attachment mapping |
+| `MTLLogicalToPhysicalColorAttachmentMap` | class | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1) |
+| `MTLLogicalToPhysicalColorAttachmentMap.setPhysicalIndex:forLogicalIndex:` | method | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1) |
+| `MTLLogicalToPhysicalColorAttachmentMap.getPhysicalIndexForLogicalIndex:` | method | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1) |
+| `MTLLogicalToPhysicalColorAttachmentMap.reset` | method | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1) |
 | `MTLRenderPipelineReflection` | class | implemented | `RenderPipelineReflection` (translator) |
 | `MTLRenderPipelineReflection.vertexBindings` | property | implemented | `RenderPipelineReflection::vertex_bindings` (translator) |
 | `MTLRenderPipelineReflection.fragmentBindings` | property | implemented | `RenderPipelineReflection::fragment_bindings` (translator) |
@@ -2258,10 +2257,10 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLRenderPipelineDescriptor.maxFragmentCallStackDepth` | property | implemented | `RenderPipelineDescriptor.max_fragment_call_stack_depth` (translator) |
 | `MTLRenderPipelineDescriptor.reset` | method | implemented | `RenderPipelineDescriptor::new` (translator): a plain value: assign a new one |
 | `MTLRenderPipelineDescriptor.shaderValidation` | property | missing | L: shader validation (not scheduled) |
-| `MTLRenderPipelineFunctionsDescriptor` | class | missing | L: tile functions' function tables, binary functions and dynamic libraries |
-| `MTLRenderPipelineFunctionsDescriptor.vertexAdditionalBinaryFunctions` | property | missing | L: tile functions' function tables, binary functions and dynamic libraries |
-| `MTLRenderPipelineFunctionsDescriptor.fragmentAdditionalBinaryFunctions` | property | missing | L: tile functions' function tables, binary functions and dynamic libraries |
-| `MTLRenderPipelineFunctionsDescriptor.tileAdditionalBinaryFunctions` | property | missing | L: tile functions' function tables, binary functions and dynamic libraries |
+| `MTLRenderPipelineFunctionsDescriptor` | class | implemented | `RenderPipelineFunctionsDescriptor` (runtime) |
+| `MTLRenderPipelineFunctionsDescriptor.vertexAdditionalBinaryFunctions` | property | implemented | `RenderPipelineFunctionsDescriptor.vertex_additional_binary_functions` (runtime) |
+| `MTLRenderPipelineFunctionsDescriptor.fragmentAdditionalBinaryFunctions` | property | implemented | `RenderPipelineFunctionsDescriptor.fragment_additional_binary_functions` (runtime) |
+| `MTLRenderPipelineFunctionsDescriptor.tileAdditionalBinaryFunctions` | property | implemented | `RenderPipelineFunctionsDescriptor.tile_additional_binary_functions` (runtime) |
 | `MTLRenderPipelineState` | protocol | implemented | `RenderPipelineState` (runtime) |
 | `MTLRenderPipelineState.label` | property | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) |
 | `MTLRenderPipelineState.device` | property | missing | S: a query or call metal2vulkan-runtime does not answer |
@@ -2284,7 +2283,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLRenderPipelineState.functionHandleWithFunction:stage:` | method | implemented | `RenderPipelineState::function_handle` (runtime) |
 | `MTLRenderPipelineState.newVisibleFunctionTableWithDescriptor:stage:` | method | implemented | `RenderPipelineState::new_visible_function_table` (runtime) |
 | `MTLRenderPipelineState.newIntersectionFunctionTableWithDescriptor:stage:` | method | out of scope | ray tracing |
-| `MTLRenderPipelineState.newRenderPipelineStateWithAdditionalBinaryFunctions:error:` | method | missing | L: tile functions' function tables, binary functions and dynamic libraries |
+| `MTLRenderPipelineState.newRenderPipelineStateWithAdditionalBinaryFunctions:error:` | method | implemented | `RenderPipelineState::new_render_pipeline_state_with_additional_binary_functions` (runtime) |
 | `MTLRenderPipelineState.shaderValidation` | property | missing | L: shader validation (not scheduled) |
 | `MTLRenderPipelineState.requiredThreadsPerTileThreadgroup` | property | missing | L: tile render pipelines; metal2vulkan-runtime makes none |
 | `MTLRenderPipelineState.requiredThreadsPerObjectThreadgroup` | property | implemented | `RenderPipelineState::required_threads_per_object_threadgroup` (runtime) |

@@ -57,14 +57,14 @@ use crate::alias;
 use crate::buffer::{BufferInner, BufferObject, DeviceCopy};
 use crate::capture::{self, Captured, Changes, CopyIn, Modified};
 use crate::coherence::{self, Point, Range, Ranges};
-use crate::command::{self, CbInner, CommandBufferError, DeviceLoss, Handler, Pending, Segment};
-use crate::complete;
+use crate::command::{CbInner, CommandBufferError, DeviceLoss, Pending, Segment};
+use crate::complete::{self, Told};
 use crate::counters::{home_moves, Counters, Gauge, Metric};
 use crate::device::{lock, Core};
 use crate::either;
 use crate::error::Error;
 use crate::event::EventInner;
-use crate::fault::{self, Timed};
+use crate::fault::{self, LossMetBy, Timed};
 use crate::fill;
 use crate::floor::DriverBug;
 use crate::handed::{self, Hand, Handed, Owed};
@@ -183,8 +183,10 @@ pub(crate) const ROOM_LIMIT: Duration = Duration::from_secs(15);
 
 /// The uploads that completed and wait for a round of the completion side, past which a read's own
 /// thread, or the reaper as it looks at a released texture, gives them back
-/// (`Done::give_back_uploads`): the round takes them on its own thread where no handler holds it,
-/// so a plain loop of reads resets no command pool.
+/// (`Done::give_back_uploads`): the round takes them on its own thread where no handler holds it
+/// back, so a plain loop of reads resets no command pool. A round takes at most one more than these
+/// at once, as the read past them gives back the rest, so with those in flight a loop of reads
+/// keeps at most twice that many recorders.
 pub(crate) const UPLOADS_KEPT: usize = 8;
 
 /// The calls the uploads not yet submitted record at most: a call past them waits for them to
@@ -345,7 +347,7 @@ pub(crate) struct WorkState {
     dropped: bool,
     /// The command buffers scheduled while held for room so far ([`WorkState::hold`]).
     holds: u64,
-    /// How long the submit thread was busy with submissions and scheduled handlers, for the cause
+    /// How long the submit thread was busy with submissions, for the cause
     /// of a command buffer's wait, and what it has been busy with since a host time not counted
     /// yet ([`WorkState::busy_until`]).
     spent: Spent,
@@ -1005,10 +1007,10 @@ struct Batch {
     /// because a completion left room (`Metrics::held_starts`).
     held: bool,
     /// What its queue and the submit thread had spent as it went, and the host time from which
-    /// the thread is busy with it, scheduled handlers first where it says [`By::Handler`]: what
-    /// a command buffer of it scheduled once submitted waited for (`crate::unsubmitted`).
+    /// the thread is busy with it: what a command buffer of it scheduled once submitted waited
+    /// for (`crate::unsubmitted`).
     spent: Spent,
-    began: Option<(u64, By)>,
+    began: Option<u64>,
     /// Events it signals that the completion thread is not yet watching.
     watch: Vec<Arc<EventInner>>,
     /// What its segments wrote of buffers under textures over a buffer in an image of their own
@@ -1082,6 +1084,8 @@ pub(crate) struct Staged {
     pub(crate) command: Option<vk::CommandBufferSubmitInfo<'static>>,
     /// The segment's copies that go ahead of `command` (`crate::joined`), with it or not at all.
     pub(crate) ahead: Option<vk::CommandBufferSubmitInfo<'static>>,
+    /// The segment copies into a texture with a depth aspect (`Segment::depth_copied`).
+    pub(crate) depth_copied: bool,
     pub(crate) signals: Vec<vk::SemaphoreSubmitInfo<'static>>,
     pub(crate) segment: Option<(u64, usize)>,
     pub(crate) counted: Vec<(Arc<EventInner>, u64)>,
@@ -1145,14 +1149,27 @@ impl Info<'_> {
 /// The submit infos of a submission's segments, in order: a segment that waits on nothing joins
 /// the info before it where that one signals nothing, so only a signal, or a wait (a sparse
 /// bind's, or an `acquire_drawable` binary semaphore wait), starts a
-/// new one. The GPU runs the command buffers of one info in order, as it runs those
-/// of consecutive infos, and a driver may pay for each info: the UHD 630's paid about 160 us
+/// new one, and a segment that copies into a texture with a depth aspect where a command buffer
+/// goes before it in the info. The GPU runs the command buffers of one info in order, as it runs
+/// those of consecutive infos, and a driver may pay for each info: the UHD 630's paid about 160 us
 /// apiece, measured with a probe build of the runtime.
+///
+/// NVIDIA's driver (620.85.02 on an RTX 3090, 615.71.09 on an RTX 5080 Laptop GPU) tests a draw
+/// against the coarse depth an earlier command buffer of the same info left, by a clear, a load
+/// operation's clear or a draw, where the draw's own command buffer copied over that depth first:
+/// the draw loses the pixels the copied depths pass, and the depths read back right. No barrier,
+/// layout or image flag cures it. Right are the copy in the earlier writer's command buffer, a
+/// draw in a command buffer after the copy's, so that an upload, which draws nothing, needs no
+/// info of its own, and the copy in a later info of the same call.
 pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
     let mut infos: Vec<Info<'_>> = Vec::with_capacity(1);
     for staged in segments {
         match infos.last_mut() {
-            Some(last) if staged.waits.is_empty() && last.signals.is_empty() => {
+            Some(last)
+                if staged.waits.is_empty()
+                    && last.signals.is_empty()
+                    && !(staged.depth_copied && !last.commands.is_empty()) =>
+            {
                 last.commands.extend(staged.commands());
                 last.signals = &staged.signals;
             }
@@ -1173,30 +1190,42 @@ pub(crate) type Finished = (Arc<CbInner>, Pending);
 /// error where it had nothing to submit.
 pub(crate) type Ended = Finished;
 
-/// Handlers to run outside the work lock, in scheduling order.
-enum Joined {
-    Scheduled(Arc<CbInner>, Vec<Handler>),
-    /// A command buffer with no GPU work takes no submission of its own.
-    Empty(Arc<CbInner>, Vec<Handler>),
+/// `cb` scheduled at `now`: what the completion side is to tell of it, where it has scheduled
+/// handlers, taken of `pending`, or one of its queue's handlers is due, which its status waits for.
+/// `cause` is as [`CbInner::scheduled`]'s.
+fn scheduled(
+    cb: &Arc<CbInner>,
+    pending: &mut Pending,
+    now: u64,
+    cause: impl FnOnce() -> UnsubmittedCause,
+) -> Option<Told> {
+    let handlers = std::mem::take(&mut pending.handlers.scheduled);
+    // From here, not from where the first of them runs: what is scheduled between comes behind.
+    let told = !handlers.is_empty() || cb.queue.in_line.load(Ordering::Acquire);
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    if let (Some(core), true) = (cb.queue.core(), told) {
+        (core.pool).meet(|at| matches!(at, crate::memory::GateAt::Telling));
+    }
+    if !handlers.is_empty() {
+        cb.queue.in_line.store(true, Ordering::Release);
+    }
+    cb.scheduled(now, told, cause);
+    told.then(|| Told::Scheduled(Arc::clone(cb), handlers))
 }
 
-impl Joined {
-    /// `cb` scheduled at `now`: its scheduled handlers, taken of `pending`, where it has any.
-    /// `spent` is what its queue and the submit thread have spent.
-    fn scheduled(
-        cb: &Arc<CbInner>,
-        pending: &mut Pending,
-        now: u64,
-        spent: (&Spent, &Spent),
-    ) -> Option<Joined> {
-        let handlers = std::mem::take(&mut pending.handlers.scheduled);
-        let (committed, since) = (pending.committed, pending.since);
-        cb.scheduled(now, !handlers.is_empty(), || {
-            let spent = spent.0.with(spent.1);
-            unsubmitted::cause(now.saturating_sub(committed), &since, &spent)
-        });
-        (!handlers.is_empty()).then(|| Joined::Scheduled(Arc::clone(cb), handlers))
-    }
+/// [`scheduled`] as `cb` joins a submission or a held group, `spent` being what its queue and the
+/// submit thread have spent.
+fn schedules(
+    cb: &Arc<CbInner>,
+    pending: &mut Pending,
+    now: u64,
+    spent: (&Spent, &Spent),
+) -> Option<Told> {
+    let (committed, since) = (pending.committed, pending.since);
+    scheduled(cb, pending, now, || {
+        let spent = spent.0.with(spent.1);
+        unsubmitted::cause(now.saturating_sub(committed), &since, &spent)
+    })
 }
 
 /// What staging the next ready segment did.
@@ -3014,7 +3043,7 @@ impl WorkState {
     /// handlers going to `joined`, and counted. One that presents a drawable (scheduled once
     /// submitted), has nothing for the GPU, or ended ([`unscheduled`]) has the
     /// queue sent through to it instead, as its group would go at once.
-    fn hold(&mut self, index: usize, now: u64, counters: &Counters, joined: &mut Vec<Joined>) {
+    fn hold(&mut self, index: usize, now: u64, counters: &Counters, joined: &mut Vec<Told>) {
         let captured = &self.changes.captured;
         let fifo = &mut self.fifos[index];
         let Some(entry) = (fifo.entries.iter_mut()).find(|entry| entry.held().is_none()) else {
@@ -3028,7 +3057,7 @@ impl WorkState {
             return;
         }
         let spent = (&fifo.spent, &self.spent);
-        joined.extend(Joined::scheduled(cb, pending, now, spent));
+        joined.extend(schedules(cb, pending, now, spent));
         self.holds += 1;
         pending.held = Some(self.holds);
         counters.count(Metric::HeldForRoom);
@@ -3115,7 +3144,7 @@ impl WorkState {
         &mut self,
         now: u64,
         core: &Core,
-        joined: &mut Vec<Joined>,
+        joined: &mut Vec<Told>,
         ended: &mut Vec<Ended>,
     ) -> Step {
         let counters = &core.counters;
@@ -3198,10 +3227,10 @@ impl WorkState {
             }) = fifo.entries.pop_front()
             {
                 let spent = (&fifo.spent, &self.spent);
-                joined.extend(Joined::scheduled(&cb, &mut pending, now, spent));
+                joined.extend(schedules(&cb, &mut pending, now, spent));
                 if !pending.handlers.submitted.is_empty() {
                     let submitted = std::mem::take(&mut pending.handlers.submitted);
-                    joined.push(Joined::Empty(Arc::clone(&cb), submitted));
+                    joined.push(Told::Submitted(Arc::clone(&cb), submitted));
                 }
                 // Another queue's submission took the pieces that a group was to take ahead of it.
                 fifo.group.take_if(|group| group.pieces);
@@ -3384,7 +3413,7 @@ impl WorkState {
         };
         if pending.held.is_none() && !pending.gpu.presents() {
             let spent = (&fifo.spent, &self.spent);
-            joined.extend(Joined::scheduled(&cb, &mut pending, now, spent));
+            joined.extend(schedules(&cb, &mut pending, now, spent));
         }
         group.finished.push((cb, pending));
         group.parts_of.push(group.starts.len());
@@ -3972,6 +4001,7 @@ pub(crate) fn stage(
     let mut staged = Staged {
         command: segment.command.map(info),
         ahead: segment.ahead.map(info),
+        depth_copied: segment.depth_copied,
         segment: Some(at),
         ..Staged::default()
     };
@@ -4118,7 +4148,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
     // wakes the thread.
     work.wake_at.store(0, Ordering::SeqCst);
     state.settle(core.done.completed());
-    let mut joined: Vec<Joined> = Vec::new();
+    let mut joined: Vec<Told> = Vec::new();
     let mut ended: Vec<Ended> = Vec::new();
     let mut sent = false;
     // The group that goes once the groups committed before it that go now have gone
@@ -4166,19 +4196,17 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
         else {
             continue;
         };
-        let first = match joined.is_empty() {
-            true => By::Submission,
-            false => By::Handler,
-        };
-        (batch.spent, batch.began) = (spent, Some((now, first)));
+        (batch.spent, batch.began) = (spent, Some(now));
         drop(state);
-        // Scheduled handlers run here, with no lock held, before the submission they are in.
-        scheduled(&mut joined);
+        // Before the submission is handed over, so its completed handlers come behind these.
+        core.done.tell(&mut joined);
         core.done.end_all(core, std::mem::take(&mut ended));
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        (core.pool).meet(|at| matches!(at, crate::memory::GateAt::Submitting));
         let gone = submit(core, (earlier, value), alone, uploads, batch);
         sent = true;
         state = work.lock();
-        state.busy = Some((now, first));
+        state.busy = Some((now, By::Submission));
         state.busy_until(gone.called);
         state.busy = Some((gone.called, gone.met));
         state.withdrawn(core, &gone.withdrawn, &gone.leans);
@@ -4198,14 +4226,10 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
     work.wake_at.store(state.wakes_at(), Ordering::SeqCst);
     state.count_unsubmitted(&core.counters);
     if !joined.is_empty() || !ended.is_empty() {
-        let handlers = !joined.is_empty();
         drop(state);
-        scheduled(&mut joined);
+        core.done.tell(&mut joined);
         core.done.end_all(core, ended);
         state = work.lock();
-        if handlers {
-            state.busy = Some((last, By::Handler));
-        }
     }
     state
 }
@@ -4401,18 +4425,6 @@ fn order_fills(core: &Core, uploads: &[Upload]) {
             open.clear();
         }
         open.extend_from_slice(&upload.filled);
-    }
-}
-
-/// Runs the scheduled handlers in order with no lock held, before the submission goes and
-/// before any of them is handed on as ended. For an empty command buffer its submitted
-/// handlers follow immediately.
-fn scheduled(joined: &mut Vec<Joined>) {
-    for item in joined.drain(..) {
-        match item {
-            Joined::Scheduled(cb, handlers) => command::run_scheduled(cb, handlers),
-            Joined::Empty(cb, handlers) => command::run_submit_handlers(cb, handlers),
-        }
     }
 }
 
@@ -4725,7 +4737,7 @@ fn submit(
     }
     // The host time just before the submission's calls, where a failure left none to make the one
     // it began at: the kernel end of a command buffer that presents, below.
-    let mut called = began.map_or(0, |(from, _)| from);
+    let mut called = began.unwrap_or(0);
     // What the thread is busy with from there: memory, where a call met it.
     let mut met = By::Submission;
     if ok.is_ok() {
@@ -4837,44 +4849,43 @@ fn submit(
         Ok(()) => {
             // A command buffer that presents a drawable is scheduled now that the submission that
             // signals the consumer's semaphores has passed `vkQueueSubmit2`: a present made from
-            // here, its own scheduled handlers' included, waits on a submitted signal. They run
-            // before the completion thread learns of it below, so before its completed handlers.
+            // here on, its own scheduled handlers' included, waits on a submitted signal. They are
+            // told before the submission is handed over below, so its completed handlers come
+            // behind them.
             // One whose submission failed, or that was withdrawn from it, is not scheduled; its
             // scheduled handlers run as it retires. Its kernel end is the host time before the
             // calls, not after them, as the GPU may have run it by their return: no command
             // buffer an Apple M3 Max ran ended on the GPU before its kernel end (probe
             // `command_buffer_time_order.m` in the conformance crate).
-            if let Some((from, by)) = began {
-                spent.add(by, called.saturating_sub(from));
+            if let Some(from) = began {
+                spent.add(By::Submission, called.saturating_sub(from));
             }
+            let mut told = Vec::new();
             for (cb, pending) in &mut finished {
                 if let Some(first) = pending.withdrawn {
                     pending.out_of_memory(first, &core.counters);
                 }
                 if pending.error.is_none() && pending.gpu.presents() {
-                    let scheduled = std::mem::take(&mut pending.handlers.scheduled);
-                    cb.scheduled(called, !scheduled.is_empty(), || {
-                        let wait = called.saturating_sub(pending.committed);
-                        unsubmitted::cause(wait, &pending.since, &spent)
-                    });
-                    if !scheduled.is_empty() {
-                        command::run_scheduled(Arc::clone(cb), scheduled);
-                    }
+                    let (committed, since) = (pending.committed, pending.since);
+                    told.extend(scheduled(cb, pending, called, || {
+                        unsubmitted::cause(called.saturating_sub(committed), &since, &spent)
+                    }));
                 }
                 // Only a submission containing the final segment carries its handlers.
                 // A withdrawal or a command buffer that ended earlier submitted no such work.
                 if pending.error.is_none() && !pending.handlers.submitted.is_empty() {
-                    command::run_submit_handlers(
-                        Arc::clone(cb),
-                        pending.handlers.submitted.drain(..),
-                    );
+                    let submitted = std::mem::take(&mut pending.handlers.submitted);
+                    told.push(Told::Submitted(Arc::clone(cb), submitted));
                 }
             }
+            core.done.tell(&mut told);
         }
         // A loss ends every command buffer of the submission, the withdrawn ones too, as lost.
         Err(loss) => {
             withdrawn.clear();
-            complete::lose(core, timed, || fault::report(core, loss));
+            complete::lose(core, LossMetBy::SubmitThread, timed, || {
+                fault::report(core, loss)
+            });
         }
     }
     // Device work of the submission wrote these Managed buffers: their textures over their device
@@ -4918,6 +4929,8 @@ fn submit(
             buffer.over_entries().owe_into(texture.id());
         }
     }
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    (core.pool).meet(|at| matches!(at, crate::memory::GateAt::HandOver));
     core.done.submitted(
         core,
         complete::Sent { value, held },

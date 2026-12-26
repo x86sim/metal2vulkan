@@ -8,10 +8,13 @@
 
 use super::compute::usage;
 use super::{keep, waited_for, RtSide, WAIT};
-use crate::case::{Answer, Failure, Handle, PassOutcome};
+use crate::case::{Answer, Failure, Handle, PassOutcome, Side};
+use crate::compute_pass::{ComputePass, ComputeStep};
+use crate::function_facts::{ConstantAt, ConstantValue};
 use crate::render::{
-    AttachmentPlace, RenderPass, RenderPipelineSpec, RenderStep, RenderWork, ScissorBox,
-    StageFunction, StepResource, TargetSpec, ViewportRect,
+    let_go, AttachmentPlace, CommitsAt, MeshPipelineSpec, NewFunctions, NewPipelines, Queued,
+    Released, RenderPass, RenderPipelineSpec, RenderStep, RenderWork, ScissorBox, StageFunction,
+    StepResource, TargetSpec, ViewportRect,
 };
 use crate::transcript::{Negative, Value};
 use crate::values::{
@@ -19,12 +22,47 @@ use crate::values::{
     StoreActionOptions, VisibilityResultMode, VisibilityResultType,
 };
 use crate::work::Plane;
-use metal2vulkan::metal::{PrimitiveType, TriangleFillMode};
+use metal2vulkan::metal::{DataType, PrimitiveType, TriangleFillMode};
 use metal2vulkan_runtime as rt;
 
 /// A typed error of the runtime as the failure it records.
 fn of_rt(error: rt::Error) -> Failure {
     Failure::of_rt(&error)
+}
+
+/// `origin` in the first level and slice of a 2D texture.
+fn flat_place(origin: [u32; 2]) -> rt::TexturePlace {
+    rt::TexturePlace {
+        slice: 0,
+        level: 0,
+        origin: [origin[0], origin[1], 0],
+    }
+}
+
+/// The option of a copy that moves `plane`.
+fn option_of(plane: Plane) -> Answer<rt::BlitOption> {
+    match plane {
+        Plane::Whole => Ok(rt::BlitOption::None),
+        Plane::Depth => Ok(rt::BlitOption::DepthFromDepthStencil),
+        Plane::Stencil => Ok(rt::BlitOption::StencilFromDepthStencil),
+        Plane::RowLinearPvrtc => Err(Failure::unavailable("MTLBlitOptionRowLinearPVRTC")),
+    }
+}
+
+/// What a committed command buffer ended with, waited for within [`WAIT`].
+fn ended(command_buffer: &rt::CommandBuffer, refused: Vec<Option<Failure>>) -> PassOutcome {
+    let Some(word) = waited_for(command_buffer, WAIT) else {
+        return PassOutcome {
+            refused,
+            status: Value::Nothing(Negative::NeverReturned),
+            error: None,
+        };
+    };
+    PassOutcome {
+        refused,
+        status: Value::unit_variant(word),
+        error: (command_buffer.error()).map(|error| Value::unit_variant(format!("{error:?}"))),
+    }
 }
 
 /// The runtime's load action for a case's.
@@ -111,17 +149,124 @@ fn scissor(rect: &ScissorBox) -> rt::ScissorRect {
     }
 }
 
-/// The step's variant, which names the Metal call a refusal is of.
-fn step_name(step: &RenderStep) -> String {
-    let debug = format!("{step:?}");
-    let name = debug
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .next()
-        .unwrap_or("step");
-    format!("render step {name}")
+/// The indices of the samplers of functions that declare none ([`crate::render::NewPipeline`]): those of their reads
+/// and writes, which take nothing at their index.
+fn no_samplers(samplers: &[rt::NumberedSampler]) -> Result<Vec<u32>, rt::Error> {
+    Ok(vec![0; samplers.len()])
 }
 
 impl RtSide<'_> {
+    /// Lets go of the object `released` names and makes the one its handle names from then on.
+    fn release(&mut self, released: Released) -> Answer<()> {
+        match released {
+            Released::Buffer(handle) => {
+                let bytes = vec![0xff; self.held(handle)?.length() as usize];
+                self.buffer(&bytes)?;
+                let (_, block) = let_go(&mut self.buffers, handle)?;
+                self.left_blocks.push(block);
+            }
+            Released::Texture(handle) => {
+                let held = self.held_texture(handle)?.descriptor();
+                let format = held.pixel_format.as_raw();
+                let mut request =
+                    crate::texture::TextureRequest::read_2d(format, held.width, held.height)
+                        .used(held.usage);
+                request.private = held.storage_mode == rt::StorageMode::Private;
+                request.managed = held.storage_mode == rt::StorageMode::Managed;
+                self.texture(&request)?;
+                let_go(&mut self.textures, handle)?;
+            }
+            Released::Sampler(handle) => {
+                self.sampler(&crate::case::SamplerSpec::new())?;
+                let_go(&mut self.samplers, handle)?;
+            }
+            Released::DepthState(handle) => {
+                self.depth_stencil_state(&rt::DepthStencilDescriptor::default())?;
+                let_go(&mut self.depth_stencils, handle)?;
+            }
+            Released::Pipeline { released, other } => {
+                let state = (self.render_pipelines.get(other.0 as usize))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Failure::named("NoSuchHandle", format!("pipeline {}", other.0))
+                    })?;
+                keep(&mut self.render_pipelines, state);
+                let_go(&mut self.render_pipelines, released)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the pipelines of `new` and lets go of those their handles named.
+    fn make_pipelines(&mut self, new: &NewPipelines) -> Answer<()> {
+        enum Made {
+            Render(rt::RenderPipelineState),
+            Kernel(rt::ComputePipelineState),
+        }
+        let device = &self.on.device;
+        let mut makers = Vec::new();
+        for of in &new.pipelines {
+            let library = self.held_library(of.library)?;
+            makers.push(move || {
+                let function = |entry: &str, constant: Option<u32>| {
+                    let function = library.function(entry).map_err(|error| {
+                        Failure::named("NewFunctionWithName", format!("{error:?}"))
+                    })?;
+                    let mut function = rt::FunctionDescriptor::new(function);
+                    if let Some(constant) = constant {
+                        function.constants =
+                            crate::function_facts::constant_values(&[ConstantValue {
+                                at: ConstantAt::Index(0),
+                                data_type: DataType::UInt,
+                                bytes: constant.to_le_bytes().to_vec(),
+                            }]);
+                        function.specialized = true;
+                    }
+                    Ok::<_, Failure>(rt::StageSource::Function(function))
+                };
+                match of.functions {
+                    NewFunctions::Render {
+                        vertex,
+                        fragment,
+                        color,
+                    } => {
+                        let mut descriptor =
+                            rt::RenderPipelineDescriptor::new(function(vertex, None)?);
+                        descriptor.fragment = Some(function(fragment, Some(of.constant))?);
+                        descriptor.color_attachments[0] =
+                            Some(super::fields::color_descriptor(&color));
+                        device
+                            .new_render_pipeline_state(&descriptor, no_samplers)
+                            .map(Made::Render)
+                            .map_err(of_rt)
+                    }
+                    NewFunctions::Kernel(entry) => {
+                        let descriptor =
+                            rt::ComputePipelineDescriptor::new(function(entry, Some(of.constant))?);
+                        device
+                            .new_compute_pipeline_state(&descriptor, no_samplers)
+                            .map(Made::Kernel)
+                            .map_err(of_rt)
+                    }
+                }
+            });
+        }
+        let made = crate::render::all_made(new.at_once, makers)?;
+        for (of, made) in new.pipelines.iter().zip(made) {
+            match made {
+                Made::Render(state) => {
+                    keep(&mut self.render_pipelines, state);
+                    let_go(&mut self.render_pipelines, of.into)?;
+                }
+                Made::Kernel(state) => {
+                    keep(&mut self.pipelines, state);
+                    let_go(&mut self.pipelines, of.into)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn held_sampler(&self, handle: Handle) -> Answer<&rt::SamplerState> {
         (self.samplers.get(handle.0 as usize))
             .ok_or_else(|| Failure::named("NoSuchHandle", format!("sampler {}", handle.0)))
@@ -207,6 +352,42 @@ impl RtSide<'_> {
         Ok(self.keep_texture(texture))
     }
 
+    /// The function `stage` names, of `library` where it names none of its own.
+    fn stage_source(&self, library: Handle, stage: &StageFunction<'_>) -> Answer<rt::StageSource> {
+        let named = stage.library.unwrap_or(library);
+        let function = (self.held_library(named)?.function(stage.entry))
+            .map_err(|error| self.on.translation_failure(&error))?;
+        let mut function = rt::FunctionDescriptor::new(function);
+        if let Some(constants) = stage.constants {
+            function.constants = crate::function_facts::constant_values(constants);
+        }
+        Ok(rt::StageSource::Function(function))
+    }
+
+    /// [`crate::case::Side::mesh_render_pipeline`]: the runtime's state of the pipeline `spec`
+    /// describes.
+    pub(super) fn make_mesh_render_pipeline(
+        &mut self,
+        library: Handle,
+        spec: &MeshPipelineSpec<'_>,
+    ) -> Answer<Handle> {
+        let stage = |stage: &StageFunction<'_>| self.stage_source(library, stage);
+        let mut descriptor = rt::MeshPipelineDescriptor::new(stage(&spec.mesh)?);
+        descriptor.object = spec.object.as_ref().map(stage).transpose()?;
+        descriptor.fragment = spec.fragment.as_ref().map(stage).transpose()?;
+        for (at, color) in spec.colors.iter().enumerate() {
+            let slot = (descriptor.color_attachments.get_mut(at))
+                .ok_or_else(|| Failure::named("NoSuchAttachment", format!("color {at}")))?;
+            *slot = Some(super::fields::color_descriptor(color));
+        }
+        descriptor.max_vertex_amplification_count = spec.max_amplification;
+        let on = self.on;
+        let state = (on.device)
+            .new_mesh_render_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
+            .map_err(|error| on.failure(&error))?;
+        Ok(keep(&mut self.render_pipelines, state))
+    }
+
     /// `newRenderPipelineStateWithDescriptor:error:` of the descriptor the spec states, but for the
     /// label, which the runtime takes nowhere.
     pub(super) fn make_render_pipeline(
@@ -214,16 +395,21 @@ impl RtSide<'_> {
         library: Handle,
         spec: &RenderPipelineSpec<'_>,
     ) -> Answer<Handle> {
-        let stage = |stage: &StageFunction<'_>| -> Answer<rt::StageSource> {
-            let named = stage.library.unwrap_or(library);
-            let function = (self.held_library(named)?.function(stage.entry))
-                .map_err(|error| self.on.translation_failure(&error))?;
-            let mut function = rt::FunctionDescriptor::new(function);
-            if let Some(constants) = stage.constants {
-                function.constants = crate::function_facts::constant_values(constants);
-            }
-            Ok(rt::StageSource::Function(function))
-        };
+        let descriptor = self.descriptor_of(library, spec)?;
+        let on = self.on;
+        let state = (on.device)
+            .new_render_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
+            .map_err(|error| on.failure(&error))?;
+        Ok(keep(&mut self.render_pipelines, state))
+    }
+
+    /// The descriptor `spec` states.
+    pub(super) fn descriptor_of(
+        &mut self,
+        library: Handle,
+        spec: &RenderPipelineSpec<'_>,
+    ) -> Answer<rt::RenderPipelineDescriptor> {
+        let stage = |stage: &StageFunction<'_>| self.stage_source(library, stage);
         let mut descriptor = rt::RenderPipelineDescriptor::new(stage(&spec.vertex)?);
         descriptor.fragment = spec.fragment.as_ref().map(stage).transpose()?;
         let apart = super::fields::pipeline_fields(spec)?;
@@ -238,23 +424,67 @@ impl RtSide<'_> {
         descriptor.alpha_to_coverage = apart.alpha_to_coverage;
         descriptor.alpha_to_one = apart.alpha_to_one;
         descriptor.input_primitive_topology = apart.input_primitive_topology;
+        descriptor.max_vertex_amplification_count = apart.max_vertex_amplification_count;
         descriptor.private = apart.private;
-        let on = self.on;
-        let state = (on.device)
-            .new_render_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
-            .map_err(|error| on.failure(&error))?;
-        Ok(keep(&mut self.render_pipelines, state))
+        Ok(descriptor)
     }
 
     /// One command buffer of `work` in order, committed and waited for within [`WAIT`].
     pub(super) fn run_render(&mut self, work: &[RenderWork]) -> Answer<PassOutcome> {
         let command_buffer = self.queue()?.command_buffer().map_err(of_rt)?;
+        let refused = self.encode_work(&command_buffer, work, None);
+        command_buffer.commit().map_err(of_rt)?;
+        Ok(ended(&command_buffer, refused))
+    }
+
+    /// [`crate::case::Side::render_on_queues`].
+    pub(super) fn run_on_queues(
+        &mut self,
+        queued: &[Queued],
+        commits: CommitsAt,
+    ) -> Answer<Vec<PassOutcome>> {
+        let event = self.on.device.new_shared_event().map_err(of_rt)?;
+        let mut made = Vec::new();
+        for Queued { other, work } in queued {
+            if *other {
+                self.other_queue()?;
+            }
+            let command_buffer = self.queue()?.command_buffer().map_err(of_rt);
+            if *other {
+                self.other_queue()?;
+            }
+            let command_buffer = command_buffer?;
+            let refused = self.encode_work(&command_buffer, work, Some(&event));
+            if commits == CommitsAt::AsEncoded {
+                command_buffer.commit().map_err(of_rt)?;
+            }
+            made.push((command_buffer, refused));
+        }
+        if commits == CommitsAt::AfterTheLast {
+            for (command_buffer, _) in &made {
+                command_buffer.commit().map_err(of_rt)?;
+            }
+        }
+        Ok((made.into_iter())
+            .map(|(command_buffer, refused)| ended(&command_buffer, refused))
+            .collect())
+    }
+
+    /// Encodes `work` in order: why each piece was refused, where one was. `event` is the one its
+    /// event commands name, where the call has one.
+    fn encode_work(
+        &mut self,
+        command_buffer: &rt::CommandBuffer,
+        work: &[RenderWork],
+        event: Option<&rt::SharedEvent>,
+    ) -> Vec<Option<Failure>> {
+        let no_event = || Failure::named("NoEvent", "a command buffer of `render` names none");
         let mut refused = Vec::with_capacity(work.len());
         for piece in work {
             let answered = match piece {
                 RenderWork::Pass(pass) => {
                     let mut notes = Vec::new();
-                    let encoded = self.encode_pass(&command_buffer, pass, &mut notes);
+                    let encoded = self.encode_pass(command_buffer, pass, &mut notes);
                     self.encoder_notes.extend(notes);
                     encoded
                 }
@@ -267,16 +497,10 @@ impl RtSide<'_> {
                     plane,
                     at,
                 } => (|| {
-                    let option = match plane {
-                        Plane::Whole => rt::BlitOption::None,
-                        Plane::Depth => rt::BlitOption::DepthFromDepthStencil,
-                        Plane::Stencil => rt::BlitOption::StencilFromDepthStencil,
-                        Plane::RowLinearPvrtc => {
-                            return Err(Failure::unavailable("MTLBlitOptionRowLinearPVRTC"));
-                        }
-                    };
+                    let option = option_of(*plane)?;
                     let (texture, into) = (self.held_texture(*texture)?, self.held(*into)?);
                     let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    self.waits(|fence| blit.wait_for_fence(fence))?;
                     let place = rt::TexturePlace {
                         slice: at.slice,
                         level: at.level,
@@ -295,6 +519,7 @@ impl RtSide<'_> {
                         layout,
                         option,
                     );
+                    self.updates(|fence| blit.update_fence(fence))?;
                     blit.end_encoding();
                     copied.map_err(of_rt)
                 })(),
@@ -307,6 +532,7 @@ impl RtSide<'_> {
                 } => (|| {
                     let (from, into) = (self.held(*from)?, self.held(*into)?);
                     let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    self.waits(|fence| blit.wait_for_fence(fence))?;
                     let copied = blit.copy_from_buffer_to_buffer(
                         from,
                         *from_offset,
@@ -314,6 +540,7 @@ impl RtSide<'_> {
                         *into_offset,
                         *length,
                     );
+                    self.updates(|fence| blit.update_fence(fence))?;
                     blit.end_encoding();
                     copied.map_err(of_rt)
                 })(),
@@ -338,6 +565,63 @@ impl RtSide<'_> {
                     super::work::write_at(buffer, *offset, bytes)?;
                     (buffer.did_modify_range(*offset, bytes.len() as u64)).map_err(of_rt)
                 })(),
+                RenderWork::EncodeCommand {
+                    commands,
+                    index,
+                    steps,
+                } => (|| {
+                    let made = self.held_commands(*commands)?;
+                    let encoded = made.indirect_render_command(*index).map_err(of_rt)?;
+                    (steps.iter()).try_for_each(|step| self.encode_render_command(&encoded, step))
+                })(),
+                RenderWork::ReplaceRegion {
+                    texture,
+                    origin,
+                    size,
+                    row_pitch,
+                    bytes,
+                } => (|| {
+                    let texture = self.held_texture(*texture)?.clone();
+                    let region = rt::Region {
+                        origin: [origin[0], origin[1], 0],
+                        size: [size[0], size[1], 1],
+                    };
+                    self.replace(&texture, (region, 0, 0), bytes, ((*row_pitch).into(), 0))
+                })(),
+                RenderWork::ReplaceSlice {
+                    texture,
+                    at,
+                    size,
+                    row_pitch,
+                    bytes,
+                } => (|| {
+                    let texture = self.held_texture(*texture)?.clone();
+                    let region = rt::Region {
+                        origin: [0; 3],
+                        size: [size[0], size[1], 1],
+                    };
+                    let place = (region, at.level, at.slice);
+                    self.replace(&texture, place, bytes, ((*row_pitch).into(), 0))
+                })(),
+                RenderWork::SynchronizeTexture(texture) => (|| {
+                    let texture = self.held_texture(*texture)?;
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let synchronized = blit.synchronize_resource(rt::Resource::Texture(texture));
+                    blit.end_encoding();
+                    synchronized.map_err(of_rt)
+                })(),
+                RenderWork::Fenced(fenced) if !crate::render::Fenced::takes(&fenced.command) => {
+                    Err(fenced.refusal())
+                }
+                RenderWork::Fenced(fenced) => {
+                    self.fencing = Some((fenced.fence, fenced.waits, fenced.updates));
+                    let command = std::slice::from_ref(&*fenced.command);
+                    let encoded = self.encode_work(command_buffer, command, None);
+                    self.fencing = None;
+                    encoded.into_iter().flatten().next().map_or(Ok(()), Err)
+                }
+                RenderWork::Release(released) => self.release(*released),
+                RenderWork::MakePipelines(new) => self.make_pipelines(new),
                 RenderWork::WriteTexture {
                     from,
                     offset,
@@ -346,6 +630,7 @@ impl RtSide<'_> {
                     texture,
                 } => (|| {
                     let (from, texture) = (self.held(*from)?, self.held_texture(*texture)?);
+                    let note = super::upload_note(texture, rt::BlitOption::None);
                     let layout = rt::BufferLayout {
                         offset: *offset,
                         bytes_per_row: u64::from(*row_pitch),
@@ -357,11 +642,90 @@ impl RtSide<'_> {
                         origin: [0; 3],
                     };
                     let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    self.waits(|fence| blit.wait_for_fence(fence))?;
+                    let copied =
+                        blit.copy_from_buffer(from, layout, [size[0], size[1], 1], texture, place);
+                    self.updates(|fence| blit.update_fence(fence))?;
+                    blit.end_encoding();
+                    self.encoder_notes.extend(note);
+                    copied.map_err(of_rt)
+                })(),
+                RenderWork::WriteTextureAt {
+                    from,
+                    offset,
+                    row_pitch,
+                    size,
+                    texture,
+                    origin,
+                } => (|| {
+                    let (from, texture) = (self.held(*from)?, self.held_texture(*texture)?);
+                    let note = super::upload_note(texture, rt::BlitOption::None);
+                    let layout = rt::BufferLayout {
+                        offset: *offset,
+                        bytes_per_row: u64::from(*row_pitch),
+                        bytes_per_image: 0,
+                    };
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let place = flat_place(*origin);
                     let copied =
                         blit.copy_from_buffer(from, layout, [size[0], size[1], 1], texture, place);
                     blit.end_encoding();
+                    self.encoder_notes.extend(note);
                     copied.map_err(of_rt)
                 })(),
+                RenderWork::WriteTexturePlane {
+                    from,
+                    offset,
+                    row_pitch,
+                    size,
+                    texture,
+                    plane,
+                    at,
+                } => (|| {
+                    let option = option_of(*plane)?;
+                    let (from, texture) = (self.held(*from)?, self.held_texture(*texture)?);
+                    let layout = rt::BufferLayout {
+                        offset: *offset,
+                        bytes_per_row: u64::from(*row_pitch),
+                        bytes_per_image: 0,
+                    };
+                    let place = rt::TexturePlace {
+                        slice: at.slice,
+                        level: at.level,
+                        origin: [0, 0, at.depth_plane],
+                    };
+                    let size = [size[0], size[1], 1];
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let copied = blit
+                        .copy_from_buffer_with_options(from, layout, size, texture, place, option);
+                    blit.end_encoding();
+                    copied.map_err(of_rt)
+                })(),
+                RenderWork::CopyTexture {
+                    from,
+                    from_origin,
+                    size,
+                    into,
+                    into_origin,
+                } => (|| {
+                    let (from, into) = (self.held_texture(*from)?, self.held_texture(*into)?);
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let copied = blit.copy_from_texture(
+                        from,
+                        flat_place(*from_origin),
+                        [size[0], size[1], 1],
+                        into,
+                        flat_place(*into_origin),
+                    );
+                    blit.end_encoding();
+                    copied.map_err(of_rt)
+                })(),
+                RenderWork::WaitForEvent(value) => (event.ok_or_else(no_event)).and_then(|event| {
+                    (command_buffer.encode_wait_for_event(event.as_event(), *value)).map_err(of_rt)
+                }),
+                RenderWork::SignalEvent(value) => (event.ok_or_else(no_event)).and_then(|event| {
+                    (command_buffer.encode_signal_event(event.as_event(), *value)).map_err(of_rt)
+                }),
                 RenderWork::Dispatch(dispatch) => (|| {
                     let state =
                         (self.pipelines.get(dispatch.pipeline.0 as usize)).ok_or_else(|| {
@@ -373,6 +737,7 @@ impl RtSide<'_> {
                     let mut encoder = (command_buffer
                         .compute_command_encoder(rt::DispatchType::Serial))
                     .map_err(of_rt)?;
+                    self.waits(|fence| encoder.wait_for_fence(fence))?;
                     let encoded = (|| {
                         encoder.set_compute_pipeline_state(state).map_err(of_rt)?;
                         for (index, (held, offset)) in dispatch.buffers.iter().enumerate() {
@@ -385,9 +750,19 @@ impl RtSide<'_> {
                         }
                         (encoder.dispatch_threads(dispatch.grid, dispatch.threads)).map_err(of_rt)
                     })();
+                    self.updates(|fence| encoder.update_fence(fence))?;
                     encoder.end_encoding();
                     encoded
                 })(),
+                RenderWork::Compute { dispatching, steps } => {
+                    let pass = ComputePass {
+                        dispatching: *dispatching,
+                        steps,
+                    };
+                    (self.encode_compute_pass(command_buffer, &pass)).and_then(|refused| {
+                        refused.into_iter().flatten().next().map_or(Ok(()), Err)
+                    })
+                }
                 RenderWork::ResetCommands {
                     commands,
                     first,
@@ -415,6 +790,13 @@ impl RtSide<'_> {
                     blit.end_encoding();
                     copied.map_err(of_rt)
                 })(),
+                RenderWork::GenerateMipmaps(texture) => (|| {
+                    let texture = self.held_texture(*texture)?;
+                    let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                    let made = blit.generate_mipmaps(texture);
+                    blit.end_encoding();
+                    made.map_err(of_rt)
+                })(),
                 RenderWork::OptimizeCommands {
                     commands,
                     first,
@@ -427,7 +809,8 @@ impl RtSide<'_> {
                     blit.end_encoding();
                     optimized.map_err(of_rt)
                 })(),
-                RenderWork::ComputeCommands { .. } => Err(Failure::unavailable(
+                RenderWork::ComputeCommands { .. }
+                | RenderWork::InheritedComputeCommands { .. } => Err(Failure::unavailable(
                     "newIndirectCommandBufferWithDescriptor:",
                 )),
             };
@@ -435,6 +818,13 @@ impl RtSide<'_> {
                 match piece {
                     RenderWork::Dispatch(dispatch) => {
                         self.dispatched.insert(dispatch.pipeline.0 as usize);
+                    }
+                    RenderWork::Compute { steps, .. } => {
+                        self.dispatched
+                            .extend(steps.iter().filter_map(|step| match step {
+                                ComputeStep::Pipeline(state) => Some(state.0 as usize),
+                                _ => None,
+                            }));
                     }
                     RenderWork::Pass(pass) => {
                         self.drawn
@@ -481,19 +871,7 @@ impl RtSide<'_> {
             }
             refused.push(answered.err());
         }
-        command_buffer.commit().map_err(of_rt)?;
-        let Some(word) = waited_for(&command_buffer, WAIT) else {
-            return Ok(PassOutcome {
-                refused,
-                status: Value::Nothing(Negative::NeverReturned),
-                error: None,
-            });
-        };
-        Ok(PassOutcome {
-            refused,
-            status: Value::unit_variant(word),
-            error: (command_buffer.error()).map(|error| Value::unit_variant(format!("{error:?}"))),
-        })
+        refused
     }
 
     /// One render pass of `pass` encoded into `command_buffer`: its encoder ended with the steps
@@ -505,6 +883,9 @@ impl RtSide<'_> {
         pass: &RenderPass,
         notes: &mut Vec<rt::PrecisionNote>,
     ) -> Answer<()> {
+        if pass.rate_map.is_some() {
+            return Err(Failure::unavailable("rasterizationRateMap"));
+        }
         let mut descriptor = rt::RenderPassDescriptor::default();
         if let Some(size) = pass.size {
             descriptor.render_target_width = size[0];
@@ -576,10 +957,11 @@ impl RtSide<'_> {
         descriptor.sample_positions = (pass.positions.iter())
             .map(|p| rt::SamplePosition::new(p.x, p.y))
             .collect();
+        descriptor.open_gl_mode_enabled = pass.opengl_mode;
         let mut encoder = (command_buffer.render_command_encoder(&descriptor)).map_err(of_rt)?;
         notes.extend(descriptor.precision_notes());
         let mode = pass.opengl_mode;
-        // The runtime's descriptor holds no such mode: its encoder is told what lists do in it.
+        // The runtime's encoder is told what lists do in the mode.
         let started = match mode {
             true => encoder.set_primitive_restart(rt::PrimitiveRestart::AllOnesInLists),
             false => Ok(()),
@@ -603,6 +985,9 @@ impl RtSide<'_> {
         let resource = |held: &StepResource| match held {
             StepResource::Buffer(held) => buffer(*held).map(rt::Resource::Buffer),
             StepResource::Texture(held) => texture(*held).map(rt::Resource::Texture),
+            StepResource::Commands(held) => {
+                (self.held_commands(*held)).map(rt::Resource::IndirectCommandBuffer)
+            }
         };
         let sampler = |handle: Handle| self.held_sampler(handle);
         let indices = |held: Handle, offset: u64, index_type: rt::IndexType| {
@@ -629,6 +1014,8 @@ impl RtSide<'_> {
                 encoder.set_stencil_reference_value(*value);
                 Ok(())
             }
+            // The consumer drops the call, as the runtime's README says.
+            RenderStep::ColorAttachmentMap { .. } => Ok(()),
             RenderStep::LineWidth { bits } => {
                 encoder.set_line_width(f32::from_bits(*bits));
                 Ok(())
@@ -663,6 +1050,29 @@ impl RtSide<'_> {
             }
             RenderStep::DrawMeshThreadgroups { groups, mesh } => {
                 (encoder.draw_mesh_threadgroups(*groups, [1; 3], *mesh)).map_err(of_rt)
+            }
+            RenderStep::DrawObjectThreadgroups {
+                groups,
+                object,
+                mesh,
+            } => (encoder.draw_mesh_threadgroups(*groups, *object, *mesh)).map_err(of_rt),
+            RenderStep::ObjectBuffer {
+                buffer: held,
+                offset,
+                index,
+            } => (encoder.set_object_buffer(Some(buffer(*held)?), *offset, *index)).map_err(of_rt),
+            RenderStep::MeshBuffer {
+                buffer: held,
+                offset,
+                index,
+            } => (encoder.set_mesh_buffer(Some(buffer(*held)?), *offset, *index)).map_err(of_rt),
+            RenderStep::ObjectTexture { texture, index } => {
+                let texture = self.held_texture(*texture)?;
+                (encoder.set_object_texture(Some(texture), *index)).map_err(of_rt)
+            }
+            RenderStep::MeshTexture { texture, index } => {
+                let texture = self.held_texture(*texture)?;
+                (encoder.set_mesh_texture(Some(texture), *index)).map_err(of_rt)
             }
             RenderStep::AlphaTestReference { bits } => {
                 encoder.set_alpha_test_reference_value(f32::from_bits(*bits));
@@ -1065,6 +1475,13 @@ impl RtSide<'_> {
             RenderStep::StencilStoreAction(action) => {
                 (encoder.set_stencil_store_action(store(*action)?)).map_err(of_rt)
             }
+            // The runtime's calls name no stages: a wait and an update are of every one.
+            RenderStep::WaitForFence { fence, .. } => {
+                (encoder.wait_for_fence(self.held_fence(*fence)?)).map_err(of_rt)
+            }
+            RenderStep::UpdateFence { fence, .. } => {
+                (encoder.update_fence(self.held_fence(*fence)?)).map_err(of_rt)
+            }
             // The scope and the stages only narrow what Metal orders: the runtime's barrier orders
             // every access of the encoder's draws so far before its later ones.
             RenderStep::BarrierScope { .. } => encoder.memory_barrier().map_err(of_rt),
@@ -1076,6 +1493,11 @@ impl RtSide<'_> {
                 }
                 encoder.memory_barrier().map_err(of_rt)
             }
+            RenderStep::TileBuffer { .. }
+            | RenderStep::TileTexture { .. }
+            | RenderStep::TileThreadgroupMemory { .. }
+            | RenderStep::VertexAmplification(_)
+            | RenderStep::DispatchThreadsPerTile(_) => Err(Failure::unavailable(step.call())),
             RenderStep::UseResource {
                 resource: held,
                 usage: bits,
@@ -1122,7 +1544,25 @@ impl RtSide<'_> {
                 (encoder.execute_commands_in_buffer(self.held_commands(*commands)?, range))
                     .map_err(of_rt)
             }
-            other => Err(Failure::unavailable(&step_name(other))),
+            RenderStep::ExecuteCommandsOfRange {
+                commands,
+                range,
+                offset,
+            } => (encoder.execute_commands_in_buffer_with_range(
+                self.held_commands(*commands)?,
+                buffer(*range)?,
+                *offset,
+            ))
+            .map_err(of_rt),
+            RenderStep::UseHeap(heap) | RenderStep::UseHeapInStages { heap, .. } => {
+                (encoder.use_heap(self.held_heap(*heap)?.block.id)).map_err(of_rt)
+            }
+            RenderStep::UseHeaps(heaps) | RenderStep::UseHeapsInStages { heaps, .. } => {
+                for heap in heaps {
+                    (encoder.use_heap(self.held_heap(*heap)?.block.id)).map_err(of_rt)?;
+                }
+                Ok(())
+            }
         }
     }
 }

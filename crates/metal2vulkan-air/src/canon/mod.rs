@@ -16,7 +16,9 @@
 //!    constants stay undefined.
 //! 4. **Static-initializer evaluation**: the `air.static_init` functions run over constants and
 //!    their stores become constant initializers; a global computed from an unsupplied constant is
-//!    as undefined as the constant.
+//!    as undefined as the constant. An entry that reads a global they compute by arithmetic no
+//!    constant is folded for (a maths function) is `Unsupported{StaticInitializer}`, as Metal makes
+//!    no pipeline of it, and no other entry is.
 //! 5. **Pointer erasure**: casts between identical erased pointer types disappear, so typed- and
 //!    opaque-pointer bitcode of one program canonicalize identically. Each function the
 //!    entry reaches is erased in place before inlining, so the inlined body is built erased. Before
@@ -44,7 +46,11 @@
 //!    it (a load of an aggregate that holds a pointer excepted), and removes an allocation no read
 //!    is left of, with its stores: a lambda's closure of captured addresses, and a struct passed
 //!    to a function by pointer, leave the captured objects' own addresses, and a pointer's bits
-//!    read back and turned back into its pointer are the pointer (`forward`). It runs over the
+//!    read back and turned back into its pointer are the pointer (`forward`). A scalar or vector
+//!    field several stores write is then read as the value of the store the run passed last, a PHI
+//!    where ways with different stores meet (`promote`), and where such PHIs choose among structs of one
+//!    constant buffer, one PHI chooses the struct's offset and its members are loaded once
+//!    (`choices`). A called function's own memory is read so before its calls copy it. All run over the
 //!    body SCCP specialized, and SCCP runs again where it changed one. **Constant tables**: then a
 //!    pointer loaded from a constant table at an index only the run knows is the `select` chain over
 //!    the table's elements, and SCCP runs again where one was (`const_tables`). **Generic
@@ -97,9 +103,9 @@
 //!    from a `constant T&` parameter's object, at an offset fixed at translation time, is made in
 //!    the entry block where nothing on any path before it may write device memory and no other
 //!    root shares the parameter's pointer, marked speculative, as a speculated arm's load is
-//!    (`const_hoist`). **Program-scope buffer bindings**: each load of the pointer a bound buffer's
-//!    global holds becomes a read of the entry's parameter of that buffer, its own or one appended
-//!    (`global_binding`). **Global built-in
+//!    (`const_hoist`). **Program-scope bindings**: each load of the pointer or handle the
+//!    global of a bound buffer, texture, sampler or threadgroup memory holds becomes a read of the
+//!    entry's parameter of that argument, its own or one appended (`global_binding`). **Global built-in
 //!    variables**: each `air.get_*` read of a program-scope built-in becomes a read of a built-in
 //!    parameter appended to the entry (`global_builtin`); in OpenCL mode, first, the entry takes
 //!    the three hidden buffers, each OpenCL C work-item read becomes a read of its built-in or of
@@ -119,6 +125,7 @@ mod aggregates;
 mod async_copy;
 mod block_read;
 mod byval;
+mod choices;
 mod const_hoist;
 mod const_loads;
 mod const_tables;
@@ -155,6 +162,7 @@ mod opencl_math;
 mod out;
 mod pieces;
 pub mod plain;
+mod promote;
 mod prune;
 mod rate_map;
 pub mod rate_map_data;
@@ -166,16 +174,19 @@ mod rewrite;
 mod routine;
 mod sccp;
 mod share;
+mod shared_pointers;
 mod shuffle;
 mod speculate;
 #[cfg(test)]
 mod speculate_tests;
 mod static_init;
+mod stored;
 mod table_copy;
 #[cfg(test)]
 mod tests;
 mod unroll;
 mod vector_data;
+mod wide_switch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -189,7 +200,7 @@ use crate::graph::{Cfg, DomTree};
 use crate::intrinsics::{self, AirIntrinsic};
 use crate::ir::{AddrSpace, BlockId, Body, Callee, DataLayout, FuncId, GlobalId, Idx};
 use crate::ir::{Const, ConstTable, ModuleParts, Type, TypeId, TypeTable, Value};
-use crate::ir::{InstKind, Module};
+use crate::ir::{InstKind, Module, TypeLayouts};
 use crate::metal::DataType;
 
 pub use link::{imports_dynamically, DynamicLinks, DynamicModule};
@@ -518,8 +529,7 @@ pub fn specialize_dynamic(
 
     // Static initializers: their stores become constant initializers; a global computed from an
     // unsupplied constant is tainted like the constant itself.
-    let mut evaluated =
-        static_init::evaluate(&mut parts, &fcs, static_init::Unevaluable::Refuse, m)?;
+    let mut evaluated = static_init::evaluate(&mut parts, &fcs, m)?;
     evaluated.derive(&mut fcs, m)?;
 
     // Recursion through visible functions: each recursive part of the call graph becomes an
@@ -575,7 +585,10 @@ pub fn specialize_dynamic(
             )?),
             None => None,
         };
-        erase_functions(&mut parts, reached.as_deref(), &emap, m)
+        erase_functions(&mut parts, reached.as_deref(), &emap, m)?;
+        // Each called function's own thread memory read as values, and its choices among constant
+        // loads as one load, before its calls copy it.
+        read_values(&mut parts, reached.as_deref(), func, m)
     })?;
     if let Some(calls) = calls {
         calls.release(m);
@@ -690,8 +703,14 @@ pub fn specialize_dynamic(
     // the whole function's; SCCP runs again over a body it changed, to fold what the values it
     // read decide.
     let params = entry_params(&parts, func)?.to_vec();
-    let (forwarded, changed) = forward::forward(body, &parts, &params, m)?;
-    let body = if changed {
+    // The fields several stores write are read as values too, with a PHI where different ones meet
+    // (`promote`), and the choices among constant loads that leaves, each as one load (`choices`).
+    let (forwarded, read) = forward::forward(body, &mut parts, &params, m)?;
+    let forwarded = match read.values {
+        true => one_load(forwarded, &mut parts, &params, m)?,
+        false => forwarded,
+    };
+    let body = if read.changed {
         solve(
             forwarded,
             &mut parts,
@@ -794,9 +813,15 @@ pub fn specialize_dynamic(
     // its multiply and addition, and each `mul24` and `mad24` call the 32-bit product of its
     // operands' low 24 bits (and the addition).
     let body = routine::expand(body, &mut parts, m)?;
+    // Switches over 64-bit integers whose literals take more than 32 bits, each on the number of
+    // its case.
+    let params = entry_params(&parts, func)?.to_vec();
+    let body = wide_switch::expand(body, &mut parts, &params, m)?;
     // Aggregate loads and stores of buffer, threadgroup and stack memory as their members'
     // accesses.
     let body = aggregates::expand(body, &mut parts, func, m)?;
+    // Threadgroup pointers kept in memory threads share, held there as integers.
+    let body = shared_pointers::expand(body, &mut parts, &params, m)?;
     // A kernel's plain loads of its constant references, made in its entry block where nothing
     // before them may write device memory.
     let body = if matches!(ep.stage, Stage::Kernel { .. }) {
@@ -821,8 +846,8 @@ pub fn specialize_dynamic(
     } else {
         (body, None)
     };
-    // Program-scope buffer bindings: each load of a bound buffer's pointer becomes a read of the
-    // entry's own parameter of that buffer, or of one added to it.
+    // Program-scope bindings: each load of a bound argument's pointer or handle becomes a read of
+    // the entry's own parameter of that argument, or of one added to it.
     let (body, bound) = global_binding::expand(body, &mut parts, ep, &abi.global_bindings, m)?;
     // Global built-in variables: each read becomes a read of a built-in parameter added to the
     // entry, but one Metal refuses in the entry's stage.
@@ -840,6 +865,7 @@ pub fn specialize_dynamic(
         globals: &parts.globals,
         consts: &parts.consts,
         fcs: &fcs,
+        evaluated: &evaluated,
         // The kernel's own indices, before OpenCL mode moves them past its hidden buffers.
         buffers: match hidden {
             Some(_) => u64::from(opencl::MAX_ARGUMENTS),
@@ -855,7 +881,7 @@ pub fn specialize_dynamic(
     if let Some(first) = hidden {
         ep = opencl::entry(ep, first)?;
     }
-    // The buffer parameters the program-scope bindings' reads became, each at a slot no other
+    // The parameters the program-scope bindings' reads became, each at a slot no other
     // parameter binds.
     global_binding::shared_slot(&ep.name, &ep.params, &bound)?;
     ep.params.extend(bound);
@@ -887,8 +913,15 @@ pub fn specialize_dynamic(
     // What nothing observes goes before pruning, so nothing it alone reaches is kept.
     interface::unobserved_code(&mut parts, func, &ep, m)?;
     let pruned = prune::prune(parts, func, m)?;
+    // A program-scope constant whose value is not known is refused where the entry reads it.
+    evaluated.known(|g| pruned.gmap.get(g.index()).copied().flatten().is_some())?;
+    if let Some(record) = pruned.parts.consts.unmodeled() {
+        let at = Location::function(name.clone(), None, None);
+        let feature = Feature::Constant { record };
+        return Err(Unsupported::not_implemented(feature).at(at).into());
+    }
     // A program-scope binding whose global the entry still reaches was read other than as a
-    // buffer parameter.
+    // parameter.
     global_binding::left(&ep.name, &abi.global_bindings, |g| {
         pruned.gmap.get(g.index()).copied().flatten().is_some()
     })?;
@@ -1052,6 +1085,67 @@ fn erase_functions(
         }
     }
     Ok(())
+}
+
+/// `body`, of a function of parameter types `params`, with each choice among constant loads read as
+/// one load ([`choices`]).
+fn one_load(
+    body: Body,
+    parts: &mut ModuleParts,
+    params: &[TypeId],
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    Ok(match choices::merged(&body, parts, params, m)? {
+        Some(merged) => {
+            body.release(m);
+            merged
+        }
+        None => body,
+    })
+}
+
+/// The own thread memory of each function of `reached` (of every one, when `None`) but the entry
+/// `func` read as values ([`promote`]), and the choices among constant loads that leaves as one
+/// load each. The entry's is read once its calls are inlined.
+fn read_values(
+    parts: &mut ModuleParts,
+    reached: Option<&[bool]>,
+    func: FuncId,
+    m: &mut Meter,
+) -> Result<(), Error> {
+    scoped(m, |m, held| {
+        // The types every body names, laid out once: what a body read so far added, none names.
+        let mut layouts: Option<TypeLayouts> = None;
+        for index in 0..parts.funcs.len() {
+            let f = FuncId::from_index(index).ok_or_else(|| invariant("function id space"))?;
+            let taken = reached.is_none_or(|r| r.get(index).copied().unwrap_or(false));
+            let body = parts.funcs.get(f).filter(|_| taken && f != func);
+            let body = body.and_then(|f| f.body.clone());
+            let Some(body) = body.filter(|b| promote::has_memory(b)) else {
+                continue;
+            };
+            let layouts = match &mut layouts {
+                Some(layouts) => layouts,
+                none => {
+                    let all = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
+                    *held += forward::layout_bytes(parts);
+                    none.insert(all)
+                }
+            };
+            m.tick(1)?;
+            let params = parts.params(f).unwrap_or_default().to_vec();
+            let read = promote::promoted(&body, parts, (&*layouts, params.as_slice()), m)?;
+            drop(body);
+            let Some(read) = read else {
+                continue;
+            };
+            let read = one_load(read, parts, &params, m)?;
+            if let Some(function) = parts.funcs.get_mut(f) {
+                function.set_body(read, m);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Function `func`'s body `inlined` (its own body when `None`) with its no-op pointer casts
@@ -1262,11 +1356,11 @@ fn recursion(body: &Body, parts: &ModuleParts, name: &DiagName) -> Error {
 ///
 /// Each entry of the result answers the global at the same position: `NeedsInput
 /// (FunctionConstant)` when it is computed from an unsupplied constant, and
-/// `Unsupported{StaticInitializer}` when it holds neither an integer nor such a predicate or is computed through a
-/// pure operation the interpreter does not evaluate (float arithmetic outside the operations it
-/// models). Such an operation taints only the globals it reaches: a global computed without it
-/// still resolves. A branch on its result, an address computed from it, or any other construct the
-/// interpreter refuses still fails the whole call.
+/// `Unsupported{StaticInitializer}` when it holds neither an integer nor such a predicate or is
+/// computed through arithmetic the interpreter does not evaluate (a maths function). Such an
+/// operation leaves unknown only the globals it reaches, and an initializer the interpreter cannot
+/// follow (a branch on its result) those it stores to: a global computed without either still
+/// resolves.
 pub fn static_values(
     module: Module,
     abi: &AirAbi,
@@ -1286,23 +1380,17 @@ pub fn static_values(
         &pending,
         m,
     )?;
-    let mut evaluated =
-        static_init::evaluate(&mut parts, &fcs, static_init::Unevaluable::Opaque, m)?;
+    let mut evaluated = static_init::evaluate(&mut parts, &fcs, m)?;
     evaluated.derive(&mut fcs, m)?;
     let values = interface::Values {
         types: &parts.types,
         globals: &parts.globals,
         consts: &parts.consts,
         fcs: &fcs,
+        evaluated: &evaluated,
         buffers: interface::BUFFERS,
     };
-    Ok(globals
-        .iter()
-        .map(|&g| match evaluated.opaque.contains(&g) {
-            true => Err(static_init::not_evaluable(Location::module())),
-            false => values.static_value(g),
-        })
-        .collect())
+    Ok(globals.iter().map(|&g| values.static_value(g)).collect())
 }
 
 /// A post-tessellation entry's control-point inputs: each one's parameter and control-point

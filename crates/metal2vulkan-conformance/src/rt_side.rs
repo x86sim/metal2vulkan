@@ -45,23 +45,32 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 mod api_probes;
+mod chain_probes;
 mod compute;
 mod descriptors;
 mod events;
 mod fences;
 pub(crate) mod fields;
+mod form_probes;
 mod functions;
+mod handler_probes;
 mod heap_sizes;
 mod linked_runs;
 mod managed_naming;
 mod memory_probes;
 mod mesh;
 mod open_cl;
+mod order_probes;
+mod program_probes;
 mod queue_orders;
 mod reflection;
+mod refusals;
 mod render;
+mod resource_probes;
 mod state_facts;
 mod states;
+mod surface_turns;
+mod table_draws;
 mod tables;
 mod tiled_textures;
 mod work;
@@ -212,22 +221,20 @@ impl RtDevice {
 
     /// The next index of `class`, round the class's range: an object made there takes the index
     /// from an earlier one, which a case, making far fewer objects than the range holds, does not
-    /// keep that long. A sampler index a constexpr sampler took is passed over.
+    /// keep that long. A sampler state's range is what [`CONSTEXPR_SAMPLERS`] leaves of its class's,
+    /// so the state that takes an earlier one's index is as many later whatever ran before.
     fn next_index(&self, class: rt::IndexClass) -> u32 {
         let mut indices = self.indices.borrow_mut();
-        let range = class.range();
-        let mut index = *indices.last(class);
-        loop {
-            index = match index + 1 {
-                next if range.contains(&next) => next,
-                _ => range.start,
-            };
-            if class != rt::IndexClass::Sampler || !indices.constexprs.values().any(|&i| i == index)
-            {
-                *indices.last(class) = index;
-                return index;
-            }
+        let mut range = class.range();
+        if class == rt::IndexClass::Sampler {
+            range.start += CONSTEXPR_SAMPLERS;
         }
+        let last = indices.last(class);
+        *last = match *last + 1 {
+            next if range.contains(&next) => next,
+            _ => range.start,
+        };
+        *last
     }
 
     /// The next texture index ([`RtDevice::next_index`]) for a texture of `pf` and `usage` where a
@@ -252,12 +259,15 @@ impl RtDevice {
             .iter()
             .map(|sampler| match sampler {
                 rt::NumberedSampler::Constexpr(words) => {
-                    let taken = self.indices.borrow().constexprs.get(words).copied();
-                    taken.unwrap_or_else(|| {
-                        let index = self.next_index(rt::IndexClass::Sampler);
-                        self.indices.borrow_mut().constexprs.insert(*words, index);
-                        index
-                    })
+                    let constexprs = &mut self.indices.borrow_mut().constexprs;
+                    let next = rt::IndexClass::Sampler.range().start + constexprs.len() as u32;
+                    let index = *constexprs.entry(*words).or_insert(next);
+                    assert!(
+                        index <= CONSTEXPR_SAMPLERS,
+                        "the cases of one replay hold more than {CONSTEXPR_SAMPLERS} constexpr \
+                         samplers"
+                    );
+                    index
                 }
                 _ => 0,
             })
@@ -285,6 +295,10 @@ pub(crate) fn offers_one(
     })
 }
 
+/// How many of the sampler indices, the first of them, are the constexpr samplers' of every case the
+/// side runs, a different one each.
+const CONSTEXPR_SAMPLERS: u32 = 510;
+
 /// The texture and sampler indices the side hands out: the last index of each class taken, and
 /// each constexpr sampler's index by its state words.
 struct Indices {
@@ -299,7 +313,7 @@ impl Indices {
     fn new() -> Self {
         Self {
             texture: rt::IndexClass::Sampler.range().end - 1,
-            sampler: 0,
+            sampler: CONSTEXPR_SAMPLERS,
             constexprs: HashMap::new(),
         }
     }
@@ -439,10 +453,15 @@ fn heap_is_the_consumers() -> Failure {
 pub struct RtSide<'a> {
     on: &'a RtDevice,
     queue: Option<rt::CommandQueue>,
+    /// The queue [`Side::other_queue`] changes places with, once a case asked for one.
+    other_queue: Option<rt::CommandQueue>,
     libraries: Vec<rt::Library>,
     pipelines: Vec<rt::ComputePipelineState>,
     /// Each buffer, with the block it lies in, which it alone takes.
     buffers: Vec<(rt::Buffer, rt::Block)>,
+    /// The blocks of the buffers the case let go of ([`crate::render::Released::Buffer`]), kept as
+    /// long as the side: a consumer gives a block back once no work uses it.
+    left_blocks: Vec<rt::Block>,
     /// The managed buffers, each with the block of its device copy where the device keeps one.
     managed: Vec<(Handle, Option<rt::Block>)>,
     textures: Vec<rt::Texture>,
@@ -456,6 +475,11 @@ pub struct RtSide<'a> {
     depth_stencils: Vec<rt::DepthStencilState>,
     /// Each heap the case made, as its consumer makes one ([`Side::heap`]).
     heaps: Vec<RtHeap>,
+    /// The fences the case made ([`Side::fence`]).
+    fences: Vec<rt::Fence>,
+    /// The fence of the command being encoded ([`crate::render::Fenced`]): its handle, and whether
+    /// the encoder waits for it and updates it.
+    fencing: Option<(Handle, bool, bool)>,
     /// The pipelines the case dispatched, whose precision notes [`Side::announced`] answers.
     dispatched: BTreeSet<usize>,
     /// The render pipeline states a pass the case encoded set, whose precision notes
@@ -486,9 +510,11 @@ impl<'a> RtSide<'a> {
         Self {
             on,
             queue: None,
+            other_queue: None,
             libraries: Vec::new(),
             pipelines: Vec::new(),
             buffers: Vec::new(),
+            left_blocks: Vec::new(),
             managed: Vec::new(),
             textures: Vec::new(),
             command_buffers: Vec::new(),
@@ -498,6 +524,8 @@ impl<'a> RtSide<'a> {
             indirect_commands: Vec::new(),
             depth_stencils: Vec::new(),
             heaps: Vec::new(),
+            fences: Vec::new(),
+            fencing: None,
             dispatched: BTreeSet::new(),
             drawn: BTreeSet::new(),
             encoder_notes: BTreeSet::new(),
@@ -544,6 +572,31 @@ impl<'a> RtSide<'a> {
         (self.buffers.get(handle.0 as usize))
             .map(|(buffer, _)| buffer)
             .ok_or_else(|| Failure::named("NoSuchHandle", format!("buffer {}", handle.0)))
+    }
+
+    fn held_fence(&self, handle: Handle) -> Answer<&rt::Fence> {
+        (self.fences.get(handle.0 as usize))
+            .ok_or_else(|| Failure::named("NoSuchHandle", format!("fence {}", handle.0)))
+    }
+
+    /// `call` of the fence the encoder of the command being encoded waits for, where it does.
+    fn waits(&self, call: impl FnOnce(&rt::Fence) -> Result<(), rt::Error>) -> Answer<()> {
+        match self.fencing {
+            Some((fence, true, _)) => {
+                call(self.held_fence(fence)?).map_err(|error| Failure::of_rt(&error))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `call` of the fence it updates, where it does.
+    fn updates(&self, call: impl FnOnce(&rt::Fence) -> Result<(), rt::Error>) -> Answer<()> {
+        match self.fencing {
+            Some((fence, _, true)) => {
+                call(self.held_fence(fence)?).map_err(|error| Failure::of_rt(&error))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn held_heap(&self, handle: Handle) -> Answer<&RtHeap> {
@@ -807,14 +860,19 @@ impl Side for RtSide<'_> {
     ) -> Answer<Handle> {
         let on = self.on;
         let mut linked = metal2vulkan::pipeline::LinkedFunctions::new();
-        for name in linking.functions {
-            let function = (self.held_library(linking.library)?.function(name))
-                .map_err(|error| on.translation_failure(&error))?;
-            linked = linked.with_function(function);
+        for (defining, names) in linking.parts() {
+            for name in names {
+                let function = (self.held_library(defining)?.function(name))
+                    .map_err(|error| on.translation_failure(&error))?;
+                linked = linked.with_function(function);
+            }
         }
         let function = (self.held_library(library)?.function(entry))
             .map_err(|error| on.translation_failure(&error))?;
-        let function = rt::FunctionDescriptor::new(function).with_linked(linked);
+        let mut function = rt::FunctionDescriptor::new(function).with_linked(linked);
+        if let Some(values) = linking.constants {
+            function.constants = crate::function_facts::constant_values(values);
+        }
         let mut descriptor =
             rt::ComputePipelineDescriptor::new(rt::StageSource::Function(function));
         descriptor.max_call_stack_depth = linking.depth;
@@ -921,6 +979,14 @@ impl Side for RtSide<'_> {
         Ok(handle)
     }
 
+    fn private_buffer(&mut self, length: usize) -> Answer<Handle> {
+        let length = length.max(1) as u64;
+        let of_rt = |error: rt::Error| Failure::of_rt(&error);
+        let block = (self.on.device.take_block(rt::MemoryClass::Private, length)).map_err(of_rt)?;
+        let buffer = (self.on.device.new_buffer(block.id, 0, length, Some(0))).map_err(of_rt)?;
+        Ok(keep(&mut self.buffers, (buffer, block)))
+    }
+
     fn host_buffer(&mut self, spec: &crate::host_pages::HostBufferSpec) -> Answer<Handle> {
         if let Some(why) = spec.unmappable() {
             return Err(Failure::named("UnmappableHostBuffer", why));
@@ -971,6 +1037,24 @@ impl Side for RtSide<'_> {
             size: [size[0], size[1], 1],
         };
         (texture.get_bytes(&mut bytes, row_pitch.into(), 0, region, 0, 0))
+            .map_err(|error| Failure::of_rt(&error))?;
+        Ok(bytes)
+    }
+
+    fn read_texture_slice(
+        &mut self,
+        texture: Handle,
+        at: crate::render::ReadAt,
+        size: [u32; 2],
+        row_pitch: u32,
+    ) -> Answer<Vec<u8>> {
+        let texture = self.held_texture(texture)?;
+        let mut bytes = vec![0; row_pitch as usize * size[1] as usize];
+        let region = rt::Region {
+            origin: [0; 3],
+            size: [size[0], size[1], 1],
+        };
+        (texture.get_bytes(&mut bytes, row_pitch.into(), 0, region, at.level, at.slice))
             .map_err(|error| Failure::of_rt(&error))?;
         Ok(bytes)
     }
@@ -1057,6 +1141,11 @@ impl Side for RtSide<'_> {
         Ok(true)
     }
 
+    fn fence(&mut self) -> Answer<Handle> {
+        let fence = self.on.device.new_fence();
+        Ok(keep(&mut self.fences, fence))
+    }
+
     /// `newHeapWithDescriptor:` as the runtime's consumer makes a heap: a block of the heap's size
     /// and storage. The descriptor's CPU cache and hazard tracking modes are the consumer's own,
     /// which the runtime's blocks state neither of.
@@ -1088,11 +1177,10 @@ impl Side for RtSide<'_> {
         let Some(offset) = spec.offset.filter(|_| held.placement) else {
             return Err(heap_is_the_consumers());
         };
-        let at = held.range.offset + offset;
         let buffer = (self
             .on
             .device
-            .new_buffer(held.range.block, at, spec.length, None))
+            .new_heap_buffer(held.range, offset, spec.length))
         .map_err(|error| Failure::of_rt(&error))?;
         let block = held.block.clone();
         Ok(keep(&mut self.buffers, (buffer, block)))
@@ -1179,6 +1267,22 @@ impl Side for RtSide<'_> {
         entry: &str,
     ) -> Answer<Vec<crate::function_bindings::BindingFacts>> {
         self.kernel_bindings(library, entry)
+    }
+
+    fn library_function_reflections(
+        &mut self,
+        library: Handle,
+        entries: &[&str],
+    ) -> Answer<Vec<Option<crate::reflected_programs::LibraryReflection>>> {
+        self.library_reflections(library, entries)
+    }
+
+    fn program_reflection(
+        &mut self,
+        library: Handle,
+        program: &crate::reflected_programs::ReflectedProgram,
+    ) -> Answer<crate::reflected_programs::ProgramReflection> {
+        self.reflected_program(library, program)
     }
 
     fn compute_pipeline_under_options(
@@ -1476,9 +1580,10 @@ impl Side for RtSide<'_> {
         descriptor.mipmap_level_count = request.levels.max(1);
         descriptor.array_length = request.slices.max(1);
         descriptor.usage = request.usage;
-        descriptor.storage_mode = match request.private {
-            true => rt::StorageMode::Private,
-            false => rt::StorageMode::Shared,
+        descriptor.storage_mode = match (request.private, request.managed) {
+            (true, _) => rt::StorageMode::Private,
+            (false, true) => rt::StorageMode::Managed,
+            (false, false) => rt::StorageMode::Shared,
         };
         descriptor.swizzle = request.swizzle;
         let pf = descriptor.pixel_format;
@@ -1499,6 +1604,10 @@ impl Side for RtSide<'_> {
                     descriptor.storage_mode = rt::StorageMode::Managed;
                 }
                 held.new_texture(&descriptor, index(request.usage), offset, bytes_per_row)
+            }
+            Some(Over::Heap { heap, offset }) => {
+                let heap = self.held_heap(heap)?.range;
+                (self.on.device).new_heap_texture(&descriptor, index(request.usage), heap, offset)
             }
             Some(Over::View { texture }) => {
                 let parent = self.held_texture(texture)?;
@@ -1616,6 +1725,14 @@ impl Side for RtSide<'_> {
         self.make_render_pipeline(library, spec)
     }
 
+    fn mesh_render_pipeline(
+        &mut self,
+        library: Handle,
+        spec: &crate::render::MeshPipelineSpec<'_>,
+    ) -> Answer<Handle> {
+        self.make_mesh_render_pipeline(library, spec)
+    }
+
     fn depth_stencil_state(&mut self, spec: &rt::DepthStencilDescriptor) -> Answer<Handle> {
         let state = self.on.device.new_depth_stencil_state(spec);
         Ok(keep(&mut self.depth_stencils, state))
@@ -1638,6 +1755,14 @@ impl Side for RtSide<'_> {
 
     fn render(&mut self, work: &[crate::render::RenderWork]) -> Answer<crate::case::PassOutcome> {
         self.run_render(work)
+    }
+
+    fn render_on_queues(
+        &mut self,
+        queued: &[crate::render::Queued],
+        commits: crate::render::CommitsAt,
+    ) -> Answer<Vec<crate::case::PassOutcome>> {
+        self.run_on_queues(queued, commits)
     }
 
     fn compute_pass(
@@ -1960,6 +2085,20 @@ impl Side for RtSide<'_> {
         self.mesh_descriptor(library, spec)
     }
 
+    fn other_queue(&mut self) -> Answer<()> {
+        self.queue()?;
+        std::mem::swap(&mut self.queue, &mut self.other_queue);
+        self.queue().map(|_| ())
+    }
+
+    fn render_pipeline_bindings(
+        &mut self,
+        library: Handle,
+        spec: &crate::render::RenderPipelineSpec<'_>,
+    ) -> Answer<crate::function_bindings::StageReflection> {
+        self.drawing_bindings(library, spec)
+    }
+
     fn mesh_pipeline_bindings(
         &mut self,
         library: Handle,
@@ -1982,10 +2121,27 @@ impl Side for RtSide<'_> {
         self.table(caller, functions, spec)
     }
 
-    fn linked_run(
+    fn table_draws(
         &mut self,
         caller: Handle,
         functions: Handle,
+        spec: &crate::table_draws::TableDraws,
+    ) -> Answer<Vec<crate::table_draws::TablePass>> {
+        self.answer_table_draws(caller, functions, spec)
+    }
+
+    fn stitched_library(
+        &mut self,
+        _library: Handle,
+        graphs: &[metal2vulkan_devtools::stitched::Graph<'_>],
+    ) -> Answer<Handle> {
+        self.stitched(graphs)
+    }
+
+    fn linked_run(
+        &mut self,
+        caller: Handle,
+        functions: &[Handle],
         run: &crate::linked_runs::LinkedRun,
     ) -> Answer<crate::linked_runs::LinkedOutcome> {
         self.run_linked(caller, functions, run)
@@ -1993,6 +2149,10 @@ impl Side for RtSide<'_> {
 
     fn enqueue_order(&mut self) -> Answer<crate::queue_orders::EnqueueOrder> {
         self.enqueue_order_probe()
+    }
+
+    fn status_behind_a_handler(&mut self) -> Answer<crate::queue_orders::BehindAHandler> {
+        self.status_behind_a_handler_probe()
     }
 
     fn waits_during_a_handler(&mut self) -> Answer<crate::queue_orders::DuringAHandler> {
@@ -2023,6 +2183,71 @@ impl Side for RtSide<'_> {
         self.answer_probe(probe, library)
     }
 
+    fn refusal_probe(
+        &mut self,
+        probe: crate::refusals::RefusalProbe,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_refusal(probe)
+    }
+
+    fn surface_turns(
+        &mut self,
+        turns: crate::surface_turns::Turns,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_surface_turns(turns, library)
+    }
+
+    fn encoders_time(&mut self) -> Answer<crate::queue_orders::EncodersTime> {
+        self.encoders_time_probe()
+    }
+
+    fn consumers_call(
+        &mut self,
+        call: crate::consumers_calls::ConsumersCall,
+    ) -> Answer<crate::api_probes::Facts> {
+        Err(call.refusal())
+    }
+
+    fn handler_probe(
+        &mut self,
+        probe: crate::handler_probes::HandlerProbe,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_handlers(probe)
+    }
+
+    fn resource_probe(
+        &mut self,
+        probe: crate::resource_probes::ResourceProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_resource_probe(probe, library)
+    }
+
+    fn order_probe(
+        &mut self,
+        probe: crate::order_probes::OrderProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_order_probe(probe, library)
+    }
+
+    fn program_probe(
+        &mut self,
+        probe: crate::program_probes::ProgramProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_program_probe(probe, library)
+    }
+
+    fn chain_probe(
+        &mut self,
+        probe: crate::chain_probes::ChainProbe,
+        library: Handle,
+    ) -> Answer<crate::api_probes::Facts> {
+        self.answer_chain_probe(probe, library)
+    }
+
     fn argument_buffer(&mut self, slots: &[ArgumentSlot]) -> Answer<Handle> {
         let mut words = Vec::with_capacity(slots.len() * 8);
         let mut named = Vec::new();
@@ -2039,6 +2264,15 @@ impl Side for RtSide<'_> {
                     self.held(buffer)?.gpu_address() + offset
                 }
                 ArgumentSlot::Plain(word) => word,
+                ArgumentSlot::Commands(handle) => self.held_commands(handle)?.gpu_resource_id(),
+                ArgumentSlot::RenderPipeline(_) => {
+                    return Err(Failure::unavailable("MTLRenderPipelineState.gpuResourceID"));
+                }
+                ArgumentSlot::ComputePipeline(_) => {
+                    return Err(Failure::unavailable(
+                        "MTLComputePipelineState.gpuResourceID",
+                    ));
+                }
             };
             words.extend(word.to_le_bytes());
         }
@@ -2148,6 +2382,7 @@ impl Side for RtSide<'_> {
         buffer: Handle,
         over: &crate::case::PlaneTexture,
         usage: rt::TextureUsage,
+        swizzle: rt::TextureSwizzleChannels,
     ) -> Answer<Handle> {
         let format = rt::PixelFormat::try_from(over.format).map_err(|problem| {
             Failure::named("NoSuchPixelFormat", format!("{}: {problem}", over.format))
@@ -2166,6 +2401,7 @@ impl Side for RtSide<'_> {
                 rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
             // Metal's `MTLTextureUsageUnknown` is the runtime descriptor's empty usage.
             descriptor.usage = usage;
+            descriptor.swizzle = swizzle;
             let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
             let texture = (self.held(buffer)?)
                 .new_ycbcr_texture(&descriptor, index, over.planes, conversion)

@@ -26,12 +26,12 @@
 //! - **Private arena and typed allocas**: an alloca whose every access is a plain load or store of
 //!   exactly the subobject at its offset shape, whose pointers never merge with another root or
 //!   escape, and whose type holds no pointer, is typed, while the function's typed objects stay
-//!   within `alloca::MAX_UNSHARED`; every other alloca has a place in the private arena. A
+//!   within their room (`alloca::Room`); every other alloca has a place in the private arena. A
 //!   pointer-holding alloca is a pointer cell: a closed one holds each stored pointer in its
 //!   lowered representation, an open one a buffer pointer as its 8-byte guest address.
 //! - **Constant globals**: a closed, type-consistent constant is a `Private` variable with its
-//!   initializer, unless its type would take the function's typed objects past
-//!   `alloca::MAX_UNSHARED`; any other one is placed in the **constant blob**, a `Private` array of
+//!   initializer, unless it would take the function's typed objects past their room
+//!   (`alloca::Room`); any other one is placed in the **constant blob**, a `Private` array of
 //!   the module (`memory::blob`).
 //!
 //! Every refusal of a represented construct belongs to the family that lowers it.
@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::abi_index::AbiIndex;
-use super::alloca::{self, Strides};
+use super::alloca::{self, Room, Strides, TypedSize};
 use super::provenance::{
     self, grow, imageblock_cell, twos, CellFacts, Class, ConstForm, Extent, HandleClass,
     OffsetRange, PrivForm, Provenance, Repr, Root, RootSetId, RootSets, RootUse, Shape,
@@ -349,6 +349,10 @@ pub struct MemoryPlan {
     /// The offset range of every pointer value and the base-2 logarithm of the alignment its
     /// offset is known to have (`PtrFact::align`), sorted by value.
     pub offsets: Vec<(ValueId, OffsetRange, u8)>,
+    /// Buffer parameters some access of the function states a wider alignment for than their
+    /// argument's, by parameter, each with that alignment's base-2 logarithm
+    /// ([`stated_alignments`]).
+    pub stated: Vec<(u32, u8)>,
     /// The device and constant pointer values whose offset is a constant plus a dynamic multiple of
     /// each of some strides (`Shape::Strided`: one dynamic index a nested array level), with that
     /// base and those strides, sorted by value.
@@ -461,16 +465,20 @@ impl MemoryPlan {
     /// - an arena object's or a blob constant's, its offset;
     /// - the null root's, the cap: nothing is accessed there;
     /// - any other root's (a buffer table's element, a dynamic or an intrinsic's root), 0.
-    pub fn base_twos(&self, e: &Entry, r: Root) -> u8 {
+    ///
+    /// Where `stated` (`LoweringInputs::stated_alignments`), a buffer parameter's is at least the
+    /// alignment its accesses state ([`MemoryPlan::stated`]).
+    pub fn base_twos(&self, e: &Entry, r: Root, stated: bool) -> u8 {
         match r {
             Root::Null => ALIGN_LOG_CAP,
             Root::Param(p) => match self.tg_arena.dynamic.iter().find(|d| d.param == p) {
                 Some(d) => twos(i128::from(d.align)),
-                None => self
-                    .abi
-                    .binding(e, p)
-                    .and_then(|b| b.ty.align)
-                    .map_or(0, |a| twos(i128::from(a))),
+                None => {
+                    let access = (self.stated.iter())
+                        .find(|&&(param, _)| stated && param == p)
+                        .map_or(0, |&(_, twos)| twos);
+                    argument_twos(&self.abi, e, p).max(access)
+                }
             },
             Root::Global(g) => {
                 let object = ArenaObject::Global(g);
@@ -496,12 +504,13 @@ impl MemoryPlan {
     /// reaches its word memory: the least over its roots' bases ([`MemoryPlan::base_twos`]) and
     /// its offset from them ([`MemoryPlan::offset_twos`]). An access's own `align` is not a proof:
     /// Metal places a `float4` whose address is a multiple of 4 and not of 16 at that address,
-    /// though its AIR states `align 16`.
-    pub fn proven_align(&self, e: &Entry, v: Value) -> u64 {
+    /// though its AIR states `align 16`; where `stated`, it is one for its buffer's bind address,
+    /// which the consumer then holds to it ([`MemoryPlan::base_twos`]).
+    pub fn proven_align(&self, e: &Entry, v: Value, stated: bool) -> u64 {
         let roots = self.roots_of(v).unwrap_or(&[]);
         let base = roots
             .iter()
-            .map(|r| self.base_twos(e, *r))
+            .map(|r| self.base_twos(e, *r, stated))
             .min()
             .unwrap_or(0);
         1 << base.min(self.offset_twos(v))
@@ -577,6 +586,7 @@ impl MemoryPlan {
     pub fn retained_bytes(&self) -> usize {
         self.repr.capacity() * std::mem::size_of::<Option<Repr>>()
             + self.offsets.capacity() * std::mem::size_of::<(ValueId, OffsetRange, u8)>()
+            + self.stated.capacity() * std::mem::size_of::<(u32, u8)>()
             + self.strided.capacity() * std::mem::size_of::<(ValueId, i64, Strides)>()
             + self.shapes.capacity() * std::mem::size_of::<(ValueId, alloca::Shape)>()
             + self.root_sets.capacity() * std::mem::size_of::<(ValueId, RootSetId)>()
@@ -627,6 +637,68 @@ fn not_lowered(cause: AccessCause) -> Error {
 
 fn too_large() -> Error {
     Unsupported::not_representable(Feature::ThreadgroupMemorySize).into()
+}
+
+/// The base-2 logarithm of the alignment buffer parameter `param` of `e` states
+/// (`air.arg_type_align_size`), at most `ALIGN_LOG_CAP`; 0 where it states none.
+fn argument_twos(abi: &AbiIndex, e: &Entry, param: u32) -> u8 {
+    abi.binding(e, param)
+        .and_then(|b| b.ty.align)
+        .map_or(0, |a| twos(i128::from(a)))
+}
+
+/// The buffer parameters whose memory a load or store of 8 or 16 bytes reaches whole at an
+/// alignment past their argument's, each with the widest such alignment's base-2 logarithm
+/// ([`MemoryPlan::stated`]), sorted by parameter: a kernel that takes a `float *`, or a structure of
+/// `float`s, and reads it through a `float4 *`. The program states that alignment (AIR's `align` on
+/// the access, a vector's own in MSL and in OpenCL C; a `packed_float4` or a `vload4` states its
+/// element's), and the access lies at a multiple of it from the buffer's bind address, so a bind
+/// address that is a multiple of it is the only one at which the access is where it says it is.
+///
+/// An argument of an alignment below 4 is left out: its buffer may be bound at any byte, and no
+/// variant reaches one bound off a multiple of 4 at its words
+/// (`LoweringInputs::word_bound_buffers`). One work unit per instruction.
+fn stated_alignments(e: &Entry, plan: &MemoryPlan, m: &mut Meter) -> Result<Vec<(u32, u8)>, Error> {
+    let mut out: Vec<(u32, u8)> = Vec::new();
+    let Some(body) = e.module.func(e.func).and_then(|f| f.body.as_ref()) else {
+        return Ok(out);
+    };
+    for (_, inst) in body.insts.iter() {
+        m.tick(1)?;
+        let (ptr, ty, align) = match &inst.kind {
+            InstKind::Load { ptr, align, .. } => (*ptr, Some(inst.ty), *align),
+            InstKind::Store {
+                ptr, val, align, ..
+            } => (*ptr, e.module.value_ty(e.func, *val), *align),
+            _ => continue,
+        };
+        let width: u8 = match ty.and_then(|t| plan.layouts.store_size(t)) {
+            Some(8) => 3,
+            Some(16) => 4,
+            _ => continue,
+        };
+        if align.map_or(1, |a| a.bytes()) < 1 << width || plan.offset_twos(ptr) < width {
+            continue;
+        }
+        for root in plan.roots_of(ptr).unwrap_or(&[]) {
+            let Root::Param(param) = *root else { continue };
+            if !(2..width).contains(&argument_twos(&plan.abi, e, param)) {
+                continue;
+            }
+            match out.binary_search_by_key(&param, |&(p, _)| p) {
+                Ok(at) => {
+                    if let Some((_, twos)) = out.get_mut(at) {
+                        *twos = width.max(*twos);
+                    }
+                }
+                Err(at) => {
+                    grow(&mut out, 1, m)?;
+                    out.insert(at, (param, width));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Each slot's root with its index ([`MemoryPlan::slot_roots`]), sorted by root: of equal roots
@@ -817,8 +889,8 @@ impl Planner<'_> {
         self.check_tables()?;
         let dynamic = self.any_dynamic_buffer_root();
         let slots = self.slots(dynamic, m)?;
-        // The unshared type size the function's typed objects may still declare.
-        let mut room = super::alloca::MAX_UNSHARED;
+        // What the function's typed objects may still declare.
+        let mut room = Room::new();
         let wide_roots = self.wide_roots(dynamic, m)?;
         let (const_globals, blob, const_bytes) = self.const_globals(&wide_roots, &mut room, m)?;
         let tg_arena = self.threadgroup_arena(&[], m)?;
@@ -826,6 +898,7 @@ impl Planner<'_> {
             self.private_memory(&mut room, const_bytes, m)?;
         let tg_metal_static = tg_arena.static_size;
         let (tg_arena, typed_shared) = self.typed_threadgroup(tg_arena, &mut room, m)?;
+        room.release(m);
         let Reprs {
             repr,
             offsets,
@@ -841,13 +914,16 @@ impl Planner<'_> {
         )?;
         let slot_roots = slot_roots(&slots, m)?;
         let const_index = const_index(&const_globals, m)?;
-        let Planner { prov, layouts, .. } = self;
-        Ok(MemoryPlan {
+        let Planner {
+            e, prov, layouts, ..
+        } = self;
+        let mut plan = MemoryPlan {
             values: prov.values,
             layouts,
             repr,
             sets: prov.sets.into_table(),
             offsets,
+            stated: Vec::new(),
             strided,
             shapes,
             root_sets,
@@ -867,7 +943,9 @@ impl Planner<'_> {
             array_geps: prov.array_geps,
             words: prov.words,
             fragment_values,
-        })
+        };
+        plan.stated = stated_alignments(e, &plan, m)?;
+        Ok(plan)
     }
 
     /// The private arena, the typed allocas, the `<64 x T>` instructions that are fragments
@@ -880,19 +958,20 @@ impl Planner<'_> {
     /// a device fact; the bytes left are held to the floor as before.
     fn private_memory(
         &self,
-        room: &mut u64,
+        room: &mut Room,
         const_bytes: u64,
         m: &mut Meter,
     ) -> Result<(ArenaLayout, Vec<AllocaPlan>, Vec<InstId>, u64), Error> {
-        let start = *room;
+        let start = room.copy(m)?;
         let (arena, typed, values) = self.allocas(room, false, m)?;
         let bytes = self.private_bytes(&arena, &typed, const_bytes, m)?;
         let kernel = stage_of(self.e) == Stage::Kernel;
         let floor = crate::device::function_storage::FLOOR;
         if !kernel || self.e.call_stack.is_some() || bytes <= floor {
+            start.release(m);
             return Ok((arena, typed, values, bytes));
         }
-        *room = start;
+        std::mem::replace(room, start).release(m);
         let (mut arena, typed, values) = self.allocas(room, true, m)?;
         arena.device = true;
         let bytes = self.private_bytes(&arena, &typed, const_bytes, m)?;
@@ -1177,10 +1256,10 @@ impl Planner<'_> {
     fn const_globals(
         &self,
         wide_roots: &BTreeSet<Root>,
-        room: &mut u64,
+        room: &mut Room,
         m: &mut Meter,
     ) -> Result<(Vec<ConstGlobalPlan>, Option<ConstantBlob>, u64), Error> {
-        let start = *room;
+        let start = room.copy(m)?;
         let mut placed = self.place_consts(room, false, m)?;
         let shared = |_: GlobalId, global: &Global| !global.thread_local;
         let module = (self.private_consts(&placed, shared)?)
@@ -1190,8 +1269,10 @@ impl Planner<'_> {
         // where the pipeline holds it. It merges, so it is in the blob already.
         let device = moved || wide_roots.iter().any(|r| matches!(r, Root::Global(_)));
         if moved {
-            *room = start;
+            std::mem::replace(room, start).release(m);
             placed = self.place_consts(room, true, m)?;
+        } else {
+            start.release(m);
         }
         let private = self.const_bytes(&placed, device)?;
         let PlacedConsts { globals, blob, len } = placed;
@@ -1225,7 +1306,7 @@ impl Planner<'_> {
     /// function reports its refusal or the meter's.
     fn place_consts(
         &self,
-        room: &mut u64,
+        room: &mut Room,
         moved: bool,
         m: &mut Meter,
     ) -> Result<PlacedConsts, Error> {
@@ -1388,7 +1469,8 @@ impl Planner<'_> {
                             Const::GlobalAddr(_)
                             | Const::FuncAddr(_)
                             | Const::Expr(_)
-                            | Const::InlineAsm(_) => return Err(escaping()),
+                            | Const::InlineAsm(_)
+                            | Const::Unmodeled(..) => return Err(escaping()),
                         };
                         grow(&mut stack, parts.len().saturating_add(1), m)?;
                         stack.push(Step::Exit((c, ty), parts.clone()));
@@ -1552,7 +1634,8 @@ impl Planner<'_> {
                 Const::GlobalAddr(_)
                 | Const::FuncAddr(_)
                 | Const::Expr(_)
-                | Const::InlineAsm(_) => return Err(escaping()),
+                | Const::InlineAsm(_)
+                | Const::Unmodeled(..) => return Err(escaping()),
             }
         }
         Ok(())
@@ -1666,7 +1749,7 @@ impl Planner<'_> {
     /// held object takes at most twice its own bytes (no 8-bit leaf held in four times them).
     /// Without a threadgroup pointer of no known object (`Root::Dynamic`: loaded, or an integer
     /// address), as such a pointer could address any byte of Metal's layout. The objects take
-    /// their unshared type size from `room`, as typed allocas do. An object some access indexes
+    /// their size from `room`, as typed allocas do. An object some access indexes
     /// at an offset that is not one constant is typed only where it is a nest of arrays over one
     /// scalar or vector leaf of a power-of-two size, declared flat with one sink leaf after its
     /// own ([`FlatShared`]); any other such object (a struct, or arrays of one) stays in the
@@ -1674,7 +1757,7 @@ impl Planner<'_> {
     fn typed_threadgroup(
         &self,
         full: ArenaLayout,
-        room: &mut u64,
+        room: &mut Room,
         m: &mut Meter,
     ) -> Result<(ArenaLayout, Vec<SharedPlan>), Error> {
         if full.entries.is_empty() || !self.threadgroup_typable(m)? {
@@ -1717,7 +1800,7 @@ impl Planner<'_> {
                 else {
                     continue;
                 };
-                let unshared = shape.unshared();
+                let size = shape.size();
                 let held = shape.held_bytes(m);
                 shape.release(m);
                 let held = held?;
@@ -1734,10 +1817,9 @@ impl Planner<'_> {
                 let Some(grown) = total.checked_add(bytes).filter(|t| *t <= available) else {
                     continue;
                 };
-                let Some(left) = room.checked_sub(unshared) else {
+                if !room.take(ty, size, m)? {
                     continue;
-                };
-                *room = left;
+                }
                 total = grown;
                 grow(&mut typed, 1, m)?;
                 typed.push(SharedPlan {
@@ -2040,35 +2122,29 @@ impl Planner<'_> {
     }
 
     /// How a typed object would hold type `ty`: its shape is built ([`super::alloca::typed_ty`], in
-    /// work linear in its distinct types), and a shape whose unshared size fits in `room` takes it
+    /// work linear in its distinct types), and a shape whose size fits in `room` takes it
     /// from the room. The shape is dropped and its ledger bytes returned; a budget stop is an
     /// error, never an untyped placement.
-    fn fit(&self, ty: TypeId, room: &mut u64, m: &mut Meter) -> Result<Fit, Error> {
+    fn fit(&self, ty: TypeId, room: &mut Room, m: &mut Meter) -> Result<Fit, Error> {
         Ok(match self.shape_size(ty, false, m)? {
-            Some((size, _)) => match room.checked_sub(size) {
-                Some(left) => {
-                    *room = left;
-                    Fit::Typed
-                }
-                None => Fit::OverRoom,
-            },
+            Some(size) if room.take(ty, size, m)? => Fit::Typed,
+            Some(_) => Fit::OverRoom,
             None => Fit::Untyped,
         })
     }
 
-    /// The unshared size of the typed shape of `ty`, with its simdgroup matrices as fragments
-    /// when `fragments`, and whether it holds any fragment; `None` when no typed object holds
-    /// it. The shape is dropped and its ledger bytes returned.
+    /// The size of the typed shape of `ty`, with its simdgroup matrices as fragments when
+    /// `fragments`; `None` when no typed object holds it. The shape is dropped and its ledger bytes returned.
     fn shape_size(
         &self,
         ty: TypeId,
         fragments: bool,
         m: &mut Meter,
-    ) -> Result<Option<(u64, bool)>, Error> {
+    ) -> Result<Option<TypedSize>, Error> {
         Ok(
             match super::alloca::typed_ty(self.e, self.p, ty, fragments, m)? {
                 Ok(shape) => {
-                    let out = (shape.unshared(), shape.has_fragments());
+                    let out = shape.size();
                     shape.release(m);
                     Some(out)
                 }
@@ -2077,21 +2153,20 @@ impl Planner<'_> {
         )
     }
 
-    /// The allocas a typed object may hold, in instruction order: each one's unshared size with
-    /// its simdgroup matrices as fragments, and whether it holds any. Those that hold matrices
+    /// The allocas a typed object may hold, in instruction order: each one's type, and its size with
+    /// its simdgroup matrices as fragments. Those that hold matrices
     /// and fit `room` in instruction order, as every typed object before them does, are the
     /// candidates for holding fragments (`memory::fragment`). The vector's charge is added to
     /// `charged`.
     fn eligible(
         &self,
         body: &crate::air::ir::Body,
-        room: u64,
+        mut room: Room,
         charged: &mut usize,
         m: &mut Meter,
-    ) -> Result<(Vec<(InstId, u64, bool)>, BTreeSet<InstId>), Error> {
+    ) -> Result<(Vec<(InstId, TypeId, TypedSize)>, BTreeSet<InstId>), Error> {
         let mut out = Vec::new();
         let mut candidates = BTreeSet::new();
-        let mut room = room;
         for (id, inst) in body.insts.iter() {
             let InstKind::Alloca { ty, .. } = &inst.kind else {
                 continue;
@@ -2102,20 +2177,18 @@ impl Planner<'_> {
             if !u.typed || u.merged || u.escapes || u.stored || u.cross_compare || cell {
                 continue;
             }
-            let Some((size, fragments)) = self.shape_size(*ty, true, m)? else {
+            let Some(size) = self.shape_size(*ty, true, m)? else {
                 continue;
             };
             provenance::grow_working(&mut out, 1, charged, m)?;
-            out.push((id, size, fragments));
-            if let Some(left) = room.checked_sub(size) {
-                room = left;
-                if fragments {
-                    m.charge(provenance::map_entry_bytes::<InstId, ()>())?;
-                    *charged = charged.saturating_add(provenance::map_entry_bytes::<InstId, ()>());
-                    candidates.insert(id);
-                }
+            out.push((id, *ty, size));
+            if room.take(*ty, size, m)? && size.fragments {
+                m.charge(provenance::map_entry_bytes::<InstId, ()>())?;
+                *charged = charged.saturating_add(provenance::map_entry_bytes::<InstId, ()>());
+                candidates.insert(id);
             }
         }
+        room.release(m);
         Ok((out, candidates))
     }
 
@@ -2130,7 +2203,7 @@ impl Planner<'_> {
     /// x T>` instructions that are fragments.
     fn allocas(
         &self,
-        room: &mut u64,
+        room: &mut Room,
         device: bool,
         m: &mut Meter,
     ) -> Result<(ArenaLayout, Vec<AllocaPlan>, Vec<InstId>), Error> {
@@ -2149,18 +2222,16 @@ impl Planner<'_> {
     fn place_allocas(
         &self,
         body: &crate::air::ir::Body,
-        (room, device): (&mut u64, bool),
+        (room, device): (&mut Room, bool),
         charged: &mut usize,
         m: &mut Meter,
     ) -> Result<(ArenaLayout, Vec<AllocaPlan>, Vec<InstId>), Error> {
-        let (eligible, candidates) = self.eligible(body, *room, charged, m)?;
+        let (eligible, candidates) = self.eligible(body, room.copy(m)?, charged, m)?;
         let super::fragment::Fragments { held, values } =
             super::fragment::held(self.e, &self.layouts, &self.prov, &candidates, m)?;
-        for (id, size, _) in &eligible {
-            if held.contains(id) {
-                *room = room
-                    .checked_sub(*size)
-                    .ok_or_else(|| invariant("allocas holding fragments past the room"))?;
+        for (id, ty, size) in &eligible {
+            if held.contains(id) && !room.take(*ty, *size, m)? {
+                return Err(invariant("allocas holding fragments past the room"));
             }
         }
         let mut arena = ArenaLayout::default();
@@ -2184,13 +2255,7 @@ impl Planner<'_> {
             let typed_here = match shape {
                 Some(_) if fragments => true,
                 Some(_) if device && self.uses(Root::Alloca(id)).indexed => false,
-                Some((_, size, false)) => match room.checked_sub(size) {
-                    Some(left) => {
-                        *room = left;
-                        true
-                    }
-                    None => false,
-                },
+                Some((_, _, size)) if !size.fragments => room.take(*ty, size, m)?,
                 _ => false,
             };
             if typed_here {

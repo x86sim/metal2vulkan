@@ -58,7 +58,7 @@ mod tests;
 /// unchanged version, and its bless records the version. Independent of the crate's version and of
 /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
 /// history.
-pub const SEMANTICS_VERSION: u32 = 2542;
+pub const SEMANTICS_VERSION: u32 = 2592;
 
 /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
 /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -68,7 +68,7 @@ pub const SEMANTICS_VERSION: u32 = 2542;
 /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
 /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
 /// bumps it says what changed; this comment keeps no history.
-pub const ARTIFACT_FORMAT_VERSION: u32 = 654;
+pub const ARTIFACT_FORMAT_VERSION: u32 = 655;
 
 /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
 /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
@@ -90,7 +90,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 654;
 /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
 /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
 /// keeps no history.
-pub const RUNTIME_VERSION: u32 = 2714;
+pub const RUNTIME_VERSION: u32 = 2715;
 
 /// Writes a digest as lowercase hex.
 pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -189,13 +189,15 @@ pub struct VariantKey {
     /// on a device a consumer runs no generated commands on.
     #[cfg_attr(feature = "serde", serde(default))]
     pub indirect_records: bool,
-    /// The render pipeline is made against a render pass object whose one subpass takes each
-    /// colour attachment below [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS) as the
-    /// input attachment of its own index too (`LoweringInputs::input_attachments`): its fragment
+    /// The render pipeline is made against a render pass object whose one subpass takes this many
+    /// of its colour attachments, from the first, each as the input attachment of its own index
+    /// too (`LoweringInputs::input_attachments`), 0 for none: at most
+    /// [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS), and as many as the device's
+    /// `maxPerStageDescriptorInputAttachments` and `maxDescriptorSetInputAttachments` hold. Its fragment
     /// function reads such an attachment at the fragment's own pixel through that input where
     /// the consumer's pushed word says so (`docs/API.md` section 5).
     #[cfg_attr(feature = "serde", serde(default))]
-    pub input_attachments: bool,
+    pub input_attachments: u8,
     /// The fragment function reads each colour it may read in place through the colour's tile
     /// image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`), coherent, in
     /// rasterization order, under dynamic rendering, and no texture slot in place: the variant of

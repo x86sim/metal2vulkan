@@ -10,6 +10,7 @@
 //! pipelines as the function is made and some as the state is made, and what a program sees of
 //! either is that it has no pipeline.
 
+use crate::case::{Answer, Failure};
 use crate::function_facts::ConstantValue;
 use crate::transcript::{ByteLayout, Element, Node, NodeName, Observed, Value};
 
@@ -20,6 +21,20 @@ pub enum Defining {
     Caller,
     /// The library of the functions.
     Functions,
+    /// The second library of functions, for a case that has one.
+    Another,
+}
+
+impl Defining {
+    /// The library this names, among a case's.
+    pub(crate) fn of<'a, L>(self, caller: &'a L, functions: &'a [L]) -> Answer<&'a L> {
+        let named = match self {
+            Defining::Caller => Some(caller),
+            Defining::Functions => functions.first(),
+            Defining::Another => functions.get(1),
+        };
+        named.ok_or_else(|| Failure::named("NoSuchLibrary", format!("{self:?}")))
+    }
 }
 
 /// How an `MTLFunction` was made.
@@ -72,6 +87,13 @@ impl Linked {
         }
     }
 
+    /// The same of the second library of functions.
+    #[must_use]
+    pub fn of_another(mut self) -> Self {
+        self.defining = Defining::Another;
+        self
+    }
+
     /// The same, compiled to a binary.
     pub fn binary(name: &'static str) -> Self {
         Self {
@@ -109,8 +131,13 @@ pub struct LinkedRun {
     pub made: MadeBy,
     /// `MTLLinkedFunctions`' `functions` and `binaryFunctions`, each list in this order.
     pub linked: Vec<Linked>,
-    /// The tables made of the state, each its entries: a linked function's number in `linked`, or
-    /// a null entry.
+    /// The binary functions added to the made state
+    /// (`newComputePipelineStateWithAdditionalBinaryFunctions:error:`), a call for each list, each
+    /// of the state the last one made. A function that is not [`Linked::binary`] is one made by
+    /// name.
+    pub added: Vec<Vec<Linked>>,
+    /// The tables made of the last state, each its entries: a function's number in `linked` and
+    /// then in the lists of `added`, or a null entry.
     pub tables: Vec<Vec<Option<usize>>>,
     /// What lies at buffer index 1.
     pub second: Second,
@@ -133,12 +160,18 @@ pub struct Recursion {
 }
 
 impl LinkedRun {
+    /// Every function the run names, in the order its tables number them.
+    pub fn functions(&self) -> impl Iterator<Item = &Linked> {
+        self.linked.iter().chain(self.added.iter().flatten())
+    }
+
     /// `entry` made by name, linking nothing, with `threads` threads that write a word each.
     pub const fn new(entry: &'static str, threads: u32) -> Self {
         Self {
             entry,
             made: MadeBy::Name,
             linked: Vec::new(),
+            added: Vec::new(),
             tables: Vec::new(),
             second: Second::Unbound,
             threads,
@@ -151,9 +184,15 @@ impl LinkedRun {
     pub fn fingerprint(&self) -> Vec<u8> {
         let mut out = self.entry.as_bytes().to_vec();
         out.extend(self.made.words());
+        for (at, added) in self.added.iter().enumerate() {
+            out.extend(format!("added {at}: {added:?}").into_bytes());
+        }
         for linked in &self.linked {
             out.extend(linked.name.as_bytes());
             out.push(matches!(linked.defining, Defining::Caller).into());
+            if linked.defining == Defining::Another {
+                out.extend(b"another");
+            }
             out.extend(linked.made.words());
             if linked.binary {
                 out.extend(b"binary");
@@ -177,7 +216,8 @@ pub fn word_bytes(words: &[u32]) -> Vec<u8> {
 /// What a [`LinkedRun`] came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkedOutcome {
-    /// Whether the pipeline's creation was refused, as its function was made or as its state was.
+    /// Whether the pipeline's creation was refused, as its function was made, as its state was or
+    /// as functions were added to it.
     pub refused: bool,
     /// What the dispatch wrote, where the run has one and the pipeline was made.
     pub ran: Option<Ran>,

@@ -295,6 +295,11 @@ impl Node {
         })
     }
 
+    /// Whether the node is a pointer to a buffer's bytes, so the layout it names is its pointee's.
+    pub(super) fn points(&self) -> bool {
+        matches!(self.role, Key::Buffer | Key::IndirectBuffer)
+    }
+
     /// The site of this node's diagnostics (and of the layouts it names).
     pub(super) fn site(&self) -> &Site {
         &self.site
@@ -727,6 +732,9 @@ impl<'m> Cx<'m, '_> {
                     }
                 };
                 let space = match space {
+                    // A generic pointer an argument buffer holds is encoded, and read, as a
+                    // device pointer: `canon::generic` holds it to that space.
+                    Some(AddrSpace::Generic) if indirect => AddrSpace::Device,
                     Some(
                         s @ (AddrSpace::Device | AddrSpace::Constant | AddrSpace::Threadgroup),
                     ) => s,

@@ -682,7 +682,7 @@ pub enum ArgumentBufferCause {
     MemberOffset,
     /// The pointer a handle is loaded through is no buffer pointer whose roots are entry
     /// parameters' argument buffers: it has a root of another kind (a pointer loaded from memory
-    /// merged with an argument buffer's address), or it is a wide pointer.
+    /// merged with an argument buffer's address).
     PointerRoots,
     /// The pointer a handle is loaded through points into what an argument-buffer member that is
     /// no nested argument buffer, or a buffer argument that binds no argument buffer, points at (a
@@ -951,9 +951,8 @@ pub enum TessellationCause {
     /// A post-tessellation vertex function that uses SIMD-group semantics, a SIMD-group builtin or
     /// operation of any kind, which the evaluation stage does not model.
     SimdGroup,
-    /// A patch that states no control-point count (`[[patch(kind)]]`, a patch of the draw's
-    /// count) or a count of 0: the control stage fetches each patch's control points with their
-    /// count compiled in, and no pipeline is keyed on a draw's count.
+    /// A function made for indirect command buffers whose patch states no control-point count
+    /// (`[[patch(kind)]]`, a patch of the draw's count): no command's record holds the count.
     UncountedPatch,
     /// An attribute outside the patch input of a post-tessellation vertex function: a vertex
     /// input, which is not a post-tessellation input Metal defines.
@@ -1077,9 +1076,6 @@ pub enum FormatCause {
     /// A fragment function reads (`[[color(n)]]`) an attachment of a YCbCr format or of a packed
     /// 10-bit one (`R10Unorm_PACKED`, `RG10Unorm_PACKED`).
     VideoRead,
-    /// A blend into a two-plane YCbCr `_sRGB` format: whether Metal's tile blends the texels'
-    /// linear values or their encoding is unmeasured.
-    YCbCrBlend,
     /// A blend into an `A8Unorm` attachment on a device that renders the format's own image and
     /// blends only the `R8_UNORM` one that holds the alpha in red, for which the function did not
     /// write it.
@@ -1087,31 +1083,20 @@ pub enum FormatCause {
     /// A blend of a 32-bit float attachment without native blending that the fragment function
     /// does not compute: a factor of the blend colour or of a second output.
     FloatBlend,
-    /// A vertex attribute of `FloatRGB9E5`, whose fixed-function fetch Vulkan requires of no
-    /// device.
-    SharedExponentVertex,
 }
 
 /// The structure a kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`)
 /// does not take (`Feature::PartialThreadgroups`): what the kernel holds, or the form the variant
-/// was asked beside. Each is [`Needs::NotImplemented`] but `VoteWord`, which names the limit the
-/// word passes. Refusals that meet the same structure name the same cause, wherever the
+/// was asked beside. Each is [`Needs::NotImplemented`]. Refusals that meet the same structure name the same cause, wherever the
 /// translator meets it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PartialThreadgroupsCause {
-    /// Compute derivatives: the quads of a threadgroup whose invocations past the grid return
-    /// would be left partial.
-    ComputeDerivatives,
     /// An object function: its draws run its grid in pieces of its own form, not a kernel's direct
     /// `dispatchThreads`, whose invocations past the grid the variant walks.
     OtherForm,
     /// A tile function (`LoweringInputs::tile_attachments`): its threadgroups are its tile's.
     TileFunction,
-    /// Workgroup-uniform barriers that the walk takes to with a vote word, which the stage's
-    /// workgroup memory cannot hold beside the kernel's static threadgroup memory: the refusal
-    /// needs `maxComputeSharedMemorySize` at the bytes of both.
-    VoteWord,
 }
 
 /// The structure a stage input or output the translator does not lower met

@@ -107,13 +107,32 @@ fn viewport(x: f64, y: f64, width: f64, height: f64) -> Viewport {
 /// Vulkan's viewport is Metal's flipped; one of no extent is a pixel that covers nothing.
 #[test]
 fn a_viewport_is_vulkans_flipped_and_covers_its_own_pixels() {
-    let v = vk_viewport(&viewport(2.0, 4.0, 8.0, 6.0));
+    let v = vk_viewport(&viewport(2.0, 4.0, 8.0, 6.0), false);
     assert_eq!([v.x, v.y, v.width, v.height], [2.0, 10.0, 8.0, -6.0]);
     // Metal's own flip is a positive Vulkan height.
-    let v = vk_viewport(&viewport(0.0, 8.0, 4.0, -8.0));
+    let v = vk_viewport(&viewport(0.0, 8.0, 4.0, -8.0), false);
     assert_eq!([v.x, v.y, v.width, v.height], [0.0, 0.0, 4.0, 8.0]);
-    let v = vk_viewport(&viewport(1.0, 1.0, 0.0, 0.0));
+    let v = vk_viewport(&viewport(1.0, 1.0, 0.0, 0.0), false);
     assert_eq!([v.width, v.height], [1.0, -1.0]);
+    // In OpenGL mode the least depth is what clip space's `z = -w` comes to, reversed ranges too.
+    for ([znear, zfar], least) in [
+        ([0.5, 1.0], 0.0),
+        ([0.625, 0.75], 0.5),
+        ([0.5, 0.0], 1.0),
+        ([0.375, 0.375], 0.375),
+    ] {
+        let v = Viewport {
+            znear,
+            zfar,
+            ..viewport(0.0, 0.0, 8.0, 8.0)
+        };
+        let depths = |open_gl| {
+            let v = vk_viewport(&v, open_gl);
+            [v.min_depth, v.max_depth]
+        };
+        assert_eq!(depths(true), [least, zfar as f32]);
+        assert_eq!(depths(false), [znear, zfar].map(|d| d as f32));
+    }
     // Fractional edges widen to whole pixels, cut to the area; no extent covers nothing.
     assert_eq!(
         viewport_pixels(&viewport(0.5, 1.25, 3.0, 2.5), [8, 8]),
@@ -1712,7 +1731,7 @@ pub(crate) mod on_device {
         });
     }
 
-    /// A plain state draws its lines by Bresenham's rule, and one that enables alpha to coverage or
+    /// A plain state of one sample draws its lines by Bresenham's rule, and one that enables alpha to coverage or
     /// alpha to one by the device's default rule, which Vulkan's Bresenham mode leaves for such a
     /// state. Neither state carries `PrecisionNote::DeviceLineRasterization`: the draw of lines
     /// does, on every device (`RenderCommandEncoder::LINE_NOTE`). Each draws its line across row 2.
@@ -3442,9 +3461,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
 
     /// `[[stage_in]]` attributes come from a vertex buffer, and from `set_vertex_bytes`' copy.
     ///
-    /// A state made for indirect command buffers fetches them all in the shader, from the bytes: its
-    /// colour is a `FloatRGB9E5`, which no device's vertex input fetches for this runtime, so the
-    /// same descriptor without that support is the translator's refusal (`Format`).
+    /// A state made for indirect command buffers fetches them all in the shader, from the bytes, and
+    /// any other state a `FloatRGB9E5` colour, beside a position the device's vertex input fetches.
     #[test]
     fn every_device_fetches_vertex_attributes_from_vertex_buffers_and_bytes() {
         let library = library(&engine_dir().join("fca_vertex_unread_attribute.ll"));
@@ -3497,13 +3515,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             records(bytes)
         });
         each_device(|name, _, device| {
-            match device.new_render_pipeline_state(&packed, crate::tests::no_constexpr_samplers) {
-                Err(Error::Translation {
-                    error: metal2vulkan::error::Error::Unsupported(u),
-                    ..
-                }) => assert_eq!(u.feature, Feature::Format, "{name}: {u:?}"),
-                other => panic!("{name}: a FloatRGB9E5 vertex input: {:?}", other.err()),
-            }
             let mut buffers = Buffers::new(&device);
             let color = target(
                 &device,
@@ -3511,8 +3522,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 TextureUsage::RENDER_TARGET,
             );
             let queue = device.new_command_queue(4).expect("a queue");
-            for (format, d, records) in [("Float4", &d, &red), ("FloatRGB9E5", &indirect, &shared)]
-            {
+            for (format, d, records) in [
+                ("Float4", &d, &red),
+                ("FloatRGB9E5", &packed, &shared),
+                ("FloatRGB9E5 as commands", &indirect, &shared),
+            ] {
                 let state = state(name, &device, d);
                 let vertices = buffers.of(&device, records);
                 for bytes in [false, true] {
@@ -6501,17 +6515,17 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1), ptr add
     /// The most user-space instructions a draw of [`HELD_ENCODERS`] encoders of [`HELD_DRAWS`]
     /// draws may retire on the encoding thread, each encoder's open, setters and end included, on
     /// a device opened without the validation layer, in an optimised build, every encoder setting
-    /// the same values: lavapipe's 8 562 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits,
+    /// the same values: lavapipe's 8 611 in the lavapipe image (llvmpipe, LLVM 23.1.1, 128 bits,
     /// on an AMD Zen 4), plus 50. A change that adds more to a draw goes over it, and a draw's
     /// count moves by up to 26 between commits that change nothing of it: a commit that means to
     /// add more, or that takes some away, sets the bar anew. No card measured it: an RTX 5080
     /// Laptop GPU, an RTX 3090, an RTX 2080, an Iris Xe, a Radeon 780M, an RX 7900 XTX and an RX 550
     /// have no count of it, so it holds where the device's type is a CPU's (lavapipe's) alone.
-    const HELD_STATE_INSTRUCTIONS: u64 = 8_612;
+    const HELD_STATE_INSTRUCTIONS: u64 = 8_661;
 
-    /// The same, the encoders setting cull `Back` and `None` in turn: lavapipe's 8 613 in the
+    /// The same, the encoders setting cull `Back` and `None` in turn: lavapipe's 8 660 in the
     /// lavapipe image, plus 50, measured on no card.
-    const HELD_STATE_ALTERNATING_INSTRUCTIONS: u64 = 8_663;
+    const HELD_STATE_ALTERNATING_INSTRUCTIONS: u64 = 8_710;
 
     /// The user-space instructions a draw retires on the encoding thread in work shaped as the
     /// middle of the recorded streams ([`HELD_ENCODERS`]): 32 command buffers of 3 render encoders

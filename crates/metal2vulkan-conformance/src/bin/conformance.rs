@@ -124,6 +124,11 @@ fn command() -> Result<bool, String> {
             let ledger = metal2vulkan_conformance::known_gaps::ledger()?;
             let file = metal2vulkan_conformance::known_gaps::LEDGER_FILE;
             let unexpected = report.unexpected(&ledger);
+            // What the pinned lavapipe lacks is held to a list of its own: such a site is no gap of
+            // ours and stays compliant, and compares nothing.
+            let lacked = metal2vulkan_conformance::lacked_features::listed()?;
+            let lacked =
+                metal2vulkan_conformance::lacked_features::against(report.rows(), &lacked)?;
             // The ledger's typed reasons, counted on every run: the rows not built yet are open
             // work, and the count is printed whether or not the run is green.
             println!(
@@ -134,6 +139,8 @@ fn command() -> Result<bool, String> {
             // kept apart from the ledger: it is not a difference from Metal, and a one-shot gate
             // cannot tell it from one.
             let steady = stability.is_stable();
+            let lost =
+                metal2vulkan_conformance::lost_writes::lines(report.rows(), report.lost(), &ledger);
             if !steady {
                 println!(
                     "\n{} reading(s) moved between runs of the same selection; they are listed \
@@ -141,7 +148,17 @@ fn command() -> Result<bool, String> {
                     stability.moved().len()
                 );
             }
-            if unexpected.is_empty() && steady {
+            if !lacked.is_empty() {
+                println!(
+                    "\n{} site(s) are not what {} says this venue lacks:",
+                    lacked.len(),
+                    metal2vulkan_conformance::lacked_features::LIST_FILE
+                );
+                for why in &lacked {
+                    println!("not what it lacked: {why}");
+                }
+            }
+            if unexpected.is_empty() && lacked.is_empty() && steady {
                 let expected = ledger
                     .iter()
                     .filter(|known| {
@@ -157,6 +174,7 @@ fn command() -> Result<bool, String> {
                          expects on this venue, each one a bug with a todo behind it"
                     );
                 }
+                print!("{lost}");
                 return Ok(true);
             }
             // Grouped by what each is, each group under its count: a gap with no row for this
@@ -197,6 +215,7 @@ fn command() -> Result<bool, String> {
                     println!("{row}");
                 }
             }
+            print!("{lost}");
             Ok(false)
         }
         "repeat" => {

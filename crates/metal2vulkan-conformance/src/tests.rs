@@ -385,6 +385,9 @@ impl LedgerCase {
     }
 }
 
+/// The [`LedgerCase`] that asks for no errors.
+const ITS_ERRORS_ARE_FAULTS: &str = "ledger-record-failed";
+
 impl Case for LedgerCase {
     fn name(&self) -> &'static str {
         self.name
@@ -392,6 +395,11 @@ impl Case for LedgerCase {
 
     fn metal_source(&self) -> MetalSource {
         MetalSource::Run
+    }
+
+    /// Its texture's refusal is an answer it carries past.
+    fn asks_for_errors(&self) -> bool {
+        self.name != ITS_ERRORS_ARE_FAULTS
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -781,6 +789,121 @@ fn a_venue_gap_inside_a_program_is_the_venues_however_the_case_names_its_abort()
     let mut ran = StubSide::new(Vec::new());
     let passed = replay_against(&case, &mut ran, &recording).unwrap();
     assert_eq!(passed.verdict.word(), "exact", "{}", passed.verdict);
+}
+
+/// What the pinned lavapipe lacks is held to the list both ways, and no other venue's is: a change
+/// that turns a compared site into one the venue cannot run fails there, and so does a listed site
+/// that is compared again.
+#[test]
+fn a_site_the_pinned_lavapipe_cannot_run_is_held_to_the_list() {
+    use crate::lacked_features::{against, listed, Lacking, Surprise};
+    use metal2vulkan::device::VkExtension;
+    use metal2vulkan::error::{Capability, Error, Feature, Unsupported};
+    let case = TwoPathCase::new("two-path-program");
+    let recording = recording_of(&case, case.metal(), 3);
+    let pin = crate::known_gaps::llvmpipe_pin().unwrap();
+    let lavapipe = crate::case::Venue {
+        device: format!("llvmpipe ({}, 256 bits)", pin.llvm),
+        driver: format!(
+            "metal2vulkan-runtime on llvmpipe {} ({})",
+            pin.mesa, pin.llvm
+        ),
+        api: "1.4".to_owned(),
+        lossless_compression: false,
+        host: None,
+    };
+    let lacks = Failure::of_translation(&Error::Unsupported(Unsupported::needs(
+        Feature::Format,
+        Capability::Extension(VkExtension::ExtTextureCompressionAstcHdr),
+    )));
+    let mut side = StubSide::new(Vec::new()).refusing("work", lacks);
+    let mut lacking = replay_against(&case, &mut side, &recording).unwrap();
+    let mut ran = StubSide::new(Vec::new());
+    let mut passed = replay_against(&case, &mut ran, &recording).unwrap();
+    lacking.venue = lavapipe.clone();
+    passed.venue = lavapipe.clone();
+
+    let found = against(std::slice::from_ref(&lacking), &[]).unwrap();
+    let [Surprise::New(row), ..] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert_eq!(
+        (row.case.as_str(), row.site.as_str()),
+        ("two-path-program", "case/work")
+    );
+    assert!(row.needs.contains("ExtTextureCompressionAstcHdr"), "{row}");
+    let rows: Vec<Lacking> = (found.iter())
+        .map(|why| match why {
+            Surprise::New(row) | Surprise::Gone(row) => row.clone(),
+        })
+        .collect();
+    assert_eq!(
+        against(std::slice::from_ref(&lacking), &rows),
+        Ok(Vec::new())
+    );
+    let gone: Vec<Surprise> = rows.iter().cloned().map(Surprise::Gone).collect();
+    assert_eq!(against(std::slice::from_ref(&passed), &rows), Ok(gone));
+
+    // Another Mesa, another width, and the same lavapipe without the loop are not held.
+    for (from, to) in [
+        (pin.mesa.as_str(), "Mesa 1.0.0"),
+        ("256 bits", "128 bits"),
+        (
+            "runtime on",
+            "runtime without the attachment feedback loop on",
+        ),
+    ] {
+        let mut other = lacking.clone();
+        other.venue.device = lavapipe.device.replace(from, to);
+        other.venue.driver = lavapipe.driver.replace(from, to);
+        assert_ne!(other.venue, lavapipe, "{from}");
+        assert_eq!(against(&[other], &[]), Ok(Vec::new()), "{from}");
+    }
+    // The committed list reads, and no row of it names a bound of our own.
+    let list = listed().unwrap();
+    assert!(list
+        .iter()
+        .all(|row| !row.needs.contains("FunctionStorage")));
+}
+
+/// A refusal by a bound we chose is ours: no Vulkan property states the Function storage a thread
+/// holds, and past Metal's 32 KiB of threadgroup memory lies the scratch of our own emulation alone.
+/// No device lacks either, and the site must not read as the venue's gap.
+#[test]
+fn a_refusal_by_a_bound_of_our_own_is_no_gap_of_the_venues() {
+    use metal2vulkan::device::{VkFeature, VkLimit};
+    use metal2vulkan::error::{Capability, Error, Feature, Unsupported};
+    let failure = |feature, needed| {
+        Failure::of_translation(&Error::Unsupported(Unsupported::needs(feature, needed)))
+    };
+    let storage = Capability::Limit {
+        limit: VkLimit::FunctionStorageBytesPerThread,
+        required: 327_680,
+        available: 196_608,
+    };
+    assert_eq!(failure(Feature::PrivateMemory, storage).lacks, None);
+    let scratch = Capability::Limit {
+        limit: VkLimit::MaxComputeSharedMemorySize,
+        required: 32_880,
+        available: 32_768,
+    };
+    assert_eq!(failure(Feature::ThreadgroupMemorySize, scratch).lacks, None);
+    let half = Capability::Limit {
+        limit: VkLimit::MaxComputeSharedMemorySize,
+        required: 32_768,
+        available: 16_384,
+    };
+    assert!(failure(Feature::ThreadgroupMemorySize, half)
+        .lacks
+        .is_some());
+    let lanes = Capability::Limit {
+        limit: VkLimit::MaxSubgroupSize,
+        required: 32,
+        available: 8,
+    };
+    assert!(failure(Feature::SimdWidth, lanes).lacks.is_some());
+    let weights = Capability::Feature(VkFeature::FragmentShaderBarycentric);
+    assert!(failure(Feature::Barycentrics, weights).lacks.is_some());
 }
 
 /// A failure records as the `Err` the comparison reads a refusal from, however it is annotated.
@@ -1844,6 +1967,21 @@ fn an_accepted_difference_in_the_document_justifies_a_loosened_field() {
     );
 }
 
+/// A `Between` allowance takes both of its ends and what lies between them, whatever Metal's
+/// number is, and nothing past either end; a value that is no number is not between two.
+#[test]
+fn a_reach_holds_its_ends_and_nothing_past_them() {
+    let reach = Allowance::new(
+        "case/count",
+        Loosening::Between(4.0, 32.0),
+        Justification::notice(Degradation::FragmentSimdgroupGrouping),
+    );
+    let within = |value: Value| reach.within(&Value::Uint(4), &value);
+    assert!(within(Value::Uint(4)) && within(Value::Uint(32)) && within(Value::Uint(8)));
+    assert!(!within(Value::Uint(3)) && !within(Value::Uint(33)));
+    assert!(!within(Value::Bool(true)));
+}
+
 /// A `Nonzero` allowance at one element of a byte region (`<site>/<offset>`) takes any nonzero
 /// value for the recorded nonzero one there, and nothing else: a zero there, or a moved element
 /// beside it, still diverges.
@@ -2322,6 +2460,51 @@ fn record_mode_refuses_a_case_that_must_not_be_re_recorded() {
         }
     );
     assert!(format!("{error}").contains("must not be re-recorded"));
+}
+
+/// No committed recording holds an `Err` of a case that does not ask for errors: a failure of the
+/// case's own Metal leg, which our side can fail alike and pass with nothing read.
+#[test]
+fn no_recording_holds_a_failure_its_case_did_not_ask_for() {
+    let mut held = Vec::new();
+    for case in crate::cases::all() {
+        let Ok(recording) = crate::recording::read(case.name()) else {
+            continue;
+        };
+        for outcome in recording.answers.iter().flat_map(|answer| &answer.outcomes) {
+            if let Err(failed) = crate::record::no_failure(case.as_ref(), &outcome.transcript) {
+                held.push(failed.to_string());
+            }
+        }
+    }
+    assert!(held.is_empty(), "{held:#?}");
+}
+
+/// What record mode asks of each run's transcript before it writes one: a failure below another
+/// site is found and named, and a case that asks for errors keeps it.
+#[test]
+fn a_failure_is_an_answer_only_where_the_case_asks_for_one() {
+    let transcript = |value| {
+        let mut sites = Sites::new();
+        let leaf = Node::leaf("program", Observed::value(value));
+        sites.push(Node::branch("queue", vec![leaf]));
+        sites.finish()
+    };
+    let failed = transcript(Failure::named("CommandBuffer", "NeverSettled").recorded());
+    let asks = LedgerCase::new("ledger-record-asks");
+    let asks_for_none = LedgerCase::new(ITS_ERRORS_ARE_FAULTS);
+    let refused = crate::record::no_failure(&asks_for_none, &failed).unwrap_err();
+    let RecordError::Failed { case, at, failure } = &refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(
+        (case.as_str(), at.as_str()),
+        (ITS_ERRORS_ARE_FAULTS, "queue/program")
+    );
+    assert!(failure.contains("NeverSettled"), "{failure}");
+    assert!(crate::record::no_failure(&asks, &failed).is_ok());
+    let answered = transcript(Value::Bool(true));
+    assert!(crate::record::no_failure(&asks_for_none, &answered).is_ok());
 }
 
 /// Record mode refuses a case whose **Metal** run stopped, rather than writing a recording of part
@@ -3544,14 +3727,15 @@ fn a_wait_met_by_a_running_signal_may_read_committed() {
 /// texture compressed; on the Mac that recorded the case (MoltenVK on the M3 Max) it holds
 /// nowhere, and the site then compares as if the case loosened nothing. A difference there is the
 /// site's own divergence, or its own refusal, and the declaration adds no second row at its own
-/// path (`case/<site>/*`), which no ledger row keyed by the site could hold. On a venue keeping no
-/// compression the same difference is announced.
+/// path, which no ledger row keyed by the site could hold. On a venue keeping no compression the
+/// same difference is announced, and any other answer is a divergence.
 #[test]
 fn a_venues_own_answer_on_a_compressing_venue_leaves_the_site_its_one_row() {
     let leaf = |value: Value| Transcript::new(vec![Node::leaf("blit", Observed::value(value))]);
-    let allowances = vec![crate::replay::without_compression("blit")];
     let metal = leaf(Value::Uint(0x7fc0_0000));
-    let ours = leaf(Value::Uint(0x7fc0_0001));
+    let kept = Value::Uint(0x7fc0_0001);
+    let allowances = vec![crate::replay::without_compression("blit", kept.clone())];
+    let ours = leaf(kept);
     let compressing = Offered::new(&[], &Validated::NotRun);
     let found = crate::compare::compare(&metal, &ours, &allowances, compressing);
     assert!(found.bad_allowances.is_empty(), "{found:?}");
@@ -3584,6 +3768,12 @@ fn a_venues_own_answer_on_a_compressing_venue_leaves_the_site_its_one_row() {
     assert!(found.bad_allowances.is_empty(), "{found:?}");
     assert_eq!(found.announced.len(), 1, "{found:?}");
     assert_eq!(found.announced[0].path, "case/blit");
+
+    // A third answer there is neither Metal's nor the declared one.
+    let other = leaf(Value::Uint(0x7fc0_0002));
+    let found = crate::compare::compare(&metal, &other, &allowances, compressing.on_venue(false));
+    assert_eq!(found.divergences.len(), 1, "{found:?}");
+    assert_eq!(found.divergences[0].path, "case/blit");
 }
 
 /// A refusal nothing documents is still exactly one refusal, and the words say plain Metal
@@ -3826,11 +4016,15 @@ const ALIKE: [&[&str]; 2] = [
 /// Each case that one card of a family of [`ALIKE`] answers as Metal and another of it does not, with
 /// that card. The RTX 5080 (NVIDIA 615.71.09) rounds the `half` of a 4:2:2 texel read at a slot, where
 /// the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and 121619. So it does
-/// the `half` unpacked from an 8-bit code: jobs 123648 and 123903.
-const AS_METAL: [(&str, &str); 2] = [
+/// the `half` unpacked from an 8-bit code: jobs 123648 and 123903. It alone loses stencil beside a
+/// depth level that was written: jobs 130078, 130220 and 130439.
+const AS_METAL: [(&str, &str); 4] = [
     ("texture-routes-slots", "RTX 5080"),
     ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
+    (STENCIL_BESIDE_DEPTH, "RTX 3090"),
+    (STENCIL_BESIDE_DEPTH, "RTX 2080"),
 ];
+const STENCIL_BESIDE_DEPTH: &str = "depth-written-in-one-level-or-slice-then-tested";
 
 /// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
 /// cards it leaves out but for [`AS_METAL`]'s.
@@ -3890,6 +4084,134 @@ fn a_case_with_rows_for_one_card_has_rows_for_the_cards_like_it() {
         "known-gaps-rt.tsv leaves out cards of a family it names; replay these there:\n{}",
         left.join("\n")
     );
+}
+
+/// A driver that loses a colour write now and then has a `loses` row for the case and the device: a
+/// word or two that differ once and answer as Metal in both replays after are counted, and do not fail
+/// the run. Three words, a later replay that differs, another venue and a third such case each do.
+#[test]
+fn a_lost_colour_write_is_counted_and_nothing_else_passes_for_one() {
+    use crate::known_gaps::{parse, Expectation};
+    use crate::lost_writes::{confirmed, lines, suspected};
+    use crate::replay::Replayed;
+    let names = ["lost-one", "lost-two", "lost-three"];
+    let row =
+        |case: &str| format!("{case}\tRADV NAVI31\tloses\tcase/*\tMesa 26.3.2\tthe driver's own");
+    let ledger = parse(&names.map(row).join("\n")).unwrap();
+    const DEVICE: &str = "a card (RADV NAVI31)";
+    // What a case of four words answers where Metal has zeros.
+    let replayed = |name: &'static str, ours: [u32; 4], device: &'static str| {
+        let case = WordsCase::new(name, 4);
+        let metal = case.transcript(words(&[0; 4]), "Completed", &[]);
+        let recording = recording_of(&case, metal, 3);
+        replay_against(
+            &case,
+            &mut StubSide::new(words(&ours)).on(device),
+            &recording,
+        )
+    };
+    let right = |name: &'static str| replayed(name, [0; 4], DEVICE);
+    // Each case's first answer and the replays after it, as a replay judges them.
+    let judged = |first: Vec<Replayed>, later: [u32; 4]| {
+        let mut report = Report::new();
+        for row in first {
+            let lost = suspected(&row, &ledger);
+            let name = names.into_iter().find(|name| *name == row.case).unwrap();
+            let again = [right(name), replayed(name, later, DEVICE)];
+            report.add(row);
+            if let Some(lost) = lost.filter(|_| confirmed(&again)) {
+                report.lose(lost);
+            }
+        }
+        report
+    };
+    let gaps = |report: &Report| {
+        let found = report.unexpected(&ledger);
+        assert!(
+            (found.iter()).all(|why| matches!(why, Expectation::Unlisted { .. })),
+            "{found:?}"
+        );
+        found.len()
+    };
+    let one =
+        |ours: [u32; 4], device: &'static str| vec![replayed("lost-one", ours, device).unwrap()];
+
+    for ours in [[7, 0, 0, 0], [7, 0, 0, 9]] {
+        let report = judged(one(ours, DEVICE), [0; 4]);
+        assert_eq!(gaps(&report), 0, "{ours:?}");
+        // It stays a divergent row, and is not compliant.
+        assert_eq!(report.counts().get("divergent"), Some(&1));
+        assert!(!report.is_compliant());
+        let printed = lines(report.rows(), report.lost(), &ledger);
+        assert!(
+            printed.contains("lost colour write: lost-one on "),
+            "{printed}"
+        );
+        assert!(printed.ends_with("\n1 lost colour write\n"), "{printed}");
+    }
+    let three = judged(one([7, 8, 9, 0], DEVICE), [0; 4]);
+    assert_eq!(gaps(&three), 1);
+    let printed = lines(three.rows(), three.lost(), &ledger);
+    assert!(printed.ends_with("\n0 lost colour writes\n"), "{printed}");
+    assert_eq!(gaps(&judged(one([7, 0, 0, 0], DEVICE), [0, 0, 1, 0])), 1);
+
+    // The words are counted a look, and two looks that differ at one element are one write.
+    let twice = |ours: [u32; 4]| {
+        let mut rows = one([7, 0, 0, 0], DEVICE);
+        let later = one(ours, DEVICE).remove(0).verdict;
+        let (Verdict::Divergent { found, .. }, Verdict::Divergent { found: more, .. }) =
+            (&mut rows[0].verdict, later)
+        else {
+            panic!("each differs from Metal");
+        };
+        found.extend(more);
+        let report = judged(rows, [0; 4]);
+        let printed = lines(report.rows(), report.lost(), &ledger);
+        (gaps(&report), printed)
+    };
+    for (later, seen, count) in [
+        (
+            [7, 0, 0, 9],
+            ": 1 place, 2 looks, ",
+            "\n1 lost colour write\n",
+        ),
+        (
+            [0, 0, 0, 9],
+            ": 2 places, 2 looks, ",
+            "\n2 lost colour writes\n",
+        ),
+    ] {
+        let (found, printed) = twice(later);
+        assert_eq!(found, 0);
+        assert!(printed.contains(seen), "{printed}");
+        assert!(printed.ends_with(count), "{printed}");
+    }
+    assert!(twice([7, 8, 9, 0]).0 > 0);
+
+    let elsewhere = judged(one([7, 0, 0, 0], "another card"), [0; 4]);
+    assert_eq!(gaps(&elsewhere), 1);
+    assert_eq!(lines(elsewhere.rows(), elsewhere.lost(), &ledger), "");
+
+    let each = |names: &[&'static str]| -> Vec<Replayed> {
+        (names.iter().copied())
+            .map(|name| replayed(name, [7, 0, 0, 0], DEVICE).unwrap())
+            .collect()
+    };
+    assert_eq!(gaps(&judged(each(&names[..2]), [0; 4])), 0);
+    let all = judged(each(&names), [0; 4]);
+    assert_eq!(gaps(&all), 3);
+    let printed = lines(all.rows(), all.lost(), &ledger);
+    assert!(printed.ends_with("\n3 lost colour writes\n"), "{printed}");
+    assert!(printed.contains("so each fails the run"), "{printed}");
+
+    // A case that lost nothing holds its row, and a replay on another driver says so.
+    let right = judged(one([0; 4], DEVICE), [0; 4]);
+    assert_eq!(gaps(&right), 0);
+    let printed = lines(right.rows(), right.lost(), &ledger);
+    assert!(printed.contains("see whether it still loses"), "{printed}");
+    // One venue, and no site of its own.
+    assert!(parse("a-case\t*\tloses\tcase/*\tMesa 26.3.2\tthe driver's own").is_err());
+    assert!(parse("a-case\tRADV\tloses\tcase/out\tMesa 26.3.2\tthe driver's own").is_err());
 }
 
 /// The committed ledger parses, every row names a gap, and each row's case is a real case.
@@ -3955,6 +4277,38 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
             known.case, known.site
         );
     }
+}
+
+/// The ledger holds a gap in one row, and the suite holds a case once. A landing that merges its
+/// lines with another's can leave a row or a case in twice, and a replay says nothing of it: a
+/// row's twin covers what the row covers, and a case's twin answers what the case answers.
+#[test]
+fn the_ledger_holds_a_gap_once_and_the_suite_a_case_once() {
+    let twice = |keys: Vec<String>| {
+        let mut seen = std::collections::BTreeSet::new();
+        keys.into_iter()
+            .filter(|key| !seen.insert(key.clone()))
+            .collect::<Vec<_>>()
+    };
+    let rows = crate::known_gaps::ledger().unwrap().into_iter().map(|row| {
+        format!(
+            "{} on {}, {} at {}",
+            row.case, row.venue, row.expects, row.site
+        )
+    });
+    let rows = twice(rows.collect());
+    assert!(
+        rows.is_empty(),
+        "known-gaps-rt.tsv has two rows for one gap:\n{}",
+        rows.join("\n")
+    );
+    let cases = crate::cases::all().into_iter();
+    let cases = twice(cases.map(|case| case.name().to_owned()).collect());
+    assert!(
+        cases.is_empty(),
+        "the suite holds a case twice:\n{}",
+        cases.join("\n")
+    );
 }
 
 /// A malformed ledger is refused rather than read loosely: a row must carry all six fields, must

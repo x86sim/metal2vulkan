@@ -7,12 +7,15 @@
 //! | [`OF_OTHER_TYPES`] | functions declared with one type and defined with another, where Metal passes each argument by position |
 //! | [`UNDER_ANOTHER_NAME`] | functions linked under `specializedName`, with a constant's value and without one, and one no reference names |
 //! | [`COMPILED_TO_A_BINARY`] | functions linked in `binaryFunctions`: a table calls them beside and in place of the ones of `functions`, a function both lists hold and two of one name have a handle each, and a reference calls none of them, so one only they resolve is refused |
+//! | [`ADDED_TO_A_STATE`] | binary functions added to a made state, once and twice, beside a function of `functions` and one of `binaryFunctions`: one the state links already, one of a linked function's name, none; and one not compiled to a binary, which Metal refuses |
+//! | [`ONE_NAME_IN_A_TABLE`], [`ONE_NAME_REFERRED_TO`] | two libraries define a function of one name with other bodies: a table calls each through its own handle, one of them linked in `binaryFunctions`; a reference calls the one of `functions`, whichever library that is |
 //! | [`TABLES_IN_ARGUMENT_BUFFERS`] | visible-function tables whose resource IDs an argument buffer holds: a member, an array, one of two chosen by the thread, a null entry and the null table |
 //! | [`HELD_IN_STRUCTS`] | a function pointer and a table a linked function returns inside a struct, and a null table |
 //! | [`PASSED_ON`] | a table and a function pointer an argument buffer gives, passed as arguments to a function called through another table |
 //! | [`CHOSEN`] | functions called through pointers a kernel chose at run time among their addresses and a table's entries: by a select, a branch and a loop, out of thread and threadgroup arrays, compared, converted to an integer and back, and recursing; and the same of functions that are not visible |
 //! | [`UNSET_CONSTANTS`] | a kernel made with constant values that hold none of its own: the constant is undefined, and the argument it gates is absent; and the same kernels with a value |
 //! | [`OVERLAPPING_SLOTS`] | a constant that puts two textures on one slot, which Metal refuses, and one that does not |
+//! | [`OVERLAPPING_ARGUMENTS`] | two arguments at overlapping indices, each there by a constant: buffers, an argument buffer or a function table beside a buffer, samplers, a texture in an array's range, threadgroup memory, two no code uses; refused where both are there, made with either alone or none; arguments of four tables at one index; and a buffer whose index a constant sets, or no value does |
 //!
 //! No run makes a pipeline of a kernel that declares constants and was made by
 //! `newFunctionWithName:`, where Metal ends the process.
@@ -33,12 +36,16 @@ pub const BY_NAME: &str = "linked-functions-by-name";
 pub const OF_OTHER_TYPES: &str = "linked-functions-of-other-types";
 pub const UNDER_ANOTHER_NAME: &str = "linked-functions-under-another-name";
 pub const COMPILED_TO_A_BINARY: &str = "linked-functions-compiled-to-a-binary";
+pub const ADDED_TO_A_STATE: &str = "linked-functions-added-to-a-state";
+pub const ONE_NAME_IN_A_TABLE: &str = "linked-functions-of-one-name-in-a-table";
+pub const ONE_NAME_REFERRED_TO: &str = "linked-functions-of-one-name-referred-to";
 pub const TABLES_IN_ARGUMENT_BUFFERS: &str = "function-tables-in-argument-buffers";
 pub const HELD_IN_STRUCTS: &str = "functions-returned-in-structs";
 pub const PASSED_ON: &str = "functions-passed-to-functions";
 pub const CHOSEN: &str = "functions-chosen-at-run-time";
 pub const UNSET_CONSTANTS: &str = "function-constants-left-unset";
 pub const OVERLAPPING_SLOTS: &str = "function-constants-overlapping-slots";
+pub const OVERLAPPING_ARGUMENTS: &str = "function-constants-overlapping-arguments";
 
 /// The threads of a dispatch, but for the kernels that write two words from one thread.
 const THREADS: u32 = 8;
@@ -49,71 +56,111 @@ pub struct LinkedFunctions {
     name: &'static str,
     caller: &'static str,
     functions: &'static str,
+    /// The second library of functions, where the case has one.
+    another: Option<&'static str>,
     runs: fn() -> Vec<(String, LinkedRun)>,
 }
 
 /// The family.
-pub fn all() -> [LinkedFunctions; 10] {
+pub fn all() -> [LinkedFunctions; 14] {
     [
         LinkedFunctions {
             name: BY_NAME,
             caller: "linked_visible_caller",
             functions: "linked_visible_functions",
+            another: None,
             runs: by_name,
         },
         LinkedFunctions {
             name: OF_OTHER_TYPES,
             caller: "linked_signature_caller",
             functions: "linked_signature_functions",
+            another: None,
             runs: of_other_types,
         },
         LinkedFunctions {
             name: UNDER_ANOTHER_NAME,
             caller: "linked_specialized_caller",
             functions: "linked_specialized_functions",
+            another: None,
             runs: under_another_name,
         },
         LinkedFunctions {
             name: COMPILED_TO_A_BINARY,
             caller: "visible_table_caller",
             functions: "visible_table_functions",
+            another: None,
             runs: compiled_to_a_binary,
+        },
+        LinkedFunctions {
+            name: ADDED_TO_A_STATE,
+            caller: "visible_table_caller",
+            functions: "visible_table_functions",
+            another: Some("linked_other_functions"),
+            runs: added_to_a_state,
+        },
+        LinkedFunctions {
+            name: ONE_NAME_IN_A_TABLE,
+            caller: "visible_table_caller",
+            functions: "visible_table_functions",
+            another: Some("linked_other_functions"),
+            runs: one_name_in_a_table,
+        },
+        LinkedFunctions {
+            name: ONE_NAME_REFERRED_TO,
+            caller: "linked_visible_caller",
+            functions: "linked_visible_functions",
+            another: Some("linked_other_functions"),
+            runs: one_name_referred_to,
         },
         LinkedFunctions {
             name: TABLES_IN_ARGUMENT_BUFFERS,
             caller: "uni_argument_tables",
             functions: "visible_table_functions",
+            another: None,
             runs: tables_in_argument_buffers,
         },
         LinkedFunctions {
             name: HELD_IN_STRUCTS,
             caller: "struct_call_caller",
             functions: "struct_call_functions",
+            another: None,
             runs: held_in_structs,
         },
         LinkedFunctions {
             name: PASSED_ON,
             caller: "table_arguments",
             functions: "table_arguments",
+            another: None,
             runs: passed_on,
         },
         LinkedFunctions {
             name: CHOSEN,
             caller: "fpc_chosen_pointers",
             functions: "fpc_pointer_functions",
+            another: None,
             runs: chosen_at_run_time,
         },
         LinkedFunctions {
             name: UNSET_CONSTANTS,
             caller: "unspecialized_stage_functions",
             functions: "unspecialized_stage_functions",
+            another: None,
             runs: unset_constants,
         },
         LinkedFunctions {
             name: OVERLAPPING_SLOTS,
             caller: "overlapping_slots",
             functions: "overlapping_slots",
+            another: None,
             runs: overlapping_slots,
+        },
+        LinkedFunctions {
+            name: OVERLAPPING_ARGUMENTS,
+            caller: "placed_arguments",
+            functions: "placed_arguments",
+            another: None,
+            runs: overlapping_arguments,
         },
     ]
 }
@@ -267,6 +314,103 @@ fn compiled_to_a_binary() -> Vec<(String, LinkedRun)> {
         ),
     ];
     runs.map(|(site, run)| (site.to_owned(), run)).to_vec()
+}
+
+/// `visible_table_dispatch` over a table of every function its state links or was given after, in
+/// that order. No run but the one Metal refuses names `table_half`: while a function compiled to a
+/// binary lives, Metal's `newFunctionWithName:` answers that one.
+fn added_to_a_state() -> Vec<(String, LinkedRun)> {
+    let (named, binary) = (Linked::named, Linked::binary);
+    let called = |linked: Vec<Linked>, added: Vec<Vec<Linked>>| {
+        let entries = linked.len() + added.iter().flatten().count();
+        LinkedRun {
+            tables: vec![(0..entries).map(Some).collect()],
+            linked,
+            added,
+            second: Second::Table(0),
+            ..LinkedRun::new("visible_table_dispatch", THREADS)
+        }
+    };
+    let (add, mul, sub) = ("table_add", "table_mul", "table_sub");
+    let runs = [
+        ("one", called(vec![named(add)], vec![vec![binary(mul)]])),
+        (
+            "two-in-two-calls",
+            called(vec![named(add)], vec![vec![binary(mul)], vec![binary(sub)]]),
+        ),
+        (
+            "beside-a-binary",
+            called(vec![named(add), binary(sub)], vec![vec![binary(mul)]]),
+        ),
+        (
+            "linked-already",
+            called(vec![named(add), named(mul)], vec![vec![binary(add)]]),
+        ),
+        (
+            "of-a-linked-name",
+            called(vec![named(add)], vec![vec![binary(add).of_another()]]),
+        ),
+        ("none", called(vec![named(mul)], vec![Vec::new()])),
+        (
+            "not-compiled-to-a-binary",
+            called(vec![named(add)], vec![vec![named("table_half")]]),
+        ),
+    ];
+    runs.map(|(site, run)| (site.to_owned(), run)).to_vec()
+}
+
+/// `visible_table_dispatch` over tables of `table_add`, whose first library adds its two arguments
+/// and whose second adds 100 besides.
+fn one_name_in_a_table() -> Vec<(String, LinkedRun)> {
+    let called = |linked: Vec<Linked>| LinkedRun {
+        tables: vec![(0..linked.len()).map(Some).collect()],
+        linked,
+        second: Second::Table(0),
+        ..LinkedRun::new("visible_table_dispatch", THREADS)
+    };
+    let (add, mul) = (Linked::named("table_add"), Linked::named("table_mul"));
+    let (other, binary) = (
+        add.clone().of_another(),
+        Linked::binary("table_add").of_another(),
+    );
+    [
+        ("other-alone", called(vec![other, mul.clone()])),
+        ("other-in-binaries", called(vec![add, binary, mul])),
+    ]
+    .map(|(site, run)| (site.to_owned(), run))
+    .to_vec()
+}
+
+/// `linked_visible_caller`, whose `linked_scale` is one library's or the other's.
+fn one_name_referred_to() -> Vec<(String, LinkedRun)> {
+    let offset = Linked {
+        defining: Defining::Caller,
+        ..Linked::named("linked_offset")
+    };
+    let run = |mut linked: Vec<Linked>| {
+        linked.extend([Linked::named("linked_blend"), offset.clone()]);
+        LinkedRun {
+            linked,
+            second: Second::Output,
+            ..LinkedRun::new("linked_visible_caller", THREADS)
+        }
+    };
+    let scale = Linked::named("linked_scale");
+    let binary = Linked::binary("linked_scale");
+    [
+        ("first", run(vec![scale.clone()])),
+        ("other", run(vec![scale.clone().of_another()])),
+        (
+            "first-beside-the-other-in-binaries",
+            run(vec![scale.clone(), binary.clone().of_another()]),
+        ),
+        (
+            "other-beside-the-first-in-binaries",
+            run(vec![scale.of_another(), binary]),
+        ),
+    ]
+    .map(|(site, run)| (site.to_owned(), run))
+    .to_vec()
 }
 
 /// The tables of [`TABLES_IN_ARGUMENT_BUFFERS`]: two orders of `table_add` (0) and `table_mul`
@@ -453,6 +597,54 @@ fn overlapping_slots() -> Vec<(String, LinkedRun)> {
     [0, 1, 2].map(at).to_vec()
 }
 
+/// Every run makes the pipeline alone.
+fn overlapping_arguments() -> Vec<(String, LinkedRun)> {
+    let run = |entry, values| LinkedRun {
+        made: MadeBy::Constants(values),
+        ..LinkedRun::new(entry, 0)
+    };
+    let there = |index, value: bool| ConstantValue {
+        at: ConstantAt::Index(index),
+        data_type: DataType::Bool,
+        bytes: vec![value.into()],
+    };
+    let mut runs = Vec::new();
+    for entry in [
+        "placed_buffers",
+        "placed_unused",
+        "placed_argument_buffer",
+        "placed_table",
+        "placed_samplers",
+        "placed_texture_array",
+        "placed_threadgroup",
+    ] {
+        for (row, first, second) in [
+            ("neither", false, false),
+            ("first", true, false),
+            ("second", false, true),
+            ("both", true, true),
+        ] {
+            let values = vec![there(0, first), there(1, second)];
+            runs.push((format!("{entry}/{row}"), run(entry, values)));
+        }
+    }
+    runs.push(("placed_apart".to_owned(), run("placed_apart", Vec::new())));
+    for place in [None, Some(0u32), Some(1), Some(2)] {
+        let entry = "placed_by_a_constant";
+        let row = place.map_or("unset".to_owned(), |place| format!("at-{place}"));
+        let value = place.map(|place| ConstantValue {
+            at: ConstantAt::Index(2),
+            data_type: DataType::UInt,
+            bytes: place.to_le_bytes().to_vec(),
+        });
+        runs.push((
+            format!("{entry}/{row}"),
+            run(entry, value.into_iter().collect()),
+        ));
+    }
+    runs
+}
+
 impl Case for LinkedFunctions {
     fn name(&self) -> &'static str {
         self.name
@@ -470,6 +662,9 @@ impl Case for LinkedFunctions {
         if self.functions != self.caller {
             shaders.extend(Fixture::new(self.functions).shaders(&[self.functions])?);
         }
+        if let Some(another) = self.another {
+            shaders.extend(Fixture::new(another).shaders(&[another])?);
+        }
         Ok(shaders)
     }
 
@@ -479,6 +674,12 @@ impl Case for LinkedFunctions {
             input.name = format!("functions:{}", input.name);
             inputs.push(input);
         }
+        if let Some(another) = self.another {
+            for mut input in Fixture::new(another).inputs()? {
+                input.name = format!("another:{}", input.name);
+                inputs.push(input);
+            }
+        }
         for (site, run) in (self.runs)() {
             inputs.push(Input::bytes(format!("run:{site}"), &run.fingerprint()));
         }
@@ -487,12 +688,15 @@ impl Case for LinkedFunctions {
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let caller = Fixture::new(self.caller).library(side, sites, "library")?;
-        let functions = Fixture::new(self.functions).library(side, sites, "functions")?;
+        let mut functions = vec![Fixture::new(self.functions).library(side, sites, "functions")?];
+        if let Some(another) = self.another {
+            functions.push(Fixture::new(another).library(side, sites, "another")?);
+        }
         for (site, run) in (self.runs)() {
             let outcome: LinkedOutcome = call(
                 sites,
                 &format!("{site}/run"),
-                side.linked_run(caller, functions, &run),
+                side.linked_run(caller, &functions, &run),
                 |_| Value::Absent,
             )?;
             sites.push(outcome.node(site));
@@ -569,6 +773,28 @@ mod tests {
                 each(|x| if x % 3 == 2 { x * 3 } else { x + 3 })
             }
             (COMPILED_TO_A_BINARY, "reference/in-both-lists") => each(|x| x + 5 + x * 2),
+            (ADDED_TO_A_STATE, "not-compiled-to-a-binary") => None,
+            (ADDED_TO_A_STATE, _) => each(|x| {
+                let (add, mul, sub) = (x + 3, x * 3, x.wrapping_sub(3));
+                let entries = match site {
+                    "one" => vec![add, mul],
+                    "two-in-two-calls" => vec![add, mul, sub],
+                    "beside-a-binary" => vec![add, sub, mul],
+                    "linked-already" => vec![add, mul, add],
+                    "of-a-linked-name" => vec![add, add + 100],
+                    _ => vec![mul],
+                };
+                entries[x as usize % entries.len()]
+            }),
+            (ONE_NAME_IN_A_TABLE, "other-alone") => {
+                each(|x| if x % 2 == 0 { x + 103 } else { x * 3 })
+            }
+            (ONE_NAME_IN_A_TABLE, _) => each(|x| [x + 3, x + 103, x * 3][x as usize % 3]),
+            (ONE_NAME_REFERRED_TO, _) if buffer == "second" => floats(|x| x * 0.5 + 1.0),
+            (ONE_NAME_REFERRED_TO, "first" | "first-beside-the-other-in-binaries") => {
+                each(|x| x * 3 + (x & 7))
+            }
+            (ONE_NAME_REFERRED_TO, _) => each(|x| x + 100),
             (HELD_IN_STRUCTS, "held_call_dispatch") => each(|x| match x % 2 {
                 1 => x + 5 + (x << 16),
                 _ => x * 5 + ((x * 3) << 16),
@@ -675,7 +901,12 @@ mod tests {
                 if run.threads == 0 {
                     let node = root.child(&site).expect("the run");
                     let refused = node.child("creation-refused").expect("the creation");
-                    assert_eq!(refused.observed.value, Value::Bool(false), "{label}");
+                    let refuses = match site.split_once('/') {
+                        Some(("placed_by_a_constant", row)) => row != "at-2",
+                        Some((_, row)) => case.name == OVERLAPPING_ARGUMENTS && row == "both",
+                        None => false,
+                    };
+                    assert_eq!(refused.observed.value, Value::Bool(refuses), "{label}");
                     assert!(node.child("words").is_none(), "{label}");
                     continue;
                 }

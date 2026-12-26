@@ -305,7 +305,7 @@ pub struct LoweringInputs {
     /// a cell no thread of Metal's stored holds zero, as the threadgroup's memory starts, which is
     /// what the M3 Max recorded for Metal's partial threadgroup (probe
     /// `imageblock_slice_past_the_grid`). It declares `MultiRegion` and reads the region whatever
-    /// builtins it reads. A tile function, compute derivatives and an object function are
+    /// builtins it reads. A tile function and an object function are
     /// `Unsupported{PartialThreadgroups, NotImplemented}`, and a body whose uniform barriers' vote
     /// word its workgroup memory cannot hold is `Unsupported{PartialThreadgroups}` needing the
     /// `Limit` of `maxComputeSharedMemorySize` the word passes, each naming its cause
@@ -553,6 +553,18 @@ pub struct LoweringInputs {
     /// held to its alignment, is ignored.
     #[cfg_attr(feature = "serde", serde(default))]
     pub word_bound_buffers: BTreeSet<SlotRef>,
+    /// Whether a kernel on a device that binds its buffers
+    /// (`DeviceProfile::binds_kernel_buffers`) holds a buffer argument's bind address to the
+    /// alignment its loads and stores of 8 or 16 bytes state where that is wider than the
+    /// argument's own (4 or 8): a `float *` read through a `float4 *`. Such an access is then one
+    /// of 16 bytes, not four of a word, and the slot's `RuntimeFact::AddressAlignment` is that
+    /// wider alignment. A bind address Metal takes may miss it, at a multiple of 4: a consumer that
+    /// asks for this runs, for a dispatch that binds one so, the kernel lowered again with that
+    /// slot in [`word_bound_buffers`](Self::word_bound_buffers), which needs the function. False
+    /// (the default), and for every other function: each address is held to its argument's
+    /// alignment.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stated_alignments: bool,
     /// Whether a kernel reads its constant-space buffer arguments through uniform buffers of set
     /// 0 where the device binds them so (`DeviceProfile::binds_constant_buffers`): each one the
     /// kernel only reads, in units of 32 bits or wider, with no ordered or atomic access, that no
@@ -621,6 +633,15 @@ pub struct LoweringInputs {
     /// such image through a handle (`StageInterface::handle_float_images`) compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub two_plane_handles: bool,
+    /// A texture of [`two_plane_slots`](Self::two_plane_slots), or one the function may reach
+    /// under [`two_plane_handles`](Self::two_plane_handles), may be of an `_sRGB` two-plane format
+    /// (`YCBCR8_420_2P_sRGB`, `YCBCR8_444_2P_sRGB`, `YCBCR10_420_2P_sRGB`), whose texels are the
+    /// converted colours through the sRGB curve: each access that reads a two-plane texture's
+    /// texels tells such a format too and decodes it, and a sample that may filter linearly filters
+    /// four of its decoded texels. Without it such a texture reads as one held in one plane, and
+    /// without either of the two it changes nothing.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub two_plane_srgb: bool,
     /// Texture slots bound to a texture of `BGR10_XR_sRGB`, whose image holds `BGR10_XR`'s codes
     /// (`metal::format::FormatEmulation::ExtendedRangeUnorm`): under the identity domains each read,
     /// sample and gather of a `float` or `half` sampled colour image at such a slot takes its mapped
@@ -659,6 +680,17 @@ pub struct LoweringInputs {
     /// sampler's filters by fetches (`PrecisionNote::BicubicFilterArithmetic`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub padded_handles: bool,
+    /// Whether the function may write, through a handle, a texture whose storage element is a view
+    /// of its format's storage alias: a format whose storage choice converts or views another
+    /// (`metal::format::storage_image_choice`, [`StorageImageChoice::through_alias`]), or one held as
+    /// the UNORM codes of its bits (`metal::format::ExtendedRange::of_codes`). Its `float` and
+    /// `half` writes through handles then store each texel as a slot under
+    /// [`storage_images`](Self::storage_images) or [`extended_range`](Self::extended_range) does,
+    /// where the handle's word names such a format (`docs/RESOURCE-ID.md`). A consumer sets it for a
+    /// function that makes such a write (`StageInterface::handle_float_writes`) where the program
+    /// declares one of such a texture; a function that makes none compiles as without it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub alias_handles: bool,
     /// No texture slot of the function, but those [`two_plane_slots`](Self::two_plane_slots) and
     /// [`xr_srgb_slots`](Self::xr_srgb_slots) name, is bound to a texture of an extended-range
     /// format held as the UNORM codes of its bits (`BGR10_XR`, `BGRA10_XR` and

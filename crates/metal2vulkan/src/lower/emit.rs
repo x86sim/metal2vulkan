@@ -1371,6 +1371,10 @@ impl CodeEmitter for Emitter<'_> {
         self.copies(b, fb, &vars, false)
     }
 
+    fn tangled(&self, b: crate::air::ir::BlockId) -> bool {
+        self.cx.plan.families.simd.apart.contains(&b)
+    }
+
     fn predicated(&self) -> bool {
         self.cx.plan.families.simd.predication.is_some()
     }
@@ -1594,6 +1598,9 @@ pub struct Emitted {
     /// The places of the module's adds to the device's fence word, which no Metal memory holds:
     /// they are no writes of the function's (`spirv::requirements::writes_memory`).
     pub fence_words: Vec<SValue>,
+    /// The loads of the function's parameter block in its first block
+    /// (`access::table::read_line`), which [`spirv::sink`](crate::spirv::sink) moves.
+    pub block_lines: Vec<SValue>,
     /// The ledger bytes charged for the module as its builder grew: they go when serialization
     /// consumes it.
     pub held: usize,
@@ -1606,7 +1613,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         .func(e.func)
         .and_then(|f| f.body.as_ref())
         .ok_or_else(|| invariant("the entry function has no body"))?;
-    let view = EntryView::new(e, body, plan);
+    let view = EntryView::new(body, plan);
     let structured = m.weighted(crate::pipeline::compile::weights::STRUCTURIZE, |m| {
         crate::structurize::structurize(&view, m)
     })?;
@@ -1671,9 +1678,11 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         grown?;
         let mut wrapper = em.cx.for_new_function();
         // An object or mesh function's wrapper: its grid's launch, or its outputs'
-        // initialization and the culling of the slots past its count.
+        // initialization and the culling of the slots past its count. A kernel's that runs in
+        // rounds: each round's threadgroup.
         let func = match (
-            mesh::wrap_entry(&mut wrapper, &mut mb, func),
+            mesh::wrap_entry(&mut wrapper, &mut mb, func)
+                .and_then(|func| dispatch::wrap_entry(&mut wrapper, &mut mb, func)),
             &wrapper.fault,
         ) {
             (_, Some(fault)) => return Err(fault.clone()),
@@ -1689,6 +1698,12 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
         let fence_words = (em.cx.fence_words.iter())
             .chain(&wrapper.fence_words)
             .copied()
+            .collect();
+        let block_lines = (em.cx.memo.iter())
+            .filter(|(key, _, at)| {
+                matches!(key, Invariant::BlockLine(_)) && em.cx.entry_block == Some(*at)
+            })
+            .map(|&(_, line, _)| line)
             .collect();
         held.charge_to(mb.footprint(), m)?;
         // The entry-wrapper hook: a raster order group's body runs inside the interlock
@@ -1719,6 +1734,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
             module,
             merged,
             fence_words,
+            block_lines,
             held: held.charged(),
         };
         Ok((emitted, offers))

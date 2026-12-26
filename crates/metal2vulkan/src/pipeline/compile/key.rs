@@ -15,6 +15,8 @@
 //!   in stage order, and every descriptor field the artifact depends on (its fixed-function
 //!   state included, since the artifact carries it).
 
+use std::sync::LazyLock;
+
 use sha2::{Digest, Sha256};
 
 use crate::cache::{Hash256, PipelineKey, SEMANTICS_VERSION};
@@ -142,7 +144,45 @@ pub fn canonical_inputs(inputs: &LowerInputs) -> LowerInputs {
     if out.xr_srgb_slots.is_empty() {
         out.xr_srgb_state = XrSrgbState::default();
     }
+    // Read of no texture but those held as their planes.
+    out.two_plane_srgb &= out.two_plane_handles || !out.two_plane_slots.is_empty();
     out
+}
+
+/// What a function's key records of the lowering inputs it is compiled under: their canonical form
+/// ([`canonical_inputs`]) as text, and whether they are a kernel's of OpenCL mode.
+pub struct InputsKey {
+    text: String,
+    open_cl_mode: bool,
+}
+
+impl InputsKey {
+    /// `inputs`' record.
+    pub fn of(inputs: &LowerInputs) -> InputsKey {
+        #[cfg(test)]
+        WRITTEN.with(|written| written.set(written.get() + 1));
+        InputsKey {
+            // `LoweringInputs` holds plain enums, integers and ordered maps and sets of them, so
+            // its derived `Debug` form is a total encoding of it, as the profile fingerprint's is
+            // of the profile.
+            text: format!("{:?}", canonical_inputs(inputs)),
+            open_cl_mode: inputs.open_cl_mode,
+        }
+    }
+
+    /// The default inputs' record, under which a render pipeline descriptor's key names each of
+    /// its stages: written once a process, since writing it is most of such a key's cost.
+    pub fn default_inputs() -> &'static InputsKey {
+        static DEFAULT: LazyLock<InputsKey> =
+            LazyLock::new(|| InputsKey::of(&LowerInputs::default()));
+        &DEFAULT
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The records of lowering inputs this thread wrote ([`InputsKey::of`]).
+    pub(crate) static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Function-constant values as supplied, by index and by name.
@@ -169,16 +209,14 @@ pub fn function_key(
     entry: &str,
     consts: &FunctionConstantValues,
     profile: &Hash256,
-    inputs: &LowerInputs,
+    inputs: &InputsKey,
     (linked, dynamic): (&[LinkedKey<'_>], &DynamicKey<'_>),
 ) -> FunctionCompileKey {
     let mut h = KeyHasher::new(b"metal2vulkan/function-compile-key/v2");
     h.bytes(air_hash).bytes(entry.as_bytes());
     constants(&mut h, consts);
     h.bytes(profile);
-    // `LoweringInputs` holds plain enums, integers and ordered maps and sets of them, so its derived
-    // `Debug` form is a total encoding of it, as the profile fingerprint's is of the profile.
-    h.bytes(format!("{:?}", canonical_inputs(inputs)).as_bytes());
+    h.bytes(inputs.text.as_bytes());
     // Each part only where it is present: its tag's length prefix keeps the encoding unambiguous.
     // The form of a kernel of OpenCL mode has a version of its own: 2, where every slot past
     // Metal's buffer table is reached at its address.

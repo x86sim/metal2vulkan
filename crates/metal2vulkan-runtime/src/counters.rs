@@ -3,6 +3,7 @@
 //! variant makes of compute kernels under a lock taken once a make. Each part of the runtime adds
 //! to its own; nothing turns them on or off.
 
+use crate::fault::{PipelineCreation, PipelinePart};
 use crate::pipeline::DispatchVariant;
 use crate::shadow::Copied;
 use crate::unsubmitted::UnsubmittedCause;
@@ -17,8 +18,9 @@ use std::ops::Index;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// The most threads a device runs at once: its reaper, block-maker, submit, completion and host
-/// threads, and its cache directory's removal thread while one runs.
+/// The slots of [`Gauges::threads`]: as many as a device runs threads while no handler stays, its
+/// reaper, block-maker, submit, completion and host threads, and its cache directory's removal
+/// thread while one runs.
 const THREADS: usize = 6;
 
 /// The upper bounds, in milliseconds, of [`Metrics::idle_frees_by_age`]'s buckets but the last.
@@ -264,22 +266,54 @@ pub struct SlowPipeline {
 }
 
 /// What a pipeline is made from, for its [`SlowPipeline`] row: the hashes of its functions,
-/// its colour formats and the time its content's make took.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// its colour formats and the time its content's make took. With it, the driver calls that made
+/// the content's pipelines, which a loss names ([`crate::HeldPipeline`]).
 pub(crate) struct Origin {
     pub(crate) functions: [Option<Hash256>; 3],
     pub(crate) colors: [Option<PixelFormat>; 8],
     pub(crate) nanos: u64,
+    /// The last [`CREATIONS_KEPT`] calls that made a pipeline of the content, in the order they
+    /// returned.
+    pub(crate) creations: Mutex<Vec<PipelineCreation>>,
 }
 
+/// The driver calls a content keeps ([`Origin::creations`]): those of its first uses are its
+/// main pipelines' few, and a kernel dispatched at many sizes makes one more for each.
+pub(crate) const CREATIONS_KEPT: usize = 16;
+
 /// The runtime's own pipelines' [`Origin`].
-pub(crate) const OWN: Origin = Origin {
-    functions: [None; 3],
-    colors: [None; 8],
-    nanos: 0,
-};
+pub(crate) static OWN: Origin = Origin::unnamed();
 
 impl Origin {
+    /// Of no function: the runtime's own pipelines', and a content's until its maker names it.
+    pub(crate) const fn unnamed() -> Origin {
+        Origin {
+            functions: [None; 3],
+            colors: [None; 8],
+            nanos: 0,
+            creations: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A driver call made a pipeline of the content.
+    fn created(&self, creation: PipelineCreation) {
+        let mut creations = self
+            .creations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if creations.len() == CREATIONS_KEPT {
+            creations.remove(0);
+        }
+        creations.push(creation);
+    }
+
+    /// The last [`CREATIONS_KEPT`] driver calls that made a pipeline of the content.
+    pub(crate) fn creations(&self) -> Vec<PipelineCreation> {
+        (self.creations.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Of `kernel`, whose content's make began at `began` and ends now.
     pub(crate) fn kernel(kernel: &StageSource, began: u64) -> Origin {
         Origin::of([Some(kernel), None, None], &[None; 8], began)
@@ -313,6 +347,7 @@ impl Origin {
             }),
             colors: (colors.each_ref()).map(|color| color.as_ref().map(|c| c.pixel_format)),
             nanos: crate::host_time().saturating_sub(began),
+            ..Origin::unnamed()
         }
     }
 }
@@ -1175,16 +1210,28 @@ impl Counters {
     /// ([`Counters::slow_pipelines`]); its creation feedback's flags `feedback`
     /// ([`Metrics::pipeline_cache_hits`], [`Metrics::pipeline_cache_misses`]): empty for a call
     /// that made no pipeline, and without the valid bit where the driver left the feedback
-    /// invalid, each of which counts neither a hit nor a miss.
+    /// invalid, each of which counts neither a hit nor a miss. `made` is what the call made, none
+    /// where it failed: `origin` keeps the call ([`Origin::creations`]).
     pub(crate) fn pipeline_creation(
         &self,
         origin: &Origin,
         (began, nanos, in_flight): (u64, u64, u32),
         feedback: ash::vk::PipelineCreationFeedbackFlags,
+        made: Option<PipelinePart>,
     ) {
         use ash::vk::PipelineCreationFeedbackFlags as Flags;
         let hit = (feedback.contains(Flags::VALID))
             .then(|| feedback.contains(Flags::APPLICATION_PIPELINE_CACHE_HIT));
+        if let Some(part) = made {
+            origin.created(PipelineCreation {
+                part,
+                began,
+                nanos,
+                in_flight,
+                cache_hit: hit,
+                thread: std::thread::current().name().map(str::to_owned),
+            });
+        }
         let slow = &self.atomics.slow_pipelines;
         slow.in_flight.fetch_sub(1, Relaxed);
         if nanos > slow.least.load(Relaxed) {
@@ -1926,12 +1973,23 @@ impl Counters {
     /// until the guard drops as it ends.
     pub(crate) fn thread_started(&self) -> ThreadSlot {
         let id = os_thread_id();
-        let slot = (self.atomics.threads.iter())
-            .position(|slot| slot.compare_exchange(0, id, Relaxed, Relaxed).is_ok());
+        self.slot_of(0, id);
         ThreadSlot {
-            atomics: Arc::clone(&self.atomics),
-            slot,
+            counters: self.clone(),
+            id,
         }
+    }
+
+    /// Whether the thread `id` holds a slot of [`Gauges::threads`].
+    pub(crate) fn has_slot(&self, id: u64) -> bool {
+        (self.atomics.threads.iter()).any(|slot| slot.load(Relaxed) == id)
+    }
+
+    /// Gives the first slot of [`Gauges::threads`] that holds `from`, 0 for a free one, to the thread
+    /// `to`, where there is one.
+    pub(crate) fn slot_of(&self, from: u64, to: u64) {
+        (self.atomics.threads.iter())
+            .any(|slot| (slot.compare_exchange(from, to, Relaxed, Relaxed)).is_ok());
     }
 
     /// No Metal counterpart: the live count of each kind of resource.
@@ -1959,7 +2017,8 @@ counted! {
     /// `vkQueueSubmit2` calls.
     submissions: u64 = Submissions,
     /// The `VkSubmitInfo2`s those calls passed: the command buffers of a submission that no event
-    /// signal separates share one, and the upload shares the first.
+    /// signal separates share one, but for one that copies into a texture with a depth aspect behind
+    /// another, which begins one; the upload shares the first.
     submit_infos: u64 = SubmitInfos,
     /// `vkFlushMappedMemoryRanges` calls over Shared memory: one before each submission whose
     /// command buffers or copy-ins reach Shared memory, one before each invalidate
@@ -2001,7 +2060,9 @@ counted! {
     /// No Metal counterpart, the runtime's own measure: of
     /// [`shared_flushed_bytes`](Self::shared_flushed_bytes), those the settle as each command
     /// buffer retires named, over what its commands may write, before its status reads completed
-    /// or its handlers run; each is invalidated after its flush.
+    /// or its handlers run, and the one before that where its end was seen first
+    /// ([`CommandBuffer::reached_end`](crate::CommandBuffer::reached_end)); each is invalidated
+    /// after its flush.
     shared_retire_flushed_bytes: u64 = SharedRetireFlushedBytes,
     /// No Metal counterpart, the runtime's own measure: of
     /// [`shared_flushed_bytes`](Self::shared_flushed_bytes), those the settles before a shared
@@ -2265,7 +2326,8 @@ counted! {
     /// moves), the one after a depth clear in a rendering of its own (the runtime's README, Render
     /// encoders), the two around each side of the copies between a texture over a buffer and its
     /// image of its own in a command buffer, heap textures' moves before a command or ahead of a
-    /// segment, a drawable's move home recorded by
+    /// segment, the one before a pass's visibility results are copied where its fragment stages alone
+    /// waited for the passes before it, a drawable's move home recorded by
     /// [`CommandBuffer::acquire_drawable`](crate::CommandBuffer::acquire_drawable), each release
     /// of a block or a surface to another API, the move of a pass's
     /// plane stand-ins to the attachment layout after their copies in
@@ -3043,7 +3105,9 @@ counted! {
     /// Copies of what a pass resolved into a texture's resolve image, which Metal does not make:
     /// one for each resolve into a texture in place over a buffer whose linear image takes no
     /// attachment usage, of the pass's render area into the buffer's bytes at the texture's pitch
-    /// as the pass ends. The images are [`Gauges::resolve_images`].
+    /// as the pass ends; and one for each resolve, or pair of a depth's and a stencil's, into a
+    /// depth or stencil texture made without `RenderTarget` usage, of the render area of the
+    /// aspects resolved into the texture's image. The images are [`Gauges::resolve_images`].
     resolve_copies: u64 = ResolveCopies,
     /// The bytes of those copies, which count in [`bytes_copied`](Self::bytes_copied) too.
     resolve_copy_bytes: u64 = ResolveCopyBytes,
@@ -3559,8 +3623,9 @@ counted! {
     /// nothing (26.3.2, by their source).
     recorder_releases: u64 = RecorderReleases,
     /// No Metal counterpart: cache data of kernels past the stage bound that
-    /// [`Device::fill_stage`](crate::Device::fill_stage) took from the consumer's helper and kept
-    /// for the pipeline's makes: in the cache directory, one entry each, or in memory
+    /// [`Device::fill_stage`](crate::Device::fill_stage) and
+    /// [`Device::fill_guessed_stage`](crate::Device::fill_guessed_stage) took from the consumer's
+    /// helper and kept for the pipeline's makes: in the cache directory, one entry each, or in memory
     /// ([`stage_fills_unwritten`](Self::stage_fills_unwritten)).
     stage_fills: u64 = StageFills,
     /// No Metal counterpart: of [`stage_fills`](Self::stage_fills), those whose entry the cache
@@ -3644,6 +3709,18 @@ counted! {
     /// out and one of the texels in. 0 on a device with the format. No Metal counterpart: Metal's
     /// GPU samples the blocks.
     astc_decodes: u64 = AstcDecodes,
+    /// Blit copies between a buffer and a texture of which a part went through memory of the
+    /// runtime's own, as no Vulkan copy command reaches it where it lies in the buffer
+    /// ([`BlitCommandEncoder::copy_from_buffer`](crate::BlitCommandEncoder::copy_from_buffer) and
+    /// its counterparts): the first column of a 16-bit depth at an offset that is no multiple of
+    /// 4, up to three of a stencil, and the whole region of a compressed colour at an offset or
+    /// with rows of no whole number of its blocks. And blit copies between textures of compressed
+    /// blocks that end past one level's edge and not past the other's
+    /// ([`BlitCommandEncoder::copy_from_texture`](crate::BlitCommandEncoder::copy_from_texture)),
+    /// which no one copy command names. No Metal counterpart: Metal copies them in one.
+    aside_copies: u64 = AsideCopies,
+    /// The bytes those parts hold, each copied once more than Metal copies it.
+    aside_copy_bytes: u64 = AsideCopyBytes,
     /// Render pipeline states made whose fragment module interpolates an input at a sample
     /// (`metal2vulkan::pipeline::GraphicsState::interpolates_at_sample`: Metal's
     /// `interpolate_at_sample`, or a `[[sample_id]]` read of a sample-qualified input), counted
@@ -3658,8 +3735,9 @@ counted! {
     /// layered pass, or in a multisampled one),
     /// copies a draw or a visibility result mode needs first (of textures over a buffer in images
     /// of their own or over a Managed buffer's device copy, and into attachments' shadows),
-    /// moves of attachments to the feedback layout or of heap textures, and an execution's count
-    /// kernel. No Metal counterpart: a Metal render encoder is one pass.
+    /// moves of attachments to the feedback layout or of heap textures, the command buffer's change
+    /// ahead of a heap texture's first use over bytes an earlier command read or wrote, and an
+    /// execution's count kernel. No Metal counterpart: a Metal render encoder is one pass.
     rendering_interrupts: u64 = RenderingInterrupts,
     /// Restarts skipped before a split framebuffer fetch: an earlier split in the same
     /// rendering ordered the load, the previous split fetched every required colour and
@@ -3669,8 +3747,7 @@ counted! {
     /// Render passes whose first draw has them wait for the passes before them with every stage, not
     /// with the fragment and attachment stages alone, as its state's vertex, object or mesh function
     /// uses a texture slot. Counted as the pass's first barrier is recorded, whether or not anything
-    /// was left to wait for, in one of six causes, the first that holds in this order:
-    /// [`early_passes_visibility`](Self::early_passes_visibility),
+    /// was left to wait for, in one of five causes, the first that holds in this order:
     /// [`early_passes_execution`](Self::early_passes_execution), this one,
     /// [`early_passes_vertex_write`](Self::early_passes_vertex_write),
     /// [`early_passes_vertex_address`](Self::early_passes_vertex_address) and
@@ -3689,9 +3766,6 @@ counted! {
     /// an execution of indirect commands, whose stages are not looked at. A direct draw of a state
     /// made with `support_indirect_command_buffers` is none for that.
     early_passes_execution: u64 = EarlyPassesExecution,
-    /// As [`early_passes_vertex_texture`](Self::early_passes_vertex_texture), passes with a
-    /// visibility result buffer, whose results are copied after them.
-    early_passes_visibility: u64 = EarlyPassesVisibility,
     /// As [`early_passes_vertex_texture`](Self::early_passes_vertex_texture), passes whose first
     /// draw needs no such wait, of a state that began an earlier pass that came to a draw that did.
     early_passes_remembered: u64 = EarlyPassesRemembered,
@@ -4017,23 +4091,21 @@ pub struct LenMakes {
     pub bytes: u64,
 }
 
-/// A thread's slot in [`Gauges::threads`], given back as it drops.
+/// A thread's slot in [`Gauges::threads`], where it holds one, given back as it drops.
 pub(crate) struct ThreadSlot {
-    atomics: Arc<Atomics>,
-    slot: Option<usize>,
+    counters: Counters,
+    id: u64,
 }
 
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
-        if let Some(slot) = self.slot {
-            self.atomics.threads[slot].store(0, Relaxed);
-        }
+        self.counters.slot_of(self.id, 0);
     }
 }
 
 /// The calling thread's id as the OS numbers it: Linux's `gettid`, the Apple platforms'
 /// `pthread_threadid_np`, Windows' `GetCurrentThreadId`; 0 on any other.
-fn os_thread_id() -> u64 {
+pub(crate) fn os_thread_id() -> u64 {
     #[cfg(target_os = "linux")]
     {
         // SAFETY: `gettid` takes no argument and cannot fail.
@@ -4063,8 +4135,9 @@ counted! {
     Gauges, Gauge, GAUGES;
 
     /// The OS id of each thread the device runs (its reaper, block-maker, submit, completion and
-    /// host threads, and its cache directory's removal thread while one runs), in no order, 0 in a
-    /// slot no thread holds; all 0 on an OS whose thread ids the runtime does not read. The
+    /// host threads, its cache directory's removal thread while one runs, and as many of the threads
+    /// started for handlers that stay as there are slots left, one without a slot taking that of the
+    /// next to end), in no order, 0 in a slot no thread holds; all 0 on an OS whose thread ids the runtime does not read. The
     /// harness tells the runtime's own threads from the driver's by them.
     threads: [u64; THREADS],
     /// 1 while a handle of the device is out, the consumer's or one a handler or a listener
@@ -4178,6 +4251,9 @@ counted! {
     ring_blocks: u64 = RingBlocks,
     /// Events and shared events (timeline semaphores).
     events: u64 = Events,
+    /// The threads that run the device's handlers and listeners: two, and one more for each of them
+    /// that stays inside a handler while others run, at most 64 in all. Metal has no counterpart.
+    completion_threads: u64 = CompletionThreads,
     /// `VkSampler`s the runtime holds: the default samplers of the sampler arrays, and the
     /// sampler states' device samplers, one for each create info. They count against the
     /// device's `maxSamplerAllocationCount`.
@@ -4267,8 +4343,10 @@ counted! {
     /// The bytes of the shadows' memory.
     shadow_bytes: u64 = ShadowBytes,
     /// Resolve images: one for each texture in place over a buffer whose linear image takes no
-    /// attachment usage that a pass resolved into, made at the first such pass and freed with
-    /// the texture ([`Metrics::resolve_copies`]).
+    /// attachment usage that a pass resolved into, and one for each level of a depth or stencil
+    /// texture made without `RenderTarget` usage that a pass of one layer resolved into, with one
+    /// more for each that a layered pass did, of all the texture's slices. Each is made at the
+    /// first such pass and freed with the texture ([`Metrics::resolve_copies`]).
     resolve_images: u64 = ResolveImages,
     /// The bytes of the resolve images' memory.
     resolve_image_bytes: u64 = ResolveImageBytes,
@@ -4521,6 +4599,11 @@ counted! {
     /// (`PipelineInterface::handle_float_images`) runs the content lowered under
     /// `LoweringInputs::xr_srgb_handles`.
     () => XrSrgbTextures,
+    /// The textures of an `_sRGB` two-plane format that shaders may read through an index of
+    /// their own, read inside the crate alone: while any lives, a draw or dispatch of a stage that
+    /// reaches a `float` colour texture through a handle runs the content lowered under
+    /// `LoweringInputs::two_plane_srgb` too.
+    () => SrgbPlaneTextures,
     /// The textures and views whose codes a function maps to Metal's values only in a content
     /// with the map of extended-range textures (`TextureInner::holds_codes`), read inside the
     /// crate alone: while any lives, a draw or dispatch of a stage that reaches a `float`

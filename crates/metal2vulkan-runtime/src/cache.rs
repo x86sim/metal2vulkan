@@ -33,8 +33,8 @@
 //!
 //! **The files of the store.** A lowering's bytes are the translator's self-checking encoding
 //! (`CompiledFunction::to_bytes`), and bytes that do not decode for the key are a miss. A
-//! partial-threadgroups variant the translator refused is kept as a marker of why (the vote word,
-//! the structure the refusal names, or another refusal), and so is the translator's answer that a
+//! partial-threadgroups variant the translator refused is kept as a marker of why (the structure
+//! the refusal names, or another refusal), and so is the translator's answer that a
 //! kernel observes its threadgroup partition, under its variant's key, until that variant's
 //! lowering replaces it. A render content's record ([`record_bytes`], [`RECORD_LEN`] bytes) names
 //! each of its functions' lowerings and, on a device without the attachment feedback loop,
@@ -157,21 +157,14 @@ pub(crate) const NAMES_KEPT: usize = 1 << 16;
 /// store of [`DEFAULT_CAP`] holds at 32 KB a file. Past it a file stays as it is until a later
 /// lookup of it.
 pub(crate) const LEFT_KEPT: usize = 1 << 12;
-/// What a translation file holds where the translator refused the lowering, but for the vote word
-/// ([`REFUSED_VOTE`]) or a structure of the kernel's ([`REFUSALS`]): bytes no lowering encodes
-/// to, and that a file cut short is not.
+/// What a translation file holds where the translator refused the lowering, but for a structure of
+/// the kernel's ([`REFUSALS`]): bytes no lowering encodes to, and that a file cut short is not.
 const REFUSED: &[u8] = b"m2v-refused";
 /// Each refusal of a partial-threadgroups variant the cache directory keeps
-/// ([`VariantRefusal`]), with the marker its translation file holds: the vote word's
-/// ([`REFUSED_VOTE`]), one for each structure of the kernel's the translator names, and any
+/// ([`VariantRefusal`]), with the marker its translation file holds: one for each structure of the kernel's the translator names, and any
 /// other refusal's ([`REFUSED`]). The markers are bytes no lowering encodes to, no two alike nor
 /// [`OBSERVES`], and none a file cut short.
-pub(crate) const REFUSALS: [(VariantRefusal, &[u8]); 5] = [
-    (VariantRefusal::VoteWord, REFUSED_VOTE),
-    (
-        VariantRefusal::Structure(PartialThreadgroupsCause::ComputeDerivatives),
-        b"m2v-refused-derivatives",
-    ),
+pub(crate) const REFUSALS: [(VariantRefusal, &[u8]); 3] = [
     (
         VariantRefusal::Structure(PartialThreadgroupsCause::OtherForm),
         b"m2v-refused-form",
@@ -182,10 +175,6 @@ pub(crate) const REFUSALS: [(VariantRefusal, &[u8]); 5] = [
     ),
     (VariantRefusal::Translator, REFUSED),
 ];
-/// What a partial-threadgroups variant's translation file holds where the translator refused it
-/// for its predicated walk's vote word ([`VariantRefusal::VoteWord`]): bytes no lowering encodes
-/// to, nor [`REFUSED`] or [`OBSERVES`], and that a file cut short is not.
-pub(crate) const REFUSED_VOTE: &[u8] = b"m2v-refused-vote";
 /// What a partial-threadgroups variant's translation file holds where the translator answered
 /// that the kernel observes its threadgroup partition, until the variant is lowered over it:
 /// bytes no lowering encodes to, nor another marker, and that a file cut short is
@@ -496,7 +485,7 @@ impl Store {
             return false;
         };
         let new = self.generation(young).join(NEW);
-        let write = |path: &Path| write_through(&new, path, &[bytes]);
+        let write = |path: &Path| write_through(&new, path, &[bytes], None);
         if self.place(young, file, write).is_ok() {
             return true;
         }
@@ -1168,12 +1157,29 @@ pub(crate) fn is_stale_temp(rest: &str, written: SystemTime) -> bool {
 
 /// [`write_through`] a temporary file beside `path`.
 pub(crate) fn write_whole(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
-    write_through(path.parent().unwrap_or(Path::new("")), path, parts)
+    write_through(path.parent().unwrap_or(Path::new("")), path, parts, None)
+}
+
+/// As [`write_whole`], with `modified` as the file's modification time from the moment it has its
+/// name.
+pub(crate) fn write_whole_as_of(
+    path: &Path,
+    parts: &[&[u8]],
+    modified: SystemTime,
+) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    write_through(dir, path, parts, Some(modified))
 }
 
 /// Writes `parts`, one after another, to `path` through a temporary file in `dir`, named for
-/// `path`, this process and this write, then renamed over it.
-fn write_through(dir: &Path, path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+/// `path`, this process and this write, given the modification time `modified` where there is
+/// one, then renamed over it.
+fn write_through(
+    dir: &Path,
+    path: &Path,
+    parts: &[&[u8]],
+    modified: Option<SystemTime>,
+) -> io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut temp = path.file_name().unwrap_or_default().to_owned();
     temp.push(format!(
@@ -1185,7 +1191,8 @@ fn write_through(dir: &Path, path: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let written = File::create(&temp).and_then(|mut file| {
         #[cfg(test)]
         MADE_IN.with_borrow_mut(|made| made.push(dir.to_owned()));
-        parts.iter().try_for_each(|part| file.write_all(part))
+        parts.iter().try_for_each(|part| file.write_all(part))?;
+        modified.map_or(Ok(()), |time| file.set_modified(time))
     });
     match written.and_then(|()| fs::rename(&temp, path)) {
         Ok(()) => Ok(()),

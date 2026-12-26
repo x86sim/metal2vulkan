@@ -767,7 +767,7 @@ MTLBinaryArchive.h	MTLBinaryArchive	method	serializeToURL:error:		O			the consum
 MTLBinaryArchive.h	MTLBinaryArchive	method	addFunctionWithDescriptor:library:error:		M			one function in a binary archive	S	archive
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	protocol	MTLBlitCommandEncoder		I	runtime	BlitCommandEncoder			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	synchronizeResource:	yes	I	runtime	BlitCommandEncoder::synchronize_resource			
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	synchronizeTexture:slice:level:	yes	M			one slice and level of `BlitCommandEncoder::synchronize_resource`	S	encoder-calls
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	synchronizeTexture:slice:level:	yes	I	runtime	BlitCommandEncoder::synchronize_texture			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:		I	runtime	BlitCommandEncoder::copy_from_texture			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:		I	runtime	BlitCommandEncoder::copy_from_buffer			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:		I	runtime	BlitCommandEncoder::copy_from_buffer_with_options	but for `MTLBlitOptionRowLinearPVRTC`		
@@ -782,10 +782,10 @@ MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	updateFence:		I	runtime	Bli
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	waitForFence:		I	runtime	BlitCommandEncoder::wait_for_fence			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	getTextureAccessCounters:region:mipLevel:slice:resetCounters:countersBuffer:countersBufferOffset:	yes	M			not scheduled: Metal's counts are its texture hardware's units, nondeterministic, and differ between an M3 Max and an M4, so no exact answer exists	L	access-counters
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	resetTextureAccessCounters:region:mipLevel:slice:	yes	M			as `getTextureAccessCounters:...`	L	access-counters
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForGPUAccess:		M			an encoder call metal2vulkan-runtime does not build	S	encoder-calls
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForGPUAccess:slice:level:		M			an encoder call metal2vulkan-runtime does not build	S	encoder-calls
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForCPUAccess:		M			an encoder call metal2vulkan-runtime does not build	S	encoder-calls
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForCPUAccess:slice:level:		M			an encoder call metal2vulkan-runtime does not build	S	encoder-calls
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForGPUAccess:		I	runtime	BlitCommandEncoder::optimize_contents_for_gpu_access			
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForGPUAccess:slice:level:		I	runtime	BlitCommandEncoder::optimize_contents_for_gpu_access_of_level			
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForCPUAccess:		I	runtime	BlitCommandEncoder::optimize_contents_for_cpu_access			
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForCPUAccess:slice:level:		I	runtime	BlitCommandEncoder::optimize_contents_for_cpu_access_of_level			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	resetCommandsInBuffer:withRange:		I	runtime	BlitCommandEncoder::reset_commands_in_buffer			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:		I	runtime	BlitCommandEncoder::copy_indirect_command_buffer			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeIndirectCommandBuffer:withRange:		I	runtime	BlitCommandEncoder::optimize_indirect_command_buffer	records nothing		
@@ -997,7 +997,7 @@ MTLComputePipeline.h	MTLComputePipelineState	method	imageblockMemoryLengthForDim
 MTLComputePipeline.h	MTLComputePipelineState	property	supportIndirectCommandBuffers		I	runtime	ComputePipelineState::support_indirect_command_buffers			
 MTLComputePipeline.h	MTLComputePipelineState	property	gpuResourceID		M			a query or call metal2vulkan-runtime does not answer	S	queries
 MTLComputePipeline.h	MTLComputePipelineState	method	functionHandleWithFunction:		I	runtime	ComputePipelineState::function_handle			
-MTLComputePipeline.h	MTLComputePipelineState	method	newComputePipelineStateWithAdditionalBinaryFunctions:error:		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
+MTLComputePipeline.h	MTLComputePipelineState	method	newComputePipelineStateWithAdditionalBinaryFunctions:error:		I	runtime	ComputePipelineState::new_compute_pipeline_state_with_additional_binary_functions			
 MTLComputePipeline.h	MTLComputePipelineState	method	newVisibleFunctionTableWithDescriptor:		I	runtime	ComputePipelineState::new_visible_function_table			
 MTLComputePipeline.h	MTLComputePipelineState	method	newIntersectionFunctionTableWithDescriptor:		O			ray tracing		
 MTLComputePipeline.h	MTLComputePipelineState	property	shaderValidation		M			shader validation (not scheduled)	L	shadervalidation
@@ -1679,7 +1679,7 @@ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	executeCommandsInBuffer
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	memoryBarrierWithScope:afterStages:beforeStages:		I	runtime	RenderCommandEncoder::memory_barrier	one global memory barrier		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	memoryBarrierWithResources:count:afterStages:beforeStages:		I	runtime	RenderCommandEncoder::memory_barrier	one global memory barrier		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	sampleCountersInBuffer:atSampleIndex:withBarrier:		M			counter sample buffers	M	counters
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setColorAttachmentMap:		M			color attachment mapping	M	colormap
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setColorAttachmentMap:		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
 MTLRenderPass.h	MTLRenderPassAttachmentDescriptor	class	MTLRenderPassAttachmentDescriptor		I	runtime	RenderPassColorAttachmentDescriptor			
 MTLRenderPass.h	MTLRenderPassAttachmentDescriptor	property	texture		I	runtime	RenderPassColorAttachmentDescriptor.texture			
 MTLRenderPass.h	MTLRenderPassAttachmentDescriptor	property	level		I	runtime	RenderPassColorAttachmentDescriptor.level			
@@ -1731,7 +1731,7 @@ MTLRenderPass.h	MTLRenderPassDescriptor	method	getSamplePositions:count:		I	runt
 MTLRenderPass.h	MTLRenderPassDescriptor	property	rasterizationRateMap		M			rasterization rate maps	L	render-pass
 MTLRenderPass.h	MTLRenderPassDescriptor	property	sampleBufferAttachments		M			counter sample buffers	M	counters
 MTLRenderPass.h	MTLRenderPassDescriptor	property	visibilityResultType		I	runtime	RenderPassDescriptor.visibility_result_type			
-MTLRenderPass.h	MTLRenderPassDescriptor	property	supportColorAttachmentMapping		M			color attachment mapping	M	colormap
+MTLRenderPass.h	MTLRenderPassDescriptor	property	supportColorAttachmentMapping		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
 MTLRenderPass.h		function	MTLClearColorMake		I	runtime	ClearColor::new			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	class	MTLRenderPipelineColorAttachmentDescriptor		I	translator	ColorAttachmentDescriptor			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	pixelFormat		I	translator	ColorAttachmentDescriptor.pixel_format			
@@ -1743,10 +1743,10 @@ MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	sourceAl
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	destinationAlphaBlendFactor		I	translator	ColorAttachmentDescriptor.destination_alpha_blend_factor			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	alphaBlendOperation		I	translator	ColorAttachmentDescriptor.alpha_blend_operation			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	writeMask		I	translator	ColorAttachmentDescriptor.write_mask			
-MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	class	MTLLogicalToPhysicalColorAttachmentMap		M			color attachment mapping	M	colormap
-MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	setPhysicalIndex:forLogicalIndex:		M			color attachment mapping	M	colormap
-MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	getPhysicalIndexForLogicalIndex:		M			color attachment mapping	M	colormap
-MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	reset		M			color attachment mapping	M	colormap
+MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	class	MTLLogicalToPhysicalColorAttachmentMap		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
+MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	setPhysicalIndex:forLogicalIndex:		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
+MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	getPhysicalIndexForLogicalIndex:		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
+MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	reset		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
 MTLRenderPipeline.h	MTLRenderPipelineReflection	class	MTLRenderPipelineReflection		I	translator	RenderPipelineReflection			
 MTLRenderPipeline.h	MTLRenderPipelineReflection	property	vertexBindings		I	translator	RenderPipelineReflection::vertex_bindings			
 MTLRenderPipeline.h	MTLRenderPipelineReflection	property	fragmentBindings		I	translator	RenderPipelineReflection::fragment_bindings			
@@ -1792,10 +1792,10 @@ MTLRenderPipeline.h	MTLRenderPipelineDescriptor	property	maxVertexCallStackDepth
 MTLRenderPipeline.h	MTLRenderPipelineDescriptor	property	maxFragmentCallStackDepth		I	translator	RenderPipelineDescriptor.max_fragment_call_stack_depth			
 MTLRenderPipeline.h	MTLRenderPipelineDescriptor	method	reset		I	translator	RenderPipelineDescriptor::new	a plain value: assign a new one		
 MTLRenderPipeline.h	MTLRenderPipelineDescriptor	property	shaderValidation		M			shader validation (not scheduled)	L	shadervalidation
-MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	class	MTLRenderPipelineFunctionsDescriptor		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
-MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	vertexAdditionalBinaryFunctions		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
-MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	fragmentAdditionalBinaryFunctions		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
-MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	tileAdditionalBinaryFunctions		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
+MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	class	MTLRenderPipelineFunctionsDescriptor		I	runtime	RenderPipelineFunctionsDescriptor			
+MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	vertexAdditionalBinaryFunctions		I	runtime	RenderPipelineFunctionsDescriptor.vertex_additional_binary_functions			
+MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	fragmentAdditionalBinaryFunctions		I	runtime	RenderPipelineFunctionsDescriptor.fragment_additional_binary_functions			
+MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	tileAdditionalBinaryFunctions		I	runtime	RenderPipelineFunctionsDescriptor.tile_additional_binary_functions			
 MTLRenderPipeline.h	MTLRenderPipelineState	protocol	MTLRenderPipelineState		I	runtime	RenderPipelineState			
 MTLRenderPipeline.h	MTLRenderPipelineState	property	label		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
 MTLRenderPipeline.h	MTLRenderPipelineState	property	device		M			a query or call metal2vulkan-runtime does not answer	S	queries
@@ -1818,7 +1818,7 @@ MTLRenderPipeline.h	MTLRenderPipelineState	property	gpuResourceID		M			a query o
 MTLRenderPipeline.h	MTLRenderPipelineState	method	functionHandleWithFunction:stage:		I	runtime	RenderPipelineState::function_handle			
 MTLRenderPipeline.h	MTLRenderPipelineState	method	newVisibleFunctionTableWithDescriptor:stage:		I	runtime	RenderPipelineState::new_visible_function_table			
 MTLRenderPipeline.h	MTLRenderPipelineState	method	newIntersectionFunctionTableWithDescriptor:stage:		O			ray tracing		
-MTLRenderPipeline.h	MTLRenderPipelineState	method	newRenderPipelineStateWithAdditionalBinaryFunctions:error:		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
+MTLRenderPipeline.h	MTLRenderPipelineState	method	newRenderPipelineStateWithAdditionalBinaryFunctions:error:		I	runtime	RenderPipelineState::new_render_pipeline_state_with_additional_binary_functions			
 MTLRenderPipeline.h	MTLRenderPipelineState	property	shaderValidation		M			shader validation (not scheduled)	L	shadervalidation
 MTLRenderPipeline.h	MTLRenderPipelineState	property	requiredThreadsPerTileThreadgroup		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
 MTLRenderPipeline.h	MTLRenderPipelineState	property	requiredThreadsPerObjectThreadgroup		I	runtime	RenderPipelineState::required_threads_per_object_threadgroup			

@@ -59,14 +59,15 @@ use crate::command::{Building, CommandBuffer};
 use crate::command_records::CommandRecords;
 use crate::command_states::CommandStates;
 use crate::copy_out;
-use crate::counters::{home_moves, Metric};
+use crate::counters::{home_moves, Metric, Site};
 use crate::device::Core;
 use crate::encoder::{recording, Resource};
-use crate::error::{ChromaPairsGap, Error, Gap, Limit, Refusal, TextureBytesCause, TwoPlaneGap};
+use crate::error::{Error, Gap, Limit, Refusal, TextureBytesCause, TwoPlaneGap};
 use crate::fence::Fence;
 use crate::floor::DriverBug;
 use crate::hazard::Access;
 use crate::indirect::{command_copy, reset_regions, IndirectCommandBuffer};
+use crate::memory::{Block, MemoryClass};
 use crate::over::{Reached, Sides, Through};
 use crate::pipeline::PUSH_STAGES;
 use crate::pixel_format_info::pixel_format_info;
@@ -337,11 +338,15 @@ impl BlitCommandEncoder {
     /// is whole blocks or reaches the level's edge on both sides, and whole blocks may end past
     /// the edge inside the level's last block (the one 4 x 4 block of a level of 4 x 2 texels):
     /// plain Metal copies that block whole, and the command's extent stops at the edge, both
-    /// sides' at the same one (where they stop at different ones, [`Gap::TextureCopy`]). A format
+    /// sides' at the same one. Where they stop at different ones no one command copies the blocks,
+    /// and they go through memory of the runtime's own, by one `vkCmdCopyImageToBuffer` and one
+    /// `vkCmdCopyBufferToImage`, counted in
+    /// [`Metrics::aside_copies`](crate::Metrics::aside_copies). A format
     /// of depth and stencil both copies its pixels whole, as Metal's copy takes no plane option: each region of the
     /// command names both aspects. A 3D texture's region one image
     /// deep copies into or out of
-    /// a 2D slice. A size of 0 on an axis one of the textures lacks (depth on any but a 3D
+    /// a 2D slice, and a 1D texture's row into or out of a row of any other, on a device with
+    /// `maintenance5` ([`Gap::TextureCopy`] on one without). A size of 0 on an axis one of the textures lacks (depth on any but a 3D
     /// texture, height on a 1D one) copies one texel there, and a size of 0 on another axis copies
     /// nothing, as plain Metal does where its validation stops the call. Within one level and
     /// slice of one image (the texture into itself, or a texture and its view), regions apart
@@ -425,14 +430,106 @@ impl BlitCommandEncoder {
             let pixel_format = sides.0.descriptor.pixel_format;
             return Err(Error::Unsupported(Gap::OverlappingCopy { pixel_format }));
         }
+        self.crosses(&copy, sides.0.descriptor.pixel_format)?;
         // Within one texture the copy reads what it holds, so it owes its copy in.
         let into = match same {
             true => Reached::Texture(destination.object()),
             false => destination.copied_into(&copy.to, copy.aspect),
         };
         let moves = copy.moves(source, destination);
+        if let Some(unit) = sides.0.unit.filter(|_| copy.from.size != copy.to.size) {
+            return self.copy_through_a_block((source, destination), into, &copy, &moves, unit);
+        }
         let commands = copy.regions().map(|region| [region]);
         self.record_texture_copies(source, destination, into, copy.layouts(), &moves, commands)
+    }
+
+    /// Whether the device copies `copy`, of `pixel_format`, between images of its two textures'
+    /// types: one of a 1D image with an image of another type is `vkCmdCopyImage`'s only with
+    /// `maintenance5` (`VUID-vkCmdCopyImage-srcImage-07743`).
+    ///
+    /// Err: [`Gap::TextureCopy`].
+    fn crosses(&self, copy: &ImageCopy, pixel_format: PixelFormat) -> Result<(), Error> {
+        let maintenance = &self.core.capabilities.features.maintenance5;
+        match copy.crosses && maintenance.maintenance5 != vk::TRUE {
+            true => Err(Error::Unsupported(Gap::TextureCopy {
+                source: pixel_format,
+                destination: pixel_format,
+            })),
+            false => Ok(()),
+        }
+    }
+
+    /// Records `copy` of blocks of `unit` between two textures whose places stop at different
+    /// edges, which no one `vkCmdCopyImage` extent names: every block out of the source into a
+    /// Private block the command buffer keeps, and out of it into the destination, a barrier
+    /// between the two, between the barriers a copy between two textures has.
+    ///
+    /// Err: what taking the block returns; [`Error::Vulkan`] where the command buffer cannot
+    /// record.
+    fn copy_through_a_block(
+        &mut self,
+        (source, destination): (&Texture, &Texture),
+        into: Reached<'_>,
+        copy: &ImageCopy,
+        moves: &Moves,
+        unit: CopyUnit,
+    ) -> Result<(), Error> {
+        let blocks = blocks(&copy.from, unit);
+        let len = blocks.iter().fold(u64::from(unit.bytes), |len, &blocks| {
+            len * u64::from(blocks)
+        });
+        let memory = (self.core).take_memory(MemoryClass::Private, len, Site::PrivateTake)?;
+        let block = Arc::new(Block::new(memory, Arc::clone(&self.core)));
+        let (through, base) = block.memory.range(0);
+        let (core, building) = self.parts();
+        let command = building.touch(&[
+            (
+                Touched::Texture(source, Reached::Texture(source.object())),
+                Access::Read,
+            ),
+            (Touched::Texture(destination, into), Access::Write),
+        ])?;
+        building.copies_into(destination);
+        building.keep_block(&block);
+        building.count(Metric::AsideCopies);
+        building.count_by(Metric::AsideCopyBytes, len);
+        let region = |placed: &Placed| vk::BufferImageCopy {
+            buffer_offset: base,
+            buffer_row_length: blocks[0] * unit.block[0],
+            buffer_image_height: blocks[1] * unit.block[1],
+            image_subresource: placed.layers(copy.aspect),
+            image_offset: placed.offset(),
+            image_extent: placed.extent(),
+        };
+        let (read, write) = copy.layouts();
+        let (away, back) = (moves.away(), moves.back());
+        // SAFETY: the command buffer records outside any render pass and keeps both images and
+        // the block until it retires; each subresource is in its home layout between commands,
+        // and in its copy layout between the barriers; each side's region lies in its image and
+        // reaches the edge where it holds no whole block, and its blocks fill the block of memory;
+        // the two copies have a barrier between them.
+        unsafe {
+            building.order(command, away, Metric::BlitBarriers);
+            core.device.cmd_copy_image_to_buffer(
+                command,
+                source.image(),
+                source.copy_layout(read),
+                through,
+                copy_out::regions(&unit, region(&copy.from)).as_slice(),
+            );
+            staged(core, building, command);
+            core.device.cmd_copy_buffer_to_image(
+                command,
+                through,
+                destination.image(),
+                destination.copy_layout(write),
+                &[region(&copy.to)],
+            );
+            close(core, building, command, back, destination.memory_alone());
+        }
+        building.count_by(Metric::HomeMoves, home_moves(away) + home_moves(back));
+        Ok(())
     }
 
     /// Records `commands`, each the regions of one `vkCmdCopyImage` from `source` to
@@ -455,21 +552,7 @@ impl BlitCommandEncoder {
         commands: impl Iterator<Item = impl AsRef<[vk::ImageCopy]>>,
     ) -> Result<(), Error> {
         let (core, building) = self.parts();
-        let TextureDescriptor {
-            pixel_format,
-            sample_count,
-            ..
-        } = *source.descriptor();
-        let stencil = || {
-            (formats::aspects(pixel_format).map(vk::ImageAspectFlags::from))
-                .is_some_and(|aspects| aspects.contains(vk::ImageAspectFlags::STENCIL))
-        };
-        if sample_count > 1 && core.has_bug(DriverBug::MultisampleStencilCopy) && stencil() {
-            return Err(Error::Unsupported(Gap::TextureCopy {
-                source: pixel_format,
-                destination: pixel_format,
-            }));
-        }
+        stencil_copies(core, source.descriptor())?;
         let command = building.touch(&[
             (
                 Touched::Texture(source, Reached::Texture(source.object())),
@@ -477,6 +560,7 @@ impl BlitCommandEncoder {
             ),
             (Touched::Texture(destination, into), Access::Write),
         ])?;
+        building.copies_into(destination);
         let (away, back) = (moves.away(), moves.back());
         let device = &core.device;
         let (named_read, named_write) = (source.copy_layout(read), destination.copy_layout(write));
@@ -613,6 +697,7 @@ impl BlitCommandEncoder {
         let Some(first) = copies.first() else {
             return Ok(());
         };
+        self.crosses(first, sides.0.descriptor.pixel_format)?;
         // Two textures of one heap's bytes meet at every level.
         if first.slabs.is_none() {
             let pixel_format = sides.0.descriptor.pixel_format;
@@ -811,7 +896,10 @@ impl BlitCommandEncoder {
     /// undefined, copies as [`copy_from_texture`](Self::copy_from_texture) copies two textures over
     /// one buffer whose bytes meet: in slabs, or rows one at a time, as from the source before the
     /// copy; the region on its own texels copies nothing. Into a 32-bit float depth it carries
-    /// [`Texture::FLOAT_DEPTH_UPLOAD_NOTE`]. A texture buffer's texels are its buffer's bytes
+    /// [`Texture::FLOAT_DEPTH_UPLOAD_NOTE`]. The part of a region that lies in the buffer where no
+    /// Vulkan copy command reaches it, which Metal copies as any other, goes through memory of the
+    /// runtime's own, counted in [`Metrics::aside_copies`](crate::Metrics::aside_copies). A texture
+    /// buffer's texels are its buffer's bytes
     /// ([`Buffer::new_texture`]): a copy into one, checked as any texture's copy is, is the
     /// region's bytes copied into that buffer as
     /// [`copy_from_buffer_to_buffer`](Self::copy_from_buffer_to_buffer) copies them, refused as
@@ -824,8 +912,7 @@ impl BlitCommandEncoder {
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer or texture;
     /// [`Refusal::TextureRegion`]; [`Refusal::BufferCopyLayout`] for a layout Metal's validation
-    /// stops; [`Gap::BufferCopyAlignment`] for one no copy command in the floor addresses;
-    /// [`Gap::TextureBytes`]; [`Gap::OverlappingCopy`], counted, for rows of a texture in place
+    /// stops; [`Gap::TextureBytes`]; [`Gap::OverlappingCopy`], counted, for rows of a texture in place
     /// that meet the region's where neither a cut along one axis nor rows one at a time order
     /// them; [`Refusal::AliasingCopy`] for a texture placed in a heap whose memory meets the
     /// region's bytes, as Metal's validation stops a copy between a buffer and a texture that
@@ -867,8 +954,8 @@ impl BlitCommandEncoder {
     ///
     /// Err: as [`copy_from_buffer`](Self::copy_from_buffer)'s; [`Gap::TextureBytes`] for a plane
     /// option of a depth or stencil format without its aspect, for `None` of a format of depth and stencil both,
-    /// and of a multisample texture for a colour held in two planes, a 24-bit depth, and a depth or
-    /// stencil made without `RenderTarget` usage (its [`TextureBytesCause`]); for a colour's texture between, what
+    /// and of a multisample texture for a colour held in two planes and a 24-bit depth (its
+    /// [`TextureBytesCause`]); for a texture between, what
     /// [`Device::new_texture_for_views`](crate::Device::new_texture_for_views) refuses of it;
     /// [`Error::Translation`] or [`Error::Vulkan`] where the runtime's own draw cannot be made.
     pub fn copy_from_buffer_with_options(
@@ -925,11 +1012,9 @@ impl BlitCommandEncoder {
     /// depth as the code nearest its value, a 32-bit float depth as its four bytes, counted in
     /// [`Metrics::sample_copies`](crate::Metrics::sample_copies).
     ///
-    /// Err: as [`copy_from_buffer_with_options`](Self::copy_from_buffer_with_options)'s, but of a
-    /// multisample texture [`Gap::TextureBytes`] for a depth or stencil made without `ShaderRead`
-    /// usage, which has no element, or a colour the device has no element for
-    /// ([`TextureBytesCause::MultisampleUnread`]), where a copy in refuses a depth or stencil made
-    /// without `RenderTarget` usage and a 32-bit float depth.
+    /// Err: as [`copy_from_buffer_with_options`](Self::copy_from_buffer_with_options)'s, and of a
+    /// multisample texture whose samples the device has no element for
+    /// ([`TextureBytesCause::MultisampleUnread`]).
     pub fn copy_from_texture_to_buffer_with_options(
         &mut self,
         source: &Texture,
@@ -1187,7 +1272,17 @@ impl BlitCommandEncoder {
             let pixel_format = side.descriptor.pixel_format;
             return Err(Error::Unsupported(Gap::OverlappingCopy { pixel_format }));
         }
-        self.record_buffer_copies(texture, buffer, &[copy], into_image)
+        // What no copy command reaches where it lies in the buffer goes through a block of the
+        // runtime's own, which the command buffer keeps.
+        let aside = match copy.asides.len {
+            0 => None,
+            len => {
+                let core = &self.core;
+                let memory = core.take_memory(MemoryClass::Private, len, Site::PrivateTake)?;
+                Some(Arc::new(Block::new(memory, Arc::clone(core))))
+            }
+        };
+        self.record_buffer_copy(texture, buffer, &copy, aside.as_ref(), into_image)
     }
 
     /// [`copy_from_texture`](Self::copy_from_texture) between two ASTC textures whose blocks lie
@@ -1321,24 +1416,29 @@ impl BlitCommandEncoder {
         Ok(())
     }
 
-    /// Records `copies` between `texture` and `buffer`, checked, between two barriers: the first
-    /// after every earlier command, moving each copy's level and slice to a transfer layout; the
-    /// second moving them home, a write into the buffer visible to every later command.
-    fn record_buffer_copies(
+    /// Records `copy` between `texture` and `buffer`, checked, between two barriers: the first
+    /// after every earlier command, moving the copy's level and slice to a transfer layout; the
+    /// second moving them home, a write into the buffer visible to every later command. What goes
+    /// aside ([`Asides`]) is copied through the block `aside`, a barrier between its two copies.
+    fn record_buffer_copy(
         &mut self,
         texture: &Texture,
         buffer: &Buffer,
-        copies: &[BufferCopy],
+        copy: &BufferCopy,
+        aside: Option<&Arc<Block>>,
         into_image: bool,
     ) -> Result<(), Error> {
         let (core, building) = self.parts();
         let vk_buffer = buffer.device_range().0;
-        // One copy into the texture may write it whole; a synchronize's go into the buffer.
-        let reached = match copies {
-            [copy] if into_image => texture.copied_into(&copy.placed, copy.unit.aspect),
-            _ => Reached::Texture(texture.object()),
+        // A copy into the texture may write it whole.
+        let reached = match into_image {
+            true => texture.copied_into(&copy.placed, copy.unit.aspect),
+            false => Reached::Texture(texture.object()),
         };
         let command = building.touch(&sides((texture, reached), buffer, into_image))?;
+        if into_image {
+            building.copies_into(texture);
+        }
         let (layout, access) = match into_image {
             true => (
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1351,70 +1451,93 @@ impl BlitCommandEncoder {
         };
         // A copy into the image that writes its whole subresource moves it from undefined
         // (`TextureObject::away_into`).
-        let away_of = |copy: &BufferCopy| match into_image {
+        let away = [match into_image {
             true => texture.away_into(&copy.placed, copy.unit.aspect),
             false => texture.away(&copy.placed, layout, access),
-        };
-        // One copy, a copy call's, takes its barriers on the stack; a synchronize's of each level
-        // and slice, in lists.
-        let (away_one, back_one, away_each, back_each);
-        let (away, back): (&[_], &[_]) = match copies {
-            [copy] => {
-                away_one = [away_of(copy)];
-                back_one = [texture.back(&copy.placed, layout)];
-                (&away_one, &back_one)
-            }
-            _ => {
-                away_each = copies.iter().map(away_of).collect::<Vec<_>>();
-                back_each = (copies.iter())
-                    .map(|copy| texture.back(&copy.placed, layout))
-                    .collect::<Vec<_>>();
-                (&away_each, &back_each)
-            }
-        };
+        }];
+        let back = [texture.back(&copy.placed, layout)];
         let device = &core.device;
         let named = texture.copy_layout(layout);
-        // SAFETY: the command buffer records outside any render pass and keeps the image and the
-        // buffer until it retires; each copy's level and slice is in its home layout between
-        // commands and in `named` between the barriers; each region lies in the image and, by
-        // `buffer_copy`, in the buffer's device range, its offset aligned as the command
-        // requires, and each slab's bytes in the buffer share none with its texels.
+        let through = aside.map(|block| block.memory.range(0));
+        if let Some(block) = aside {
+            building.keep_block(block);
+            building.count(Metric::AsideCopies);
+            building.count_by(Metric::AsideCopyBytes, copy.asides.bytes);
+        }
+        let image_regions = |from: vk::Buffer, region: vk::BufferImageCopy| match into_image {
+            // SAFETY: as below.
+            true => unsafe {
+                device.cmd_copy_buffer_to_image(command, from, texture.image(), named, &[region])
+            },
+            // SAFETY: as below.
+            false => unsafe {
+                let regions = copy_out::regions(&copy.unit, region);
+                let regions = regions.as_slice();
+                device.cmd_copy_image_to_buffer(command, texture.image(), named, from, regions)
+            },
+        };
+        let rows_aside =
+            |(block, base): (vk::Buffer, u64)| {
+                let mut rows = copy.aside_rows(base).peekable();
+                let mut regions = Vec::new();
+                while rows.peek().is_some() {
+                    regions.clear();
+                    regions.extend(rows.by_ref().take(ROWS_A_COMMAND).map(
+                        |row| match into_image {
+                            true => row,
+                            false => vk::BufferCopy {
+                                src_offset: row.dst_offset,
+                                dst_offset: row.src_offset,
+                                size: row.size,
+                            },
+                        },
+                    ));
+                    let (from, to) = match into_image {
+                        true => (vk_buffer, block),
+                        false => (block, vk_buffer),
+                    };
+                    // SAFETY: as below.
+                    unsafe { device.cmd_copy_buffer(command, from, to, &regions) };
+                }
+            };
+        // SAFETY: the command buffer records outside any render pass and keeps the image, the
+        // buffer and the block until it retires; the copy's level and slice is in its home layout
+        // between commands and in `named` between the barriers; each region lies in the image and,
+        // by `buffer_copy`, in the buffer's device range or the block, its offset aligned as the
+        // command requires, each slab's bytes in the buffer share none with its texels, and the
+        // two copies of what goes aside have a barrier between them.
         unsafe {
-            building.order(command, away, Metric::BlitBarriers);
-            for copy in copies {
-                for (n, slab) in copy.slabs().enumerate() {
-                    if n > 0 {
-                        between(core, building, command);
-                    }
-                    for region in slab {
-                        match into_image {
-                            true => device.cmd_copy_buffer_to_image(
-                                command,
-                                vk_buffer,
-                                texture.image(),
-                                named,
-                                &[region],
-                            ),
-                            false => device.cmd_copy_image_to_buffer(
-                                command,
-                                texture.image(),
-                                named,
-                                vk_buffer,
-                                copy_out::regions(&copy.unit, region).as_slice(),
-                            ),
-                        }
-                    }
+            building.order(command, &away, Metric::BlitBarriers);
+            if let (Some(through), true) = (through, into_image) {
+                rows_aside(through);
+                staged(core, building, command);
+            }
+            for (n, slab) in copy.slabs().enumerate() {
+                if n > 0 {
+                    between(core, building, command);
+                }
+                for region in slab {
+                    image_regions(vk_buffer, region);
+                }
+            }
+            if let Some(through) = through {
+                for region in copy.aside_regions(through.1) {
+                    image_regions(through.0, region);
+                }
+                if !into_image {
+                    staged(core, building, command);
+                    rows_aside(through);
                 }
             }
             close(
                 core,
                 building,
                 command,
-                back,
+                &back,
                 into_image && texture.memory_alone(),
             );
         }
-        building.count_by(Metric::HomeMoves, home_moves(away) + home_moves(back));
+        building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
         Ok(())
     }
 
@@ -1878,6 +2001,84 @@ impl BlitCommandEncoder {
         Ok(())
     }
 
+    /// `synchronizeTexture:slice:level:`: [`synchronize_resource`](Self::synchronize_resource) of
+    /// one slice of one level of `texture`. A texture over a Managed buffer has one of each, so
+    /// its synchronize is the whole texture's; of a texture over no buffer, whose texels the host
+    /// reads out of its image, the call records nothing.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureRegion`] for a
+    /// slice or a level the texture lacks; [`Error::Vulkan`] where the command buffer cannot
+    /// record.
+    pub fn synchronize_texture(
+        &mut self,
+        texture: &Texture,
+        slice: u32,
+        level: u32,
+    ) -> Result<(), Error> {
+        self.holds_level(texture, slice, level)?;
+        self.synchronize_resource(Resource::Texture(texture))
+    }
+
+    /// `optimizeContentsForGPUAccess:`: a hint, which changes no texel. An image lies in the
+    /// device's own layout from its making, so the call records nothing.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture.
+    pub fn optimize_contents_for_gpu_access(&mut self, texture: &Texture) -> Result<(), Error> {
+        self.holds_level(texture, 0, 0)
+    }
+
+    /// `optimizeContentsForGPUAccess:slice:level:`:
+    /// [`optimize_contents_for_gpu_access`](Self::optimize_contents_for_gpu_access) of one slice
+    /// of one level.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureRegion`] for a
+    /// slice or a level the texture lacks.
+    pub fn optimize_contents_for_gpu_access_of_level(
+        &mut self,
+        texture: &Texture,
+        slice: u32,
+        level: u32,
+    ) -> Result<(), Error> {
+        self.holds_level(texture, slice, level)
+    }
+
+    /// `optimizeContentsForCPUAccess:`: a hint, which changes no texel. The host reads a texture
+    /// through [`Texture::get_bytes`](crate::Texture::get_bytes) and writes it through
+    /// [`Texture::replace_region`](crate::Texture::replace_region) whatever its layout, so the call
+    /// records nothing.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture.
+    pub fn optimize_contents_for_cpu_access(&mut self, texture: &Texture) -> Result<(), Error> {
+        self.holds_level(texture, 0, 0)
+    }
+
+    /// `optimizeContentsForCPUAccess:slice:level:`:
+    /// [`optimize_contents_for_cpu_access`](Self::optimize_contents_for_cpu_access) of one slice
+    /// of one level.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureRegion`] for a
+    /// slice or a level the texture lacks.
+    pub fn optimize_contents_for_cpu_access_of_level(
+        &mut self,
+        texture: &Texture,
+        slice: u32,
+        level: u32,
+    ) -> Result<(), Error> {
+        self.holds_level(texture, slice, level)
+    }
+
+    /// Err unless `texture` is this device's and has `slice` and `level`.
+    fn holds_level(&self, texture: &Texture, slice: u32, level: u32) -> Result<(), Error> {
+        if !texture.is_of(&self.core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        let d = texture.descriptor();
+        if slice >= slices(d) || level >= d.mipmap_level_count {
+            return Err(Error::Refused(Refusal::TextureRegion { level, slice }));
+        }
+        Ok(())
+    }
+
     /// A texture's synchronize: where it lies over a Managed buffer's device copy, that buffer's
     /// over the bytes its texels lie in, in place or through an image of its own that goes back to
     /// the copy first, as Metal's synchronize of a texture over a buffer is the buffer's. Of a
@@ -2126,6 +2327,26 @@ unsafe fn between(core: &Core, building: &mut Building, command: vk::CommandBuff
     building.count(Metric::BlitBarriers);
 }
 
+/// Records and counts the barrier between the two copies of what goes aside ([`Asides`]): the
+/// second reads the runtime's block the first wrote. It makes the first copies' writes available
+/// and visible to later copies' writes too, which orders the rows that go into the buffer behind the
+/// rest of the region, on no byte they share, as [`between`] says of two slabs.
+///
+/// # Safety
+///
+/// `command` is recording outside any render pass.
+unsafe fn staged(core: &Core, building: &mut Building, command: vk::CommandBuffer) {
+    let staged = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)];
+    let dependency = vk::DependencyInfo::default().memory_barriers(&staged);
+    // SAFETY: the caller's contract.
+    unsafe { core.device.cmd_pipeline_barrier2(command, &dependency) };
+    building.count(Metric::BlitBarriers);
+}
+
 /// The memory barrier that orders transfers before every later command and makes their writes visible
 /// to it.
 pub(crate) fn copied() -> vk::MemoryBarrier2<'static> {
@@ -2239,13 +2460,17 @@ impl<'a> Side<'a> {
 
 /// A copy between two textures, checked: the region in each, the aspect it copies, whether the
 /// two regions lie in one subresource of one image, which the copy takes in the general layout,
-/// and the slabs it copies in: `None` where the two share bytes that no copy command orders
-/// (`texture_copy`), which [`Gap::OverlappingCopy`] names.
+/// whether one image is 1D and the other of another type, and the slabs it copies in: `None` where
+/// the two share bytes that no copy command orders (`texture_copy`), which
+/// [`Gap::OverlappingCopy`] names. The two regions hold the same blocks; their sizes in texels
+/// differ where one stops at its level's edge inside a block and the other does not, and the copy
+/// then goes through a block of memory, which orders it whatever the regions share.
 pub(crate) struct ImageCopy {
     pub(crate) from: Placed,
     pub(crate) to: Placed,
     pub(crate) aspect: vk::ImageAspectFlags,
     pub(crate) shared: bool,
+    pub(crate) crosses: bool,
     pub(crate) slabs: Option<Slabs>,
 }
 
@@ -2598,7 +2823,8 @@ pub(crate) struct Lies {
 /// A copy between a buffer and a texture, checked: the texture's region, its copy unit, where
 /// each image of it lies in the `VkBuffer` shaders reach the buffer through, and the slabs it
 /// copies in: `None` where the buffer's bytes meet the texture's where no copy command orders
-/// them (`buffer_copy`), which [`Gap::OverlappingCopy`] names.
+/// them (`buffer_copy`), which [`Gap::OverlappingCopy`] names; and the parts of it that no copy
+/// command reaches where they lie in the buffer.
 pub(crate) struct BufferCopy {
     pub(crate) placed: Placed,
     pub(crate) unit: CopyUnit,
@@ -2606,24 +2832,151 @@ pub(crate) struct BufferCopy {
     pub(crate) offset: u64,
     /// A row's stride in texels; 0 for a region one row high.
     pub(crate) row_length: u32,
+    /// The bytes from one row to the next where the rows are read closer together than they are
+    /// long, which no region's row stride states: each row is a region of its own, at its own
+    /// offset.
+    pub(crate) close: Option<u64>,
     pub(crate) bytes_per_image: u64,
     pub(crate) slabs: Option<Slabs>,
+    pub(crate) asides: Asides,
+}
+
+/// The most rows one `vkCmdCopyBuffer` copies of what goes aside ([`Asides`]).
+const ROWS_A_COMMAND: usize = 1024;
+
+/// The part of one image of a copy's region that goes aside: the first `columns` texel blocks of
+/// each of its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Aside {
+    /// The image of the region.
+    pub(crate) image: u32,
+    pub(crate) columns: u32,
+    /// Its first byte in the runtime's block.
+    pub(crate) at: u64,
+}
+
+/// What of a copy between a buffer and a texture no copy command reaches where it lies in the
+/// buffer. Vulkan takes an image's first byte in a buffer at a multiple of its texel block's bytes
+/// (`VUID-VkCopyBufferToImageInfo2-dstImage-07975`), of 4 for a depth or stencil aspect
+/// (`VUID-VkCopyBufferToImageInfo2-dstImage-07978`, and the two of the other way), and its rows a
+/// whole number of texel blocks apart; Metal takes others. It is copied through a block of the
+/// runtime's own, row by row between the buffer and the block, and between the block and the image
+/// as any copy is.
+///
+/// A depth's or a stencil's rows reach a multiple of 4 within the first 3 texels, and Vulkan places
+/// every row from the first one's offset, so the columns from there on are copied in place, and
+/// only the columns before go aside: one of a 16-bit depth, up to 3 of a stencil. Of any other the
+/// whole image goes.
+#[derive(Debug, Default)]
+pub(crate) struct Asides {
+    /// In the order of their images.
+    pub(crate) parts: Vec<Aside>,
+    /// The bytes from one row to the next in the buffer, and the rows of blocks of an image.
+    pub(crate) stride: u64,
+    pub(crate) rows: u64,
+    /// The bytes of the block.
+    pub(crate) len: u64,
+    /// The bytes copied into the block.
+    pub(crate) bytes: u64,
+}
+
+impl Asides {
+    /// The bytes from one row to the next in the block, for rows of `row` bytes of blocks of
+    /// `bytes`.
+    fn pitch(row: u64, bytes: u64) -> u64 {
+        row.next_multiple_of(bytes.max(4))
+    }
+
+    /// Adds the first `columns` blocks, of `bytes` each, of image `image`'s rows.
+    fn push(&mut self, image: u32, columns: u32, bytes: u64) {
+        let row = u64::from(columns) * bytes;
+        let at = self.len.next_multiple_of(16);
+        self.parts.push(Aside { image, columns, at });
+        self.len = at + Asides::pitch(row, bytes) * self.rows;
+        self.bytes += row * self.rows;
+    }
 }
 
 impl BufferCopy {
+    /// Of `region`, image `image` of the copy's, what is copied in place: all but the columns that
+    /// go aside, or None where all of it does.
+    fn direct(&self, image: u32, mut region: vk::BufferImageCopy) -> Option<vk::BufferImageCopy> {
+        let parts = &self.asides.parts;
+        let Ok(at) = parts.binary_search_by_key(&image, |part| part.image) else {
+            return Some(region);
+        };
+        let columns = parts[at].columns;
+        let texels = columns * self.unit.block[0];
+        let width = region.image_extent.width.checked_sub(texels);
+        region.image_extent.width = width.filter(|&width| width > 0)?;
+        region.image_offset.x += texels as i32;
+        region.buffer_offset += u64::from(columns) * u64::from(self.unit.bytes);
+        Some(region)
+    }
+
+    /// The regions of the copies between the image and the block, whose first byte is `base` of
+    /// its `VkBuffer`.
+    pub(crate) fn aside_regions(
+        &self,
+        base: u64,
+    ) -> impl Iterator<Item = vk::BufferImageCopy> + '_ {
+        let (placed, unit) = (self.placed, self.unit);
+        let bytes = u64::from(unit.bytes);
+        self.asides.parts.iter().map(move |part| {
+            let pitch = Asides::pitch(u64::from(part.columns) * bytes, bytes);
+            let [x, y, z] = placed.origin;
+            let [width, height, _] = placed.size;
+            vk::BufferImageCopy {
+                buffer_offset: base + part.at,
+                buffer_row_length: (pitch / bytes) as u32 * unit.block[0],
+                buffer_image_height: 0,
+                image_subresource: placed.layers(unit.aspect),
+                image_offset: vk::Offset3D {
+                    x: x as i32,
+                    y: y as i32,
+                    z: (z + part.image) as i32,
+                },
+                image_extent: vk::Extent3D {
+                    width: width.min(part.columns * unit.block[0]),
+                    height,
+                    depth: 1,
+                },
+            }
+        })
+    }
+
+    /// The rows that go aside, from the buffer into the block, whose first byte is `base` of its
+    /// `VkBuffer`; an image's rows as one where they follow one another in both.
+    pub(crate) fn aside_rows(&self, base: u64) -> impl Iterator<Item = vk::BufferCopy> + '_ {
+        let bytes = u64::from(self.unit.bytes);
+        let Asides { stride, rows, .. } = self.asides;
+        self.asides.parts.iter().flat_map(move |part| {
+            let row = u64::from(part.columns) * bytes;
+            let pitch = Asides::pitch(row, bytes);
+            let (runs, size) = match stride == row && pitch == row {
+                true => (1, rows * row),
+                false => (rows, row),
+            };
+            let from = self.offset + u64::from(part.image) * self.bytes_per_image;
+            (0..runs).map(move |n| vk::BufferCopy {
+                src_offset: from + n * stride,
+                dst_offset: base + part.at + n * pitch,
+                size,
+            })
+        })
+    }
+
     /// Its copy commands' regions, slab by slab in the order the slabs run: one region an image
-    /// of the slab, each with its own offset (a stride of images that is no whole number of rows
-    /// needs no row count). A slab's bytes start as far on as its first texel: whole texels across,
-    /// rows down, as a texture in place over the buffer, of one texel an element, is cut.
+    /// of the slab, or a row of it where the rows are close ([`close`](Self::close)), each with its
+    /// own offset (a stride of images that is no whole number of rows needs no row count). A slab's bytes start as far on as its first texel: whole texels across,
+    /// rows down, as a texture in place over the buffer, of one texel an element, is cut. What goes
+    /// aside is left out ([`Asides`]).
     pub(crate) fn slabs(
         &self,
     ) -> impl Iterator<Item = impl Iterator<Item = vk::BufferImageCopy> + '_> + '_ {
         let texel = u64::from(self.unit.bytes);
-        let step = [
-            texel,
-            u64::from(self.row_length) * texel,
-            self.bytes_per_image,
-        ];
+        let stride = (self.close).unwrap_or(u64::from(self.row_length) * texel);
+        let step = [texel, stride, self.bytes_per_image];
         self.slabs.into_iter().flat_map(move |slabs| {
             slabs.of(self.placed).map(move |(start, placed)| {
                 let offset = (start.iter().zip(step))
@@ -2632,21 +2985,33 @@ impl BufferCopy {
                     });
                 let [x, y, z] = placed.origin;
                 let [width, height, depth] = placed.size;
-                (0..depth).map(move |image| vk::BufferImageCopy {
-                    buffer_offset: offset + u64::from(image) * self.bytes_per_image,
-                    buffer_row_length: self.row_length,
-                    buffer_image_height: 0,
-                    image_subresource: placed.layers(self.unit.aspect),
-                    image_offset: vk::Offset3D {
-                        x: x as i32,
-                        y: y as i32,
-                        z: (z + image) as i32,
-                    },
-                    image_extent: vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    },
+                let block = self.unit.block[1];
+                let (runs, tall) = match self.close {
+                    Some(_) => (height.div_ceil(block), block),
+                    None => (1, height),
+                };
+                let each = (0..depth).flat_map(move |image| (0..runs).map(move |run| (image, run)));
+                each.filter_map(move |(image, run)| {
+                    let down = run * tall;
+                    let region = vk::BufferImageCopy {
+                        buffer_offset: offset
+                            + u64::from(image) * self.bytes_per_image
+                            + u64::from(run) * stride,
+                        buffer_row_length: self.row_length,
+                        buffer_image_height: 0,
+                        image_subresource: placed.layers(self.unit.aspect),
+                        image_offset: vk::Offset3D {
+                            x: x as i32,
+                            y: (y + down) as i32,
+                            z: (z + image) as i32,
+                        },
+                        image_extent: vk::Extent3D {
+                            width,
+                            height: tall.min(height - down),
+                            depth: 1,
+                        },
+                    };
+                    self.direct(start[2] + image, region)
                 })
             })
         })
@@ -2660,16 +3025,17 @@ impl BufferCopy {
 /// Metal's validation stops an offset or a row stride of a format of single texels that is no
 /// whole number of its texels, rows or images closer than the region's, and a region past the
 /// buffer's end ([`Refusal::BufferCopyLayout`]), but takes a `GBGR422` or `BGRG422` region's rows
-/// closer than the region's (the conformance case `chroma-pair-copies`, an Apple M3 Max), which
-/// is a gap ([`Gap::ChromaPairsUse`] of [`ChromaPairsGap::CloseRows`]), and an
+/// closer than the region's (the conformance cases `chroma-pair-copies-*`, an Apple M3 Max): read
+/// from the buffer, each is a region of its own ([`BufferCopy::close`]), and written into it, where
+/// they overlap in no order either API states, they go aside. It takes too an
 /// `RGB10A8_2P_XR10` layout of Metal's 2-byte texels that its 4-byte color words do not fill
 /// ([`Gap::TwoPlaneUse`] of [`TwoPlaneGap::TexelPitch`]). A copy command in the
 /// floor further takes an offset of whole texel blocks, a multiple of 4 for a depth or stencil
-/// aspect, for each image, and a row stride of whole blocks ([`Gap::BufferCopyAlignment`]).
+/// aspect, for each image, and a row stride of whole blocks: what lies elsewhere goes aside
+/// ([`Asides`]).
 ///
 /// Err: [`Gap::TextureBytes`]; [`Refusal::TextureRegion`];
-/// [`Refusal::BufferCopyLayout`]; [`Gap::ChromaPairsUse`]; [`Gap::TwoPlaneUse`];
-/// [`Gap::BufferCopyAlignment`]; [`Refusal::AliasingCopy`].
+/// [`Refusal::BufferCopyLayout`]; [`Gap::TwoPlaneUse`]; [`Refusal::AliasingCopy`].
 pub(crate) fn buffer_copy(
     texture: &Side<'_>,
     at: TexturePlace,
@@ -2751,12 +3117,14 @@ pub(crate) fn buffer_copy(
     if single && !whole(bytes) {
         return Err(texel_pitch());
     }
-    let pairs = matches!(pixel_format, PixelFormat::GBGR422 | PixelFormat::BGRG422);
+    let close = rows > 1
+        && (1..row).contains(&bytes_per_row)
+        && matches!(pixel_format, PixelFormat::GBGR422 | PixelFormat::BGRG422);
     // The bytes the region's rows and images reach from `offset` where a row is `row` bytes long.
     let span_of = |row: u64| -> Result<Option<u64>, Error> {
         let image_span = match rows {
             1 => Some(row),
-            _ if bytes_per_row < row => return Err(refused()),
+            _ if bytes_per_row < row && !close => return Err(refused()),
             _ => (rows - 1)
                 .checked_mul(bytes_per_row)
                 .and_then(|span| span.checked_add(row)),
@@ -2773,11 +3141,6 @@ pub(crate) fn buffer_copy(
     let fits = |span: Option<u64>| {
         span.filter(|span| span.checked_add(offset).is_some_and(|end| end <= len))
     };
-    if rows > 1 && bytes_per_row < row && pairs {
-        return Err(Error::Unsupported(Gap::ChromaPairsUse {
-            cause: ChromaPairsGap::CloseRows,
-        }));
-    }
     let span = match span_of(row) {
         Ok(span) => fits(span),
         Err(error) if pitch == bytes => return Err(error),
@@ -2796,23 +3159,37 @@ pub(crate) fn buffer_copy(
         _ => 4,
     };
     let start = base + offset;
+    // A texture in place over the buffer may share the region's bytes, which its whole copy
+    // aside reads before it writes any.
+    let over = (texture.rows).is_some_and(|rows| rows.buffer == buffer);
     let row_length = match rows {
         1 => Some(0),
+        _ if close => (into_image && !over && bytes_per_row % bytes == 0).then_some(0),
+        _ if bytes_per_row % bytes != 0 => None,
         _ => u32::try_from(bytes_per_row / bytes)
             .ok()
             .and_then(|elements| elements.checked_mul(bw)),
     };
-    let aligned = start % align == 0
-        && (rows == 1 || bytes_per_row % bytes == 0)
-        && (images == 1 || bytes_per_image % align == 0);
-    let (Some(row_length), true) = (row_length, aligned) else {
-        return Err(Error::Unsupported(Gap::BufferCopyAlignment {
-            pixel_format,
-            offset,
-            bytes_per_row,
-            bytes_per_image,
-        }));
+    let mut asides = Asides {
+        stride: bytes_per_row,
+        rows,
+        ..Asides::default()
     };
+    let aligned = start % align == 0 && (images == 1 || bytes_per_image % align == 0);
+    if row_length.is_none() || !aligned {
+        for image in 0..images {
+            let past = (start + image * bytes_per_image) % align;
+            let columns = match row_length {
+                Some(_) if past == 0 => continue,
+                Some(_) if !over && (align - past) % bytes == 0 => {
+                    across.min((align - past) / bytes)
+                }
+                _ => across,
+            };
+            asides.push(image as u32, columns as u32, bytes);
+        }
+    }
+    let row_length = row_length.unwrap_or(0);
     // The region's bytes may be a texture's own: in place over the buffer, or placed in a heap
     // with it. No command's source and destination share a byte
     // (`VUID-vkCmdCopyBufferToImage-pRegions-00173`, `VUID-vkCmdCopyImageToBuffer-pRegions-00184`):
@@ -2827,7 +3204,7 @@ pub(crate) fn buffer_copy(
         len: span,
     };
     let slabs = match (texture.rows, texture.bound) {
-        (Some(rows), _) if rows.buffer == buffer => {
+        (Some(rows), _) if rows.buffer == buffer && asides.len == 0 => {
             let image = first(rows, &placed, bytes);
             let pitch = bytes_per_row.max(row);
             let bytes_at = Rows {
@@ -2860,17 +3237,37 @@ pub(crate) fn buffer_copy(
         unit,
         offset: start,
         row_length,
+        close: close.then_some(bytes_per_row),
         bytes_per_image,
         slabs,
+        asides,
     }))
+}
+
+/// Whether the driver copies the whole of a texture of `d` between two images: not a multisample
+/// one's with a stencil where the device has `floor::DriverBug::MultisampleStencilCopy`.
+///
+/// Err: [`Gap::TextureCopy`].
+fn stencil_copies(core: &Core, d: &TextureDescriptor) -> Result<(), Error> {
+    let stencil = || {
+        (formats::aspects(d.pixel_format).map(vk::ImageAspectFlags::from))
+            .is_some_and(|aspects| aspects.contains(vk::ImageAspectFlags::STENCIL))
+    };
+    match d.sample_count > 1 && core.has_bug(DriverBug::MultisampleStencilCopy) && stencil() {
+        true => Err(Error::Unsupported(Gap::TextureCopy {
+            source: d.pixel_format,
+            destination: d.pixel_format,
+        })),
+        false => Ok(()),
+    }
 }
 
 /// Checks a copy of `size` texels from `from` in `source` to `to` in `destination`, `same` where
 /// they are one texture. `None` where it copies nothing; slabs of `None` where the two regions'
 /// bytes meet in no order a copy command keeps.
 ///
-/// Err: [`Refusal::TextureCopyMismatch`]; [`Gap::TextureCopy`]; [`Refusal::TextureRegion`];
-/// [`Refusal::AliasingCopy`].
+/// Err: [`Refusal::TextureCopyMismatch`]; [`Gap::TextureCopy`] for one pixel format held in two
+/// Vulkan formats; [`Refusal::TextureRegion`]; [`Refusal::AliasingCopy`].
 pub(crate) fn texture_copy(
     source: &Side<'_>,
     from: TexturePlace,
@@ -2921,12 +3318,8 @@ pub(crate) fn texture_copy(
         )
     };
     let three_d = |d: &TextureDescriptor| d.texture_type == TextureType::Type3D;
-    // Vulkan 1.3 copies a 1D image only into a 1D image (`VUID-vkCmdCopyImage-srcImage-07743`).
-    if one_d(s) != one_d(d) {
-        return Err(gap());
-    }
     let mut size = size;
-    if size[1] == 0 && one_d(s) {
+    if size[1] == 0 && (one_d(s) || one_d(d)) {
         size[1] = 1;
     }
     if size[2] == 0 && !(three_d(s) && three_d(d)) {
@@ -2947,11 +3340,9 @@ pub(crate) fn texture_copy(
     // that region does ("Copy regions for each image must be aligned to a multiple of the texel
     // block extent in each dimension, except at the edges of the image, where region extents
     // must match the edge of the image"): whole blocks that end inside one level's last block
-    // past its edge and not the other's copy with no one extent, though plain Metal copies the
-    // block whole.
-    if from.size != to.size {
-        return Err(gap());
-    }
+    // past its edge and not the other's have no one extent. They go through a block of memory
+    // (`copy_through_a_block`), read whole before any is written.
+    let apart = from.size != to.size;
     // One subresource of one image, the textures one or a texture and its view, copies in the
     // general layout (`VUID-vkCmdCopyImage-srcImage-09460`); two textures in place over one
     // buffer may share bytes too. No command's source and destination share a byte
@@ -2961,6 +3352,7 @@ pub(crate) fn texture_copy(
     // (`Slabs`).
     let shared = same && from.level == to.level && from.layer == to.layer;
     let slabs = match (source.rows, destination.rows, source.unit) {
+        _ if shared && apart => cut(None, [1; 3], from.size),
         _ if shared => {
             let apart = (0..3).any(|axis| {
                 let (a, b, extent) = (from.origin[axis], to.origin[axis], from.size[axis]);
@@ -3008,8 +3400,17 @@ pub(crate) fn texture_copy(
         to,
         aspect,
         shared,
+        crosses: one_d(s) != one_d(d),
         slabs,
     }))
+}
+
+/// The blocks of `unit` along each axis of `placed`, the last of an axis a part of one where the
+/// place stops at its level's edge.
+fn blocks(placed: &Placed, unit: CopyUnit) -> [u32; 3] {
+    let [width, height, depth] = placed.size;
+    let [across, down] = unit.block;
+    [width.div_ceil(across), height.div_ceil(down), depth]
 }
 
 /// The slabs of a copy of `size` texels from `shifts`: for each destination texel, or row, on

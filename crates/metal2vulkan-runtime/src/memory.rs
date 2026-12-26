@@ -860,13 +860,10 @@ pub(crate) struct Block {
     /// (`crate::over::PrivateOvers`). `None` for every other block, a block of the pool among
     /// them, whose handle states its address from the take ([`BlockInfo::gpu_address`]).
     pub(crate) addressed: Option<Arc<AtomicBool>>,
-    /// A heap texture's image or a Managed buffer's device copy was placed in it: their writes
-    /// change its bytes unseen by the copies over buffers, which track a write by the bytes of
-    /// the buffer named (a heap texture's texels lie as the device lays them, and a write of a
-    /// Managed buffer names its own block, not its device copy's). Never cleared. The textures
-    /// over its buffers in images of their own take the Shared rules from then on
-    /// (`crate::over::PrivateOvers`).
-    pub(crate) unseen_writers: AtomicBool,
+    /// The bytes of it that a heap texture's image or a Managed buffer's device copy was placed at
+    /// ([`unseen_writer`](Self::unseen_writer)), in order, no two meeting: at most
+    /// [`UNSEEN_SPANS`] spans.
+    unseen_writers: Mutex<Vec<(u64, u64)>>,
     /// Of the import beneath a block of one dma-buf (`crate::Device::import_dma_buf`) on a device
     /// that may lay a texture over it as an explicit `DRM_FORMAT_MOD_LINEAR` image (the foreign
     /// queue family and the modifier extension): a duplicate of the dma-buf's fd, the runtime's
@@ -890,6 +887,10 @@ struct Beneath {
     imports: Vec<Arc<Block>>,
 }
 
+/// The most spans a block keeps of the bytes unseen writers were placed at
+/// ([`Block::unseen_writer`]).
+const UNSEEN_SPANS: usize = 16;
+
 /// An import's release, which the block and the imports made with it hold: it runs once the last
 /// of them is freed ([`free_own`]). Behind a lock, as a block is shared between threads and the
 /// release is only `Send`.
@@ -902,11 +903,47 @@ impl Ending {
 }
 
 impl Block {
+    /// A heap texture's image or a Managed buffer's device copy is placed at its bytes `start` to
+    /// `end`: from here on their writes change those bytes unseen by the copies over buffers, which
+    /// track a write by the bytes of the buffer named (a heap texture's texels lie as the device
+    /// lays them, and a write of a Managed buffer names its own block, not its device copy's). The
+    /// textures over buffers there in images of their own take the Shared rules
+    /// (`crate::over::PrivateOvers`). The span counts out to whole pages of the device's
+    /// `bufferImageGranularity`, and no span is taken back: past [`UNSEEN_SPANS`] of them the two
+    /// nearest are one with what lies between.
+    pub(crate) fn unseen_writer(&self, start: u64, end: u64) {
+        let page = self.core.granularity.max(crate::places::IMAGE_UNIT);
+        let mut start = start / page * page;
+        let mut end = end.saturating_add(page - 1) / page * page;
+        let mut spans = lock(&self.unseen_writers);
+        spans.retain(|&(from, to)| {
+            let apart = to < start || end < from;
+            if !apart {
+                (start, end) = (start.min(from), end.max(to));
+            }
+            apart
+        });
+        let at = spans.partition_point(|&(from, _)| from < start);
+        spans.insert(at, (start, end));
+        if spans.len() > UNSEEN_SPANS {
+            let gap = |at: usize| spans[at + 1].0 - spans[at].1;
+            let nearest = (0..UNSEEN_SPANS).min_by_key(|&at| gap(at)).unwrap_or(0);
+            spans[nearest].1 = spans[nearest + 1].1;
+            spans.remove(nearest + 1);
+        }
+    }
+
+    /// Whether an unseen writer was placed at any of its bytes `bytes`
+    /// ([`unseen_writer`](Self::unseen_writer)).
+    pub(crate) fn written_unseen(&self, bytes: (u64, u64)) -> bool {
+        (lock(&self.unseen_writers).iter()).any(|&span| crate::over::meets(span, bytes))
+    }
+
     pub(crate) fn new(memory: Memory, core: Arc<Core>) -> Block {
         note(&core, &memory);
         Block {
             addressed: memory.exported().then(Arc::default),
-            unseen_writers: AtomicBool::new(false),
+            unseen_writers: Mutex::default(),
             memory,
             core,
             release: None,
@@ -1303,11 +1340,28 @@ pub(crate) enum GateAt {
     /// pools' memory ([`crate::record::Recorders::release_idle`]), the recorder out of the idle
     /// ones, before the driver's calls.
     Cut,
-    /// The host thread ([`crate::complete::run_host`]) that found the completion thread waiting on
+    /// The host thread ([`crate::complete::run_standby`]) that found the completion thread waiting on
     /// the GPU, before its round reads the completion side's state.
     HostRound,
+    /// A thread of the completion side that let the rounds go to read from the driver what completed
+    /// work left ([`crate::complete`]), before the read.
+    Reading,
+    /// A thread of the completion side with a handler taken and the rounds let go
+    /// ([`crate::complete`]), a standby woken where one is, before the handler begins.
+    Taken,
+    /// A thread of the completion side whose handler returned, before it comes back to the rounds.
+    Returned,
     /// A loss the runtime met itself, before its report is read ([`crate::fault::report`]).
     LossReport,
+    /// The submit thread at a command buffer it schedules for the completion side to tell, before it
+    /// says so of the queue (`QueueInner::in_line`), with the work lock held.
+    Telling,
+    /// The submit thread with a submission closed and its scheduled handlers told, before its
+    /// `vkQueueSubmit2`.
+    Submitting,
+    /// The submit thread with a submission passed to `vkQueueSubmit2`, before it hands it to the
+    /// completion side ([`crate::complete::Done::submitted`]).
+    HandOver,
     /// The submit thread with command buffers that end with no submission of their own, before it
     /// hands them to the completion side ([`crate::complete::Done::end_all`]).
     Ended,
@@ -2251,14 +2305,18 @@ impl Pool {
     /// idle while it is held never reaches the idle age and the device is never quiet, however
     /// late the test's thread runs, so it stays until a take lands in it, the device's events and
     /// the clock moved on pass it, or a call that failed for want of memory has it freed
-    /// ([`free_idle_now`](Self::free_idle_now), [`free_idle_inline`]), which no hold delays.
+    /// ([`free_idle_now`](Self::free_idle_now), [`free_idle_inline`]), which no hold delays. A pass
+    /// begun before the hold read the clock running, and may have found the device quiet: it has
+    /// ended, its free with it, once this returns, so a count read then holds it. A hold from the
+    /// device's making met no such pass, and waits for none.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn hold_idle_clock(&self) -> IdleClockHold<'_> {
         // The quiet time runs from the held time, set under the pool's lock with the hold, so no
         // pass reads the one without the other.
         let state = self.lock();
         let held = self.held_clock.load(Ordering::SeqCst);
-        let at = match self.held_from_making.swap(false, Ordering::SeqCst) {
+        let from_making = self.held_from_making.swap(false, Ordering::SeqCst);
+        let at = match from_making {
             true => held,
             false => {
                 assert_eq!(held, 0, "the idle clock is held already");
@@ -2267,8 +2325,18 @@ impl Pool {
         };
         self.held_clock.store(at, Ordering::SeqCst);
         self.last_event.store(at, Ordering::SeqCst);
+        let begun = state.passes_begun;
         drop(state);
-        IdleClockHold(self)
+        // Made before the wait, so a panic in it lets the clock go on.
+        let hold = IdleClockHold(self);
+        if !from_making {
+            let what = "the end of the block-maker thread's pass begun before the hold";
+            crate::tests::command::on_device::within(what, || {
+                let state = self.lock();
+                state.passes_begun > begun || matches!(state.maker, Maker::Asleep(_) | Maker::Away)
+            });
+        }
+        hold
     }
 
     /// For the device tests: holds the idle clock at the host time now, before the block-maker
@@ -3552,11 +3620,12 @@ pub(crate) fn stock(core: &Core) {
 /// internal asked of it and makes it ([`Internal`]), the device's fixed-size ones ahead of the
 /// frees and the makes ahead of need, so an ask made during a make is made after it; it hands on
 /// the objects held for work whose wait is over, all of those there, and only then, or where there
-/// is none, makes or frees memory: it frees one thing given back whose wait is over, an imported or
-/// exported block (then it runs an import's release) or other memory of the device's own, in a
-/// pass that handed no object on; it makes an allocation
-/// of a class that holds no wholly free unit ([`State::whole`]), having the consumer map it before
-/// it joins the pool; and it frees an idle allocation that is due ([`idle_due`]), after the
+/// is none, makes or frees memory, the makes first, as a driver may hold a take's own allocation for
+/// the rest of a free: it makes an allocation of a class that holds no wholly free unit
+/// ([`State::whole`]), having the consumer map it before it joins the pool; it frees one thing given
+/// back whose wait is over, an imported or exported block (then it runs an import's release) or
+/// other memory of the device's own, in a pass that handed no object on; and it frees an idle
+/// allocation that is due ([`idle_due`]), after the
 /// consumer's unmap of it, or a preprocess region or parameter ring block the idle rules of their
 /// own give it ([`crate::indirect::Indirect::due`], [`crate::ring::Ring::due`]), or a further
 /// staging region that is due ([`crate::submit::Work::idle_region`]). Each pass hands on the
@@ -3703,6 +3772,20 @@ pub(crate) fn run(core: Arc<Core>) {
                 continue 'pass;
             }
         }
+        // The units due come before every free of memory below: a driver may hold a take's own
+        // allocation for the rest of a free ([`ALLOCATION_LEN`]), and a take allocates itself where
+        // it finds no unit, so no free begins while a class holds no wholly free unit it can make.
+        // Quiet, the device keeps nothing ahead of need until its next event; and while its
+        // consumer replays it makes nothing, which could land at the addresses a replay asks for. A
+        // class whose last make the consumer's host-memory limit refused waits for the charge to
+        // fall below what that make met.
+        let charge = core.counters.live(Gauge::HostBytes);
+        let wanted =
+            (MemoryClass::ALL.into_iter()).find(|&class| !still && state.owes(class, charge));
+        if let Some(class) = wanted {
+            state = make_unit(&core, state, class);
+            continue;
+        }
         // One piece of memory given back a pass, at most, and none in a pass that handed objects
         // on: the owned blocks first, then the loose memory. The idle rule takes its turn in the
         // same pass, so idle memory goes while releases keep coming.
@@ -3744,17 +3827,6 @@ pub(crate) fn run(core: Arc<Core>) {
             (state, freed) = loose_step(&core, state);
             freed
         };
-        // Quiet, the device keeps nothing ahead of need until its next event; and while its
-        // consumer replays it makes nothing, which could land at the addresses a replay asks for. A
-        // class whose last make the consumer's host-memory limit refused waits for the charge to
-        // fall below what that make met.
-        let charge = core.counters.live(Gauge::HostBytes);
-        let wanted =
-            (MemoryClass::ALL.into_iter()).find(|&class| !still && state.owes(class, charge));
-        if let Some(class) = wanted {
-            state = make_unit(&core, state, class);
-            continue;
-        }
         // The idle rule. Quiet, everything idle is due but the reserve of a class that holds a
         // block.
         let pass = match quiet {

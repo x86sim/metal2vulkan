@@ -3614,7 +3614,7 @@ fn known_families_decode_or_are_listed() {
         // A tensor's element and stride: listed, not decoded.
         "air.get_data_pointer_private_tensor.s.i32.global",
         "air.get_stride_private_tensor.i32",
-        // `patch_control_point<T>::size()` without a stated count: listed, not decoded.
+        // `patch_control_point<T>::size()` without a stated count.
         "air.get_num_patch_control_points",
         // MSL's `__builtin_trap`: listed, not decoded (an `llvm.*` name never decodes as `air.*`).
         "llvm.trap",
@@ -4019,16 +4019,15 @@ fn a_strided_tensor_initialization_has_its_air_2_9_form() {
     }
 }
 
-/// Metal 4.1's block read decodes for the 2D, 2D array and 2D depth textures. The names Apple's
-/// compiler (metal 32023.928) declares for the other texture types decode as nothing, so a call of
-/// one is refused as an unknown intrinsic.
+/// Metal 4.1's block read decodes for every texture type Apple's compiler (metal 32023.928)
+/// declares it for, and for no other.
 #[test]
-fn block_reads_decode_for_the_2d_textures_alone() {
+fn block_reads_decode_for_the_shapes_metal_has() {
     let decodes = |name: &str| AirIntrinsic::parse(&format!("air.block_read_{name}")).is_some();
-    for name in ["texture_2d.v4f32", "texture_2d_array.v4f32", "depth_2d.f32"] {
-        assert!(decodes(name), "{name}");
-    }
     for name in [
+        "texture_2d.v4f32",
+        "texture_2d_array.v4f32",
+        "depth_2d.f32",
         "texture_1d.v4f32",
         "texture_1d_array.v4f32",
         "texture_buffer_1d.v4f32",
@@ -4038,6 +4037,9 @@ fn block_reads_decode_for_the_2d_textures_alone() {
         "depth_cube.f32",
         "depth_cube_array.f32",
     ] {
+        assert!(decodes(name), "{name}");
+    }
+    for name in ["texture_3d.v4f32", "texture_2d_ms.v4f32", "depth_2d_ms.f32"] {
         assert!(!decodes(name), "{name}");
     }
 }

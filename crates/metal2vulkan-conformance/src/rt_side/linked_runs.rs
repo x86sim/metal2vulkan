@@ -5,18 +5,20 @@ use super::states::refuses_as_metal;
 use super::{waited_for, RtDevice, RtSide, WAIT};
 use crate::case::{Answer, Failure, Handle, Side};
 use crate::function_facts::constant_values;
-use crate::linked_runs::{word_bytes, Defining, LinkedOutcome, LinkedRun, MadeBy, Ran, Second};
+use crate::linked_runs::{word_bytes, LinkedOutcome, LinkedRun, MadeBy, Ran, Second};
 use crate::transcript::{Negative, Value};
 use metal2vulkan::error::{Error, RuntimeInput};
 use metal2vulkan::pipeline::LinkedFunctions;
+use metal2vulkan_devtools::stitched::{self, Graph};
+use metal2vulkan_devtools::try_llvm_assemble_text;
 use metal2vulkan_runtime as rt;
 
 fn of_rt(error: rt::Error) -> Failure {
     Failure::of_rt(&error)
 }
 
-/// Whether Metal refuses the creation too: [`refuses_as_metal`]'s errors, and a visible function
-/// no linked function is.
+/// Whether Metal refuses the creation too: [`refuses_as_metal`]'s errors, a visible function no
+/// linked function is, and a function added that is not compiled to a binary.
 fn refused(error: &rt::Error) -> bool {
     refuses_as_metal(error)
         || matches!(
@@ -24,7 +26,9 @@ fn refused(error: &rt::Error) -> bool {
             rt::Error::Translation {
                 error: Error::NeedsInput(RuntimeInput::LinkedFunction { .. }),
                 ..
-            }
+            } | rt::Error::Refused(rt::Refusal::AddedFunctions {
+                cause: rt::AddedFunctionsCause::NotPrecompiled { .. }
+            })
         )
 }
 
@@ -47,27 +51,44 @@ fn linked_function(
 }
 
 impl RtSide<'_> {
+    /// [`crate::case::Side::stitched_library`]: a library of the modules Metal's stitcher writes
+    /// for `graphs`, as its own bytes hold them (`metal2vulkan_devtools::stitched`), since a
+    /// consumer hands the runtime the library its Metal made.
+    pub(super) fn stitched(&mut self, graphs: &[Graph<'_>]) -> Answer<Handle> {
+        let mut modules = Vec::new();
+        for graph in graphs {
+            let bitcode = try_llvm_assemble_text(&stitched::module(graph))
+                .map_err(|why| Failure::named("StitchedModule", format!("{why:?}")))?;
+            modules.push((graph.name, bitcode));
+        }
+        let named: Vec<(&str, &[u8])> = (modules.iter())
+            .map(|(name, bitcode)| (*name, bitcode.as_slice()))
+            .collect();
+        let library = rt::Library::parse(&stitched::library(&named))
+            .map_err(|error| self.on.translation_failure(&error))?;
+        Ok(super::keep(&mut self.libraries, library))
+    }
+
     /// [`crate::case::Side::linked_run`].
     pub(super) fn run_linked(
         &mut self,
         caller: Handle,
-        functions: Handle,
+        functions: &[Handle],
         run: &LinkedRun,
     ) -> Answer<LinkedOutcome> {
         let on = self.on;
         let caller = self.held_library(caller)?.clone();
-        let functions = self.held_library(functions)?.clone();
+        let functions = (functions.iter())
+            .map(|library| self.held_library(*library).cloned())
+            .collect::<Answer<Vec<_>>>()?;
         let mut held = Vec::new();
-        for linked in &run.linked {
-            let library = match linked.defining {
-                Defining::Caller => &caller,
-                Defining::Functions => &functions,
-            };
+        for linked in run.functions() {
+            let library = linked.defining.of(&caller, &functions)?;
             let function = linked_function(on, library, linked.name, &linked.made)?;
             held.push(function.with_precompiled(linked.binary));
         }
         let mut linked = LinkedFunctions::new();
-        for function in held.iter().cloned() {
+        for function in held.iter().take(run.linked.len()).cloned() {
             match function.precompiled {
                 true => linked.binary_functions.push(function),
                 false => linked = linked.with_function(function),
@@ -87,9 +108,21 @@ impl RtSide<'_> {
         if let Some(recursion) = &run.recursion {
             descriptor.max_call_stack_depth = recursion.call_stack;
         }
-        let state = match (on.device)
-            .new_compute_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)))
-        {
+        descriptor.support_adding_binary_functions = !run.added.is_empty();
+        let mut made = (on.device)
+            .new_compute_pipeline_state(&descriptor, |samplers| Ok(on.sampler_ids(samplers)));
+        let mut rest = held.get(run.linked.len()..).unwrap_or_default();
+        for added in &run.added {
+            let (functions, after) = rest.split_at(added.len());
+            rest = after;
+            made = made.and_then(|state| {
+                state.new_compute_pipeline_state_with_additional_binary_functions(
+                    functions,
+                    |samplers| Ok(on.sampler_ids(samplers)),
+                )
+            });
+        }
+        let state = match made {
             Ok(state) => state,
             Err(error) if refused(&error) => return Ok(LinkedOutcome::REFUSED),
             Err(error) => return Err(on.failure(&error)),

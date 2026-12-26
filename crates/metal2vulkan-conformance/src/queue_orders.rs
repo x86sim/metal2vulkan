@@ -1,14 +1,18 @@
 //! What one queue's command buffers show of their order, and what a command buffer that waits for
 //! an event shows of its times.
 //!
-//! Four probes, one struct of answers each:
+//! Five probes, one struct of answers each:
 //!
 //! - [`EnqueueOrder`]: two command buffers enqueued in one order and committed in the other;
 //! - [`DuringAHandler`]: the waits that answer while another command buffer's completed handler
 //!   still runs;
+//! - [`BehindAHandler`]: a command buffer the GPU ran while the completed handler of the one before
+//!   it had not returned;
 //! - [`FarEventValues`]: GPU signals and waits of event values further apart than 31 bits;
 //! - [`HeldTimes`]: the times of a command buffer an event holds back, and of one that is scheduled
-//!   and still runs.
+//!   and still runs;
+//! - [`EncodersTime`]: whether a command buffer's GPU times lie around a moment the host held it
+//!   between two of its encoders, and after one the host paused at while it encoded them.
 
 use crate::event_orders::Status;
 use crate::transcript::{ByteLayout, Element, Node, NodeName, Observed, Value};
@@ -91,6 +95,46 @@ impl DuringAHandler {
                 "status-inside-the-handler",
                 Observed::value(self.inside_the_handler.value()),
             ))
+    }
+}
+
+/// What a queue's second command buffer showed while the completed handler of the first held, and
+/// once it returned. The GPU ran both: the second signals an event behind its fill, which the host
+/// saw before it asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehindAHandler {
+    /// The first one's status, read inside its handler.
+    pub first_in_its_handler: Status,
+    /// Whether the second one's event was signalled, and its fill read, while the handler held.
+    pub ran: bool,
+    /// Its status [`crate::event_orders::HELD_FOR`] after that, the handler still held.
+    pub while_held: Status,
+    /// Whether its own completed handler had been called by then.
+    pub handler_called: bool,
+    /// Its status once it completed, the first one's handler having returned.
+    pub released: Status,
+}
+
+impl BehindAHandler {
+    /// The observations as the sites a case emits under one node.
+    pub fn node(&self, name: impl Into<NodeName>) -> Node {
+        let mut node = Node::branch(name, Vec::new());
+        for (name, value) in [
+            (
+                "first/status-in-its-handler",
+                self.first_in_its_handler.value(),
+            ),
+            ("second/the-gpu-ran-it", Value::Bool(self.ran)),
+            ("second/status-while-held", self.while_held.value()),
+            (
+                "second/handler-called-while-held",
+                Value::Bool(self.handler_called),
+            ),
+            ("second/status-once-released", self.released.value()),
+        ] {
+            node = node.with(Node::leaf(name, Observed::value(value)));
+        }
+        node
     }
 }
 
@@ -205,5 +249,89 @@ impl HeldTimes {
             }
         }
         node
+    }
+}
+
+/// How many encoders each of [`EncodersTime`]'s two command buffers holds, half of them on each side
+/// of the moment the host reads its clock. Each fills [`FILL`] bytes.
+pub const ENCODERS: usize = 4;
+
+/// How long the host sleeps before and after it reads its clock, in the pause it takes halfway
+/// through encoding [`EncodersTime`]'s second command buffer.
+pub const PAUSE: Duration = Duration::from_millis(10);
+
+/// A command buffer's `GPUStartTime` and `GPUEndTime`, and a moment of the host's between two of
+/// its encoders, all in nanoseconds of the host's clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Met {
+    pub start: u64,
+    pub end: u64,
+    pub moment: u64,
+}
+
+/// What `GPUStartTime` and `GPUEndTime` count of a command buffer of [`ENCODERS`] encoders, each
+/// answer an order of times of the host's clock. How long the GPU took is no answer, nor does one
+/// rest on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodersTime {
+    /// Whether the GPU times lie on both sides of a moment at which the first encoders had run and
+    /// the others waited for an event the host held back for [`crate::event_orders::HELD_FOR`]:
+    /// not so for times that count the first or the last encoders alone, or the encoders' own time
+    /// without the wait between them.
+    pub every_encoder: bool,
+    /// Whether the GPU times begin after a moment at which the host had encoded the first encoders,
+    /// and not yet the others nor committed: not so for times that count the encoding.
+    pub no_pause: bool,
+}
+
+impl EncodersTime {
+    /// The answers of the command buffer `held` between its encoders, and of the one the host
+    /// `paused` in while it encoded it.
+    pub fn of(held: Met, paused: Met) -> Self {
+        Self {
+            every_encoder: held.start > 0 && held.start <= held.moment && held.moment <= held.end,
+            no_pause: paused.moment <= paused.start && paused.start <= paused.end,
+        }
+    }
+
+    /// The observations as the sites a case emits under one node.
+    pub fn node(&self, name: impl Into<NodeName>) -> Node {
+        Node::branch(name, Vec::new())
+            .with(Node::leaf(
+                "spans-a-wait-between-its-encoders",
+                Observed::value(Value::Bool(self.every_encoder)),
+            ))
+            .with(Node::leaf(
+                "begins-after-a-pause-between-encoders",
+                Observed::value(Value::Bool(self.no_pause)),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each wrong way to count a command buffer's time answers false.
+    #[test]
+    fn a_time_that_misses_encoders_or_holds_the_pauses_is_told() {
+        let met = |start, end| Met {
+            start,
+            end,
+            moment: 100,
+        };
+        let answers = |held, paused| {
+            let time = EncodersTime::of(held, paused);
+            (time.every_encoder, time.no_pause)
+        };
+        let (whole, after) = (met(20, 180), met(120, 121));
+        assert_eq!(answers(whole, after), (true, true));
+        let (the_first_alone, the_last_alone) = (met(20, 21), met(179, 180));
+        assert_eq!(answers(the_first_alone, after), (false, true));
+        assert_eq!(answers(the_last_alone, after), (false, true));
+        let from_the_first_encode = met(80, 121);
+        assert_eq!(answers(whole, from_the_first_encode), (true, false));
+        let untimed = met(0, 0);
+        assert_eq!(answers(untimed, untimed), (false, false));
     }
 }
