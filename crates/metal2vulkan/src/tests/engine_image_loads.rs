@@ -28,9 +28,15 @@ fn storage_image_loads(m: &TypedModule) -> usize {
 
 /// Entry `entry` of the public fixture `path` loads `images` storage images, each once, on every
 /// profile of the identity domains that reads its textures without a format.
+///
+/// x86Sim: and that has `nullDescriptor`. Without it (`moltenvk-m3`, iDroid's Mali) each access of
+/// an argument buffer's texture stands behind its element's occupancy test, a branch of its own,
+/// so its load stays there, as `spirv::share` keeps two accesses in branches of their own.
 fn loads(path: &str, entry: &str, images: usize) {
     let mut profiles = bound_identity_profiles();
-    profiles.retain(|(_, p)| p.fields().images.storage_read_without_format);
+    profiles.retain(|(_, p)| {
+        p.fields().images.storage_read_without_format && p.fields().descriptors.null_descriptor
+    });
     assert!(
         !profiles.is_empty(),
         "no profile that reads without a format"

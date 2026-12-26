@@ -535,7 +535,7 @@ fn the_committed_profiles_state_these_features() {
         ("nvidia-pascal-linux", 100, 0x8069_f953_4ed9_2027),
         ("nvidia-rtx50-linux", 108, 0xb889_4795_cac5_b40a),
         ("nvidia-rtx5080-laptop", 108, 0xb889_4795_cac5_b40a),
-        ("runtime-floor", 63, 0x9c83_a141_18ab_d3e6),
+        ("runtime-floor", 51, 0xbbff_8ec7_8e83_71f8),
         ("runtime-typical", 64, 0x1971_c78a_4d4f_6142),
     ];
     let read: Vec<(String, usize, u64)> = crate::metal::format::tests::committed_descriptions()

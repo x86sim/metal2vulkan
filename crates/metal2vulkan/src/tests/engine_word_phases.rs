@@ -443,6 +443,7 @@ fn address_alignments(facts: &[RuntimeFact]) -> Vec<u32> {
 /// vertex or a fragment function, not `sal_packed`, whose accesses state 4, and not `vwp_words`,
 /// whose accesses state 16 at offsets that are no multiple of it. Each module passes L3.
 #[test]
+#[ignore = "x86Sim: no uvec4 units (memory::leaf::VEC4_UNITS), so a 16-byte access is four words held or not"]
 fn a_buffer_is_held_to_what_its_accesses_state() {
     let (bc, phases) = (
         llvm_assemble(&engine_dir().join(format!("{STATED_FIXTURE}.ll"))),

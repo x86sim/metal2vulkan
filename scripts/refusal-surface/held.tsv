@@ -102,6 +102,7 @@ rt:Refusal	ManagedCopyMissing	consumer
 rt:Refusal	ManagedCopyOnUnified	consumer
 rt:Refusal	ManagedCopyNotPrivate	consumer
 rt:Refusal	ManagedCopyExported	consumer
+rt:Refusal	NotHostWritable	consumer
 rt:Refusal	ZeroRangePastBlock	consumer
 rt:Refusal	ZeroRangeShared	consumer
 rt:Refusal	NotExported	consumer
