@@ -6835,6 +6835,7 @@ method	metal2vulkan-runtime::Texture::import_nothing	pub fn import_nothing(&self
 method	metal2vulkan-runtime::Texture::new_texture_view	pub fn new_texture_view(&self, pixel_format: PixelFormat, texture_type: TextureType, levels: Range<u32>, slices: Range<u32>, index: Option<u32>) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Texture::new_texture_view_with_swizzle	pub fn new_texture_view_with_swizzle(&self, pixel_format: PixelFormat, texture_type: TextureType, levels: Range<u32>, slices: Range<u32>, swizzle: TextureSwizzleChannels, index: Option<u32>) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Texture::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>
+method	metal2vulkan-runtime::Texture::redirect_tiled_source	pub fn redirect_tiled_source(&self, buffer: &Buffer, offset: u64, bytes_per_row: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::Texture::replace_region	pub fn replace_region(&self, region: Region, level: u32, slice: u32, bytes: HostBytes<'_>, bytes_per_row: u64, bytes_per_image: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::Texture::retarget_views	pub fn retarget_views(views: &[&Texture], onto: &Texture) -> Result<Vec<Texture>, Error>
 method	metal2vulkan-runtime::Texture::set_tiled_source	pub fn set_tiled_source(&self, buffer: &Buffer, offset: u64, bytes_per_row: u64) -> Result<(), Error>
