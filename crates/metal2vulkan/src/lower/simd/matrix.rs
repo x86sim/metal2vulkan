@@ -64,7 +64,7 @@ use crate::air::intrinsics::{Fp8, MatElem, SimdMatrix};
 use crate::air::ir::{Call, InstId, Value, ValueId};
 use crate::air::Entry;
 use crate::budget::Meter;
-use crate::device::subgroup::OpBits;
+use crate::device::subgroup::{OpBits, Tier};
 use crate::error::{Error, Feature, Unsupported};
 use crate::lower::access::copy::{self, Delta, Endpoint};
 use crate::lower::access::AccessPlan;
@@ -83,7 +83,7 @@ use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
 use crate::spirv::ir::{BinOp, ConvOp, GlslOp, MemAccess};
 
-use super::group::{bin_k, lane, shuffle, Lane, Live};
+use super::group::{bin_k, lane, shuffle, Lane, Live, SIMD_WIDTH};
 use super::{arg, check_operands, value_id};
 
 /// The lanes of an 8x8 matrix value.
@@ -942,7 +942,17 @@ fn displacements(
     ln: &Lane,
     b: &Block,
 ) -> BResult<[Delta; 2]> {
-    let own = ln.metal(fb)?;
+    // A cluster's matrix addresses use the low five bits of the subgroup lane. With an
+    // AND by 31 here, Adreno 840 (512.842.3) drops every store in the two-cluster matrix
+    // check. Extract the same bits for both loads and stores. LocalInvocationIndex is not
+    // interchangeable with the subgroup lane, even for full subgroups.
+    let own = if cx.plan.simd.1 == Tier::Cluster32 {
+        let zero = fb.u32_value(0)?;
+        let width = fb.u32_value(SIMD_WIDTH.ilog2())?;
+        fb.bit_field_extract(false, ln.l, zero, width)?
+    } else {
+        ln.metal(fb)?
+    };
     let r = row(fb, own)?;
     let c = col(fb, own)?;
     match b.addr {
