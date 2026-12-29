@@ -24,7 +24,7 @@
 //! buffer's readers may.
 
 use crate::render_encoder::{InlineBarriers, INLINE_BARRIERS};
-use crate::unordered::Unordered;
+use crate::unordered::{Unordered, IMAGE_WRITES};
 use ash::vk;
 use ash::vk::Handle;
 
@@ -39,6 +39,14 @@ fn range(level: u32, first: u32, count: u32) -> vk::ImageSubresourceRange {
     }
 }
 
+/// `range` of the depth aspect.
+fn depths(range: vk::ImageSubresourceRange) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::DEPTH,
+        ..range
+    }
+}
+
 /// A barrier's image, the layout it leaves it in and the writes it waits for, as words.
 fn seen(image: vk::Image, to: vk::ImageLayout, writes: vk::AccessFlags2) -> (u64, i32, u64) {
     (image.as_raw(), to.as_raw(), writes.as_raw())
@@ -48,6 +56,34 @@ fn seen(image: vk::Image, to: vk::ImageLayout, writes: vk::AccessFlags2) -> (u64
 fn list(fill: impl FnOnce(&mut InlineBarriers) -> bool) -> Option<InlineBarriers> {
     let mut list = InlineBarriers::new();
     fill(&mut list).then_some(list)
+}
+
+/// A rendering that writes nothing loads a level and slice beside the writes of the others, and
+/// behind a barrier those of its own.
+#[test]
+fn a_load_waits_for_the_writes_of_its_own_level_and_slice() {
+    let (a, b) = (vk::Image::from_raw(1), vk::Image::from_raw(2));
+    let mut unordered = Unordered::default();
+    assert!(unordered.may_load(a, &range(0, 0, 1)), "nothing written");
+    unordered.image(a, range(0, 1, 2), 1);
+    unordered.image(a, range(1, 0, 3), 1);
+    assert!(unordered.may_load(a, &range(0, 0, 1)), "another slice");
+    assert!(unordered.may_load(b, &range(0, 1, 1)), "another image");
+    assert!(
+        !unordered.may_load(a, &range(0, 2, 1)),
+        "one of the slices written"
+    );
+    assert!(!unordered.may_load(a, &range(1, 0, 1)), "its level");
+    let mut named = InlineBarriers::new();
+    assert!(unordered.fragment_barriers(&[], &mut named));
+    assert!(
+        unordered.may_load(a, &range(1, 0, 1)),
+        "ordered before the fragment stages"
+    );
+    unordered.memory();
+    assert!(!unordered.may_load(a, &range(0, 0, 1)), "memory written");
+    unordered.clear();
+    assert!(unordered.may_load(a, &range(0, 0, 1)), "all ordered");
 }
 
 /// What the next barrier names, by what was written and what moves.
@@ -72,8 +108,8 @@ fn a_barrier_names_the_images_written_or_every_write() {
     let away = [move_of(b, range(0, 0, 1), sampled)];
     let moved = seen(b, sampled, color);
     assert_eq!(named(&unordered, &away), Some(vec![moved]), "a move alone");
-    unordered.image(a, range(1, 0, 2));
-    unordered.image(a, range(1, 1, 1));
+    unordered.image(a, range(1, 0, 2), 1);
+    unordered.image(a, range(1, 1, 1), 1);
     let written = seen(a, general, color);
     assert_eq!(named(&unordered, &[]), Some(vec![written]), "one image");
     assert_eq!(
@@ -95,9 +131,138 @@ fn a_barrier_names_the_images_written_or_every_write() {
     assert_eq!(named(&unordered, &[]), Some(vec![]), "all ordered");
     for image in 0..=INLINE_BARRIERS as u64 {
         assert!(!unordered.is_memory(), "{image} images held");
-        unordered.image(vk::Image::from_raw(image + 1), range(0, 0, 1));
+        unordered.image(vk::Image::from_raw(image + 1), range(0, 0, 1), 1);
     }
     assert!(unordered.is_memory(), "more images than it holds");
+}
+
+/// Of a depth or stencil image the level after the last one written is named with it, by a barrier
+/// that moves nothing, and a write of the last of several levels is ordered as one of memory
+/// (`crate::unordered`). What was written is kept to the level: a load of the next one waits for
+/// nothing. A colour's barrier names what was written alone, whichever level that is.
+#[test]
+fn a_barrier_names_the_level_after_the_one_written() {
+    let a = vk::Image::from_raw(1);
+    let (general, sampled) = (
+        vk::ImageLayout::GENERAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    let range = |level, first, count| depths(range(level, first, count));
+    let move_of = |range, to| crate::pass::layout_barrier(a, range, general, to);
+    let seen = |list: InlineBarriers| {
+        (list.as_slice().iter())
+            .map(|m| {
+                let r = m.subresource_range;
+                let writes = m.src_access_mask.intersects(IMAGE_WRITES);
+                assert!(writes, "a barrier names no write");
+                let moves = m.old_layout != m.new_layout;
+                ([r.base_mip_level, r.level_count, r.base_array_layer], moves)
+            })
+            .collect::<Vec<_>>()
+    };
+    let named =
+        |unordered: &Unordered, moves: &[_]| list(|list| unordered.barriers(moves, list)).map(seen);
+    let wrote = |level, levels| {
+        let mut unordered = Unordered::default();
+        unordered.image(a, range(level, 2, 1), levels);
+        unordered
+    };
+    let unordered = wrote(1, 4);
+    assert_eq!(named(&unordered, &[]), Some(vec![([1, 2, 2], false)]));
+    assert!(unordered.may_load(a, &range(2, 2, 1)), "the next level");
+    assert!(!unordered.may_load(a, &range(1, 2, 1)), "the one written");
+    assert_eq!(
+        named(&unordered, &[move_of(range(1, 2, 1), sampled)]),
+        Some(vec![([1, 1, 2], true), ([2, 1, 2], false)]),
+        "one that moves keeps to its level"
+    );
+    let both = [
+        move_of(range(1, 2, 1), sampled),
+        move_of(range(2, 2, 1), sampled),
+    ];
+    assert_eq!(named(&unordered, &both), None, "the next one moves too");
+    let still = [
+        move_of(range(1, 2, 1), general),
+        move_of(range(2, 2, 1), sampled),
+    ];
+    assert_eq!(named(&unordered, &still), None, "it alone moves");
+    let mut whole = range(0, 0, 3);
+    whole.level_count = 4;
+    assert_eq!(
+        named(&unordered, &[move_of(whole, sampled)]),
+        Some(vec![([0, 4, 0], true)]),
+        "every level moves"
+    );
+    assert_eq!(named(&wrote(3, 4), &[]), None, "the last level");
+    assert!(!wrote(3, 4).is_memory(), "but known for what it is");
+    assert_eq!(
+        named(&wrote(0, 1), &[]),
+        Some(vec![([0, 1, 2], false)]),
+        "an image of one level"
+    );
+    for level in [1, 3] {
+        let mut unordered = Unordered::default();
+        unordered.image(a, super::pass_barriers::range(level, 2, 1), 4);
+        let own = Some(vec![([level, 1, 2], false)]);
+        assert_eq!(named(&unordered, &[]), own, "a colour's level {level}");
+        let first = list(|list| unordered.fragment_barriers(&[], list));
+        assert_eq!(first.map(seen), own, "before a rendering");
+        assert_eq!(named(&unordered, &[]), own, "and behind that one");
+    }
+    // Before a rendering the same, and behind that one every stage waits for the same two levels.
+    let mut unordered = wrote(1, 4);
+    let first = list(|list| unordered.fragment_barriers(&[], list));
+    assert_eq!(first.map(seen), Some(vec![([1, 2, 2], false)]));
+    assert_eq!(named(&unordered, &[]), Some(vec![([1, 2, 2], false)]));
+    let mut last = wrote(3, 4);
+    assert!(list(|list| last.fragment_barriers(&[], list)).is_none());
+    assert!(
+        last.beside() && !last.waits(),
+        "it changes nothing where a barrier of every stage goes in its place"
+    );
+}
+
+/// The barriers after copies: of depths the level after the last one written of each image that
+/// was, and not of one read, and whether all memory goes beside them; of colours what was written
+/// alone, as after an upload of a whole mipmapped texture. They are made anew only where a depth of
+/// several levels was written: else the caller's own go to Vulkan.
+#[test]
+fn copies_name_the_level_after_the_last_one_they_wrote() {
+    let general = vk::ImageLayout::GENERAL;
+    let barrier = |image, level, access| {
+        crate::pass::layout_barrier(
+            vk::Image::from_raw(image),
+            depths(range(level, 0, 1)),
+            general,
+            general,
+        )
+        .src_access_mask(access)
+    };
+    let (read, write) = (vk::AccessFlags2::NONE, vk::AccessFlags2::TRANSFER_WRITE);
+    let named = |back: &[_], levels: u32| {
+        let mut anew = None;
+        let (named, enough) = crate::blit::written(back, |_| levels, &mut anew);
+        let counts = (named.iter())
+            .map(|b| b.subresource_range.level_count)
+            .collect::<Vec<_>>();
+        (counts, enough, anew.is_some())
+    };
+    let copy = [barrier(1, 1, read), barrier(2, 1, write)];
+    assert_eq!(named(&copy, 3), (vec![1, 2], true, true));
+    let last = (vec![1, 1], false, true);
+    assert_eq!(named(&copy, 2), last, "the last level");
+    let same = |levels| (vec![1; levels], true, false);
+    assert_eq!(named(&copy, 1), same(2), "of one level");
+    // Within one image the level read may be the next one.
+    let within = [barrier(1, 1, read), barrier(1, 0, write)];
+    assert_eq!(named(&within, 3), (vec![1, 2], true, true));
+    assert_eq!(named(&copy[..1], 2), same(1), "nothing written");
+    assert_eq!(named(&[], 1), same(0), "a copy between buffers");
+    let upload = [0, 1, 2, 3].map(|level| {
+        let of = |b: vk::ImageMemoryBarrier2<'static>| b.subresource_range(range(level, 0, 1));
+        of(barrier(1, level, write))
+    });
+    assert_eq!(named(&upload, 4), same(4), "a colour's levels");
 }
 
 /// Before a rendering the fragment stages alone wait: what that barrier names waits from there for
@@ -153,7 +318,7 @@ fn a_barrier_before_a_rendering_leaves_its_images_waiting() {
         );
         assert_eq!(unordered.waits(), waits, "{what}");
     }
-    unordered.image(a, range(0, 0, 1));
+    unordered.image(a, range(0, 0, 1), 1);
     assert_eq!(
         named(list(|list| unordered.fragment_barriers(&[], list))),
         Some(vec![(1, at_home, true)])
@@ -174,7 +339,7 @@ fn a_barrier_before_a_rendering_leaves_its_images_waiting() {
         Some(vec![(2, away, true)]),
         "a move"
     );
-    unordered.image(a, range(0, 0, 1));
+    unordered.image(a, range(0, 0, 1), 1);
     assert_eq!(
         named(list(|list| unordered.barriers(&[], list))),
         Some(vec![(1, at_home, false), (2, at_home, false)]),
@@ -183,13 +348,13 @@ fn a_barrier_before_a_rendering_leaves_its_images_waiting() {
     unordered.clear();
     assert!(!unordered.waits(), "all ordered");
     for image in 1..=INLINE_BARRIERS as u64 {
-        unordered.image(vk::Image::from_raw(image), range(0, 0, 1));
+        unordered.image(vk::Image::from_raw(image), range(0, 0, 1), 1);
         assert!(
             list(|list| unordered.fragment_barriers(&[], list)).is_some(),
             "{image} wait"
         );
     }
-    unordered.image(vk::Image::from_raw(99), range(0, 0, 1));
+    unordered.image(vk::Image::from_raw(99), range(0, 0, 1), 1);
     assert!(
         list(|list| unordered.fragment_barriers(&[], list)).is_none(),
         "no more wait"
@@ -214,7 +379,7 @@ fn a_rendering_is_apart_from_the_earlier_ones_that_touched_none_of_its_images() 
     let reads = |unordered: &mut Unordered, of: u64| unordered.reads(of as u32, image(of));
     let mut unordered = Unordered::default();
     assert!(!unordered.beside(), "nothing before");
-    unordered.image(image(1), range(0, 0, 1));
+    unordered.image(image(1), range(0, 0, 1), 1);
     assert!(unordered.beside() && reads(&mut unordered, 1));
     assert!(!apart(&unordered, 1), "written");
     assert!(!reads(&mut unordered, 2), "not written");
@@ -264,7 +429,7 @@ fn a_rendering_is_apart_from_the_earlier_ones_that_touched_none_of_its_images() 
     unordered.pass_ended();
     unordered.clear();
     assert!(!reads(&mut unordered, 4) && !reads(&mut unordered, 4));
-    unordered.image(image(4), range(0, 0, 1));
+    unordered.image(image(4), range(0, 0, 1), 1);
     assert!(reads(&mut unordered, 4), "written since it was asked");
     unordered.clear();
     unordered.pass_ended();
@@ -305,6 +470,8 @@ enum Ordered {
 const WRITES: &[(&str, &str, Ordered)] = &[
     ("blit.rs", "record_texture_copies", Ordered::Ended),
     ("blit.rs", "copy_through_a_block", Ordered::Ended),
+    // A rendering that stores nothing: the copy behind it orders its load.
+    ("blit.rs", "attach_copied", Ordered::Caller),
     // A run of copies between buffers, which the encoder closes with its barrier.
     ("blit.rs", "copy_beside", Ordered::Marked),
     ("blit.rs", "copy_into", Ordered::Marked),

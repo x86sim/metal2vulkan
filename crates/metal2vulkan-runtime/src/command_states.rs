@@ -14,12 +14,14 @@
 //! inherit the encoder's state are one run, for which nothing is kept.
 //!
 //! The runs are the ones the commands had when the execution was encoded, where Metal reads each
-//! command as the GPU reaches it. So a command that a command buffer not yet committed executes,
-//! copies or copies over keeps what it had there: setting another is refused
-//! ([`IndirectCommandsKind::StateAfterExecution`]). A blit's copy gives its commands what their
-//! sources hold as it is encoded, for what is encoded after it. An execution of dispatches over a
-//! command that holds none reads the commands at the commit instead (`crate::deferred`), and until
-//! then each may change.
+//! command as the GPU reaches it. So a command that a command buffer executes, copies or copies over
+//! keeps what it had there until that command buffer is committed and waits for nothing the program
+//! has not done yet, as an event's value that the host has not set and no command buffer that can
+//! run signals ([`Uncommitted::may_follow`]): setting another is refused
+//! ([`IndirectCommandsKind::StateAfterExecution`]), as is what a function or a blit gives it. A
+//! blit's copy gives its commands what their sources hold as it is encoded, for what is encoded
+//! after it. An execution of dispatches over a command that holds none reads the commands at the
+//! commit instead (`crate::deferred`), and until then each may change.
 //!
 //! A function names a draw's primitive type too, and which command it gives one only the GPU knows.
 //! So a buffer keeps the types functions may give its commands ([`Types`]), and a run of commands
@@ -32,15 +34,16 @@
 //! which the second begins with no barrier. What functions encode of them that no record holds
 //! (`crate::command_functions`) is kept once, for all of them.
 
+use std::cmp::Reverse;
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
 use metal2vulkan::metal::{IndexType, PrimitiveType};
 
 use crate::command_functions::{Encoded, Types};
-use crate::device::lock;
+use crate::device::{lock, Core};
 use crate::error::{Error, Gap, IndirectCommandsKind};
 use crate::memory::Block;
 use crate::pipeline::ComputePipelineState;
@@ -50,23 +53,93 @@ use crate::render::RenderPipelineState;
 const SWEEP: usize = 16;
 
 /// What a command buffer holds from its first execution or copy of commands until its commit ends
-/// it, or its drop does.
+/// it, or its drop does. Of one that what is committed by then does not let run, the submit thread
+/// holds it on, until the command buffer goes to the GPU
+/// ([`WorkState::commit`](crate::submit::WorkState::commit)).
 pub(crate) struct Uncommitted {
     pub(crate) running: Arc<Running>,
+    /// The device it is made on, whose submit thread it goes to.
+    core: Weak<Core>,
+    /// Its queue's number and its command buffer's: their addresses, which live as long as this
+    /// does.
+    pub(crate) queue: usize,
+    pub(crate) owner: usize,
+    /// How many events' values the commands it records now wait for.
+    waits: AtomicU32,
+    committed: AtomicBool,
 }
 
 impl Uncommitted {
-    /// That of a command buffer of the queue `queue` numbers.
+    /// That of the command buffer that `owner` numbers, of the queue that `queue` does, whose
+    /// commands wait for `waits` events' values so far.
+    pub(crate) fn new(
+        core: Weak<Core>,
+        (queue, owner): (usize, usize),
+        waits: u32,
+    ) -> Arc<Uncommitted> {
+        Arc::new(Uncommitted {
+            running: Arc::new(Running),
+            core,
+            queue,
+            owner,
+            waits: AtomicU32::new(waits),
+            committed: AtomicBool::new(false),
+        })
+    }
+
+    /// One of no device, of the queue `queue` numbers.
+    #[cfg(test)]
     pub(crate) fn of(queue: usize) -> Arc<Uncommitted> {
-        let running = Arc::new(Running { queue });
-        Arc::new(Uncommitted { running })
+        Uncommitted::new(Weak::new(), (queue, 0), 0)
+    }
+
+    /// The commands recorded from here on wait for `waits` events' values.
+    pub(crate) fn waits_for(&self, waits: u32) {
+        self.waits.store(waits, Ordering::Relaxed);
+    }
+
+    /// How many events' values all of them wait for.
+    pub(crate) fn waits(&self) -> u32 {
+        self.waits.load(Ordering::Relaxed)
+    }
+
+    /// The command buffer is committed.
+    pub(crate) fn commits(&self) {
+        self.committed.store(true, Ordering::Release);
+    }
+
+    /// Whether the GPU may still reach the command buffer's commands behind its first `waits`
+    /// events' values after what `by` records now: always before its commit, and from then on as the
+    /// program's calls so far leave it
+    /// ([`WorkState::may_follow`](crate::submit::WorkState::may_follow)), which the time the GPU takes
+    /// does not change. With no `by`, the CPU does it now: they do where they wait for what the
+    /// program has yet to set or commit ([`WorkState::held`](crate::submit::WorkState::held)).
+    fn may_follow(&self, waits: u32, by: Option<&Uncommitted>) -> bool {
+        if !self.committed.load(Ordering::Acquire) {
+            return true;
+        }
+        self.core.upgrade().is_some_and(|core| {
+            let work = core.work.lock();
+            match by {
+                Some(by) => work.may_follow(self, waits, by),
+                None => work.held(self, waits),
+            }
+        })
     }
 }
 
-/// What the same command buffer's record holds until it retires, or its drop frees it.
-pub(crate) struct Running {
-    /// Its queue's number: the queue's address, which lives as long as its command buffers.
-    queue: usize,
+/// What the record of a command buffer that lets something write commands holds until it retires, or
+/// its drop frees it.
+pub(crate) struct Running;
+
+/// Commands a command buffer reads, or copies over.
+struct Read {
+    by: Weak<Uncommitted>,
+    range: Range<u32>,
+    /// Whether it reads them.
+    reads: bool,
+    /// How many events' values it waited for before it did last.
+    waits: u32,
 }
 
 /// The bytes of a `VkBuffer` one index buffer binding reaches from its offset, a multiple of them:
@@ -413,6 +486,9 @@ pub(crate) struct CommandStates {
     /// Whether the CPU, or a function that declared it, drew triangles since the buffer was made,
     /// or since the CPU last reset every command with no function that may write them running.
     triangles: AtomicBool,
+    /// Its lock is taken ahead of the work lock ([`Uncommitted::may_follow`]) and never under it:
+    /// a commit reads and writes the commands before it takes the work lock, and the submit and the
+    /// completion thread give that up before they do.
     states: Mutex<States>,
 }
 
@@ -435,9 +511,10 @@ struct States {
     slots: usize,
     /// The buffer's commands.
     commands: usize,
-    /// The commands read (`true`), or copied over, by command buffers not yet committed, and by
-    /// some committed since the list was last swept ([`reads`](States::reads)).
-    read: Vec<(Weak<Uncommitted>, Range<u32>, bool)>,
+    /// The commands read, or copied over, by command buffers not yet committed, or committed that
+    /// may not run yet, and by some others since the list was last swept
+    /// ([`reads`](States::reads)).
+    read: Vec<Read>,
     /// The length of the list at which it is next swept.
     sweep: usize,
     /// The commands command buffers not yet committed read at their commit (`crate::deferred`), and
@@ -452,12 +529,15 @@ struct States {
     copied: Option<Box<Copied>>,
     /// What a function's copy may take of the draws, until a command changes.
     held: Option<HeldDraws>,
-    /// The command buffers not yet retired that execute or copy the commands, or, where the
-    /// flag says so, that let a function or a copy write them, and some that have retired since the
-    /// list was last swept ([`runs_with`](States::runs_with)).
-    running: Vec<(Weak<Running>, bool)>,
+    /// The command buffers not yet retired that let a function or a copy write the commands, and
+    /// some that have retired since the list was last swept ([`writes_with`](States::writes_with)).
+    writing: Vec<Weak<Running>>,
     /// The length of the list at which it is next swept.
-    sweep_running: usize,
+    sweep_writing: usize,
+    /// How often a command buffer let something write the commands.
+    writes: u64,
+    /// The commands' records name the states the CPU set ([`CommandStates::name`]).
+    named: bool,
     /// The runs last gathered, until a command changes ([`change`](States::change)): an execution
     /// of a range each frame looks at its commands once.
     gathered: Option<Gathered>,
@@ -471,7 +551,7 @@ struct States {
 #[derive(Clone, Default)]
 pub(crate) struct Copied {
     /// The commands' pipeline states, in the order they were found: two say all that is asked, that
-    /// there are several.
+    /// there are several, of which a command's record names its own ([`CommandStates::chosen`]).
     states: [Option<RenderPipelineState>; 2],
     /// One of them has a barrier.
     barrier: bool,
@@ -531,7 +611,7 @@ struct Gathered {
     range: Range<u32>,
     /// Whether with the commands that have no state where they set their own.
     all: bool,
-    /// Whether one of its commands runs nothing that the CPU may still encode.
+    /// What [`CommandStates::awaits`] answers of it.
     awaits: bool,
     runs: Arc<Vec<Run>>,
 }
@@ -552,16 +632,18 @@ impl Look<'_> {
     /// mesh draw was encoded of.
     ///
     /// Where functions may have `encoded` dispatches or mesh draws, any command may hold one, and
-    /// the pipeline state of a dispatch a kernel copied.
+    /// where they may have given a dispatch its pipeline state, or copied one, any may have it.
     fn runs_nothing(&self, inherits: bool, encoded: Option<&Encoded>) -> bool {
+        let encodes = encoded.is_some_and(Encoded::encodes);
         match self.dispatched {
-            Some(dispatched) if encoded.is_some() => {
-                !inherits && dispatched.state.is_none() && !encoded.is_some_and(Encoded::has_state)
+            Some(dispatched) => {
+                let states = encoded.is_some_and(Encoded::gives_states);
+                dispatched.size.is_none() && !encodes
+                    || !inherits && dispatched.state.is_none() && !states
             }
-            Some(dispatched) => dispatched.runs_nothing(inherits),
             None => {
                 !inherits && self.state.is_none()
-                    || encoded.is_none() && self.meshed.is_some_and(|own| own.sizes.is_none())
+                    || !encodes && self.meshed.is_some_and(|own| own.sizes.is_none())
             }
         }
     }
@@ -594,22 +676,29 @@ impl States {
             encoded: None,
             copied: None,
             held: None,
-            running: Vec::new(),
-            sweep_running: SWEEP,
+            writing: Vec::new(),
+            sweep_writing: SWEEP,
+            writes: 0,
+            named: false,
             gathered: None,
             #[cfg(test)]
             looked: 0,
         }
     }
 
-    /// Asked before each change of what the CPU set of commands `range`: whether they may change,
-    /// as no command buffer not yet committed, other than `but`, reads or copies over one of them.
+    /// Asked before each change of what is known of commands `range` beside their records, by what
+    /// `but` records, or with none by the CPU: whether they may change, as no other command buffer
+    /// that may run after it reads or copies over one of them ([`Uncommitted::may_follow`]).
     /// Where they may, the runs gathered of them before go.
     fn change(&mut self, range: &Range<u32>, but: Option<&Arc<Uncommitted>>) -> bool {
-        self.read.retain(|(by, ..)| by.strong_count() > 0);
+        self.read.retain(|read| read.by.strong_count() > 0);
         let read = (self.read.iter())
-            .filter(|(by, ..)| but.is_none_or(|but| by.as_ptr() != Arc::as_ptr(but)))
-            .any(|(_, read, _)| read.start < range.end && range.start < read.end);
+            .filter(|read| but.is_none_or(|but| read.by.as_ptr() != Arc::as_ptr(but)))
+            .filter(|read| read.range.start < range.end && range.start < read.range.end)
+            .any(|read| {
+                (read.by.upgrade())
+                    .is_some_and(|by| by.may_follow(read.waits, but.map(Arc::as_ref)))
+            });
         if !read {
             (self.gathered, self.held) = (None, None);
         }
@@ -617,16 +706,16 @@ impl States {
     }
 
     /// `by` executes or copies commands `range`: one that does so to what it did it to last is in
-    /// this list and [`running`](States::running) already.
+    /// the list already.
     fn reads(&mut self, by: &Arc<Uncommitted>, range: Range<u32>) {
-        let last = self.read.last();
-        if last.is_some_and(|(of, read, reads)| {
-            of.as_ptr() == Arc::as_ptr(by) && *read == range && *reads
-        }) {
-            return;
+        let last = self.read.last_mut();
+        let same = last.filter(|last| {
+            last.by.as_ptr() == Arc::as_ptr(by) && last.range == range && last.reads
+        });
+        match same {
+            Some(last) => last.waits = last.waits.max(by.waits()),
+            None => self.holds(by, range, true),
         }
-        self.holds(by, range, true);
-        self.runs_with(by, false);
     }
 
     /// `by` reads commands `range`, or, where not `reads`, copies over them. The list is swept of
@@ -635,14 +724,26 @@ impl States {
     fn holds(&mut self, by: &Arc<Uncommitted>, range: Range<u32>, reads: bool) {
         if self.read.len() >= self.sweep {
             let list = &mut self.read;
-            list.retain(|(by, ..)| by.strong_count() > 0);
-            list.sort_unstable_by_key(|(by, of, reads)| {
-                (by.as_ptr() as usize, of.start, of.end, *reads)
+            list.retain(|read| read.by.strong_count() > 0);
+            list.sort_unstable_by_key(|read| {
+                let of = &read.range;
+                (
+                    read.by.as_ptr() as usize,
+                    of.start,
+                    of.end,
+                    read.reads,
+                    Reverse(read.waits),
+                )
             });
-            list.dedup_by(|a, b| a.0.ptr_eq(&b.0) && (&a.1, a.2) == (&b.1, b.2));
+            list.dedup_by(|a, b| a.by.ptr_eq(&b.by) && (&a.range, a.reads) == (&b.range, b.reads));
             self.sweep = (2 * list.len()).max(SWEEP);
         }
-        self.read.push((Arc::downgrade(by), range, reads));
+        self.read.push(Read {
+            by: Arc::downgrade(by),
+            range,
+            reads,
+            waits: by.waits(),
+        });
     }
 
     /// Whether a command buffer not yet committed, other than `by`, reads one of `range` at its
@@ -663,34 +764,22 @@ impl States {
         }
     }
 
-    /// `by` executes or copies the commands, or lets something write them where `writes`. The list
-    /// is swept as the reads' is.
-    fn runs_with(&mut self, by: &Arc<Uncommitted>, writes: bool) {
+    /// `by` lets something write the commands. The list is swept as the reads' is.
+    fn writes_with(&mut self, by: &Arc<Uncommitted>) {
+        self.writes += 1;
         let running = &by.running;
-        let last = self.running.last();
-        let same = |(of, wrote): &(Weak<Running>, bool)| {
-            of.as_ptr() == Arc::as_ptr(running) && *wrote == writes
-        };
-        if last.is_some_and(same) {
+        let last = self.writing.last();
+        if last.is_some_and(|of| of.as_ptr() == Arc::as_ptr(running)) {
             return;
         }
-        if self.running.len() >= self.sweep_running {
-            let list = &mut self.running;
-            list.retain(|(by, _)| by.strong_count() > 0);
-            list.sort_unstable_by_key(|(by, writes)| (by.as_ptr() as usize, *writes));
-            list.dedup_by(|a, b| a.0.ptr_eq(&b.0) && a.1 == b.1);
-            self.sweep_running = (2 * list.len()).max(SWEEP);
+        if self.writing.len() >= self.sweep_writing {
+            let list = &mut self.writing;
+            list.retain(|by| by.strong_count() > 0);
+            list.sort_unstable_by_key(|by| by.as_ptr() as usize);
+            list.dedup_by(|a, b| a.ptr_eq(b));
+            self.sweep_writing = (2 * list.len()).max(SWEEP);
         }
-        self.running.push((Arc::downgrade(running), writes));
-    }
-
-    /// Whether a command buffer of another queue than `by`'s that executes or copies the commands
-    /// has not retired: no queue's order puts what `by` encodes after it.
-    fn runs_elsewhere(&self, by: &Arc<Uncommitted>) -> bool {
-        (self.running.iter())
-            .filter(|(_, writes)| !writes)
-            .filter_map(|(running, _)| running.upgrade())
-            .any(|running| running.queue != by.running.queue)
+        self.writing.push(Arc::downgrade(running));
     }
 
     /// `by` lets something write dispatches of which functions encoded `encoded`.
@@ -704,7 +793,7 @@ impl States {
             self.adds(by)?;
             self.encoded = Some(Arc::new(joined));
         }
-        self.runs_with(by, true);
+        self.writes_with(by);
         Ok(())
     }
 
@@ -714,7 +803,7 @@ impl States {
     /// execution encoded without it, after the function.
     fn adds(&mut self, by: &Arc<Uncommitted>) -> Result<(), Error> {
         let every = 0..self.commands as u32;
-        match self.change(&every, Some(by)) && !self.runs_elsewhere(by) {
+        match self.change(&every, Some(by)) {
             true => Ok(()),
             false => after_execution(),
         }
@@ -828,10 +917,10 @@ impl CommandStates {
         lock(&self.states).read.len()
     }
 
-    /// The command buffers its list of those not yet retired holds.
+    /// The command buffers its list of those that let something write the commands holds.
     #[cfg(test)]
-    pub(crate) fn running(&self) -> usize {
-        lock(&self.states).running.len()
+    pub(crate) fn writing(&self) -> usize {
+        lock(&self.states).writing.len()
     }
 
     /// The commands looked at so far to gather the runs of a range.
@@ -858,19 +947,45 @@ impl CommandStates {
     }
 
     /// Sets the pipeline state of `command`, one of the buffer's, whose commands set their own.
+    /// Answers whether their records name the states ([`name`](Self::name)), as the caller then
+    /// writes the command's: `name` has written its own by then.
     ///
     /// Err: [`IndirectCommandsKind::StateAfterExecution`].
-    pub(crate) fn set(&self, command: u32, state: &RenderPipelineState) -> Result<(), Error> {
+    pub(crate) fn set(&self, command: u32, state: &RenderPipelineState) -> Result<bool, Error> {
         let mut states = lock(&self.states);
         let at = command as usize;
         if states.of[at].as_ref().is_some_and(|set| set.is(state)) {
-            return Ok(());
+            return Ok(states.named);
         }
         if !states.change(&(command..command + 1), None) {
             return after_execution();
         }
         states.of[at] = Some(state.clone());
-        Ok(())
+        Ok(states.named)
+    }
+
+    /// The commands' records name the pipeline states the CPU set, from here on: a function may give
+    /// a command its state, or something copies commands with theirs, and past that the record alone
+    /// says which command has which. The first call has `write` write those set so far; each set
+    /// later is written as it is set ([`set`](Self::set)). A program that does neither pays nothing
+    /// for the word.
+    ///
+    /// It comes before what may read or write the words is encoded. `write` runs under the lock, so
+    /// that another thread's `set` of a command either is among those it writes or writes behind it.
+    pub(crate) fn name(&self, write: impl FnOnce(&[Option<RenderPipelineState>])) {
+        if self.inherits {
+            return;
+        }
+        let mut states = lock(&self.states);
+        if !states.named {
+            states.named = true;
+            write(&states.of);
+        }
+    }
+
+    /// Whether the commands' records name the pipeline states the CPU set.
+    pub(crate) fn names(&self) -> bool {
+        !self.inherits && lock(&self.states).named
     }
 
     /// Changes what `command`, one of a buffer's dispatches, dispatches. A change of its workgroups
@@ -1003,8 +1118,8 @@ impl CommandStates {
     }
 
     /// Commands `range` were reset by the CPU: each has no state, draws triangles or dispatches
-    /// nothing, binds no stride and has no barrier, but for those a command buffer not yet
-    /// committed reads, which keep theirs. A reset command's record runs nothing under any.
+    /// nothing, binds no stride and has no barrier, but for those a command buffer that may run after
+    /// it reads, which keep theirs. A reset command's record runs nothing under any.
     ///
     /// Where they are every command, and no command buffer that lets a function write them runs
     /// still, what functions encoded of them is gone too.
@@ -1018,8 +1133,8 @@ impl CommandStates {
         }
         let at = places(&range);
         if at.len() == states.commands {
-            states.running.retain(|(by, _)| by.strong_count() > 0);
-            if !states.running.iter().any(|&(_, writes)| writes) {
+            states.writing.retain(|by| by.strong_count() > 0);
+            if states.writing.is_empty() {
                 (states.encoded, states.types) = (None, Types::default());
                 states.copied = None;
                 self.triangles.store(false, Ordering::Relaxed);
@@ -1046,13 +1161,18 @@ impl CommandStates {
         }
     }
 
-    /// `by` lets a function write the commands that encodes draws of `types` of them, for every
+    /// `by` lets a function write the commands that encodes draws of `types` of them, or gives them
+    /// pipeline states where they do not inherit the encoder's, for every
     /// execution encoded after this call. Answers whether it is the first the buffer keeps anything
     /// for.
     ///
     /// Err: [`IndirectCommandsKind::StateAfterExecution`], as [`join`](Self::join): an execution
     /// encoded where nothing said what the commands draw drew triangles.
     pub(crate) fn join_draws(&self, by: &Arc<Uncommitted>, types: Types) -> Result<bool, Error> {
+        let types = match self.inherits {
+            true => types.without_states(),
+            false => types,
+        };
         let mut states = lock(&self.states);
         let (held, joined) = (states.types, states.types.joined(types));
         if joined != held {
@@ -1067,7 +1187,7 @@ impl CommandStates {
         }
         self.triangles
             .fetch_or(types.triangles(), Ordering::Relaxed);
-        states.runs_with(by, true);
+        states.writes_with(by);
         let beyond = !joined.beyond_triangles().is_empty();
         Ok(beyond && !self.kept.swap(true, Ordering::Relaxed))
     }
@@ -1154,30 +1274,37 @@ impl CommandStates {
         Ok(!self.kept.swap(true, Ordering::Relaxed))
     }
 
-    /// Checks that commands `range`, draws, each have one pipeline state, theirs or the one a
-    /// function may have copied over it, and that none is a copy of an indexed strip.
+    /// Whether the pipeline state of one of commands `range`, draws, is one a function chose, which
+    /// its record's word alone names: a function may have given it one, or copied over it a command
+    /// of another state than its own or one of several.
     ///
-    /// Err: [`IndirectCommandsKind::CommandCopies`].
-    pub(crate) fn drawn_alike(&self, range: &Range<u32>) -> Result<(), Error> {
+    /// Err: [`IndirectCommandsKind::CommandCopies`] where one may be a copy of an indexed strip.
+    pub(crate) fn chosen(&self, range: &Range<u32>) -> Result<bool, Error> {
         if !self.kept() {
-            return Ok(());
+            return Ok(false);
         }
         let states = lock(&self.states);
+        let given = states.types.states();
         let Some(copied) = states.copied.as_deref() else {
-            return Ok(());
+            return Ok(given);
         };
-        let of = states.of.get(places(range)).unwrap_or_default();
-        let one = match &copied.states {
-            [None, _] => true,
-            [Some(copied), None] => of.iter().flatten().all(|own| own.is(copied)),
-            [Some(_), Some(_)] => false,
-        };
-        match one && !copied.strips {
-            true => Ok(()),
-            false => Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+        if copied.strips {
+            return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
                 kind: IndirectCommandsKind::CommandCopies,
-            })),
+            }));
         }
+        let of = states.of.get(places(range)).unwrap_or_default();
+        Ok(given
+            || match &copied.states {
+                [None, _] => false,
+                [Some(copied), None] => of.iter().flatten().any(|own| !own.is(copied)),
+                [Some(_), Some(_)] => true,
+            })
+    }
+
+    /// How often a command buffer let something write the commands, so far.
+    pub(crate) fn writes(&self) -> u64 {
+        lock(&self.states).writes
     }
 
     /// `by` lets a function write the dispatches, or the mesh draws, that encodes `encoded` of
@@ -1185,12 +1312,11 @@ impl CommandStates {
     ///
     /// Err: [`IndirectCommandsKind::EncodedSizes`] for too many sizes;
     /// [`IndirectCommandsKind::StateAfterExecution`] where it encodes what none before it did and
-    /// another command buffer not yet committed, or one of another queue not yet complete,
-    /// executes or copies the commands: it was encoded without, and the GPU may reach it after the
-    /// function.
+    /// another command buffer that may run after `by` executes or copies the commands
+    /// ([`Uncommitted::may_follow`]): it was encoded without.
     pub(crate) fn join(&self, by: &Arc<Uncommitted>, encoded: &Encoded) -> Result<(), Error> {
         let mut states = lock(&self.states);
-        match self.inherits && encoded.has_state() {
+        match self.inherits && encoded.gives_states() {
             true => states.join(by, &encoded.without_states()),
             false => states.join(by, encoded),
         }
@@ -1222,17 +1348,19 @@ impl CommandStates {
     }
 
     /// Whether one of commands `range`, dispatches, runs nothing now that the CPU may still encode
-    /// one of. None does where functions may have encoded some.
+    /// one of, or a kernel may have given one a state whose ID the program has not asked for yet.
+    /// None runs nothing where functions may have encoded some.
     pub(crate) fn awaits(&self, range: &Range<u32>) -> bool {
         let states = lock(&self.states);
         let known = (states.gathered.as_ref()).filter(|g| !g.all && g.range == *range);
         if let Some(gathered) = known {
             return gathered.awaits;
         }
-        let encoded = (states.encoded.as_ref()).is_some_and(|encoded| encoded.encodes());
-        !encoded
-            && (states.dispatched[places(range)].iter())
-                .any(|command| command.runs_nothing(self.inherits))
+        let encoded = states.encoded.as_deref();
+        encoded.is_some_and(Encoded::names_states)
+            || !encoded.is_some_and(Encoded::encodes)
+                && (states.dispatched[places(range)].iter())
+                    .any(|command| command.runs_nothing(self.inherits))
     }
 
     /// The runs of commands `range` as they are, which nothing reads yet.
@@ -1243,7 +1371,6 @@ impl CommandStates {
     /// `by` reads commands `range` at its commit: each may change until then.
     pub(crate) fn defer(&self, by: &Arc<Uncommitted>, range: Range<u32>) {
         let mut states = lock(&self.states);
-        states.runs_with(by, false);
         states.deferred.retain(|(by, _)| by.strong_count() > 0);
         states.deferred.push((Arc::downgrade(by), range));
     }
@@ -1301,13 +1428,15 @@ impl CommandStates {
         // Commands with a state of their own and nothing else differ in that alone.
         let states_alone = states.states_alone() && states.copied.is_none();
         let encoded = states.encoded.clone();
-        // What a function may have copied over any of them (`drawn_alike`): its state is theirs,
-        // and where one it copied has a barrier each waits for the ones before it.
+        // What a function may have copied over any of them: its state is theirs, where they are not
+        // of several (`chosen`), and where one it copied has a barrier each waits for the ones
+        // before it.
         let copied = states.copied.clone();
         let copied = copied.as_deref();
         let copied_state = copied.and_then(|copied| copied.states[0].as_ref());
-        let encodes = encoded.as_deref().filter(|encoded| encoded.encodes());
-        let (mut barrier, mut awaits) = (false, false);
+        let encodes = encoded.as_deref().is_some_and(Encoded::encodes);
+        let mut barrier = false;
+        let mut awaits = encoded.as_deref().is_some_and(Encoded::names_states);
         for command in range.clone() {
             if let (true, Some(run)) = (states_alone, runs.last_mut()) {
                 match (&run.state, &states.of[command as usize]) {
@@ -1321,10 +1450,10 @@ impl CommandStates {
             let mut look = states.look(command as usize);
             look.state = look.state.or(copied_state);
             look.barrier |= copied.is_some_and(|copied| copied.barrier);
-            if !all && look.runs_nothing(self.inherits, encodes) {
+            if !all && look.runs_nothing(self.inherits, encoded.as_deref()) {
                 let mends = look.dispatched.is_some() || look.meshed.is_some();
                 barrier |= mends && look.barrier;
-                awaits |= encodes.is_none();
+                awaits |= !encodes;
                 continue;
             }
             look.barrier |= barrier;
@@ -1380,8 +1509,7 @@ impl CommandStates {
         let into = to..to + (range.end - range.start);
         // The records it copies may be ones a function wrote.
         let (encoded, types, held) = {
-            let mut states = lock(&source.states);
-            states.runs_with(by, false);
+            let states = lock(&source.states);
             (states.encoded.clone(), states.types, states.copied.clone())
         };
         // One that another command buffer reads at its commit, which may come before this one's.
@@ -1427,7 +1555,11 @@ impl CommandStates {
                 first |= !destination.kept.swap(true, Ordering::Relaxed);
             }
         }
-        lock(&destination.states).holds(by, into, false);
+        {
+            let mut states = lock(&destination.states);
+            states.holds(by, into, false);
+            states.writes += 1;
+        }
         lock(&source.states).reads(by, range);
         Ok(first)
     }

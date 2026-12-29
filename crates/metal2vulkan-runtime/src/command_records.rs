@@ -5,12 +5,14 @@
 //! copies the records of a range of commands into a buffer of the program's, and answers a
 //! [`CommandRecords`], which reads those bytes once the command buffer completed. The records hold a
 //! command's draws, their primitive type and the addresses and strides of its buffers, or its
-//! dispatch, the addresses of its buffers and its stage-in region. What they do not hold is the
-//! CPU's (`crate::command_states`): a command's pipeline state and its barrier, and of a dispatch
-//! its strides, its threadgroup memory lengths and its imageblock's size; and what functions encode
-//! of a dispatch that no record holds is known of the buffer's commands together
+//! dispatch, the addresses of its buffers and its stage-in region, and the word of its pipeline
+//! state. What they do not hold is the CPU's (`crate::command_states`): a command's barrier, and of
+//! a dispatch its strides, its threadgroup memory lengths and its imageblock's size; and what
+//! functions encode of a dispatch that no record holds is known of the buffer's commands together
 //! (`crate::command_functions`). The [`CommandRecords`] keeps all of it as it was when the copy was
 //! encoded.
+
+use std::collections::HashMap;
 
 use metal2vulkan::metal::{IndexType, PrimitiveType};
 use metal2vulkan::pipeline::{IndirectDispatchLayout, IndirectDrawLayout, NONUNIFORM};
@@ -39,6 +41,11 @@ pub struct CommandRecords {
     range: std::ops::Range<u32>,
     /// What the CPU set of them that their records do not hold, in runs.
     runs: Runs,
+    /// The states a kernel may have given them, where one may have.
+    named: Vec<ComputePipelineState>,
+    /// The states the draws may have, by the word each one's record names it by, where which it has
+    /// the record alone says.
+    drawn: Option<HashMap<u32, RenderPipelineState>>,
 }
 
 /// One command of an indirect command buffer, as [`CommandRecords::commands`] reads it: what its
@@ -58,9 +65,18 @@ pub struct CommandRecord {
     pub vertex_strides: Vec<u32>,
     /// `setFragmentBuffer:offset:atIndex:`, as `vertex_buffers`.
     pub fragment_buffers: Vec<Option<u64>>,
-    /// `setRenderPipelineState:`; `None` where no call set one, and for a command that inherits the
-    /// encoder's.
+    /// `setRenderPipelineState:`, the state object the call was given, the CPU's or a function's;
+    /// `None` where no call set one, for a command that inherits the encoder's, and for one whose
+    /// [`render_pipeline_state_id`](Self::render_pipeline_state_id) no state had that lived when
+    /// the copy was encoded and whose ID the program had asked for.
     pub render_pipeline_state: Option<RenderPipelineState>,
+    /// The `gpuResourceID` of that state, by which the command's record names it where a function
+    /// or a copy may have written the record, whoever set it; 0 where no call set one, and for a
+    /// command that inherits the encoder's. Another number beside no
+    /// [`render_pipeline_state`](Self::render_pipeline_state) is that of a state that is gone: a
+    /// function gave the command an ID the program kept past its state, or one of an earlier
+    /// process. The record keeps such a number until the command is given another state or reset.
+    pub render_pipeline_state_id: u64,
     /// `setBarrier`.
     pub barrier: bool,
 }
@@ -139,8 +155,8 @@ pub enum RecordedDraw {
 /// itself still encodes the dispatch with its own grid.
 ///
 /// Of a command a function encoded (`compute_command`), over one the CPU had encoded too, its
-/// dispatch, its buffers and its stage-in region are the function's own, and its state, strides and
-/// imageblock size, which no function sets, the CPU's. Its threadgroup memory lengths and its barrier no record holds:
+/// dispatch, its buffers, its stage-in region and the state it was last given are the command's
+/// own, and its strides and imageblock size, which no function sets, the CPU's. Its threadgroup memory lengths and its barrier no record holds:
 /// which command a function gave one only the GPU knew, so every command of a buffer a function
 /// wrote has the largest length a function or the CPU gave the index, and a barrier where a
 /// function that wrote the buffer sets one, as an execution runs them.
@@ -156,9 +172,16 @@ pub struct DispatchRecord {
     /// The strides those buffers were bound with, by index, their low 32 bits, 0 where a bind
     /// stated none: a nil buffer's too.
     pub kernel_strides: Vec<u32>,
-    /// `setComputePipelineState:`, the state object the call was given; `None` where no call set
-    /// one, and for a command that inherits the encoder's.
+    /// `setComputePipelineState:`, the state object the call was given, the CPU's or a kernel's;
+    /// `None` where no call set one, for a command that inherits the encoder's, and for one whose
+    /// [`compute_pipeline_state_id`](Self::compute_pipeline_state_id) no state had that lived when
+    /// the copy was encoded and whose ID the program had asked for.
     pub compute_pipeline_state: Option<ComputePipelineState>,
+    /// The `gpuResourceID` the command's record names its state by; 0 where no call set one. Another
+    /// number beside no [`compute_pipeline_state`](Self::compute_pipeline_state) is that of a state
+    /// that is gone: a kernel gave the command an ID the program kept past its state, or one of an
+    /// earlier process.
+    pub compute_pipeline_state_id: u64,
     /// `setThreadgroupMemoryLength:atIndex:` by index, as many as the buffer's
     /// `maxKernelThreadgroupMemoryBindCount`, 31 at most; 0 where no call set one.
     pub threadgroup_memory_lengths: Vec<u32>,
@@ -215,12 +238,17 @@ fn axes(record: &[u8], at: u32) -> [u32; 3] {
 
 impl CommandRecords {
     /// Those of commands `range` of a buffer of `layout` and `draws`, whose nil slot is `nil`, with
-    /// `threadgroup_slots` threadgroup memory slots, and `runs` of what the records do not hold.
+    /// `threadgroup_slots` threadgroup memory slots, and `runs` of what the records do not hold, to
+    /// which a kernel may have given one of the states `named`, or, where which state a draw has
+    /// its record alone names, a function one of `drawn`, by its word.
     pub(crate) fn new(
         (layout, draws, nil): (Records, CommandDraws, u64),
         threadgroup_slots: u32,
-        range: std::ops::Range<u32>,
-        runs: Runs,
+        (range, runs): (std::ops::Range<u32>, Runs),
+        (named, drawn): (
+            Vec<ComputePipelineState>,
+            Option<HashMap<u32, RenderPipelineState>>,
+        ),
     ) -> CommandRecords {
         CommandRecords {
             layout,
@@ -229,6 +257,8 @@ impl CommandRecords {
             nil,
             range,
             runs,
+            named,
+            drawn,
         }
     }
 
@@ -344,13 +374,13 @@ impl CommandRecords {
                 .map(Option::unwrap_or_default)
                 .collect(),
             compute_pipeline_state: dispatches.and_then(|dispatches| match encoded {
-                // Asked as the copy was encoded.
                 Some(encoded) => {
-                    let of = encoded.state_of(&dispatches.dispatched, &dispatches.strides);
-                    of.ok().flatten()
+                    let of = (&dispatches.dispatched, &dispatches.strides[..]);
+                    encoded.state_at(word(record, layout.state(false)), of, &self.named)
                 }
                 None => dispatches.dispatched.state.clone(),
             }),
+            compute_pipeline_state_id: word(record, layout.state(false)).into(),
             threadgroup_memory_lengths: lengths,
             imageblock_size: own.map_or([1, 1], |own| own.imageblock),
             stage_in_region: Region {
@@ -388,12 +418,25 @@ impl CommandRecords {
         let primitive_type = (PrimitiveType::ALL.iter().copied())
             .find(|&of| word(&bytes[place(layout.draws(self.count(), n, of))..], 0) != 0)
             .unwrap_or(PrimitiveType::Triangle);
+        let (state, id) = match &self.drawn {
+            Some(drawn) => {
+                let at = place(layout.state(self.count(), n));
+                let id = word(&bytes[at..], 0);
+                (drawn.get(&id).cloned(), id.into())
+            }
+            None => {
+                let state = run.and_then(|(run, _)| run.state.clone());
+                let id = state.as_ref().map(RenderPipelineState::gpu_resource_id);
+                (state, id.unwrap_or_default())
+            }
+        };
         CommandRecord {
             draw: self.draw(layout, record, primitive_type),
             vertex_buffers: buffers(layout.vertex_slots(), IndirectDrawLayout::vertex_slot),
             vertex_strides,
             fragment_buffers: buffers(layout.fragment_slots(), IndirectDrawLayout::fragment_slot),
-            render_pipeline_state: run.and_then(|(run, _)| run.state.clone()),
+            render_pipeline_state: state,
+            render_pipeline_state_id: id,
             barrier: run.is_some_and(|(run, first)| run.barrier && first),
         }
     }

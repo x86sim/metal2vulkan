@@ -73,11 +73,12 @@ use crate::memory::{Block, MemoryClass};
 use crate::over::{Reached, Sides, Through};
 use crate::pipeline::PUSH_STAGES;
 use crate::pixel_format_info::pixel_format_info;
+use crate::render_encoder::InlineBarriers;
 use crate::texture::{
     copy_unit, place, slices, BlockRegion, CopyUnit, Decode, Placed, Region, Rows, Texture,
     TextureDescriptor, TextureObject,
 };
-use crate::unordered::IMAGE_ACCESSES;
+use crate::unordered::{name_next_levels, takes_next_level, IMAGE_ACCESSES, IMAGE_WRITES};
 use ash::vk;
 use metal2vulkan::metal::format::{self as formats, FormatEmulation};
 use metal2vulkan::metal::{PixelFormat, TextureType};
@@ -317,7 +318,7 @@ impl BlitCommandEncoder {
             };
             let building = self.building.as_deref_mut().expect("an open encoder");
             // SAFETY: parts and end close the run before any other recording or segment change.
-            unsafe { close(&self.core, building, command, &[], false) };
+            unsafe { close(&self.core, building, command, &[], None) };
         }
     }
 
@@ -564,7 +565,6 @@ impl BlitCommandEncoder {
             ),
             (Touched::Texture(destination, into), Access::Write),
         ])?;
-        building.copies_into(destination);
         building.keep_block(&block);
         building.count(Metric::AsideCopies);
         building.count_by(Metric::AsideCopyBytes, len);
@@ -578,6 +578,7 @@ impl BlitCommandEncoder {
         };
         let (read, write) = copy.layouts();
         let (away, back) = (moves.away(), moves.back());
+        attach_copied(core, building, command, destination, away)?;
         // SAFETY: the command buffer records outside any render pass and keeps both images and
         // the block until it retires; each subresource is in its home layout between commands,
         // and in its copy layout between the barriers; each side's region lies in its image and
@@ -600,7 +601,7 @@ impl BlitCommandEncoder {
                 destination.copy_layout(write),
                 &[region(&copy.to)],
             );
-            close(core, building, command, back, destination.memory_alone());
+            close(core, building, command, back, destination.levels_alone());
         }
         building.count_by(Metric::HomeMoves, home_moves(away) + home_moves(back));
         Ok(())
@@ -636,8 +637,8 @@ impl BlitCommandEncoder {
             ),
             (Touched::Texture(destination, into), Access::Write),
         ])?;
-        building.copies_into(destination);
         let (away, back) = (moves.away(), moves.back());
+        attach_copied(core, building, command, destination, away)?;
         let device = &core.device;
         let (named_read, named_write) = (source.copy_layout(read), destination.copy_layout(write));
         // SAFETY: the command buffer records outside any render pass and keeps both images until
@@ -659,7 +660,7 @@ impl BlitCommandEncoder {
                     regions.as_ref(),
                 );
             }
-            close(core, building, command, back, destination.memory_alone());
+            close(core, building, command, back, destination.levels_alone());
         }
         building.count_by(Metric::HomeMoves, home_moves(away) + home_moves(back));
         Ok(())
@@ -1508,9 +1509,6 @@ impl BlitCommandEncoder {
             false => Reached::Texture(texture.object()),
         };
         let command = building.touch(&sides((texture, reached), buffer, into_image))?;
-        if into_image {
-            building.copies_into(texture);
-        }
         let (layout, access) = match into_image {
             true => (
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1528,6 +1526,9 @@ impl BlitCommandEncoder {
             false => texture.away(&copy.placed, layout, access),
         }];
         let back = [texture.back(&copy.placed, layout)];
+        if into_image {
+            attach_copied(core, building, command, texture, &away)?;
+        }
         let device = &core.device;
         let named = texture.copy_layout(layout);
         let through = aside.map(|block| block.memory.range(0));
@@ -1606,7 +1607,7 @@ impl BlitCommandEncoder {
                 building,
                 command,
                 &back,
-                into_image && texture.memory_alone(),
+                texture.levels_alone().filter(|_| into_image),
             );
         }
         building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
@@ -1741,7 +1742,7 @@ impl BlitCommandEncoder {
                 }
                 device.cmd_copy_buffer(command, source, destination, &regions);
             }
-            close(core, building, command, &[], false);
+            close(core, building, command, &[], None);
         }
         Ok(())
     }
@@ -1766,10 +1767,10 @@ impl BlitCommandEncoder {
     /// [`Gap::IndirectCommandBuffers`] of
     /// [`IndirectCommandsKind::StateAfterExecution`](crate::IndirectCommandsKind::StateAfterExecution)
     /// for a copy of another pipeline state, primitive type or barrier over a command that another
-    /// command buffer not yet committed executes or copies, and for one of commands that functions
-    /// may have given what they gave none of `destination`'s, a primitive type or a threadgroup
-    /// size among it, while such a command buffer, or one of another queue not yet complete,
-    /// executes or copies some of `destination`'s; [`Limit::OverlappingCopy`] for commands of one
+    /// command buffer that may run after the copy executes or copies, and for one of commands that
+    /// functions may have given what they gave none of `destination`'s, a primitive type or a
+    /// threadgroup size among it, while such a command buffer executes or copies some of
+    /// `destination`'s; [`Limit::OverlappingCopy`] for commands of one
     /// buffer copied so few places on that it takes more than 65,536 copies; [`Error::Vulkan`]
     /// where the command buffer cannot record.
     pub fn copy_indirect_command_buffer(
@@ -1791,6 +1792,9 @@ impl BlitCommandEncoder {
         if building.defers(destination) {
             self.record_deferred()?;
         }
+        // The copy takes the words that name the commands' states, over the destination's.
+        source.names_states();
+        destination.names_states();
         let building = self.building();
         let by = building.uncommitted();
         let into = (destination.states(), destination.size());
@@ -1870,19 +1874,23 @@ impl BlitCommandEncoder {
             copies.map(|(first, into, size)| buffer_to_buffer(from, first, to, into, size, false));
         let [of_records, of_strips] = copies;
         let copies = [of_records?, of_strips?];
-        commands.states().drawn_alike(&range)?;
+        let drawn = (commands.states().chosen(&range)?).then(|| commands.drawn_states());
         let runs = (commands.states()).snapshot(building.uncommitted(), range.clone());
+        let mut named = Vec::new();
         for dispatches in runs.iter().filter_map(|run| run.dispatches()) {
             if let Some(encoded) = dispatches.encoded.as_deref() {
                 encoded.known_lengths()?;
-                encoded.state_of(&dispatches.dispatched, &dispatches.strides)?;
+                encoded.states_of(&dispatches.dispatched, &dispatches.strides, &[])?;
+                if named.is_empty() && encoded.names_states() {
+                    named = commands.named_states().0;
+                }
             }
         }
         let read = CommandRecords::new(
             (commands.layout(), commands.draws(), commands.nil()),
             commands.threadgroup_slots(),
-            range,
-            runs,
+            (range, runs),
+            (named, drawn),
         );
         if copies.iter().any(Option::is_some) {
             building.keep_commands(commands);
@@ -1894,6 +1902,41 @@ impl BlitCommandEncoder {
             unsafe { self.copy_into(None, destination, &sides, chunks)? };
         }
         Ok(read)
+    }
+
+    /// Copies what lies past the records of `commands`' render commands
+    /// ([`Records::strips`](crate::indirect::Records::strips)), as every command before this one left
+    /// it, to `destination`, which it fills.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    pub(crate) fn copy_strips(
+        &mut self,
+        commands: &IndirectCommandBuffer,
+        destination: &Buffer,
+    ) -> Result<(), Error> {
+        let (layout, capacity) = (commands.layout(), commands.size());
+        let (records, base) = commands.records();
+        let from = Span {
+            buffer: records,
+            base,
+            len: layout.bytes(capacity),
+        };
+        let (reached, at) = destination.device_range();
+        let to = Span {
+            buffer: reached,
+            base: at,
+            len: destination.length(),
+        };
+        let size = u64::from(capacity) * u64::from(layout.strip_bytes());
+        let chunks = buffer_to_buffer(from, layout.strips(capacity, 0), to, 0, size, false)?;
+        self.building().keep_commands(commands);
+        if let Some(chunks) = chunks {
+            let sides = reaches((records, reached), chunks);
+            // SAFETY: each chunk's region lies in the records' block and in the buffer's device
+            // range, two buffers (`buffer_to_buffer`).
+            unsafe { self.copy_into(None, destination, &sides, chunks)? };
+        }
+        Ok(())
     }
 
     /// `optimizeIndirectCommandBuffer:withRange:`: records nothing, the commands already in the
@@ -2068,7 +2111,7 @@ impl BlitCommandEncoder {
                 building.count(Metric::BlitBarriers);
                 moved += home_moves(&written);
             }
-            close(core, building, command, &back, texture.memory_alone());
+            close(core, building, command, &back, texture.levels_alone());
         }
         building.count_by(Metric::HomeMoves, moved);
         Ok(())
@@ -2241,7 +2284,7 @@ impl BlitCommandEncoder {
             unsafe {
                 building.order(command, &[], Metric::BlitBarriers);
                 (buffer.object()).copy_back(&core.device, command, start, length);
-                close(core, building, command, &[], false);
+                close(core, building, command, &[], None);
             }
         }
         Ok(())
@@ -2475,15 +2518,40 @@ pub(crate) fn copied() -> vk::MemoryBarrier2<'static> {
         .dst_access_mask(crate::record::EVERY_ACCESS)
 }
 
+/// `back`, the barriers after copies into parts of images, of which `levels` gives how many levels
+/// each has, naming the level after the last each wrote of a depth or stencil too
+/// ([`name_next_levels`]); and whether they are enough, else [`copied`] goes beside them. Where
+/// none wrote such an image, as after a copy between buffers, they are `back` itself; else they lie
+/// in `named`.
+pub(crate) fn written<'a>(
+    back: &'a [vk::ImageMemoryBarrier2<'static>],
+    levels: impl Fn(usize) -> u32,
+    named: &'a mut Option<InlineBarriers>,
+) -> (&'a [vk::ImageMemoryBarrier2<'static>], bool) {
+    let mut wrote = (back.iter().enumerate())
+        .filter(|(_, b)| b.src_access_mask.intersects(IMAGE_WRITES))
+        .map(|(at, b)| (b.image, b.subresource_range, levels(at)))
+        .filter(takes_next_level)
+        .peekable();
+    if wrote.peek().is_none() {
+        return (back, true);
+    }
+    let named = named.insert(InlineBarriers::new());
+    named.extend(back.iter().copied());
+    let enough = name_next_levels(named, wrote);
+    (named.as_slice(), enough)
+}
+
 /// Ends a blit: records and counts one barrier, `back`, the moves home of an image's subresources,
 /// with a global memory barrier beside them, which makes the blit's writes visible to every later
-/// command, but where all it wrote is an image whose memory nothing else reaches (`alone`,
-/// `TextureObject::memory_alone`); nothing recorded before it is left unordered. An image barrier
-/// makes the blit's writes visible through that image alone; a heap texture's bytes may be another
-/// heap resource's too, and Vulkan's memory aliasing asks the barrier between two aliases' uses to
-/// reach every byte they share. `back` names each subresource the blit used, also one it moves
-/// nowhere, so alone it orders every later command behind the blit and makes the image's writes
-/// visible, and a driver can keep a cache it drops for the global one (`crate::unordered`).
+/// command, but where all it wrote is an image whose memory nothing else reaches (`alone`, that
+/// image's levels, `TextureObject::levels_alone`) and `back` can name all it has to ([`written`]);
+/// nothing recorded before it is left unordered. An image barrier makes the blit's writes visible
+/// through that image alone; a heap texture's bytes may be another heap resource's too, and
+/// Vulkan's memory aliasing asks the barrier between two aliases' uses to reach every byte they
+/// share. `back` names each subresource the blit used, also one it moves nowhere, so alone it
+/// orders every later command behind the blit and makes the image's writes visible, and a driver
+/// can keep a cache it drops for the global one (`crate::unordered`).
 ///
 /// # Safety
 ///
@@ -2493,12 +2561,15 @@ pub(crate) unsafe fn close(
     core: &Core,
     building: &mut Building,
     command: vk::CommandBuffer,
-    back: &[vk::ImageMemoryBarrier2<'_>],
-    alone: bool,
+    back: &[vk::ImageMemoryBarrier2<'static>],
+    alone: Option<u32>,
 ) {
-    let written = [copied()];
+    let mut named = None;
+    let (back, enough) = written(back, |_| alone.unwrap_or(1), &mut named);
+    let alone = alone.is_some() && enough;
+    let memory = [copied()];
     let dependency = vk::DependencyInfo::default()
-        .memory_barriers(&written[usize::from(alone)..])
+        .memory_barriers(&memory[usize::from(alone)..])
         .image_memory_barriers(back);
     // SAFETY: the caller's contract.
     unsafe { core.device.cmd_pipeline_barrier2(command, &dependency) };
@@ -2655,6 +2726,76 @@ impl ImageCopy {
             })
         })
     }
+}
+
+/// Before a copy into `texture` whose first barrier makes the moves `away`: where it writes level 0
+/// of slice 0 of a depth image that passes render, an empty rendering of one texel attaches that
+/// level and slice, at home, loads it and stores nothing, so no texel changes.
+///
+/// NVIDIA's driver (620.85.02 on an RTX 3090, 615.71.09 on an RTX 5080 Laptop GPU) keeps a coarse
+/// depth of that level and slice alone, and a copy into them renews it only where they are what
+/// the command buffer attached last of the image. Behind a pass over another slice or level, or
+/// behind an earlier command buffer of the same submit info that cleared or drew them, a draw is
+/// tested against the depths from before the copy, though the copied depths read back right. No
+/// barrier, layout or image flag cures it; attached so, every shape is right, on every device.
+/// It takes no barrier of its own but where an earlier command wrote that level and slice and none
+/// ordered it since (`Unordered::may_load`): any other write there lies behind a barrier already,
+/// and the copy's own barrier orders the load before the copy's write.
+///
+/// Err: [`Error::Vulkan`] where the attachment's view cannot be made.
+fn attach_copied(
+    core: &Core,
+    building: &mut Building,
+    command: vk::CommandBuffer,
+    texture: &Texture,
+    away: &[vk::ImageMemoryBarrier2<'static>],
+) -> Result<(), Error> {
+    let texture = TextureObject::object(texture);
+    let first = |b: &vk::ImageMemoryBarrier2| {
+        let range = b.subresource_range;
+        b.image == texture.image() && range.base_mip_level == 0 && range.base_array_layer == 0
+    };
+    if !texture.renders_depth() || !away.iter().any(first) {
+        return Ok(());
+    }
+    let attachment = texture.first_attachment()?;
+    building.hold_attachment_view(&attachment);
+    let (image, range) = (attachment.image, crate::pass::range(&attachment));
+    if !building.unordered().may_load(image, &range) {
+        building.order(command, &[], Metric::BlitBarriers);
+    }
+    let attached = vk::RenderingAttachmentInfo::default()
+        .image_view(attachment.view)
+        .image_layout(attachment.home)
+        .load_op(vk::AttachmentLoadOp::LOAD)
+        .store_op(vk::AttachmentStoreOp::NONE);
+    let info = vk::RenderingInfo::default()
+        .render_area(
+            vk::Extent2D {
+                width: 1,
+                height: 1,
+            }
+            .into(),
+        )
+        .layer_count(1)
+        .depth_attachment(&attached);
+    let info = match attachment.aspects.contains(vk::ImageAspectFlags::STENCIL) {
+        true => info.stencil_attachment(&attached),
+        false => info,
+    };
+    // SAFETY: the command buffer records outside any rendering and keeps the texture and the view
+    // until it retires; the view is of the image's level and slice, in its home layout, one a
+    // depth and stencil attachment is loaded in, and every earlier write of it is ordered before.
+    unsafe {
+        core.device.cmd_begin_rendering(command, &info);
+        core.device.cmd_end_rendering(command);
+    }
+    // The copy's own barrier orders the load before its write.
+    match texture.levels_alone() {
+        Some(levels) => building.unordered().image(image, range, levels),
+        None => building.unordered().memory(),
+    }
+    Ok(())
 }
 
 /// The layout moves of a copy between textures ([`ImageCopy::moves`]): for each of its one or two

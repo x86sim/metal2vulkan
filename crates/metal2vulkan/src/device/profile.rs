@@ -45,11 +45,36 @@ const SPIRV_VAL_RELAXATIONS: [(VkFeature, &str); 4] = [
     (VkFeature::Maintenance8, "--allow-offset-texture-operand"),
 ];
 
+/// The faults of its driver a device's description states, which no Vulkan query does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Faults {
+    /// [`DeviceDescription::quantize_to_f16_unusable`](crate::device::DeviceDescription::quantize_to_f16_unusable).
+    quantize_to_f16: bool,
+    /// [`DeviceDescription::counter_sums_unusable`](crate::device::DeviceDescription::counter_sums_unusable).
+    counter_sums: bool,
+    /// [`DeviceDescription::integer_bounds_misread`](crate::device::DeviceDescription::integer_bounds_misread).
+    integer_bounds: bool,
+}
+
+impl Faults {
+    /// Those `description` states.
+    pub(crate) fn of(description: &crate::device::DeviceDescription) -> Faults {
+        Faults {
+            quantize_to_f16: description.quantize_to_f16_unusable,
+            counter_sums: description.counter_sums_unusable,
+            integer_bounds: description.integer_bounds_misread,
+        }
+    }
+}
+
 /// The normalized, translation-relevant device projection. Opaque; built only by
 /// `Device::from_queries`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceProfile {
     fields: ProfileFields,
+    /// The driver's faults. Beside the fields and not among them: the fingerprint of a profile
+    /// without one is that of its fields alone, which stored observations name.
+    faults: Faults,
     /// [`DeviceProfile::fingerprint`], derived once here, where the fields are fixed.
     ///
     /// Deriving it renders every field of the profile -- a format table alone is tens of
@@ -63,13 +88,15 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
-    /// The profile of `fields`, with its fingerprint derived (the only way to build one): the
+    /// The profile of `fields`, whose device's driver has `faults`, with its fingerprint derived
+    /// (the only way to build one): the
     /// fingerprint is a function of the fields, so holding them together is what keeps it true of
     /// them. A test's edit goes through `edit`, which only the crate's tests build.
-    pub(crate) fn of(fields: ProfileFields) -> DeviceProfile {
-        let fingerprint = fingerprint_of(&fields);
+    pub(crate) fn of(fields: ProfileFields, faults: Faults) -> DeviceProfile {
+        let fingerprint = fingerprint_of(&fields, faults);
         DeviceProfile {
             fields,
+            faults,
             fingerprint,
         }
     }
@@ -80,7 +107,7 @@ impl DeviceProfile {
     #[cfg(test)]
     pub(crate) fn edit<T>(&mut self, change: impl FnOnce(&mut ProfileFields) -> T) -> T {
         let answer = change(&mut self.fields);
-        self.fingerprint = fingerprint_of(&self.fields);
+        self.fingerprint = fingerprint_of(&self.fields, self.faults);
         answer
     }
 
@@ -88,6 +115,28 @@ impl DeviceProfile {
     /// [`DeviceProfile::fingerprint`] and read its facts through the accessors.
     pub(crate) fn fields(&self) -> &ProfileFields {
         &self.fields
+    }
+
+    /// Whether the device's `OpQuantizeToF16` is unusable, as its description says
+    /// ([`DeviceDescription::quantize_to_f16_unusable`](crate::device::DeviceDescription::quantize_to_f16_unusable)):
+    /// no module compiled for the profile holds one.
+    pub(crate) fn quantize_to_f16_unusable(&self) -> bool {
+        self.faults.quantize_to_f16
+    }
+
+    /// Whether the device's 64-bit sum of a counter is unusable, as its description says
+    /// ([`DeviceDescription::counter_sums_unusable`](crate::device::DeviceDescription::counter_sums_unusable)):
+    /// a module compiled for the profile adds its halves apart.
+    pub(crate) fn counter_sums_unusable(&self) -> bool {
+        self.faults.counter_sums
+    }
+
+    /// Whether the device's compiler takes the largest number an integer can be too low, as its
+    /// description says
+    /// ([`DeviceDescription::integer_bounds_misread`](crate::device::DeviceDescription::integer_bounds_misread)):
+    /// a module compiled for the profile computes such products in another form.
+    pub(crate) fn integer_bounds_misread(&self) -> bool {
+        self.faults.integer_bounds
     }
 
     /// What the consumer enabled on the device, as the capability vocabulary
@@ -403,9 +452,10 @@ impl DeviceProfile {
     /// A SHA-256 over **every** field.
     ///
     /// The encoding is the derived `Debug` rendering of the profile's fields under a versioned
-    /// domain tag: it is total by construction (a new field is hashed without further code) and
-    /// unambiguous for these types (no free-form strings). Formatting changes across toolchains
-    /// can only change fingerprints, which costs cache misses, never a false hit.
+    /// domain tag, and past it a tag for each fault of the driver the description states: it
+    /// is total by construction (a new field is hashed without further code) and unambiguous for
+    /// these types (no free-form strings). Formatting changes across toolchains can only change
+    /// fingerprints, which costs cache misses, never a false hit.
     ///
     /// Read here, not derived: the profile derived it when it was built, because rendering a
     /// profile with a format table is tens of kilobytes of `Debug` and every stage's compile
@@ -441,10 +491,11 @@ pub(crate) fn fingerprints_derived() -> u64 {
     FINGERPRINTS_DERIVED.with(std::cell::Cell::get)
 }
 
-/// The fingerprint of `fields` ([`DeviceProfile::fingerprint`]): the rendering streams into the
+/// The fingerprint of `fields`, and of each of `faults` that is true
+/// ([`DeviceProfile::fingerprint`]): the rendering streams into the
 /// hash, because a materialized rendering of a profile with a format table is tens of kilobytes
 /// that no input-scaled ledger charge accounts for.
-fn fingerprint_of(fields: &ProfileFields) -> Hash256 {
+fn fingerprint_of(fields: &ProfileFields, faults: Faults) -> Hash256 {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
     struct Hashing(Sha256);
@@ -460,6 +511,15 @@ fn fingerprint_of(fields: &ProfileFields) -> Hash256 {
     // `Hashing` never fails, and `Debug` of these plain-data types only fails when the
     // writer does.
     let _ = write!(h, "{:?}", fields);
+    if faults.quantize_to_f16 {
+        h.0.update(b"\0quantize-to-f16-unusable");
+    }
+    if faults.counter_sums {
+        h.0.update(b"\0counter-sums-unusable");
+    }
+    if faults.integer_bounds {
+        h.0.update(b"\0integer-bounds-misread");
+    }
     h.0.finalize().into()
 }
 

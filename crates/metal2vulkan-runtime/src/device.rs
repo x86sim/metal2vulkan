@@ -94,6 +94,8 @@ pub struct Device {
 struct Shared {
     core: Arc<Core>,
     threads: Mutex<Threads>,
+    /// The runtime's own ([`Device::aside`]), whose end is not the device's.
+    aside: bool,
 }
 
 /// The runtime's threads, each until it is stopped.
@@ -495,6 +497,8 @@ pub(crate) struct Core {
     pub(crate) translator: metal2vulkan::device::Device,
     /// The lowered kernels on disk, and the pipeline cache every pipeline is made through, in parts.
     pub(crate) caches: Caches,
+    /// What every creation of a pipeline waits for.
+    pub(crate) first_compile: crate::first_compile::First,
     /// [`DeviceOptions::stage_memory_ceiling`], kept with a memory breach and compared at a make.
     pub(crate) stage_memory_ceiling: u64,
     /// [`DeviceOptions::host_memory_limit`], which each allocation that holds host memory is
@@ -1236,6 +1240,7 @@ impl Device {
             heap_ids: HeapIds::default(),
             translator,
             caches,
+            first_compile: Default::default(),
             stage_memory_ceiling: options.stage_memory_ceiling,
             host_memory_limit: options.host_memory_limit.unwrap_or(u64::MAX),
             stage_life: crate::stage::life(),
@@ -1252,6 +1257,7 @@ impl Device {
             shared: Arc::new(Shared {
                 core,
                 threads: Mutex::new(Threads::default()),
+                aside: false,
             }),
         };
         device.shared.core.counters.rise(Gauge::HandlesOut);
@@ -1937,6 +1943,19 @@ impl Device {
         &self.shared.core
     }
 
+    /// A handle of the runtime's own, which keeps the core and not the device: for a recording that
+    /// outlives its command buffer's commit (`crate::later`), as the program's last handle ends the
+    /// device while one is still to be made.
+    pub(crate) fn aside(core: &Arc<Core>) -> Device {
+        Device {
+            shared: Arc::new(Shared {
+                core: Arc::clone(core),
+                threads: Mutex::default(),
+                aside: true,
+            }),
+        }
+    }
+
     /// Gives up this handle where it is not the last, which ends nothing; the last comes back,
     /// for the caller to drop once it holds no lock, which ends the device on its thread. A call
     /// that holds a handle while another thread may drop the consumer's last one gives its own up
@@ -2255,9 +2274,11 @@ fn join(core: &Arc<Core>, threads: Threads) {
 }
 
 /// The description of `raw` the translator is made of, with what device creation enables of
-/// `capabilities`: its Vulkan queries alone, so no driver or GPU identity, and no fact measured on
-/// one, applies. `Device::from_queries` makes the translator of it: a buffer argument is the
-/// guest's address of the buffer, a push field, and a texture or a sampler its resource ID.
+/// `capabilities`: its Vulkan queries, and of the driver-bug rows the three the translator works
+/// around ([`DriverBug::QuantizeToF16`], [`DriverBug::CounterSums`],
+/// [`DriverBug::IntegerBounds`]); no other driver or GPU identity, and no fact measured on one,
+/// applies. `Device::from_queries` makes the translator of it: a buffer argument is the guest's
+/// address of the buffer, a push field, and a texture or a sampler its resource ID.
 ///
 /// # Safety
 ///
@@ -2276,6 +2297,12 @@ unsafe fn description(
             // A host of the small floor takes raster order groups unordered on a device
             // without the fragment interlock ([`floor::small`]).
             description.unordered_raster_order_groups = floor::small();
+            description.quantize_to_f16_unusable =
+                (capabilities.driver_bugs).contains(&DriverBug::QuantizeToF16);
+            description.counter_sums_unusable =
+                (capabilities.driver_bugs).contains(&DriverBug::CounterSums);
+            description.integer_bounds_misread =
+                (capabilities.driver_bugs).contains(&DriverBug::IntegerBounds);
             description
         })
         .map_err(Error::translation)
@@ -2907,6 +2934,9 @@ pub struct RawDevice<'a> {
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        if self.aside {
+            return;
+        }
         // The last handle is gone, and the teardown starts.
         self.core.counters.fall(Gauge::HandlesOut);
         let threads = self.take_threads();

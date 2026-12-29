@@ -67,6 +67,7 @@ mod joined;
 mod kept;
 mod kernel_map;
 mod last_used;
+mod later;
 mod loops;
 mod made;
 mod memory;
@@ -100,6 +101,7 @@ mod settle;
 mod shadow;
 mod stage;
 mod staging;
+mod state_ids;
 mod submit;
 mod submit_calls;
 mod surface;
@@ -120,7 +122,9 @@ pub use arrays::{IndexClass, IndexGrant, ResourceId};
 pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
 pub use block::Block;
 pub use buffer::{Buffer, ModifiedRange, MAX_BUFFER_LENGTH, WHOLE_COPY_IN};
-pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
+pub use command::{
+    CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss, RefusedExecution,
+};
 pub use command_records::{
     CommandRecord, CommandRecords, DispatchRecord, RecordedDispatch, RecordedDraw,
 };
@@ -139,11 +143,11 @@ pub use error::{
     AddedFunctionsCause, AttachmentReadCause, AttachmentUsageCause, BlockMoveRefused,
     BufferTextureClass, ChromaPairsGap, ChromaPairsRule, DrawInputCause, DrawKind, Error, Gap,
     IndirectCommandsKind, KernelInputKind, Limit, PartialThreadgroupsCause,
-    PartialThreadgroupsSite, Refusal, RefusalBasis, RenderPassKind, RenderPipelineKind,
-    ReplayDiffers, ReplayGap, SamplePositionsKind, StageGap, StorageElementCase, TextureBacking,
-    TextureBytesCause, TextureContentsCause, TextureContentsDiffers, TextureFormatCause,
-    TextureViewKind, TiledSourceCause, TwoPlaneGap, Unreplayable, WorkGroupLimit, YCbCrPlanesGap,
-    ZerosRefused,
+    PartialThreadgroupsSite, PipelineStateIdCause, Refusal, RefusalBasis, RenderPassKind,
+    RenderPipelineKind, ReplayDiffers, ReplayGap, SamplePositionsKind, StageGap,
+    StorageElementCase, TextureBacking, TextureBytesCause, TextureContentsCause,
+    TextureContentsDiffers, TextureFormatCause, TextureViewKind, TiledSourceCause, TwoPlaneGap,
+    Unreplayable, WorkGroupLimit, YCbCrPlanesGap, ZerosRefused,
 };
 pub use event::{Event, SharedEvent, SharedEventHandle};
 pub use export::{Export, ExportHandle};
@@ -230,6 +234,7 @@ pub use render_encoder::{
 pub use restart::PrimitiveRestart;
 pub use sampler::SamplerState;
 pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
+pub use state_ids::{PipelineStateId, PipelineStateIdRefused};
 pub use surface::{
     PlaneLayout, PlaneSpec, Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,
 };

@@ -1,7 +1,7 @@
 # What holds each refusal of docs/REFUSALS.md that a Metal program can reach, one line each:
 # section<TAB>refusal[:kind]<TAB>`case NAME`, `lacks NAME`, a word why no case can hold it, or `owed`[<TAB>why]. `held.py` beside
 # this file defines the words and checks the lines; `WORD ?` is one read once and not yet checked.
-feature	UnknownIntrinsic	no-oracle	The names left outside the closed set are a conversion to an 8-bit float, which Metal on an M3 Max does not compile from a float and answers from an integer with bytes that are not of the format, a reached trap, which the language does not define (`UNDECODED`), and the atomic functions of a cube texture, which Metal gives GPUs of the Apple10 family alone (no test machine has one).
+feature	UnknownIntrinsic	no-oracle	The names left outside the closed set are a conversion to an 8-bit float, which Metal on an M3 Max does not compile from a float and answers from an integer with bytes that are not of the format, a reached trap, which the language does not define (`UNDECODED`), the maths and the reductions of LLVM's that Metal's back end stops at (`llvm.sin`, `llvm.vector.reduce.umax`; the seven it takes are the case `maths-by-the-compiler-s-names`'s), and the atomic functions of a cube texture, which Metal gives GPUs of the Apple10 family alone (no test machine has one).
 feature	StaticInitializer	metal	An M3 Max makes no function with such a constant either (the cases `constants-metal-makes-no-function-with` and `constants-of-steps-without-optimization`); the limits on steps and leaves are cost
 feature	Recursion	host	Only a render function's call stack past 192 KiB a thread is left: Metal keeps one for every thread its GPU can run at once, 4.2 GiB measured at 18 KiB a thread on an M3 Max, so about 45 GiB (worked out, not run)
 feature	Linking	metal	A reference no function given defines: an M3 Max makes no pipeline of it either (the case `linked-functions-by-name`), and one defined with a type whose arguments no position matches is called by no rule Metal states
@@ -33,7 +33,7 @@ feature	SamplerAnisotropy	host	The runtime's floor requires `samplerAnisotropy`
 feature	SamplerLodBias	host	Metal gives a sampler's own bias from the Apple10 family on, and the Mac the cases are recorded on is of the Apple9 family
 feature	SamplerCompare	host	Only a portability-subset device without `mutableComparisonSamplers` lacks it, which no test device is
 feature	RasterOrderGroups	lacks draw-facts-raster-order
-feature	FramebufferFetch	host	Every test device has the attachment feedback loop or orders its colour input reads
+feature	FramebufferFetch	case blends-of-channels-held-apart
 feature	PrimitiveId	host
 feature	VertexAmplification	case shader-mesh-amplification-inputs
 feature	LayeredRendering	host	The runtime's floor requires `shaderOutputLayer`, `shaderOutputViewportIndex` and `multiViewport`
@@ -55,8 +55,9 @@ feature	Imageblocks	case drawn-fragment-imageblock-views
 feature	RayTracing	case ray-functions-through-a-table
 feature	Tensors	case fixture-tensor-operations
 feature	RasterizationRateMap	consumer	A pass descriptor of the runtime has no rate map: only the translator's own inputs name one
-feature	GpuEncodedIndirectCommands	case kernel-commands-beside-their-states
+feature	GpuEncodedIndirectCommands	case kernel-commands-mesh-draws
 feature	IdentityDomains	case ray-functions-instance-count
+feature	Constant	no-oracle	Metal states no order of two objects' addresses, and only a program-scope constant that itself holds the order of two objects, or a choice made by it, meets it
 feature	SubgroupOperations	case discard-quad-sum-placement
 feature	DirectCall	none
 feature	Lowering	owed
@@ -123,6 +124,7 @@ rt:Refusal	NoBufferAtIndex	no-oracle
 rt:Refusal	IndirectArgumentsPastEnd	no-oracle
 rt:Refusal	IndicesGranted	consumer
 rt:Refusal	IndicesNotGranted	consumer
+rt:Refusal	PipelineStateId	consumer
 rt:Refusal	TextureIndex	consumer
 rt:Refusal	TextureWithoutIndex	consumer
 rt:Refusal	NotATextureView	consumer
@@ -174,13 +176,14 @@ rt:Limit	TextureSamples	case buffer-colour-samples-r8u-2
 rt:Limit	TextureContentsSamples	consumer
 rt:Limit	NoCaptureReplay	consumer
 rt:Limit	ReplayAddress	consumer
+rt:Gap	IndirectCommandBuffers:ChosenStates	case command-states-beside-two-planes
 rt:Gap	IndirectCommandBuffers:Extension	host	Every test device has `VK_EXT_device_generated_commands`, or `multiDrawIndirect` and `drawIndirectCount`
 rt:Gap	IndirectCommandBuffers:CommandTypes	no-oracle	`MTLIndirectCommandBuffer.h` says that dispatches cannot be mixed with any other command type
 rt:Gap	IndirectCommandBuffers:DrawsAndMeshDraws	case indirect-command-buffer-descriptor-properties
 rt:Gap	IndirectCommandBuffers:MeshStages	case indirect-command-buffer-descriptor-properties
 rt:Gap	IndirectCommandBuffers:TessellationStages	case indirect-commands-copied-by-a-blit-indexed-patch-draws
 rt:Gap	IndirectCommandBuffers:StateAfterExecution	case commands-set-again-behind-their-execution
-rt:Gap	IndirectCommandBuffers:CommandCopies	case kernel-commands-beside-the-hosts
+rt:Gap	IndirectCommandBuffers:CommandCopies	case kernel-commands-copies-of-indexed-strips
 rt:Gap	IndirectCommandBuffers:Capacity	host	No test device's `maxIndirectSequenceCount` is below the most commands Metal's page allows a buffer
 rt:Gap	IndirectCommandBuffers:BindCount	metal	Metal's validation layer refuses 32 buffers a command: at most 31 (macOS 27.0.1)
 rt:Gap	IndirectCommandBuffers:UnflaggedState	metal	Metal's validation layer refuses an execution under a state made without `supportIndirectCommandBuffers` (macOS 27.0.1)
@@ -225,7 +228,7 @@ rt:Gap	TextureBytes:PackedDepth	host	No Mac that records has `Depth24Unorm_Stenc
 rt:Gap	TextureBytes:Multisample	metal
 rt:Gap	TextureBytes:MultisampleUnread	host ?	a device with no fetch tail, or one that is full
 rt:Gap	TextureBytes:YCbCrPlanes	no-oracle	Metal moves the chroma of such a region by the luma's own bytes and rows, so it leaves the pairs of other texels or none (macOS 27.0.1)
-rt:Gap	TextureCopy	host ?	a device without maintenance5, or whose driver-bug row refuses a multisample stencil
+rt:Gap	TextureCopy	case texture-forms-copied
 rt:Gap	TextureOverBuffer	case texture-forms-read
 rt:Gap	HeapTexture	consumer
 rt:Gap	SurfaceUsage	consumer
@@ -268,7 +271,7 @@ rt:Gap	RenderPass:ColorAttachments	case eight-colors-one-of-two-planes
 rt:Gap	Draw:FillMode	case depth-bias-of-edges
 rt:Gap	Draw:ProvokingVertex	host	Every test device has `VK_EXT_provoking_vertex`, whose cases have no refused row
 rt:Gap	Draw:Viewports	metal	Metal's validation layer refuses none and 17: between 1 and 16 (macOS 27.0.1)
-rt:Gap	Draw:PrimitiveRestartIndex	host	Every test device has `VK_EXT_primitive_restart_index`; a GTX 1060 of the owners' reports has not
+rt:Gap	Draw:PrimitiveRestartIndex	case private-render-state-opengl-pass-draws
 rt:Gap	Draw:PrimitiveRestartInLists	host	Every test device has `VK_EXT_primitive_topology_list_restart`
 rt:Gap	Draw:Viewport	case depth-ranges-past-the-viewport
 rt:Gap	Draw:AttachmentFormats	case pass-pipeline-color-unattached-between

@@ -30,12 +30,11 @@
 use std::ops::Range;
 
 use crate::buffer::Buffer;
-use crate::command::{Building, CommandBuffer};
+use crate::command::{Building, CommandBuffer, RefusedExecution};
 use crate::counters::Metric;
-use crate::encoder::ComputeCommandEncoder;
+use crate::encoder::{ComputeCommandEncoder, Left};
 use crate::error::{Error, Limit};
 use crate::indirect::IndirectCommandBuffer;
-use crate::pipeline::ComputePipelineState;
 
 /// An execution to be recorded.
 pub(crate) struct Deferred {
@@ -47,15 +46,13 @@ pub(crate) struct Deferred {
     pub(crate) range: Range<u32>,
     /// The buffer the GPU reads the range in, and where.
     pub(crate) held: Option<(Buffer, u64)>,
-    /// The encoder's pipeline state, for commands that inherit it.
-    pub(crate) state: Option<ComputePipelineState>,
-    /// The encoder declared a heap.
-    pub(crate) heaps: bool,
+    /// What it takes of the encoder that left it.
+    pub(crate) encoder: Left,
 }
 
 /// Where an execution that is refused is counted, by what refused it; `None` for an error that is no
 /// refusal of what the program encoded, which the same execution may not meet again.
-fn refusal(error: &Error) -> Option<Metric> {
+pub(crate) fn refusal(error: &Error) -> Option<Metric> {
     match error {
         Error::Refused(_) => Some(Metric::IndirectRefusedExecutions),
         Error::Unsupported(_)
@@ -96,7 +93,10 @@ pub(crate) fn record(
         };
         building.count(refused);
         (left.commands.states()).drops(building.uncommitted(), &left.range);
-        command_buffer.refused_execution(error);
+        command_buffer.refused_execution(RefusedExecution {
+            command_types: left.commands.command_types(),
+            error,
+        });
     }
     (encoder.into_building(), recorded)
 }

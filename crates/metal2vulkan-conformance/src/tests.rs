@@ -1332,6 +1332,9 @@ fn a_declared_notice_does_not_excuse_an_undeclared_one() {
         vec![undeclared[0].code(), undeclared[1].code()],
         "{found:?}"
     );
+    // A run beside no recording says the same of its notices.
+    let alone = crate::compare::undeclared_notices(&replayed.ours, &case.allowances());
+    assert_eq!(alone, named);
     // The row says where it was announced and which notice it was, so a reader needs nothing else.
     let printed = replayed.verdict.to_string();
     assert!(printed.contains("case/notices"), "{printed}");
@@ -2250,6 +2253,94 @@ impl Case for StoppedCase {
         sites.value("after", Value::Uint(13));
         Ok(())
     }
+}
+
+/// A case that ends by an [`Abort`] of its own and records no site for the failure still reads as
+/// refused, at a site that names where it stopped. It read as announced: a run that stopped is
+/// told no difference for the sites it never reached, and nothing else of it said why it stopped.
+/// Three cases passed so on a runtime that refused every one of their draws.
+#[test]
+fn a_run_that_stops_at_no_site_is_refused_all_the_same() {
+    /// The case that stops, with the site of its abort left out, or holding other words.
+    struct Bare(StoppedCase, Option<Value>);
+    impl Case for Bare {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn metal_source(&self) -> MetalSource {
+            self.0.metal_source()
+        }
+        fn inputs(&self) -> Result<Vec<Input>, String> {
+            self.0.inputs()
+        }
+        fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
+            let mut all = Sites::new();
+            let stopped = self.0.run(side, &mut all);
+            let told = all.finish().root.children.into_iter();
+            for node in told.filter(|node| stopped.is_ok() || node.name != STOPS) {
+                sites.push(node);
+            }
+            if let (Err(_), Some(words)) = (&stopped, &self.1) {
+                sites.value(STOPS, words.clone());
+            }
+            stopped
+        }
+    }
+    let case = Bare(StoppedCase::new("stopped-at-no-site", true), None);
+    let recording = recording_of(&case, case.0.metal(), 3);
+
+    let mut refusing = StubSide::new(Vec::new()).refusing(
+        "pipeline",
+        Failure::named("Error::Invalid", "the runtime refuses this pipeline"),
+    );
+    let refused = replay_against(&case, &mut refusing, &recording).unwrap();
+    let Verdict::Refused { at, .. } = &refused.verdict else {
+        panic!("{}", refused.verdict);
+    };
+    let [printed] = at.as_slice() else {
+        panic!("one site, where the run stopped: {at:?}");
+    };
+    assert!(printed.starts_with("case/stopped/stops: "), "{printed}");
+    assert!(printed.contains("Error::Invalid"), "{printed}");
+
+    // A case that says it at the site in words of its own is refused there alone.
+    let words = Value::err(Value::unit_variant("NotMade"));
+    let mut refusing = StubSide::new(Vec::new()).refusing(
+        "pipeline",
+        Failure::named("Error::Invalid", "the runtime refuses this pipeline"),
+    );
+    let said = Bare(
+        StoppedCase::new("stopped-in-its-own-words", true),
+        Some(words),
+    );
+    let refused = replay_against(
+        &said,
+        &mut refusing,
+        &recording_of(&said, said.0.metal(), 3),
+    );
+    let Verdict::Refused { at, .. } = refused.unwrap().verdict else {
+        panic!("refused in the case's own words");
+    };
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0].starts_with("case/stops: "), "{at:?}");
+
+    // The venue's own gap stays its own outcome, and is no longer read as announced.
+    let mut lacking = Failure::named("Error::Unsupported", "no pipeline of that shape");
+    lacking.lacks = Some("the device enables no such capability".to_owned());
+    let mut lacks = StubSide::new(Vec::new()).refusing("pipeline", lacking);
+    let replayed = replay_against(&case, &mut lacks, &recording).unwrap();
+    assert_eq!(
+        replayed.verdict.word(),
+        "lacks-feature",
+        "{}",
+        replayed.verdict
+    );
+
+    // A run that answers everything holds no such site.
+    let mut whole = StubSide::new(Vec::new());
+    let replayed = replay_against(&case, &mut whole, &recording).unwrap();
+    assert!(replayed.verdict.is_compliant(), "{}", replayed.verdict);
+    assert!(!(replayed.ours.root.children.iter()).any(|node| node.name.starts_with("stopped/")));
 }
 
 /// A refusal of **ours** at a site the run carried on past outranks the venue's own gap at the
@@ -4045,9 +4136,13 @@ const RDNA3: [&str; 2] = ["780M", "RX 7900 XTX"];
 /// The cases that an RX 550 answers otherwise than Metal and both cards of [`RDNA3`] answer as
 /// Metal: jobs 137842 (RX 7900 XTX) and 137867 (Radeon 780M), for the authored programs
 /// (`program-*`) 144445 and 144395, and for the cases of `RGB9E5Float` targets, which an RX 550 does
-/// not offer, 146728 and 146727, and for the buffer of mesh draw commands, for which it has no mesh
-/// shaders, 160142 and 159858.
-const RX_550_ALONE: [&str; 29] = [
+/// not offer, 146728 and 146727, for the buffer of mesh draw commands, for which it has no mesh
+/// shaders, 160142 and 159858, for the pyramid of depths beside a stencil, whose small levels the
+/// RX 550's driver reads from the wrong place, 192164 and 192538, for the attachments drawn by lot,
+/// which sample such a level, 196680 and 196675, and for the words read behind texels of the same
+/// bytes, which it reads in the wrong order, 196235 and 196092.
+const RX_550_ALONE: [&str; 32] = [
+    "attachments-drawn-by-lot",
     "border-swizzles-a8unorm",
     "border-swizzles-bgra8unorm",
     "border-swizzles-r16float",
@@ -4056,6 +4151,7 @@ const RX_550_ALONE: [&str; 29] = [
     "border-swizzles-rg8unorm",
     "border-swizzles-rgba16float",
     "border-swizzles-rgba8unorm",
+    "depth-pyramid-levels-beside-a-stencil",
     "edge-functions-half",
     "failed-stencil-tests-beside-a-fetch-of-rgb9e5",
     "half-texel-nans-rgb9e5f",
@@ -4077,6 +4173,7 @@ const RX_550_ALONE: [&str; 29] = [
     "program-tns-mm-float",
     "program-tns-mm-v2",
     "shader-packed-words",
+    "words-read-behind-their-texels",
 ];
 
 /// Each case that one card of a family of [`ALIKE`] answers as Metal and another of it does not,
@@ -4084,14 +4181,15 @@ const RX_550_ALONE: [&str; 29] = [
 /// slot, where the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and
 /// 121619. So it does the `half` unpacked from an 8-bit code, jobs 123648 and 123903, and from a
 /// ten-bit one, which the RTX 2080 (NVIDIA 620.85.02) does not: job 136608. It alone loses stencil
-/// beside a depth level that was written: jobs 130078, 130220 and 130439. Two cases of the option
-/// pairs show that fault again (148100), and the RTX 2080 answers them as Metal (148099); the RTX
-/// 3090 stands beside it by the first three jobs and has not run the two. In six more cases it
+/// beside a depth level that was written: jobs 130078, 130220 and 130439. A case of a stencil of its
+/// own in each level shows that fault again (191684) and the RTX 2080 answers it as Metal (191405),
+/// and so do two cases of the option pairs (148100 and 148099) and attachments drawn by lot (194781
+/// and 194026); the RTX 3090 stands beside it by the first three jobs and has not run these four. In six more cases it
 /// keeps the rounding of a conversion to `half` and back, sums a dot product as Metal does, and
 /// packs Metal's sRGB code, where the RTX 2080 does not: jobs 132191 and 131757. The Radeon 780M
 /// has unified memory as Metal's GPU has, and the RX 7900 XTX has not; and it takes a heap's depth
 /// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728.
-const AS_METAL: [(&str, &str); 19] = [
+const AS_METAL: [(&str, &str); 23] = [
     ("texture-routes-slots", "RTX 5080"),
     ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
     ("program-hlf-half-buffer", "RTX 5080"),
@@ -4103,6 +4201,10 @@ const AS_METAL: [(&str, &str); 19] = [
     ("ten-bit-codes-unpacked", "RTX 5080"),
     (STENCIL_BESIDE_DEPTH, "RTX 3090"),
     (STENCIL_BESIDE_DEPTH, "RTX 2080"),
+    (STENCIL_OF_EACH, "RTX 3090"),
+    (STENCIL_OF_EACH, "RTX 2080"),
+    (STENCIL_BY_LOT, "RTX 3090"),
+    (STENCIL_BY_LOT, "RTX 2080"),
     ("option-pairs-transfer-into", "RTX 3090"),
     ("option-pairs-transfer-into", "RTX 2080"),
     ("option-pairs-transfer-out", "RTX 3090"),
@@ -4113,6 +4215,8 @@ const AS_METAL: [(&str, &str); 19] = [
     ("option-pairs-transfer-across", "780M"),
 ];
 const STENCIL_BESIDE_DEPTH: &str = "depth-written-in-one-level-or-slice-then-tested";
+const STENCIL_OF_EACH: &str = "stencil-written-in-each-level-or-slice-then-tested";
+const STENCIL_BY_LOT: &str = "attachments-with-depths-apart";
 
 /// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
 /// cards it leaves out but for [`AS_METAL`]'s.
@@ -4843,19 +4947,36 @@ fn a_venue_names_each_form_its_device_lacks() {
         covered(&row("metal2vulkan-runtime on llvmpipe")),
         [true, false, false, false]
     );
-    // The layouts stand behind the driver: a row of the driver's covers both, one of the absence
-    // the device without them alone.
-    let layouts = |unified| {
+    // The layouts and the halves stand behind the driver: a row of the driver's covers each, one of
+    // an absence the devices without it alone.
+    let behind = |unified, halves| {
         let mut venue = venue(true, true);
         (venue.driver).push_str(crate::rt_side::layouts_form(unified));
+        (venue.driver).push_str(crate::rt_side::halves_form(halves));
         venue
     };
     for (named, covers) in [
-        ("without unified image layouts", [false, true]),
-        ("metal2vulkan-runtime on llvmpipe", [true, true]),
+        ("without unified image layouts", [false, true, false, true]),
+        ("without 16-bit floats", [false, false, true, true]),
+        ("metal2vulkan-runtime on llvmpipe", [true; 4]),
+        // Several patterns cover the venues that match each; one behind `!`, those that do not.
+        (
+            "llvmpipe & without 16-bit floats",
+            [false, false, true, true],
+        ),
+        ("NVIDIA & without 16-bit floats", [false; 4]),
+        (
+            "llvmpipe & !without 16-bit floats",
+            [true, true, false, false],
+        ),
+        (
+            "!without 16-bit floats & without unified image layouts",
+            [false, true, false, false],
+        ),
     ] {
         let row = row(named);
-        let got = [true, false].map(|unified| row.covers_venue(&layouts(unified)));
+        let got = [(true, true), (false, true), (true, false), (false, false)]
+            .map(|(unified, halves)| row.covers_venue(&behind(unified, halves)));
         assert_eq!(got, covers, "{named}");
     }
 }

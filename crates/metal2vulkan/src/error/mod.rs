@@ -1053,6 +1053,12 @@ pub enum FormatCause {
     /// A blend of a 32-bit float attachment without native blending that the fragment function
     /// does not compute: a factor of the blend colour or of a second output.
     FloatBlend,
+    /// The RGBX blend factors cannot preserve both source alpha and the copy of green in X.
+    XChannelBlend,
+    /// Alpha to coverage over attachment 0 rendered into through an RGBX format
+    /// (`metal::format::x_channel_renders`): its fourth output channel holds green, where coverage
+    /// reads alpha.
+    XChannelCoverage,
 }
 
 /// The structure a kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`)

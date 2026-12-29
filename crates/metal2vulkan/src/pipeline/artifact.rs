@@ -605,7 +605,8 @@ pub enum PrecisionNote {
     /// footprint, level, anisotropy, decode and comparison, a cube's face at a tie and a subnormal
     /// coordinate's reading are the device's. A linear filter of a 2D texture of one level lies
     /// within about 1/255 of Metal's in any channel on the devices measured, 1.8/255 of an sRGB
-    /// one; the rest is not measured.
+    /// one; the rest is not measured. A constant texel offset is added, as Metal's documentation has
+    /// it, on a repeating or mirrored axis of 3, 5, 6 or 7 texels too, where Apple's GPUs drop it.
     DeviceSampling,
     /// A `float` or `half` math-library function by the device's own instruction: within Vulkan's
     /// precision table for it, where Metal promises 4 to 6 units in the last place precise and its
@@ -674,9 +675,10 @@ pub enum PrecisionNote {
     /// triangulation and the order of blending within a patch may differ.
     TessellationTriangleOrder,
     /// A branch whose arms hold a quad or simdgroup operation that would answer over the branch's
-    /// whole block if Metal's compiler speculated the arms, in a shape no measurement covers. The
-    /// branch keeps the AIR's lanes, so that operation may answer over the lanes that take the arm
-    /// where Metal's answers over the block's.
+    /// whole block if Metal's compiler speculated the arms, in a shape no measurement covers (a loop
+    /// of a literal trip count that a `break` leaves is one). The branch keeps the AIR's lanes, so
+    /// that operation may answer over the lanes that take the arm where Metal's answers over the
+    /// block's.
     UnmeasuredGroupSpeculation,
     /// An extended-range texture's fragment sample at an implicit level or with explicit gradients,
     /// whose texels the shader reads: it takes Vulkan's level of detail and then Metal's level

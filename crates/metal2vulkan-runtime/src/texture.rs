@@ -39,7 +39,7 @@
 
 use crate::alias::{Homed, Moved, Placement};
 use crate::arrays::{Owner, ResourceId, Sampled};
-use crate::blit::TexturePlace;
+use crate::blit::{copied, written, TexturePlace};
 use crate::buffer::{check_length, check_place, Buffer, BufferInner, BufferObject};
 use crate::coherence::Point;
 use crate::copy_out;
@@ -883,7 +883,14 @@ impl ShadowView {
                 natural: plan.natural.into(),
                 placed: PlacedView::default(),
             });
-        (image.shadowing.is_some() || fetch.is_some()).then(|| ShadowView {
+        // A depth or stencil image is read beside the level its pass writes from the image itself,
+        // in the general layout, which its own element names where that is its home.
+        let beside = plan.aspects != vk::ImageAspectFlags::COLOR
+            && image.home != vk::ImageLayout::GENERAL
+            && (image.usage).contains(
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            );
+        (image.shadowing.is_some() || fetch.is_some() || beside).then(|| ShadowView {
             view_type,
             components,
             range: range(aspect),
@@ -2095,24 +2102,62 @@ pub(crate) struct Homing {
     pub(crate) buffer: Option<vk::BufferMemoryBarrier2<'static>>,
     /// Where the image is zeroed: its zeroing, its memory's bytes, and its move home after it.
     pub(crate) zero: Option<Zeroing>,
-    /// In place over host memory's import: the save of the range under the image before `first`,
-    /// and its write-back after it.
+    /// In place over host memory's import: the save of the texels' bytes before `first`, and
+    /// their write-back after it.
     pub(crate) restore: Option<Restoring>,
 }
 
-/// The move home of an image in place over host memory's import ([`Homing`]): the import's range
-/// under the image, `size` bytes of `buffer` from `offset`, copied into `scratch` before the
-/// image's move out of the undefined layout and back after it, each copy counted for `kind` in the
-/// bytes of `class` ([`Counters::over_copied`]). The upload that records it holds `scratch` until
-/// it retires. `shared` is its make's ([`Keep::Restore`]).
+/// The move home of an image in place over host memory's import ([`Homing`]): the texels' bytes,
+/// `rows` of the import's `buffer` from `offset`, copied into `scratch` before the image's move out
+/// of the undefined layout and back after it, each copy counted for `kind` in the bytes of `class`
+/// ([`Counters::over_copied`]). The upload that records it holds `scratch` until it retires.
+/// `shared` is its make's ([`Keep::Restore`]).
 pub(crate) struct Restoring {
     pub(crate) buffer: vk::Buffer,
     pub(crate) offset: u64,
-    pub(crate) size: u64,
+    pub(crate) rows: RowBytes,
     pub(crate) scratch: Arc<Block>,
     pub(crate) kind: OverCopyKind,
     pub(crate) class: MemoryClass,
     pub(crate) shared: Arc<AtomicBool>,
+}
+
+/// The bytes the texels of a texture over a buffer take, from its place: `count` rows of `bytes`
+/// each, `pitch` apart. The bytes between two rows, and those behind the last, are not its texels:
+/// they are the program's, which its CPU may write while the texture is made.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowBytes {
+    pub(crate) bytes: u64,
+    pub(crate) pitch: u64,
+    pub(crate) count: u32,
+}
+
+impl RowBytes {
+    /// Every texel's bytes, and no other.
+    pub(crate) fn len(self) -> u64 {
+        self.bytes * u64::from(self.count)
+    }
+
+    /// The bytes from the first texel's first to the last one's last.
+    fn span(self) -> u64 {
+        self.pitch * u64::from(self.count).saturating_sub(1) + self.bytes
+    }
+
+    /// The copy of them from `from` in one buffer to `to` in another, both at the texture's pitch:
+    /// a region a row, or one where no byte lies between two rows.
+    pub(crate) fn regions(self, from: u64, to: u64) -> Vec<vk::BufferCopy> {
+        let region = |at: u64, size: u64| vk::BufferCopy {
+            src_offset: from + at,
+            dst_offset: to + at,
+            size,
+        };
+        match self.pitch == self.bytes {
+            true => vec![region(0, self.len())],
+            false => (0..u64::from(self.count))
+                .map(|row| region(row * self.pitch, self.bytes))
+                .collect(),
+        }
+    }
 }
 
 /// An image in place over an import's memory ([`Laid::DmaBuf`], [`Laid::HostMemory`]): the
@@ -2132,15 +2177,16 @@ enum Keep {
     /// layout and of the range under it, in one barrier, so that both keep the bytes.
     Acquire,
     /// Host memory's import (`Device::import_host_memory`), whose memory has no other side to
-    /// acquire from: the move is between a copy of the range into `scratch` and a copy of it back
-    /// ([`Restoring`]). `scratch` is a Private block of the runtime's, taken at the making, which
-    /// the homing takes and its upload then holds; each copy counts for `kind` in the bytes of
-    /// `class`. `shared` is set where the upload went ahead of a group's command buffers with
-    /// uploads that use memory another API shares, which then go as a part of their own, with
-    /// their own acquire of that memory (`crate::submit`), before the
-    /// `vkQueueSubmit2` that carries it
+    /// acquire from: the move is between a copy of the texels, `rows`, into `scratch` and a copy
+    /// of them back ([`Restoring`]). `scratch` is a Private block of the runtime's, taken at the
+    /// making, which the homing takes and its upload then holds; each copy counts for `kind` in
+    /// the bytes of `class`. `shared` is set where the upload went ahead of a group's command
+    /// buffers with uploads that use memory another API shares, which then go as a part of their
+    /// own, with their own acquire of that memory (`crate::submit`), before the `vkQueueSubmit2`
+    /// that carries it
     /// ([`Metrics::restoring_makes_shared`](crate::Metrics::restoring_makes_shared)).
     Restore {
+        rows: RowBytes,
         scratch: Mutex<Option<Arc<Block>>>,
         kind: OverCopyKind,
         class: MemoryClass,
@@ -2220,6 +2266,13 @@ impl Zeroing {
 }
 
 impl Image {
+    /// The last segment of a command buffer that clears its depth to another value than 0 in a
+    /// rendering of its own is submitted: its making's clear is behind every command encoded from
+    /// here on ([`TextureInner::clears_depth_apart`]).
+    pub(crate) fn depth_cleared(&self) {
+        (self.depth_zeros).fetch_and(!DEPTH_ZEROED, Ordering::Relaxed);
+    }
+
     /// The program released its texture, and a holder of its own work (an upload, a command
     /// buffer) may keep it past that: its release counts as waiting from here until it is given
     /// up ([`Drop`]), which counts until the image is freed. Its second plane's and its shadow's
@@ -2372,6 +2425,7 @@ impl Image {
             };
             let (buffer, offset, size) = (imported.buffer, imported.offset, imported.size);
             let Keep::Restore {
+                rows,
                 scratch,
                 kind,
                 class,
@@ -2399,8 +2453,8 @@ impl Image {
             };
             // Over host memory's import, which has no other side to acquire from, the move out of
             // the undefined layout "may" discard the bytes (Vulkan 1.4, section 7.1.1): it comes
-            // after a copy of the range under the image into the save block and before the copy
-            // of it back (`crate::submit::Upload::home`), so it waits for the save's reads and the
+            // after a copy of the texels into the save block and before the copy of them back
+            // (`crate::submit::Upload::home`), so it waits for the save's reads and the
             // write-back for it, in the submission the make runs and waits for
             // (`Device::texture`). From then on the image stays general, a host-accessible alias
             // of the buffer (section 12.11).
@@ -2419,7 +2473,7 @@ impl Image {
                 restore: Some(Restoring {
                     buffer,
                     offset,
-                    size,
+                    rows: *rows,
                     scratch,
                     kind: *kind,
                     class: *class,
@@ -3899,9 +3953,11 @@ impl Device {
         // every texel its first use writes.
         let placed = matches!(source, Source::Plain);
         // Over an import in place, the import's buffer and the image's offset in it, and, for an
-        // explicit `DRM_FORMAT_MOD_LINEAR` image, the bytes from there its move home acquires.
+        // explicit `DRM_FORMAT_MOD_LINEAR` image, the bytes from there its move home acquires; and
+        // its texels' bytes from there.
         let mut acquired = None;
         let mut span = None;
+        let mut texels = None;
         let (bind, mut block) = match (source, laid.zip(found.as_ref())) {
             (Source::Plain | Source::Passing(..) | Source::Fed, _) => (Bind::Pooled, None),
             (Source::Heap(block, heap, offset), _) => {
@@ -3929,6 +3985,11 @@ impl Device {
             (Source::Over(..), None) => (Bind::Pooled, None),
             (Source::Over(buffer, offset, bytes_per_row, _), Some((laid, ground))) => {
                 let over = over_bind(&d, usage, &plan, ground, (offset, bytes_per_row), laid);
+                texels = Some(RowBytes {
+                    bytes: u64::from(d.width) * over_texel(&d, &plan)?,
+                    pitch: bytes_per_row,
+                    count: d.height,
+                });
                 // The host reaches the image's memory too: general, from preinitialized, the
                 // layout of bytes the host wrote. Over an import the image is made with the
                 // import's handle, so undefined (`VUID-VkImageCreateInfo-pNext-01443`), and its
@@ -3998,8 +4059,9 @@ impl Device {
             buffer,
             offset,
             size: span.unwrap_or(bytes),
-            keep: match (laid, &named) {
-                (Some(Laid::HostMemory), Some(named)) => Keep::Restore {
+            keep: match (laid, &named, texels) {
+                (Some(Laid::HostMemory), Some(named), Some(rows)) => Keep::Restore {
+                    rows,
                     scratch: Mutex::new(None),
                     kind: OverCopyKind {
                         cause: OverCause::HostMemoryRestore,
@@ -4124,16 +4186,15 @@ impl Device {
         if let Some(place) = &place {
             place.imaged(&image);
         }
-        // In place over host memory's import, the block its move home saves the bytes under it
-        // in: taken here, on the making's thread, rather than where the upload records the move,
-        // and given back once that upload retires.
+        // In place over host memory's import, the block its move home saves its texels in: taken
+        // here, on the making's thread, rather than where the upload records the move, and given
+        // back once that upload retires.
         if let Some(Imported {
-            keep: Keep::Restore { scratch, .. },
-            size,
+            keep: Keep::Restore { rows, scratch, .. },
             ..
         }) = &image.imported
         {
-            let memory = core.take_memory(MemoryClass::Private, *size, Site::Texture)?;
+            let memory = core.take_memory(MemoryClass::Private, rows.span(), Site::Texture)?;
             *lock(scratch) = Some(Arc::new(Block::new(memory, Arc::clone(core))));
         }
         let effective_index = index.or_else(|| borrowed_index.map(|(i, _)| i));
@@ -4325,8 +4386,8 @@ impl Device {
         if let Some(block) = texture.inner.copied_from() {
             core.copied_by_block.hold(block, &texture.inner);
         }
-        // In place over host memory's import, its move home, between the save of the bytes under it
-        // and their write-back, runs in the submit thread's next submission, the runtime's own or,
+        // In place over host memory's import, its move home, between the save of its texels and
+        // their write-back, runs in the submit thread's next submission, the runtime's own or,
         // in a batch of its own ahead of the group's command buffers (a part of its own, where an
         // upload in it uses memory another API shares), a group's, and the make waits for that
         // batch alone (`crate::submit`): Metal's make touches no bytes, and a CPU write to
@@ -6993,12 +7054,12 @@ fn effective_lazily_allocated(core: &Core) -> u32 {
 
 /// Whether a fragment function's in-place read of a colour attachment of `pf`, held as
 /// `emulation`, answers what a read through its texture's element does: the image holds the format
-/// itself, an alpha in red, or the codes of a single-plane extended-range format, whose alpha and
-/// channel order the shader gives.
+/// itself, an alpha in red, an RGBX format's X in alpha, or the codes of a single-plane
+/// extended-range format, whose alpha and channel order the shader gives.
 pub(crate) fn fetched_in_place(pf: PixelFormat, emulation: FormatEmulation) -> bool {
     matches!(
         emulation,
-        FormatEmulation::Direct | FormatEmulation::AlphaInRed
+        FormatEmulation::Direct | FormatEmulation::AlphaInRed | FormatEmulation::XChannel
     ) || ExtendedRange::of_codes(pf).is_some()
 }
 
@@ -8940,6 +9001,7 @@ impl TextureInner {
             region,
             away: self.away_into(write, copy.unit.aspect),
             back: self.back(&copy.placed, layout),
+            levels: self.root().descriptor.mipmap_level_count,
         }
     }
 
@@ -8981,12 +9043,16 @@ impl TextureInner {
         let home = [self.back(&copy.placed, layout)];
         let image = self.imaged();
         let named = image.copy_layout(layout);
-        let host = [contents::to_host()];
-        let back = vk::DependencyInfo::default().image_memory_barriers(&home);
-        let back = match to_image {
-            true => back,
-            false => back.memory_barriers(&host),
-        };
+        let levels = self.root().descriptor.mipmap_level_count;
+        let mut next = None;
+        let (named_home, enough) = written(&home, |_| levels, &mut next);
+        let memory = [match to_image {
+            true => copied(),
+            false => contents::to_host(),
+        }];
+        let back = vk::DependencyInfo::default()
+            .memory_barriers(&memory[usize::from(to_image && enough)..])
+            .image_memory_barriers(named_home);
         // SAFETY: the caller's contract; the subresource is in `named` between the barriers.
         unsafe {
             device.cmd_pipeline_barrier2(
@@ -9225,11 +9291,12 @@ impl TextureInner {
     }
 
     /// Its image's placement in its heap, where it was placed in one (`crate::alias`), or, over a
-    /// buffer in place, the buffer's, whose bytes a write through it reaches. Over a buffer in an
-    /// image of its own it has none: the copy back that writes the bytes marks no use of them.
+    /// buffer, the buffer's, whose bytes a write through it reaches: in place as it runs, and in
+    /// an image of its own as its copy back does. A tiled one has none: no write of it reaches the
+    /// buffer.
     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
         let over = (self.named.as_ref())
-            .filter(|named| named.form == Form::InPlace)
+            .filter(|named| matches!(named.form, Form::InPlace | Form::Copied(_)))
             .and_then(|named| named.buffer.placement());
         self.place.as_ref().or(over)
     }
@@ -9307,9 +9374,10 @@ impl TextureInner {
     /// Whether a pass that clears its whole level to `depth` clears it in a rendering of its own,
     /// ahead of the one that draws (`crate::pass::Pass::clears_apart`): where the image may still
     /// hold a clear to 0, its making's or a pass's, and `depth` is another value. Its making's
-    /// counts until a command buffer with such a rendering commits
-    /// ([`depth_cleared`](Self::depth_cleared)), a pass's from then on; only an image of one level
-    /// and one layer counts its making's.
+    /// counts until a command buffer with such a rendering is submitted
+    /// ([`Image::depth_cleared`]), a pass's from then on; only an image of one level and one layer
+    /// counts its making's. The commit is too early for that: one held at an event runs behind
+    /// command buffers encoded after its commit.
     ///
     /// RADV (Mesa 26.3.2) on Polaris keeps beside a depth image that shaders or copies read whether
     /// its last clear was to 0, by which it sets the precision its hierarchical depth is coded in
@@ -9340,17 +9408,17 @@ impl TextureInner {
         self.imaged().aspects.contains(vk::ImageAspectFlags::DEPTH)
     }
 
-    /// Whether its depth may still hold its making's clear to 0
-    /// ([`clears_depth_apart`](Self::clears_depth_apart)).
-    pub(crate) fn depth_zeroed(&self) -> bool {
-        self.imaged().depth_zeros.load(Ordering::Relaxed) & DEPTH_ZEROED != 0
+    /// Whether passes may render the depth aspect of its image.
+    pub(crate) fn renders_depth(&self) -> bool {
+        let attached = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        self.holds_depth() && self.imaged().usage.contains(attached)
     }
 
-    /// A command buffer that clears its depth to another value than 0 in a rendering of its own
-    /// commits: its making's clear is behind every later command
+    /// Its image, where its depth may still hold its making's clear to 0
     /// ([`clears_depth_apart`](Self::clears_depth_apart)).
-    pub(crate) fn depth_cleared(&self) {
-        (self.imaged().depth_zeros).fetch_and(!DEPTH_ZEROED, Ordering::Relaxed);
+    pub(crate) fn depth_zeroed(&self) -> Option<&Arc<Image>> {
+        let image = self.imaged();
+        (image.depth_zeros.load(Ordering::Relaxed) & DEPTH_ZEROED != 0).then_some(image)
     }
 
     /// Its image, on a path a texture buffer never reaches: each call that would take one there
@@ -9604,6 +9672,15 @@ impl TextureInner {
 }
 
 impl Texture {
+    /// The same texture, held with `device`: a recording that outlives its command buffer's commit
+    /// holds it with one of the runtime's own ([`Device::aside`]).
+    pub(crate) fn held_with(&self, device: &Device) -> Texture {
+        Texture {
+            inner: Arc::clone(&self.inner),
+            device: device.clone(),
+        }
+    }
+
     /// Of a texture buffer ([`Buffer::new_texture`] of a [`TextureType::TextureBuffer`]): a
     /// handle of the buffer whose bytes its texels are, and its first texel's offset there. `None`
     /// for any other texture.
@@ -12003,7 +12080,8 @@ pub(crate) trait TextureObject {
     }
 
     /// The element of set 1 through which a draw samples its image in the general layout, beside
-    /// the level and layers its pass renders, on a device that reads attachments through shadows:
+    /// the level and layers its pass renders (a colour's on a device that reads attachments through
+    /// shadows, a depth's or a stencil's on every device):
     /// its own where the image's home is the general layout, else one of the fetch tail, taken at
     /// the first ask and kept for the texture's life. `None` where the texture has no view for
     /// attachment reads, its own element is not that view, or the tail is absent or full.
@@ -12011,14 +12089,14 @@ pub(crate) trait TextureObject {
     /// Err: [`Error::Vulkan`] where the view cannot be made.
     fn element_beside(&self) -> Result<Option<u32>, Error> {
         let (object, general) = (self.object(), vk::ImageLayout::GENERAL);
-        let Some(at) = &object.shadow else {
-            return Ok(None);
-        };
         let (core, image) = (&object.core, object.imaged());
         if image.home == general {
             let own = self.has_sampled_element() && self.read_elsewhere().is_none();
             return Ok(own.then(|| self.gpu_resource_id().index));
         }
+        let Some(at) = &object.shadow else {
+            return Ok(None);
+        };
         if core.arrays.fetch_elements == 0 || !image.usage.contains(vk::ImageUsageFlags::SAMPLED) {
             return Ok(None);
         }
@@ -12483,6 +12561,16 @@ pub(crate) trait TextureObject {
         stand_in.view = Some(Arc::clone(&view));
         made.push(stand_in);
         Ok((view, image))
+    }
+
+    /// Level 0 of slice 0 of its image, whatever part of it the texture is, as a render pass
+    /// attachment.
+    ///
+    /// Err: as [`attachment_view`](TextureObject::attachment_view).
+    fn first_attachment(&self) -> Result<Attachment, Error> {
+        let whole = self.object();
+        let whole = whole.view.as_ref().map_or(whole, |view| &view.parent);
+        whole.attachment_view(0, 0, None, 1)
     }
 
     /// `level` and the `layers` slices from `slice` of the texture, or a 3D texture's depth plane
@@ -13205,7 +13293,9 @@ pub(crate) trait TextureObject {
     /// textures' level table (`crate::index_tables`), once, where it stores levels
     /// ([`stores_levels`](Self::stores_levels)): a function that reads or writes a storage texture
     /// through a handle at a level other than the constant 0 finds the run there. Any other
-    /// texture's entry is 0, its own element.
+    /// texture's entry is 0, one level. Such a function reaches level 0 through the texture's own
+    /// element, which so holds its view by then, a storage alias's too
+    /// ([`stores_by_handle`](Self::stores_by_handle)).
     ///
     /// Err: as [`hold_levels`](Self::hold_levels).
     fn name_levels(&self) -> Result<(), Error> {
@@ -13216,6 +13306,7 @@ pub(crate) trait TextureObject {
         let (Some(at), Some(run)) = (inner.index, self.level_run()?) else {
             return Ok(());
         };
+        self.stores_by_handle()?;
         run.named.ensure(|| {
             // An entry written where there is no table would be lost.
             index_tables::address(&inner.core, IndexTable::HandleLevels)?;
@@ -13323,6 +13414,12 @@ pub(crate) trait TextureObject {
     /// nor over a buffer in place, nor a surface's plane or another import's or export's.
     fn memory_alone(&self) -> bool {
         (self.object().image_of()).is_some_and(|image| image._under.is_none())
+    }
+
+    /// How many levels its image has, a view's parent's, where its memory is reached through that
+    /// image alone ([`memory_alone`](Self::memory_alone)).
+    fn levels_alone(&self) -> Option<u32> {
+        (self.memory_alone()).then(|| self.object().root().descriptor.mipmap_level_count)
     }
 
     /// The Shared memory of the buffer it lies over or names the bytes of, where it has one
@@ -13586,13 +13683,13 @@ impl TextureObject for Arc<TextureInner> {
 /// no span to fence. The caller's seam on the one make that saves and writes back a buffer's
 /// bytes: a texture in place over host memory's import, on an integrated or CPU device
 /// ([`Buffer::new_texture`]). Vulkan makes that image undefined and lets its move home discard
-/// the bytes, so the make saves the bytes under the image into a block of the runtime's, moves
-/// the image, and writes them back. A host write to those bytes between the save and the
-/// write-back is lost, and a host read of them then may see them undefined. Vulkan documents no
-/// form that keeps a host pointer import's bytes without the write-back: an acquire keeps them
-/// only after a release by their other owner (Vulkan 1.4, sections 12.10.1 and 7.7.6), and the
-/// other owner of host memory is the host, whose accesses Vulkan leaves to host access
-/// synchronization alone (section 11.2.6).
+/// the bytes, so the make saves the texture's texels into a block of the runtime's, moves the
+/// image, and writes them back: its texels alone, no byte between two rows and none behind the
+/// last. A host write to a texel between the save and the write-back is lost, and a host read of
+/// one then may see it undefined. Vulkan documents no form that keeps a host pointer import's bytes
+/// without the write-back: an acquire keeps them only after a release by their other owner (Vulkan
+/// 1.4, sections 12.10.1 and 7.7.6), and the other owner of host memory is the host, whose accesses
+/// Vulkan leaves to host access synchronization alone (section 11.2.6).
 ///
 /// [`Buffer::new_texture_in_place_fenced`] takes one. On a make that restores, on the make's thread
 /// and in this order, the make waits for the GPU work already submitted, calls
@@ -13674,7 +13771,7 @@ impl Buffer {
     /// device's allocations while the texture lives
     /// ([`Gauges::over_imports`](crate::Gauges::over_imports)); Metal makes none. Over a buffer in
     /// host memory's import ([`Device::import_host_memory`]) it does on an integrated or CPU device
-    /// ([`Device::has_unified_memory`]), where the make copies the bytes under it out and back
+    /// ([`Device::has_unified_memory`]), where the make copies its texels' bytes out and back
     /// once, since Vulkan lets the image's first move discard them, and returns once that is done
     /// ([`Metrics::over`](crate::Metrics::over) of [`OverCause::HostMemoryRestore`]).
     /// A host write to those bytes from another thread while the make runs may be lost, and a host

@@ -82,6 +82,7 @@ use crate::reaper::{Free, Job};
 use crate::ring::CHUNK;
 use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
 use crate::stage::{Create, Heavy};
+use crate::state_ids::{self, PipelineStateId, PipelineStateIdRefused, StateId};
 use crate::times::host_time;
 use ash::vk;
 use metal2vulkan::cache::Hash256;
@@ -113,8 +114,7 @@ pub(crate) const PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL;
 /// A cheap handle: clones share one state. A command buffer that dispatches with it keeps it until
 /// it retires. States of one content (the kernel, its constant values and linked functions, and
 /// the descriptor's fields that change the compile) share its translation and `VkPipeline`s;
-/// each numbers its own samplers. It answers no `gpuResourceID`, which Metal's state has
-/// (`MTLComputePipelineState.gpuResourceID`).
+/// each numbers its own samplers.
 #[derive(Clone)]
 pub struct ComputePipelineState {
     pub(crate) inner: Arc<PipelineInner>,
@@ -203,8 +203,11 @@ pub(crate) struct PipelineInner {
     pub(crate) tag: AtomicU64,
     /// The samplers the state numbers and the indices the consumer gave them.
     pub(crate) numbered: Numbered,
-    /// The descriptor's `supportIndirectCommandBuffers`.
-    for_commands: bool,
+    /// The number a command's record names it by; `None` for a state made without the descriptor's
+    /// `supportIndirectCommandBuffers`.
+    command: Option<StateId>,
+    /// The program asked for its ID ([`ComputePipelineState::gpu_resource_id`]).
+    named: OnceLock<()>,
     /// The descriptor of a state whose kernel is a function, and its content's key: what its
     /// variants are lowered from and kept under ([`PipelineInner::variant`]). `None` for a
     /// kernel the consumer compiled, which has none.
@@ -959,6 +962,9 @@ pub(crate) struct Interface {
     /// [`FieldValue::BindOffset`]'s `mask`: no field carries it, since the view starts at the
     /// slot's address, so the dispatch checks the address against it here.
     pub(crate) uniform_masks: Vec<(u32, u64)>,
+    /// Each slot whose address its fields or its uniform view hold to an alignment, with that less
+    /// 1 ([`masks_of`]): what a moved buffer's address is checked against.
+    pub(crate) slot_masks: Vec<(u32, u64)>,
     /// Each texture slot the kernel uses, with its access.
     pub(crate) textures: Vec<(u32, Access)>,
     /// Each texture slot the kernel uses, with the usage Metal asks of the texture bound there
@@ -1063,6 +1069,9 @@ pub(crate) struct Interface {
     /// Those of them a dispatch gives values of its own whatever the encoder has bound
     /// ([`of_each_dispatch`]).
     pub(crate) own_fields: Vec<Field>,
+    /// Those of [`Interface::other_fields`] a buffer that moves gives other values
+    /// ([`of_a_buffer`]).
+    pub(crate) buffer_fields: Vec<Field>,
     /// Whether the encoder's stage-in region is one of them.
     pub(crate) stage_in_region: bool,
     /// Those of them that ask something of a bound texture beside its ID and its format's word
@@ -1572,7 +1581,8 @@ fn state_of(
             compiled,
             tag: AtomicU64::new(0),
             numbered,
-            for_commands,
+            command: for_commands.then(StateId::default),
+            named: OnceLock::new(),
             source,
             taken: Mutex::new(LastUsed::new(MEMO_ENTRIES)),
             commands: Made::default(),
@@ -2079,7 +2089,6 @@ pub(crate) type Created = Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Resu
 
 /// The one `VkPipeline` that `create` makes through the cache it is given: the part of the device's
 /// pipeline cache that lists `key`, or the open one (`crate::cache::creation`).
-/// The process's first compile comes before one that takes a shader (`crate::first_compile`).
 /// `call` names `create`'s Vulkan call, whose create info chains the creation feedback it is given
 /// ([`timed_creation`]). Counted as made of `origin`, and its call's time and feedback
 /// (`Metrics::pipeline_creation_nanos` and the fields after it).
@@ -2112,25 +2121,23 @@ pub(crate) fn created_through_cache(
 ) -> Result<vk::Pipeline, Error> {
     let creation = cache::creation(core, key);
     let cache = creation.handle();
-    // A link of libraries, which has no key, and a library that takes no shader stage compile none.
-    if key.is_some_and(Key::takes_a_shader) {
-        crate::first_compile::before(core);
-    }
     let (made, compiled, missed) =
         timed_creation(core, (origin, part), |feedback| create(cache, feedback));
     creation.end(compiled, missed);
     Ok(made.map_err(|(_, result)| Error::Vulkan { call, result })?[0])
 }
 
-/// `create`'s `vkCreateComputePipelines` or `vkCreateGraphicsPipelines` call of one pipeline, its
-/// create info chaining the `VkPipelineCreationFeedbackCreateInfo` it is given (Vulkan 1.3's, so
-/// every device of the floor takes it), which asks for the whole pipeline's feedback and no
-/// stage's and changes nothing the call makes. The call's time is counted
-/// (`Metrics::pipeline_creation_nanos`, `Metrics::pipeline_creation_max_nanos`), kept with `origin`
-/// where it is among the device's slowest (`Counters::slow_pipelines`), and where it
-/// made the pipeline, its feedback's flags (`Metrics::pipeline_cache_hits`,
-/// `Metrics::pipeline_cache_misses`), which count nothing where the driver left them invalid.
-/// `origin` keeps a call that made its pipeline, which is `part` (`Origin::creations`).
+/// `create`'s `vkCreateComputePipelines` or `vkCreateGraphicsPipelines` call of one pipeline, which
+/// every pipeline of the device but its first compile's is made by and which that compile comes
+/// before (`crate::first_compile`), its create info chaining the
+/// `VkPipelineCreationFeedbackCreateInfo` it is given (Vulkan 1.3's, so every device of the floor
+/// takes it), which asks for the whole pipeline's feedback and no stage's and changes nothing the
+/// call makes. The call's time is counted (`Metrics::pipeline_creation_nanos`,
+/// `Metrics::pipeline_creation_max_nanos`), kept with `origin` where it is among the device's
+/// slowest (`Counters::slow_pipelines`), and where it made the pipeline, its feedback's flags
+/// (`Metrics::pipeline_cache_hits`, `Metrics::pipeline_cache_misses`), which count nothing where
+/// the driver left them invalid. `origin` keeps a call that made its pipeline, which is `part`
+/// (`Origin::creations`).
 /// Beside what the call made, its time in nanoseconds where it made the pipeline and no feedback
 /// says the cache answered it, else none; and whether its feedback says the cache did not.
 pub(crate) fn timed_creation(
@@ -2138,6 +2145,7 @@ pub(crate) fn timed_creation(
     (origin, part): (&Origin, PipelinePart),
     create: impl FnOnce(&mut vk::PipelineCreationFeedbackCreateInfo<'_>) -> Created,
 ) -> (Created, u64, bool) {
+    crate::first_compile::before(core);
     let mut feedback = vk::PipelineCreationFeedback::default();
     let mut chained =
         vk::PipelineCreationFeedbackCreateInfo::default().pipeline_creation_feedback(&mut feedback);
@@ -2284,7 +2292,7 @@ pub(crate) fn interface(
             .find(|&&(slot, _)| slot == index)
             .map_or(0, |&(_, mask)| mask)
     };
-    let uniform_masks = (views.iter())
+    let uniform_masks: Vec<(u32, u64)> = (views.iter())
         .filter(|&&(_, uniform)| uniform)
         .map(|&(slot, _)| (slot, mask_of(slot)))
         .collect();
@@ -2510,6 +2518,7 @@ pub(crate) fn interface(
     Ok(Interface {
         constant_data: stage.constant_data.clone().map(Constants::new),
         buffers,
+        slot_masks: masks_of(&fields, &uniform_masks),
         uniform_masks,
         reaches_textures: !textures.is_empty() || translated.reaches_unbound_handles,
         textures,
@@ -2548,6 +2557,7 @@ pub(crate) fn interface(
             .collect(),
         views,
         own_fields: of_each_dispatch(&fields),
+        buffer_fields: of_a_buffer(&fields),
         stage_in_region: (fields.iter())
             .any(|field| matches!(field.value, FieldValue::StageInRegion)),
         texture_fields: of_textures(&fields),
@@ -2562,6 +2572,34 @@ pub(crate) fn interface(
         required_subgroup_size: stage.required_subgroup_size,
         stage_flags,
     })
+}
+
+/// Those of `fields` that take a bound buffer's address or its bounds.
+pub(crate) fn of_a_buffer(fields: &[Field]) -> Vec<Field> {
+    let of = |field: &&Field| {
+        matches!(
+            field.value,
+            FieldValue::BufferAddress { .. } | FieldValue::BufferBounds(_)
+        )
+    };
+    fields.iter().filter(of).copied().collect()
+}
+
+/// Each slot `fields` or `uniforms`, the uniform views' masks, hold to an alignment, with that less
+/// 1, once each: a slot's mask is one wherever it is named.
+pub(crate) fn masks_of(fields: &[Field], uniforms: &[(u32, u64)]) -> Vec<(u32, u64)> {
+    let named = (fields.iter()).filter_map(|field| match field.value {
+        FieldValue::BufferAddress { slot, mask } | FieldValue::BindOffset { slot, mask } => {
+            Some((slot, mask))
+        }
+        _ => None,
+    });
+    let mut masks: Vec<(u32, u64)> = (named.chain(uniforms.iter().copied()))
+        .filter(|&(_, mask)| mask != 0)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks
 }
 
 /// Those of `fields` a dispatch looks at a bound texture for before it runs: a bicubic sample's
@@ -2878,7 +2916,7 @@ impl ComputePipelineState {
         let interface = &compiled.whole.interface;
         // The commands of a kernel with a private arena run in rounds, on pipelines no dispatch of
         // the encoder makes.
-        if self.inner.for_commands && interface.private_arena.is_some() {
+        if self.support_indirect_command_buffers() && interface.private_arena.is_some() {
             if let Some(commands) = self.inner.commands_content(false)? {
                 commands.finish()?;
             }
@@ -3097,7 +3135,58 @@ impl ComputePipelineState {
     /// other, and runs the commands of an indirect command buffer
     /// ([`ComputeCommandEncoder::execute_commands_in_buffer`](crate::ComputeCommandEncoder::execute_commands_in_buffer)).
     pub fn support_indirect_command_buffers(&self) -> bool {
-        self.inner.for_commands
+        self.inner.command.is_some()
+    }
+
+    /// `gpuResourceID`: what a program writes into an argument buffer's `compute_pipeline_state`
+    /// member for a kernel to give commands of an indirect command buffer
+    /// (`compute_command::set_compute_pipeline_state`). A number that no other state made for
+    /// indirect command buffers has in the process, a [`RenderPipelineState`](crate::RenderPipelineState)
+    /// among them; 0 for a state made without `supportIndirectCommandBuffers`, which no command
+    /// takes.
+    ///
+    /// A command whose state a kernel sets runs under a state whose ID was asked for before its
+    /// execution was encoded. As with Metal, the program keeps the state until the
+    /// command buffers that run it have completed. A state made again in a later process has
+    /// another ID, unless the consumer gives it the one it had
+    /// ([`set_gpu_resource_id`](Self::set_gpu_resource_id)).
+    pub fn gpu_resource_id(&self) -> u64 {
+        self.name();
+        u64::from(self.command_word())
+    }
+
+    /// No Metal counterpart: gives the state `id` as its
+    /// [`gpu_resource_id`](Self::gpu_resource_id), one granted for it
+    /// ([`Device::grant_pipeline_state_ids`](crate::Device::grant_pipeline_state_ids)): the number
+    /// a program's bytes hold of the state this is made again for. It counts as asked for from
+    /// now, so a kernel's commands run under the state.
+    ///
+    /// Err: [`Refusal::PipelineStateId`] of
+    /// [`PipelineStateIdCause::Unflagged`](crate::PipelineStateIdCause::Unflagged) for a state made
+    /// without `supportIndirectCommandBuffers`, whose ID is 0, and of
+    /// [`PipelineStateIdCause::Numbered`](crate::PipelineStateIdCause::Numbered) for one that has a
+    /// number: it was given one, its ID was asked for, or a command was given it. The state is as it
+    /// was, and the answer holds `id`, still granted.
+    pub fn set_gpu_resource_id(&self, id: PipelineStateId) -> Result<(), PipelineStateIdRefused> {
+        state_ids::give(self.inner.command.as_ref(), id)?;
+        self.name();
+        Ok(())
+    }
+
+    /// Notes that the program has the state's ID, once.
+    fn name(&self) {
+        let inner = &self.inner;
+        if let (Some(_), Some(indirect)) = (&inner.command, &inner.core().indirect) {
+            inner
+                .named
+                .get_or_init(|| indirect.named_states.add(&self.inner));
+        }
+    }
+
+    /// The word a command's record names it by (`IndirectDispatchLayout::state`); 0 for a state
+    /// made without `supportIndirectCommandBuffers`.
+    pub(crate) fn command_word(&self) -> u32 {
+        self.inner.command.as_ref().map_or(0, StateId::word)
     }
 
     /// No Metal counterpart: bitmasks `(used, writable)` of buffer slots (`0..31`) that dispatches
@@ -3269,7 +3358,8 @@ impl ComputePipelineState {
                 compiled: Arc::new(compiled),
                 tag: AtomicU64::new(0),
                 numbered: Numbered::default(),
-                for_commands: false,
+                command: None,
+                named: OnceLock::new(),
                 commands: Made::default(),
                 source: None,
                 taken: Mutex::new(LastUsed::new(MEMO_ENTRIES)),

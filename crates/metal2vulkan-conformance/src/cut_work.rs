@@ -6,8 +6,11 @@
 //! `pass_kept_whole` lets it be: once ahead of each draw, behind the last state call before it, and
 //! once ahead of every step of the pass and of its end. The command buffer that held the pass so
 //! far is committed at once, but where the host writes what the draws read behind the encoded pass
-//! and ahead of the commit. The answers are compared with the same recordings, and with the same
-//! ledger of known gaps, as the whole passes'.
+//! and ahead of the commit. Where the pieces wait so, no pass is cut between an execution or a copy of
+//! indirect commands and a later change of them on the GPU: the runtime refuses the change while a
+//! command buffer not committed yet executes or copies them, as it does of any program's. The answers
+//! are compared with the same recordings, and with the same ledger of known gaps, as the whole
+//! passes'.
 //!
 //! In the same way a program's command buffer of several encoders is what its encoders are, each in
 //! a command buffer of its own, committed one behind the other, however many of them one
@@ -21,7 +24,8 @@
 //! are: what it asks is which of its own command buffers did what.
 //!
 //! The cases are spread over [`PARTS`] tests a way, each with a device of its own. A test names, on
-//! its output, each case it cut with how often, and each it kept whole with why.
+//! its output, each case it cut with how often, and each it kept whole with why. Where [`CASES`]
+//! names cases, these tests, `moved_blocks`' and `second_process`' replay those alone.
 
 use crate::case::{Answer, Case, Failure};
 use crate::device::Venues;
@@ -86,6 +90,9 @@ struct Made {
     behind: Option<usize>,
     /// Whether the next wait for the case's own commit.
     waits: bool,
+    /// Whether a cut here would part an execution or a copy of indirect commands from a later change
+    /// of them on the GPU.
+    parts_a_change: bool,
 }
 
 impl Made {
@@ -99,6 +106,11 @@ impl Made {
     /// the command buffers it makes itself.
     fn passes_by(&self) -> Option<&'static str> {
         const OFTEN: &str = "the case is cut often enough";
+        if self.waits && self.parts_a_change {
+            return Some(
+                "the GPU changes commands that a piece not committed yet would execute or copy",
+            );
+        }
         let places = self.cuts + self.kept.get(OFTEN).copied().unwrap_or(0);
         let completes = self.behind.unwrap_or(self.committed).min(self.committed);
         if self.cuts >= ENOUGH && !places.is_multiple_of(16) {
@@ -162,6 +174,7 @@ impl Cuts {
                 committed: 0,
                 behind: None,
                 waits: false,
+                parts_a_change: false,
             }),
         }
     }
@@ -251,6 +264,12 @@ impl Cuts {
         self.made().waits = wait || self.ahead.pieces_wait();
     }
 
+    /// Whether a cut from here on, until this is called again, parts an execution or a copy of indirect
+    /// commands from a later change of them on the GPU.
+    pub(crate) fn parts_a_change(&self, parts: bool) {
+        self.made().parts_a_change = parts;
+    }
+
     /// Ahead of the case's own commit: commits the pieces that waited for it. Those of the cuts from
     /// here on are committed at once.
     pub(crate) fn go(&self) -> Answer<()> {
@@ -316,6 +335,8 @@ fn draws(step: &RenderStep) -> bool {
             | RenderStep::DrawIndexedPatchesIndirect { .. }
             | RenderStep::DrawMeshThreadgroups { .. }
             | RenderStep::DrawObjectThreadgroups { .. }
+            | RenderStep::DrawObjectThreads { .. }
+            | RenderStep::DrawObjectThreadgroupsIndirect { .. }
             | RenderStep::ExecuteCommands { .. }
             | RenderStep::ExecuteCommandsOfRange { .. }
     )
@@ -324,8 +345,24 @@ fn draws(step: &RenderStep) -> bool {
 /// How many tests a way the cases are spread over.
 pub(crate) const PARTS: usize = 8;
 
-/// Every [`PARTS`]th case from the place `part` on, with its place of all, but for each that `ledger`
-/// keeps off `device`, whose driver ends the process in it ([`known_gaps::ending`]).
+/// Names, comma-separated, the cases these tests replay alone: new ones, ahead of a run of them all.
+const CASES: &str = "M2V_CONFORMANCE_CASES";
+
+/// The cases that [`CASES`] names; `None` where all are replayed.
+pub(crate) fn named() -> Option<Vec<String>> {
+    let named = std::env::var(CASES).ok()?;
+    let named = Vec::from_iter(named.split(',').map(str::to_owned));
+    let all = crate::cases::all();
+    for name in &named {
+        let known = all.iter().any(|case| case.name() == name);
+        assert!(known, "{CASES} names no case: {name:?}");
+    }
+    Some(named)
+}
+
+/// Every [`PARTS`]th case from the place `part` on, with its place of all, of those that [`CASES`]
+/// names where it does, but for each that `ledger` keeps off `device`, whose driver ends the process
+/// in it ([`known_gaps::ending`]).
 pub(crate) fn cases_of<'a>(
     part: usize,
     ledger: &'a [KnownGap],
@@ -338,11 +375,21 @@ pub(crate) fn cases_of<'a>(
         }
         row.is_some()
     };
+    let named = named();
+    let asked = move |case: &dyn Case| {
+        named.as_ref().is_none_or(|named| {
+            let asked = named.iter().any(|name| name == case.name());
+            if asked {
+                println!("{CASES} names {}", case.name());
+            }
+            asked
+        })
+    };
     let cases = crate::cases::all().into_iter().enumerate();
     cases
         .skip(part)
         .step_by(PARTS)
-        .filter(move |(_, case)| !kept_off(case.as_ref()))
+        .filter(move |(_, case)| asked(case.as_ref()) && !kept_off(case.as_ref()))
 }
 
 /// What the replay of one case came to.
@@ -472,6 +519,9 @@ fn replayed_cut(ahead: Ahead, part: usize) {
     } = all;
     println!("{cuts} cuts in all, {elsewhere} lists elsewhere");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    if named().is_some() {
+        return;
+    }
     assert_ne!(cuts, 0, "nothing was cut");
     assert_eq!(
         elsewhere > 0,

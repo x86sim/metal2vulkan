@@ -9,7 +9,7 @@
 use super::compute::usage;
 use super::{keep, on_a_thread, waited_for, RtSide, WAIT};
 use crate::case::{Answer, Failure, Handle, PassOutcome, Side};
-use crate::compute_pass::{ComputePass, ComputeStep};
+use crate::compute_pass::{ComputePass, ComputeStep, PassResource, USAGE_READ, USAGE_WRITE};
 use crate::function_facts::{ConstantAt, ConstantValue};
 use crate::render::{
     let_go, AttachmentPlace, BlitStep, BufferRows, CommitsAt, MeshPipelineSpec, NewFunctions,
@@ -76,7 +76,38 @@ fn written_by_the_host(piece: &RenderWork) -> bool {
             | RenderWork::ReplaceRegion { .. }
             | RenderWork::ReplaceSlice { .. }
             | RenderWork::EncodeCommand { .. }
+            | RenderWork::SetEvent(_)
     )
+}
+
+/// Whether the host writes behind something `work` encodes: the pieces a list is cut into then wait
+/// for the case's own commit, as the whole list does. What it writes ahead of everything holds none.
+fn written_behind(work: &[RenderWork]) -> bool {
+    (work.iter().skip_while(|piece| written_by_the_host(piece))).any(written_by_the_host)
+}
+
+/// The indirect command buffers whose commands `piece` executes.
+fn executed(piece: &RenderWork) -> Vec<Handle> {
+    match piece {
+        RenderWork::Pass(pass) => (pass.steps.iter())
+            .filter_map(|step| match step {
+                RenderStep::ExecuteCommands { commands, .. }
+                | RenderStep::ExecuteCommandsOfRange { commands, .. } => Some(*commands),
+                _ => None,
+            })
+            .collect(),
+        RenderWork::Compute { steps, .. } => (steps.iter())
+            .filter_map(|step| match step {
+                ComputeStep::ExecuteCommands { commands, .. }
+                | ComputeStep::ExecuteCommandsOfRange { commands, .. } => Some(*commands),
+                _ => None,
+            })
+            .collect(),
+        RenderWork::ComputeCommands { commands, .. }
+        | RenderWork::InheritedComputeCommands { commands, .. }
+        | RenderWork::ComputeCommandsOfRange { commands, .. } => vec![*commands],
+        _ => Vec::new(),
+    }
 }
 
 /// What the encoding of a case's command buffer came to.
@@ -89,15 +120,17 @@ struct Encoded {
 }
 
 /// What a committed command buffer ended with, waited for within [`WAIT`]. Behind the pieces'
-/// refusals come those of the executions it left for its commit, which had answered `Ok`: of the
-/// command buffers its work was cut into, each holds its own.
+/// refusals come those of the executions it left for its commit or for what the GPU writes, which had
+/// answered `Ok`: they are all there once it ended, and of the command buffers its work was cut into
+/// each holds its own.
 fn ended(command_buffer: &rt::CommandBuffer, encoded: Encoded) -> PassOutcome {
     let Encoded { mut refused, ahead } = encoded;
+    let word = waited_for(command_buffer, WAIT);
     for held in ahead.iter().chain([command_buffer]) {
         let late = held.take_refused_executions();
-        refused.extend(late.iter().map(|error| Some(Failure::of_rt(error))));
+        refused.extend((late.iter()).map(|refused| Some(Failure::of_rt(&refused.error))));
     }
-    let Some(word) = waited_for(command_buffer, WAIT) else {
+    let Some(word) = word else {
         return PassOutcome {
             refused,
             status: Value::Nothing(Negative::NeverReturned),
@@ -590,7 +623,7 @@ impl RtSide<'_> {
     pub(super) fn run_render(&mut self, work: &[RenderWork]) -> Answer<PassOutcome> {
         let queue = self.queue()?.clone();
         let mut command_buffer = queue.command_buffer().map_err(of_rt)?;
-        self.pieces_wait(work.iter().any(written_by_the_host));
+        self.pieces_wait(written_behind(work));
         let encoded = self.encode_list(&queue, &mut command_buffer, work, None);
         {
             self.ahead_of_the_commits()?;
@@ -607,6 +640,7 @@ impl RtSide<'_> {
     ) -> Answer<Vec<PassOutcome>> {
         let event = self.on.device.new_shared_event().map_err(of_rt)?;
         let mut made = Vec::new();
+        let mut enqueued = Vec::new();
         for Queued { other, work } in queued {
             if *other {
                 self.other_queue()?;
@@ -618,7 +652,12 @@ impl RtSide<'_> {
             let queue = queue?;
             let mut command_buffer = queue.command_buffer().map_err(of_rt)?;
             self.pieces_wait(match commits {
-                CommitsAt::AsEncoded => work.iter().any(written_by_the_host),
+                CommitsAt::FromTheLast => {
+                    command_buffer.enqueue().map_err(of_rt)?;
+                    enqueued.push((queue, command_buffer, work));
+                    continue;
+                }
+                CommitsAt::AsEncoded => written_behind(work),
                 CommitsAt::AfterTheLast => {
                     (queued.iter()).any(|queued| queued.work.iter().any(written_by_the_host))
                 }
@@ -638,6 +677,18 @@ impl RtSide<'_> {
             for (command_buffer, _) in &made {
                 command_buffer.commit().map_err(of_rt)?;
             }
+        }
+        for (queue, mut command_buffer, work) in enqueued.into_iter().rev() {
+            // Whole: a piece's place would lie behind every one enqueued already.
+            let refused = self.kept_whole(|side| {
+                side.encode_work(&queue, &mut command_buffer, work, Some(&event))
+            });
+            command_buffer.commit().map_err(of_rt)?;
+            let encoded = Encoded {
+                refused,
+                ahead: Vec::new(),
+            };
+            made.insert(0, (command_buffer, encoded));
         }
         Ok((made.into_iter())
             .map(|(command_buffer, encoded)| ended(&command_buffer, encoded))
@@ -662,6 +713,62 @@ impl RtSide<'_> {
         }
     }
 
+    /// The indirect command buffers whose commands `piece` changes as the command buffer runs: those
+    /// a kernel is given to write, and the one a blit copies commands into.
+    fn changed(&self, piece: &RenderWork) -> Vec<Handle> {
+        match piece {
+            RenderWork::CopyCommands { into, .. } => vec![*into],
+            RenderWork::Fenced(fenced) => self.changed(&fenced.command),
+            _ => self.given(piece, USAGE_WRITE),
+        }
+    }
+
+    /// Those whose commands `piece` may copy as the command buffer runs: those a kernel is given at
+    /// all, and the one a blit copies commands from.
+    fn copied(&self, piece: &RenderWork) -> Vec<Handle> {
+        match piece {
+            RenderWork::CopyCommands { from, .. } => vec![*from],
+            RenderWork::Fenced(fenced) => self.copied(&fenced.command),
+            _ => self.given(piece, USAGE_READ | USAGE_WRITE),
+        }
+    }
+
+    /// Those a kernel of `piece` is given for one of `usages`, or in an argument buffer.
+    fn given(&self, piece: &RenderWork, usages: u64) -> Vec<Handle> {
+        let given = |resource: &PassResource, usage: &u64| match resource {
+            PassResource::Commands(commands) if usage & usages != 0 => Some(*commands),
+            _ => None,
+        };
+        match piece {
+            RenderWork::Dispatch(dispatch) => (self.argument_commands.iter())
+                .filter(|(arguments, _)| dispatch.buffers.iter().any(|(held, _)| held == arguments))
+                .map(|(_, commands)| *commands)
+                .collect(),
+            RenderWork::Compute { steps, .. } => (steps.iter())
+                .flat_map(|step| match step {
+                    ComputeStep::UseResource { resource, usage } => {
+                        Vec::from_iter(given(resource, usage))
+                    }
+                    ComputeStep::UseResources { usage, resources } => (resources.iter())
+                        .filter_map(|resource| given(resource, usage))
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the GPU changes, from the piece `at` of `work` on, indirect commands that it executes
+    /// ahead of them or in that piece itself, or copies in a piece before it.
+    fn changes_what_ran(&self, work: &[RenderWork], at: usize) -> bool {
+        let mut ran = Vec::from_iter(work[..=at].iter().flat_map(executed));
+        ran.extend(work[..at].iter().flat_map(|piece| self.copied(piece)));
+        !ran.is_empty()
+            && (work[at..].iter())
+                .any(|piece| (self.changed(piece).iter()).any(|commands| ran.contains(commands)))
+    }
+
     /// Encodes `work` in order: why each piece was refused, where one was. `event` is the one its
     /// event commands name, where the call has one.
     fn encode_work(
@@ -674,6 +781,7 @@ impl RtSide<'_> {
         let no_event = || Failure::named("NoEvent", "a command buffer of `render` names none");
         let mut refused = Vec::with_capacity(work.len());
         for (at, piece) in work.iter().enumerate() {
+            self.parts_a_change(|| self.changes_what_ran(work, at));
             if at > 0 {
                 if let Err(failure) = self.ahead_of_an_encoder(queue, command_buffer) {
                     refused.push(Some(failure));
@@ -930,6 +1038,9 @@ impl RtSide<'_> {
                 RenderWork::SignalEvent(value) => (event.ok_or_else(no_event)).and_then(|event| {
                     (command_buffer.encode_signal_event(event.as_event(), *value)).map_err(of_rt)
                 }),
+                RenderWork::SetEvent(value) => {
+                    (event.ok_or_else(no_event)).map(|event| event.set_signaled_value(*value))
+                }
                 RenderWork::Dispatch(dispatch) => (|| {
                     let state =
                         (self.pipelines.get(dispatch.pipeline.0 as usize)).ok_or_else(|| {
@@ -1352,6 +1463,30 @@ impl RtSide<'_> {
                 object,
                 mesh,
             } => (encoder.draw_mesh_threadgroups(*groups, *object, *mesh)).map_err(of_rt),
+            RenderStep::DrawObjectThreads {
+                threads,
+                object,
+                mesh,
+            } => (encoder.draw_mesh_threads(*threads, *object, *mesh)).map_err(of_rt),
+            RenderStep::DrawObjectThreadgroupsIndirect {
+                buffer: held,
+                offset,
+                object,
+                mesh,
+            } => (encoder.draw_mesh_threadgroups_indirect(buffer(*held)?, *offset, *object, *mesh))
+                .map_err(of_rt),
+            RenderStep::ObjectBytes { bytes, index } => {
+                encoder.set_object_bytes(bytes, *index).map_err(of_rt)
+            }
+            RenderStep::MeshBytes { bytes, index } => {
+                encoder.set_mesh_bytes(bytes, *index).map_err(of_rt)
+            }
+            RenderStep::ObjectBufferOffset { offset, index } => {
+                (encoder.set_object_buffer_offset(*offset, *index)).map_err(of_rt)
+            }
+            RenderStep::MeshBufferOffset { offset, index } => {
+                (encoder.set_mesh_buffer_offset(*offset, *index)).map_err(of_rt)
+            }
             RenderStep::ObjectBuffer {
                 buffer: held,
                 offset,

@@ -144,32 +144,49 @@ fn discard_forms_follow_the_d6_matrix() {
 }
 
 /// A module of Apple's OpenGL front end states its own language, `OpenGL GLSL` 1.0.0
-/// (`metadata/open_gl_language`). Each of its functions compiles on every profile to the module it
-/// has where it states MSL 2.2 instead, and passes L3. A discard ends the invocation where nothing
-/// after it can tell, and keeps a helper where a derivative follows, as at MSL 2.2.
+/// (`metadata/open_gl_language`), or `OpenGL Program` for an assembly program, whose fast math it
+/// states both disabled and enabled (`metadata/open_gl_program`). Each of its functions compiles on
+/// every profile to the module it has where it states MSL 2.2 and one math mode instead, and passes
+/// L3. A discard ends the invocation where nothing after it can tell, and keeps a helper where a
+/// derivative follows, as at MSL 2.2. With both math modes a `half` colour takes the notes of a
+/// module with fast math.
 #[test]
-fn a_glsl_module_compiles_and_discards_as_msl_before_2_3_does() {
-    let path = metal2vulkan_devtools::fixtures_dir().join("metadata/open_gl_language.ll");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-    let glsl = "!{!\"OpenGL GLSL\", i32 1, i32 0, i32 0}";
-    assert_eq!(text.matches(glsl).count(), 1);
-    let metal = text.replace(glsl, "!{!\"Metal\", i32 2, i32 2, i32 0}");
-    let [glsl, metal] = [&text, &metal].map(|t| llvm_assemble_text(t));
-    for (stem, p) in &discard_profiles() {
-        let helper = if p.fields().fragment.demote_to_helper {
-            DiscardForm::Demote
-        } else {
-            DiscardForm::Predicate
-        };
-        check_form(&glsl, "gl_cutout", stem, p, DiscardForm::Terminate);
-        check_form(&glsl, "gl_cutout_edge", stem, p, helper);
-        for entry in ["gl_vertex", "gl_cutout", "gl_cutout_edge", "gl_transform"] {
-            let [a, b] = [&glsl, &metal].map(|bc| {
-                compile(bc, entry, p).unwrap_or_else(|e| panic!("{entry} on {stem}: {e}"))
-            });
-            link_and_validate(&a, p).unwrap_or_else(|e| panic!("{entry} on {stem}: L3: {e}"));
-            assert_eq!(a.module.words, b.module.words, "{entry} on {stem}");
-            assert_eq!(a.precision, b.precision, "{entry} on {stem}");
+fn a_module_of_opengl_s_front_end_compiles_and_discards_as_msl_before_2_3_does() {
+    for (fixture, language) in [
+        ("open_gl_language", "OpenGL GLSL"),
+        ("open_gl_program", "OpenGL Program"),
+    ] {
+        let path = metal2vulkan_devtools::fixtures_dir().join(format!("metadata/{fixture}.ll"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let stated = format!("!{{!\"{language}\", i32 1, i32 0, i32 0}}");
+        assert_eq!(text.matches(&stated).count(), 1);
+        let metal = text.replace(&stated, "!{!\"Metal\", i32 2, i32 2, i32 0}");
+        let [off, on] = ["disable", "enable"].map(|to| format!("air.compile.fast_math_{to}"));
+        let both = text.contains(&off);
+        assert_eq!(both, fixture == "open_gl_program");
+        // One mode alone: the other's node repeats it.
+        let metal = metal.replace(&off, &on);
+        let [gl, metal] = [&text, &metal].map(|t| llvm_assemble_text(t));
+        for (stem, p) in &discard_profiles() {
+            let helper = if p.fields().fragment.demote_to_helper {
+                DiscardForm::Demote
+            } else {
+                DiscardForm::Predicate
+            };
+            check_form(&gl, "gl_cutout", stem, p, DiscardForm::Terminate);
+            check_form(&gl, "gl_cutout_edge", stem, p, helper);
+            let entries = ["gl_vertex", "gl_cutout", "gl_cutout_edge", "gl_transform"];
+            for entry in entries.into_iter().chain(both.then_some("gl_halves")) {
+                let what = format!("{entry} of {fixture} on {stem}");
+                let [a, b] = [&gl, &metal]
+                    .map(|bc| compile(bc, entry, p).unwrap_or_else(|e| panic!("{what}: {e}")));
+                link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+                assert_eq!(a.module.words, b.module.words, "{what}");
+                assert_eq!(a.precision, b.precision, "{what}");
+                let halves = [&a, &b].map(|s| s.interface.io.half_fast_colors.as_slice());
+                let color: &[u32] = if entry == "gl_halves" { &[0] } else { &[] };
+                assert_eq!(halves, [color; 2], "{what}");
+            }
         }
     }
 }
@@ -615,6 +632,62 @@ fn a_fetched_padded_attachment_is_decoded() {
         let made = device(stem).compile_render_pipeline(&d, &Budget::standard());
         assert!(made.is_ok(), "{stem}: {pf:?}: {:?}", made.map(|_| ()));
     }
+}
+
+/// A fragment function reads an `RGBX8Unorm`, `RGBX16Float` or `RGBX32Float` attachment through its
+/// element, its input attachment or its tile image, as `float4` and as `half4`: each module is
+/// valid, and only a read in place puts alpha one over the image's X.
+#[test]
+fn a_fetched_rgbx_attachment_reads_alpha_one() {
+    let bc = engine_fixture("pfx_fetch");
+    let tiled = tile_image_device();
+    let mut profiles: Vec<(String, DeviceProfile, bool)> = (committed_profiles())
+        .expect("profiles")
+        .into_iter()
+        .map(|(stem, p)| (stem.to_string(), p, false))
+        .collect();
+    assert!(!profiles.is_empty(), "no committed profile");
+    profiles.push(("tile images".to_owned(), tiled.profile().clone(), true));
+    let formats = [
+        PixelFormat::RGBX8Unorm,
+        PixelFormat::RGBX16Float,
+        PixelFormat::RGBX32Float,
+    ];
+    for ((stem, p, tile), pf) in profiles.iter().flat_map(|p| formats.map(|pf| (p, pf))) {
+        for entry in ["pfx_fetch_read", "pfx_fetch_read_half"] {
+            let colors = read_colors(pf, false);
+            for input in [false, true] {
+                let what = format!("{stem}: {pf:?} {entry}, input {input}");
+                let mut inputs = fetch_inputs(&colors, p);
+                if input {
+                    inputs.input_attachments =
+                        crate::pipeline::color_writes::input_attachments(&colors, false, p);
+                }
+                inputs.tile_image_attachments = *tile && input;
+                let a =
+                    compile_with(&bc, entry, p, &inputs).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(a.interface.in_place_colors.contains(&0), input, "{what}");
+                let (_, words) =
+                    link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+                assert_eq!(alphas_of_one(&words), usize::from(input), "{what}");
+            }
+        }
+    }
+}
+
+/// How many times `words` puts the constant one into a value's fourth component. A function's return
+/// of a struct inserts too, at its members' places.
+fn alphas_of_one(words: &[u32]) -> usize {
+    use crate::spv::Op;
+    let all = instructions(words);
+    let of = |op: Op| all.iter().filter(move |w| w[0] & 0xffff == op as u32);
+    let ones: Vec<u32> = of(Op::Constant)
+        .filter(|w| w[3..] == [1f32.to_bits()])
+        .map(|w| w[2])
+        .collect();
+    of(Op::CompositeInsert)
+        .filter(|w| ones.contains(&w[3]) && w[5..] == [3])
+        .count()
 }
 
 /// An explicit color input and the destination of a blend on that color share
