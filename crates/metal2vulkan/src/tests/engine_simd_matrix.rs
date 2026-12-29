@@ -48,7 +48,7 @@ use crate::pipeline::testing::{
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
-use crate::spirv::testing::committed_profiles;
+use crate::spirv::testing::{committed_profiles, spirv_dis};
 
 use super::engine_identity_contain::accesses;
 use super::engine_word_phases::ZERO_UNMAPPED;
@@ -956,6 +956,20 @@ fn products_record_their_precision() {
     let a = compile(&bc, "matrix_thread_elements", &p).expect("compile");
     assert!(a.precision.contains(&PrecisionNote::ReductionOrder));
     assert!(!a.precision.contains(&PrecisionNote::F16FmaDoubleRounding));
+}
+
+/// Both the load and the store use a field extract for the cluster lane. Checking the
+/// interpreter's answers alone cannot distinguish the mask that lost stores on Adreno.
+#[test]
+fn clustered_matrix_addresses_extract_the_low_lane_bits() {
+    let name = "runtime_descriptors";
+    let bc = llvm_assemble_text(&runtime_descriptor_kernel(name));
+    let p = wave64();
+    let a = compile(&bc, name, &p).expect("compile");
+    let (_, words) = link_and_validate(&a, &p).expect("L3");
+    let text = spirv_dis(&words);
+    assert!(text.contains("BuiltIn SubgroupLocalInvocationId"));
+    assert_eq!(text.matches("OpBitFieldUExtract").count(), 2);
 }
 
 /// Every matrix kernel compiles, links, relocates, and passes L3 on every committed profile

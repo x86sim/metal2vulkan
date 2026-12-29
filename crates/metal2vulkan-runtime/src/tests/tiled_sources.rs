@@ -290,6 +290,34 @@ mod on_device {
         });
     }
 
+    #[test]
+    fn redirecting_a_tiled_source_changes_only_a_pending_fill() {
+        each_device(|name, _, device| {
+            let reads = Reads::new(name, &device);
+            let texture = tiled(&device, INDEX);
+            let (a, b) = (bytes(0x11), bytes(0x22));
+            let (_first, old) = pooled(&device, &a);
+            let (_second, made) = pooled(&device, &b);
+            let before = device.counters().metrics().tiled_fills;
+            texture.set_tiled_source(&old, 0, ROW).expect("its bytes");
+            texture
+                .redirect_tiled_source(&made, 0, ROW)
+                .expect("pending");
+            assert_eq!(
+                reads.read(name, &texture),
+                rows(&b, ROW),
+                "{name}: redirected"
+            );
+            texture.redirect_tiled_source(&old, 0, ROW).expect("taken");
+            assert_eq!(
+                reads.read(name, &texture),
+                rows(&b, ROW),
+                "{name}: unchanged"
+            );
+            assert_eq!(device.counters().metrics().tiled_fills - before, 1);
+        });
+    }
+
     /// Reads a texture whose bytes `view` names behind a GPU write through `other`: across two
     /// queues with an event, the reader committed first, then on one queue.
     fn reads_what_the_other_wrote(

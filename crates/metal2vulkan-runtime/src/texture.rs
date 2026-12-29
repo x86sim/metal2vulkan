@@ -3814,6 +3814,11 @@ impl Device {
             }
             _ => self.prepare(&d)?,
         };
+        if d.pixel_format == PixelFormat::RGB9E5Float
+            && matches!(source, Source::Fed | Source::Over(_, _, _, Unplaced::Tiled))
+        {
+            plan.preserve_shared_exponents(self.core(), &d, &shape);
+        }
         let (index, borrowed_index) = match reach {
             Reach::Index(index) if reached(d.pixel_format, usage) != index.is_some() => {
                 return Err(Error::Refused(Refusal::TextureIndex { index }));
@@ -4524,6 +4529,8 @@ pub(crate) struct Plan {
     /// move its bytes, the two formats' texels being the same size. `None` for every other
     /// texture: a multisampled one, and one whose usage lacks `RenderTarget`, among them.
     attachment_word: Option<WordAttachment>,
+    /// A tiled RGB9E5 texture held as R32_UINT for bit-preserving fills and copies.
+    copy_words: bool,
     /// A pass renders the image's depth at sample positions of its own
     /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions)):
     /// the image is made with `VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT`, which
@@ -4780,6 +4787,7 @@ impl Plan {
             },
             extended: false,
             attachment_word: None,
+            copy_words: false,
             attachment_reads: false,
             aspects: vk::ImageAspectFlags::COLOR,
             unit: None,
@@ -4893,9 +4901,40 @@ impl Plan {
         flags
     }
 
-    /// The image's format: its word's where the texture renders through it (`attachment_word`),
-    /// else the texture's own.
+    /// Copy RGB9E5 as words. A transfer of the float format can normalize its shared
+    /// exponent, changing bits even when the colour is unchanged. The sampled view
+    /// keeps the original format. Tiled lower levels are cleared, never filtered.
+    fn preserve_shared_exponents(&mut self, core: &Core, d: &TextureDescriptor, shape: &Shape) {
+        use vk::ImageUsageFlags as U;
+        let usage = self.image_usage();
+        // Keep the optional resolve usage in the query: a pass resolves through
+        // the float view. Never change a storage or render target's own format.
+        if !(U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED).contains(self.usage) {
+            return;
+        }
+        let mut words = self.clone();
+        words.copy_words = true;
+        if words.view_formats.is_empty() {
+            words.view_formats.push(self.format);
+        }
+        if !words.view_formats.contains(&vk::Format::R32_UINT) {
+            words.view_formats.push(vk::Format::R32_UINT);
+        }
+        let query = words.query(shape, vk::ImageTiling::OPTIMAL, usage, words.flags(shape));
+        if core.image_format_properties(&query).is_some_and(|p| {
+            d.mipmap_level_count <= p.max_mip_levels
+                && p.sample_counts.contains(words.samples)
+                && size_within(shape.extent, shape.layers, &p).is_ok()
+        }) {
+            *self = words;
+        }
+    }
+
+    /// The image's format: its word's where copies or rendering require it, else its own.
     fn image_format(&self) -> vk::Format {
+        if self.copy_words {
+            return vk::Format::R32_UINT;
+        }
         self.attachment_word
             .map_or(self.format, |word| word.word_format().into())
     }
@@ -6789,6 +6828,7 @@ fn form(
         home,
         extended: false,
         attachment_word,
+        copy_words: false,
         positions: false,
         attachment_reads: false,
         aspects,
@@ -11225,6 +11265,31 @@ impl Texture {
         offset: u64,
         bytes_per_row: u64,
     ) -> Result<(), Error> {
+        self.name_tiled_source(buffer, offset, bytes_per_row, false)
+    }
+
+    /// No Metal counterpart. Redirect a fill named by [`Self::set_tiled_source`] to a
+    /// different mapping of the same bytes, only if no submission has taken it yet.
+    /// A consumer that materializes a buffer after committing a waiting reader uses
+    /// this when copies of the same host pages do not alias on the GPU.
+    ///
+    /// Err: as [`Self::set_tiled_source`]. A refused call changes nothing.
+    pub fn redirect_tiled_source(
+        &self,
+        buffer: &Buffer,
+        offset: u64,
+        bytes_per_row: u64,
+    ) -> Result<(), Error> {
+        self.name_tiled_source(buffer, offset, bytes_per_row, true)
+    }
+
+    fn name_tiled_source(
+        &self,
+        buffer: &Buffer,
+        offset: u64,
+        bytes_per_row: u64,
+        pending_only: bool,
+    ) -> Result<(), Error> {
         let inner = self.inner.root();
         let (Some(fed), Some(unit)) = (&inner.fed, inner.unit) else {
             return Err(tiled_source(TiledSourceCause::Texture));
@@ -11258,7 +11323,16 @@ impl Texture {
                 len: length,
             }));
         }
-        fed.name(named);
+        if pending_only {
+            // Serialized with Fed::take. Drop the old buffer outside the lock.
+            let old = lock(&fed.0)
+                .owed
+                .as_mut()
+                .map(|owed| std::mem::replace(owed, named));
+            drop(old);
+        } else {
+            fed.name(named);
+        }
         Ok(())
     }
 
