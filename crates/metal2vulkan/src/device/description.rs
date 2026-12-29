@@ -66,6 +66,31 @@ pub struct DeviceDescription {
     /// the two choices differ.
     #[cfg_attr(feature = "serde", serde(default))]
     pub unordered_raster_order_groups: bool,
+    /// The device's `OpQuantizeToF16` is unusable: a module that holds one may end the process in
+    /// the driver's compiler. No Vulkan query says so, so [`DeviceDescription::query`] and
+    /// [`DeviceDescription::from_khronos_json`] leave it false, and a consumer that knows its
+    /// driver to have the fault sets it (the runtime does by its driver-bug table). No module
+    /// compiled for the device then holds the instruction: without `shaderFloat16` a `half` is
+    /// rounded by integer arithmetic, to Metal's value, and with it no module holds one anyway.
+    /// It is part of the profile's fingerprint where it is true alone.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub quantize_to_f16_unusable: bool,
+    /// The device's 64-bit sum of a counter is unusable: a loop that only adds up 64-bit numbers
+    /// which count up themselves may end the process in the driver's compiler. No Vulkan query says
+    /// so, so it is false until a consumer that knows its driver to have the fault sets it, as
+    /// [`DeviceDescription::quantize_to_f16_unusable`] is. A module compiled for the device then
+    /// adds the two halves of such a sum apart, to the same number. It is part of the profile's
+    /// fingerprint where it is true alone.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub counter_sums_unusable: bool,
+    /// The driver's compiler takes the largest number an integer can be too low, for a product by
+    /// a constant that wraps, and drops a mask, a comparison, a minimum or a maximum by it: the
+    /// shader answers wrong. No Vulkan query says so, so it is false until a consumer that knows its
+    /// driver to have the fault sets it, as [`DeviceDescription::quantize_to_f16_unusable`] is. A
+    /// module compiled for the device then computes such products, where that decides something
+    /// wrongly, to the same bits in a form the compiler finds no bound of. It is part of the profile's fingerprint where it is true alone.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub integer_bounds_misread: bool,
 }
 
 /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
@@ -112,6 +137,9 @@ impl DeviceDescription {
             khr_format_feature_flags2: false,
             unordered_raster_order_groups: false,
             allocation: AllocationLimits::default(),
+            quantize_to_f16_unusable: false,
+            counter_sums_unusable: false,
+            integer_bounds_misread: false,
         }
     }
 

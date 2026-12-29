@@ -5,8 +5,10 @@
 //! (`setImageblockWidth:height:`), its contents undefined when the threadgroup starts. The kernel
 //! reaches it only through `air.imageblock_data(coord, 0, 0)`, the cell at `coord` (a `ushort2`),
 //! the extent queries `air.get_imageblock_{width,height}`, and slice writes to a texture
-//! (`lower::texture::slice`). The explicit layout is opaque: nothing may observe where one cell
-//! is relative to another (an imageblock pointer compared or converted to an integer is refused).
+//! (`lower::texture::slice`). The explicit layout is opaque: Metal does not say where one cell
+//! is relative to another. Two pointers compare equal where they are one place of one cell, are
+//! ordered by offset within a cell, and between two cells in the order staged here, which no
+//! program may rely on; a pointer converted to an integer is refused.
 //!
 //! **Workgroup staging.** The imageblock is the threadgroup arena's last region
 //! (`memory::arena`): cell `(x, y)` is at `region + (y · width + x) · cell_bytes`, and the
@@ -50,7 +52,7 @@ use super::local::{self, LocalAccess, LocalPtr};
 /// An imageblock intrinsic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageblockStrategy {
-    /// `air.imageblock_data(coord, 0, 0)`: the arena offset of cell `coord`.
+    /// `air.imageblock_data(coord, 0, 0)`: the arena pointer of cell `coord`.
     Cell { coord: ValueId, cell_bytes: u32 },
     /// `air.get_imageblock_width` (`height: false`) or `_height`: the specialized extent.
     Extent { height: bool },
@@ -66,8 +68,8 @@ impl ImageblockStrategy {
 
     pub fn words(&self) -> u32 {
         match self {
-            // Two extracts, a multiply-add, the scale, and the region's offset.
-            ImageblockStrategy::Cell { .. } => 40,
+            // Two extracts, a multiply-add, the scale, the region's offset and null's bias.
+            ImageblockStrategy::Cell { .. } => 44,
             ImageblockStrategy::Extent { .. } => 4,
         }
     }
@@ -267,7 +269,8 @@ pub fn emit(
             let c = cx.operand(fb, *coord)?;
             let x = fb.composite_extract(c, &[0])?;
             let y = fb.composite_extract(c, &[1])?;
-            cell_offset(cx, fb, x, y, *cell_bytes)?
+            let at = cell_offset(cx, fb, x, y, *cell_bytes)?;
+            local::threadgroup_value(cx, fb, at)?
         }
         ImageblockStrategy::Extent { height } => {
             let (w, h) = extent(fb)?;

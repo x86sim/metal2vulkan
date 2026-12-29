@@ -30,8 +30,9 @@ use crate::render::RenderPipelineState;
 use crate::render_encoder::{IndexBuffer, PatchIndexBuffers};
 use crate::submit::Held;
 
-/// The words the largest command holds, a mesh draw (`IndirectMeshLayout::stride`).
-const WORDS: usize = 220;
+/// The words the largest command holds, a mesh draw (`IndirectMeshLayout::stride`), with those past
+/// the last command.
+const WORDS: usize = 222;
 
 /// The most bytes one `vkCmdUpdateBuffer` takes.
 const UPDATE_BYTES: usize = 65_536;
@@ -299,14 +300,52 @@ impl IndirectCommandBuffer {
         if range.start > range.end || range.end > self.size() {
             return Err(Error::Refused(Refusal::CommandRange));
         }
-        let command = self.layout().reset_command(self.nil());
         self.states().reset(range.clone());
-        self.encoded().write(self, range, &[(0, &command)]);
+        self.written_reset(range);
         Ok(())
     }
 }
 
 impl IndirectCommandBuffer {
+    /// The records of its commands name the pipeline states the CPU set, from here on
+    /// (`CommandStates::name`): the next commit's upload writes those set so far, ahead of all a
+    /// command buffer not yet committed records.
+    pub(crate) fn names_states(&self) {
+        let alike = |a: &Option<RenderPipelineState>, b: &Option<RenderPipelineState>| match (a, b)
+        {
+            (Some(a), Some(b)) => a.is(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.states().name(|states| {
+            let mut first = 0;
+            for run in states.chunk_by(alike) {
+                let range = first..first + run.len() as u32;
+                first = range.end;
+                if let Some(state) = &run[0] {
+                    self.name_state(range, state);
+                }
+            }
+        });
+    }
+
+    /// Writes the word of `state` into the records of commands `range`.
+    fn name_state(&self, range: Range<u32>, state: &RenderPipelineState) {
+        state.named();
+        let word = state.command_word().to_le_bytes();
+        (self.encoded()).write(self, range, &[(self.layout().state(), &word)]);
+    }
+
+    /// Writes commands `range` as a reset leaves them: a render command's record names no pipeline
+    /// state either, where it names one at all.
+    fn written_reset(&self, range: Range<u32>) {
+        let layout = self.layout();
+        let command = layout.reset_command(self.nil());
+        let fields = [(0, &command[..]), (layout.state(), &[0u8; 4][..])];
+        let own = layout.strip_bytes() != 0 && self.states().names();
+        let fields = &fields[..1 + usize::from(own)];
+        self.encoded().write(self, range, fields);
+    }
+
     /// The device address `offset` bytes into `buffer`, which one of its commands names.
     ///
     /// Err: [`Refusal::OtherDevice`].
@@ -431,9 +470,9 @@ impl IndirectRenderCommand {
     /// the call, of a buffer made without `inheritPipelineState`. The buffer keeps the state until
     /// the command is given another or the CPU resets it, and a command buffer that executes the
     /// command keeps it until it completes. Metal draws with the state a command has when the GPU
-    /// reaches it, so the state of a command that a command buffer not yet committed executes or
-    /// copies does not change (the runtime README's known gaps). A reset or a draw a function or a
-    /// blit encodes leaves the command its state.
+    /// reaches it, so the state of a command that a command buffer that may run after the call
+    /// executes or copies does not change (the runtime README's known gaps). A reset or a draw a
+    /// function or a blit encodes leaves the command its state.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's state;
     /// [`Refusal::InheritedPipelineState`] for a buffer whose commands inherit the encoder's;
@@ -464,7 +503,10 @@ impl IndirectRenderCommand {
                 kind: IndirectCommandsKind::UnflaggedState,
             }));
         }
-        states.set(self.index, state)
+        if states.set(self.index, state)? {
+            self.buffer.name_state(self.index..self.index + 1, state);
+        }
+        Ok(())
     }
 
     /// `setVertexBuffer:offset:atIndex:`. `None` unbinds the slot, which then reads zeros, as an
@@ -602,7 +644,7 @@ impl IndirectRenderCommand {
     /// `maxObjectThreadgroupMemoryBindCount` or 31; [`Refusal::CommandKind`] for a command of a
     /// buffer of other draws; [`Gap::IndirectCommandBuffers`] of
     /// [`IndirectCommandsKind::StateAfterExecution`] for another length than the index has while a
-    /// command buffer not yet committed executes or copies the command.
+    /// command buffer that may run after the call executes or copies the command.
     pub fn set_object_threadgroup_memory_length(
         &self,
         length: u32,
@@ -624,8 +666,8 @@ impl IndirectRenderCommand {
     ///
     /// Err: [`Refusal::CommandKind`] for a command of a buffer of other draws;
     /// [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::StateAfterExecution`] for other
-    /// sizes of threadgroup than the command has while a command buffer not yet committed executes
-    /// or copies it.
+    /// sizes of threadgroup than the command has while a command buffer that may run after the call
+    /// executes or copies it.
     pub fn draw_mesh_threadgroups(
         &self,
         threadgroups_per_grid: [u32; 3],
@@ -683,7 +725,8 @@ impl IndirectRenderCommand {
     /// buffer of mesh draws alone, and plain Metal on any.
     ///
     /// Err: [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::StateAfterExecution`] for a
-    /// command without one while a command buffer not yet committed executes or copies it.
+    /// command without one while a command buffer that may run after the call executes or copies
+    /// it.
     pub fn set_barrier(&self) -> Result<(), Error> {
         self.barrier(true)
     }
@@ -712,8 +755,8 @@ impl IndirectRenderCommand {
     ///
     /// Err: [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::StateAfterExecution`] for
     /// another primitive type than the command draws (triangles, until a call names another) while
-    /// a command buffer not yet committed executes or copies it; [`Refusal::CommandKind`] for a
-    /// command of a buffer of mesh draws.
+    /// a command buffer that may run after the call executes or copies it; [`Refusal::CommandKind`]
+    /// for a command of a buffer of mesh draws.
     pub fn draw_primitives(
         &self,
         primitive_type: PrimitiveType,
@@ -901,9 +944,9 @@ impl IndirectRenderCommand {
     /// `reset`: the command draws nothing, with every slot bound to nothing at a stride of 0, no
     /// barrier and no pipeline state of its own.
     pub fn reset(&self) {
-        (self.buffer.states()).reset(self.index..self.index + 1);
-        let command = self.buffer.layout().reset_command(self.buffer.nil());
-        self.write(&[(0, &command)]);
+        let range = self.index..self.index + 1;
+        self.buffer.states().reset(range.clone());
+        self.buffer.written_reset(range);
     }
 }
 

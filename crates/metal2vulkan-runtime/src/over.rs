@@ -62,7 +62,7 @@ pub(crate) struct Span {
 
 impl Span {
     /// Whether the two hold a byte in common.
-    fn meets(self, other: Span) -> bool {
+    pub(crate) fn meets(self, other: Span) -> bool {
         self.block == other.block && meets((self.start, self.end), (other.start, other.end))
     }
 }
@@ -126,7 +126,11 @@ impl Written {
         sorted.get(at).is_some_and(|s| s.meets(span)) || tail.iter().any(|s| s.meets(span))
     }
 
+    /// Takes the spans of `other` too, its sorted ones as such where this list is empty.
     pub(crate) fn extend(&mut self, other: &Written) {
+        if self.spans.is_empty() {
+            self.sorted = other.sorted;
+        }
         self.spans.extend_from_slice(&other.spans);
         if self.spans.len() > (2 * self.sorted).max(FEW) {
             self.once();
@@ -137,6 +141,12 @@ impl Written {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.spans.len()
+    }
+
+    /// For the tests: the spans a lookup looks through one by one.
+    #[cfg(test)]
+    pub(crate) fn unsorted(&self) -> usize {
+        self.spans.len() - self.sorted
     }
 }
 
@@ -574,6 +584,24 @@ impl Overs {
             attached: false,
         });
         true
+    }
+
+    /// The copies back a command owes ahead of the moves from undefined of the heap textures it
+    /// writes, whose memory is `taken` (`crate::alias`): of each texture whose image is ahead of
+    /// its buffer over bytes one of those takes. The bytes are the heap texture's from the move
+    /// on, and a copy back behind it, the segment's end's at the latest, would write over what it
+    /// holds.
+    ///
+    /// Any such write is behind a move: the image's own write left the heap texture stale, or, of
+    /// one placed after that write, opened a segment for its check, and the one before took its
+    /// copies back at its end.
+    pub(crate) fn taken(&mut self, taken: impl Iterator<Item = Span>) -> Copies {
+        self.changes += 1;
+        let mut copies = Copies::default();
+        for span in taken {
+            self.backs(&mut copies.back, |used| used.copy.memory.meets(span));
+        }
+        copies
     }
 
     /// Each used texture's copy back, into `back`, where its image is ahead of its buffer and
@@ -1218,8 +1246,8 @@ impl PrivateOvers {
         }
     }
 
-    /// Whether the submission whose last command buffer is numbered `through` copies `copy` in:
-    /// where an event owes it, settled where every such event runs ahead of that command buffer,
+    /// Whether the submission whose command buffers are numbered `through` at most copies `copy` in:
+    /// where an event owes it, settled where every such event runs ahead of the submission,
     /// and always once an unseen writer was placed over its bytes. A texture this does not keep
     /// takes its copy, as the Shared rules have it.
     pub(crate) fn takes(&mut self, copy: &OverCopy, through: u64) -> bool {

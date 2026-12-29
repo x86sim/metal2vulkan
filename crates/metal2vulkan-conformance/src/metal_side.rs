@@ -164,10 +164,10 @@ use objc2_metal::{
     MTLIndirectCommandType, MTLIndirectComputeCommand, MTLIndirectRenderCommand, MTLLibrary,
     MTLLinkedFunctions, MTLLoadAction, MTLMeshRenderPipelineDescriptor,
     MTLMultisampleDepthResolveFilter, MTLMultisampleStencilResolveFilter, MTLMutability,
-    MTLObjectPayloadBinding, MTLOrigin, MTLPipelineBufferDescriptor,
-    MTLPipelineBufferDescriptorArray, MTLPipelineOption, MTLPixelFormat, MTLPointerType,
-    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLPurgeableState, MTLRasterizationRateLayerArray,
-    MTLRasterizationRateLayerDescriptor, MTLRasterizationRateMap,
+    MTLObjectPayloadBinding, MTLOrigin, MTLParallelRenderCommandEncoder,
+    MTLPipelineBufferDescriptor, MTLPipelineBufferDescriptorArray, MTLPipelineOption,
+    MTLPixelFormat, MTLPointerType, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLPurgeableState,
+    MTLRasterizationRateLayerArray, MTLRasterizationRateLayerDescriptor, MTLRasterizationRateMap,
     MTLRasterizationRateMapDescriptor, MTLRasterizationRateSampleArray, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassAttachmentDescriptor,
     MTLRenderPassColorAttachmentDescriptor, MTLRenderPassColorAttachmentDescriptorArray,
@@ -7245,6 +7245,7 @@ impl Side for MetalSide {
         let event = (self.device.newSharedEvent())
             .ok_or_else(|| Failure::named("NewSharedEvent", "returned nil"))?;
         let mut made = Vec::new();
+        let mut enqueued = Vec::new();
         for Queued { other, work } in queued {
             if *other {
                 self.other_queue()?;
@@ -7254,6 +7255,11 @@ impl Side for MetalSide {
                 self.other_queue()?;
             }
             let command_buffer = command_buffer?;
+            if commits == CommitsAt::FromTheLast {
+                command_buffer.enqueue();
+                enqueued.push((command_buffer, work));
+                continue;
+            }
             self.encode_work(&command_buffer, work, Some(&event))?;
             if commits == CommitsAt::AsEncoded {
                 command_buffer.commit();
@@ -7266,6 +7272,11 @@ impl Side for MetalSide {
             for (command_buffer, _) in &made {
                 command_buffer.commit();
             }
+        }
+        for (command_buffer, work) in enqueued.into_iter().rev() {
+            self.encode_work(&command_buffer, work, Some(&event))?;
+            command_buffer.commit();
+            made.insert(0, (command_buffer, work.len()));
         }
         Ok((made.into_iter())
             .map(|(command_buffer, pieces)| self.waited_out(command_buffer, vec![None; pieces]))
@@ -7861,7 +7872,7 @@ impl Side for MetalSide {
                 unsafe {
                     (commands.indirectRenderCommandAtIndex(instance))
                         .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                            MTLPrimitiveType::Point,
+                            MTLPrimitiveType::Triangle,
                             0,
                             3,
                             1,
@@ -7883,8 +7894,8 @@ impl Side for MetalSide {
                     render.setRenderPipelineState(&state);
                     let params = PARAMS;
                     // SAFETY: the bytes are the two words the vertex function reads at index 0,
-                    // the buffer holds the 32 words it writes at index 1, and the range is the
-                    // command buffer's two commands.
+                    // the buffer holds the 32 words it writes at index 1, vertices 3 to 5 of
+                    // instance 1 theirs, and the range is the command buffer's two commands.
                     unsafe {
                         render.setVertexBytes_length_atIndex(
                             std::ptr::NonNull::from(&params).cast(),
@@ -7892,6 +7903,15 @@ impl Side for MetalSide {
                             0,
                         );
                         render.setVertexBuffer_offset_atIndex(Some(&drawn), 0, 1);
+                        // The encoder's own: Metal's validation layer calls a binding that only
+                        // commands read unused.
+                        render.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::Triangle,
+                            3,
+                            3,
+                            1,
+                            1,
+                        );
                         render.executeCommandsInBuffer_withRange(&commands, NSRange::new(0, 2));
                     }
                     render.endEncoding();
@@ -8582,6 +8602,7 @@ impl Side for MetalSide {
                 command_buffer.addScheduledHandler(block2::RcBlock::as_ptr(&held));
                 command_buffer.addCompletedHandler(block2::RcBlock::as_ptr(&finished));
             }
+            let before_the_commit = Status::read(status_word(command_buffer.status()));
             command_buffer.commit();
             let inside_the_handler = match entering.recv_timeout(ARRIVAL) {
                 Ok(word) => Status::read(word),
@@ -8616,6 +8637,7 @@ impl Side for MetalSide {
             };
             let handler_order = order.lock().map(|order| order.clone()).unwrap_or_default();
             Ok(ScheduledHandlerOrder {
+                before_the_commit,
                 inside_the_handler,
                 while_the_handler_ran,
                 wait_returned_while_the_handler_ran,
@@ -11255,6 +11277,9 @@ impl MetalSide {
                     let event = event.ok_or_else(no_event)?;
                     command_buffer.encodeSignalEvent_value(ProtocolObject::from_ref(event), *value);
                 }
+                RenderWork::SetEvent(value) => {
+                    event.ok_or_else(no_event)?.setSignaledValue(*value);
+                }
                 RenderWork::Compute { dispatching, steps } => {
                     let pass = ComputePass {
                         dispatching: *dispatching,
@@ -12439,6 +12464,9 @@ impl MetalSide {
                 descriptor.setSamplePositions_count(positions.as_ptr(), positions.len());
             }
         }
+        if !pass.children.is_empty() {
+            return self.encode_children(command_buffer, &descriptor, pass);
+        }
         let encoder = command_buffer
             .renderCommandEncoderWithDescriptor(&descriptor)
             .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil".to_owned()))?;
@@ -12446,6 +12474,36 @@ impl MetalSide {
             self.encode_step_of(&encoder, step)?;
         }
         encoder.endEncoding();
+        Ok(())
+    }
+
+    /// Encode `pass` as the children of a parallel render encoder: all of them made first, in their
+    /// order, and the last one encoded first.
+    fn encode_children(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        descriptor: &MTLRenderPassDescriptor,
+        pass: &crate::render::RenderPass,
+    ) -> Answer<()> {
+        let parallel = command_buffer
+            .parallelRenderCommandEncoderWithDescriptor(descriptor)
+            .ok_or_else(|| Failure::named("ParallelRenderCommandEncoder", "returned nil"))?;
+        let mut children = Vec::new();
+        let mut from = 0;
+        for &steps in &pass.children {
+            let child = parallel
+                .renderCommandEncoder()
+                .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil"))?;
+            children.push((child, &pass.steps[from..from + steps]));
+            from += steps;
+        }
+        for (child, steps) in children.iter().rev() {
+            for step in *steps {
+                self.encode_step_of(child, step)?;
+            }
+            child.endEncoding();
+        }
+        parallel.endEncoding();
         Ok(())
     }
 
@@ -12546,6 +12604,61 @@ impl MetalSide {
                     size(*object),
                     size(*mesh),
                 ),
+            RenderStep::DrawObjectThreads {
+                threads,
+                object,
+                mesh,
+            } => encoder.drawMeshThreads_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                size(*threads),
+                size(*object),
+                size(*mesh),
+            ),
+            RenderStep::DrawObjectThreadgroupsIndirect {
+                buffer,
+                offset,
+                object,
+                mesh,
+            } => {
+                let buffer = self.held(*buffer)?;
+                // SAFETY: the buffer holds three 32-bit counts at the offset, which the case
+                // wrote before the pass.
+                unsafe {
+                    encoder.drawMeshThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                        buffer,
+                        *offset as usize,
+                        size(*object),
+                        size(*mesh),
+                    );
+                }
+            }
+            RenderStep::ObjectBytes { bytes, index } => {
+                let pointer =
+                    std::ptr::NonNull::new(bytes.as_ptr().cast::<std::ffi::c_void>().cast_mut())
+                        .ok_or_else(|| Failure::named("NoBytes", "an empty inline binding"))?;
+                // SAFETY: `bytes` lives for the call, which copies them.
+                unsafe {
+                    encoder.setObjectBytes_length_atIndex(pointer, bytes.len(), *index as usize)
+                };
+            }
+            RenderStep::ObjectBufferOffset { offset, index } => {
+                // SAFETY: the index holds a buffer an earlier step bound, and the offset leaves
+                // the function's binding inside it.
+                unsafe { encoder.setObjectBufferOffset_atIndex(*offset as usize, *index as usize) };
+            }
+            RenderStep::MeshBytes { bytes, index } => {
+                let pointer =
+                    std::ptr::NonNull::new(bytes.as_ptr().cast::<std::ffi::c_void>().cast_mut())
+                        .ok_or_else(|| Failure::named("NoBytes", "an empty inline binding"))?;
+                // SAFETY: `bytes` lives for the call, which copies them.
+                unsafe {
+                    encoder.setMeshBytes_length_atIndex(pointer, bytes.len(), *index as usize)
+                };
+            }
+            RenderStep::MeshBufferOffset { offset, index } => {
+                // SAFETY: the index holds a buffer an earlier step bound, and the offset leaves
+                // the function's binding inside it.
+                unsafe { encoder.setMeshBufferOffset_atIndex(*offset as usize, *index as usize) };
+            }
             RenderStep::ObjectBuffer {
                 buffer,
                 offset,

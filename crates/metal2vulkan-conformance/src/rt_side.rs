@@ -167,8 +167,9 @@ impl RtDevice {
             options.pipeline_cache_dir = cache.map(std::path::Path::to_path_buf);
             match rt::Device::new(&physical, options) {
                 Ok(device) => {
-                    let looped = (device.translator().profile().enabled().features)
-                        .contains(&VkFeature::AttachmentFeedbackLoopLayout);
+                    let features = &device.translator().profile().enabled().features;
+                    let looped = features.contains(&VkFeature::AttachmentFeedbackLoopLayout);
+                    let halves = features.contains(&VkFeature::ShaderFloat16);
                     let enabled: Vec<&std::ffi::CStr> = device
                         .extensions()
                         .iter()
@@ -185,6 +186,7 @@ impl RtDevice {
                     let form = runtime_form(looped, dma_bufs, modifiers);
                     let mut venue = venue(&instance, &physical, form);
                     venue.driver.push_str(layouts_form(unified));
+                    venue.driver.push_str(halves_form(halves));
                     for class in [rt::IndexClass::Texture, rt::IndexClass::Sampler] {
                         let range = class.range();
                         (device.grant_indices(class, range.start, range.end - range.start))
@@ -451,6 +453,16 @@ pub(crate) fn layouts_form(unified: bool) -> &'static str {
     }
 }
 
+/// What a venue's description says last of the runtime's `half` there: where the device's creation did
+/// not enable `shaderFloat16`, a `half` is a 32-bit float rounded after each operation. It stands
+/// behind the driver, as [`layouts_form`]'s phrase does, and covers venues as that one does.
+pub(crate) fn halves_form(sixteen: bool) -> &'static str {
+    match sixteen {
+        true => "",
+        false => ", without 16-bit floats",
+    }
+}
+
 /// The venue of `physical`, a device of `instance`: its name, the runtime's form there (`form`,
 /// [`runtime_form`]) and the driver, and the API version as Vulkan reports them, and the host's
 /// vector instruction set for a CPU implementation.
@@ -682,6 +694,29 @@ impl<'a> RtSide<'a> {
         let _ = wait;
     }
 
+    /// Whether a cut from here on would part an execution of indirect commands from a later change of
+    /// them on the GPU, which `asked` answers where a test has the side's work cut
+    /// (`crate::cut_work`): it is then kept whole while the pieces wait.
+    fn parts_a_change(&self, asked: impl FnOnce() -> bool) {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(cuts) = &self.cuts {
+            cuts.parts_a_change(asked());
+        }
+        let _ = asked;
+    }
+
+    /// `encodes`, with none of its work cut where a test has the case's cut (`crate::cut_work`).
+    fn kept_whole<T>(&mut self, encodes: impl FnOnce(&mut Self) -> T) -> T {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let cuts = self.cuts.take();
+        let encoded = encodes(self);
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        {
+            self.cuts = cuts;
+        }
+        encoded
+    }
+
     /// How many command buffers the case's work was cut into so far, but for those it commits itself.
     fn pieces_so_far(&self) -> usize {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -876,6 +911,16 @@ impl<'a> RtSide<'a> {
     fn held_texture(&self, handle: Handle) -> Answer<&rt::Texture> {
         (self.textures.get(handle.0 as usize))
             .ok_or_else(|| Failure::named("NoSuchHandle", format!("texture {}", handle.0)))
+    }
+
+    fn held_kernel(&self, handle: Handle) -> Answer<&rt::ComputePipelineState> {
+        (self.pipelines.get(handle.0 as usize))
+            .ok_or_else(|| Failure::named("NoSuchHandle", format!("pipeline {}", handle.0)))
+    }
+
+    fn held_drawing(&self, handle: Handle) -> Answer<&rt::RenderPipelineState> {
+        (self.render_pipelines.get(handle.0 as usize))
+            .ok_or_else(|| Failure::named("NoSuchHandle", format!("render pipeline {}", handle.0)))
     }
 
     fn held_library(&self, handle: Handle) -> Answer<&rt::Library> {
@@ -2758,13 +2803,11 @@ impl Side for RtSide<'_> {
                     commands.push(handle);
                     self.held_commands(handle)?.gpu_resource_id()
                 }
-                ArgumentSlot::RenderPipeline(_) => {
-                    return Err(Failure::unavailable("MTLRenderPipelineState.gpuResourceID"));
+                ArgumentSlot::RenderPipeline(handle) => {
+                    self.held_drawing(handle)?.gpu_resource_id()
                 }
-                ArgumentSlot::ComputePipeline(_) => {
-                    return Err(Failure::unavailable(
-                        "MTLComputePipelineState.gpuResourceID",
-                    ));
+                ArgumentSlot::ComputePipeline(handle) => {
+                    self.held_kernel(handle)?.gpu_resource_id()
                 }
             };
             words.extend(word.to_le_bytes());

@@ -310,7 +310,9 @@ pub(crate) mod on_device {
         });
     }
 
-    /// The counts of a held range lie in blocks of 5,458 commands (`HeldCounts::each`).
+    /// The counts of a held range lie in blocks of 5,458 commands (`HeldCounts::each`), of whose
+    /// counts the CPU writes none: what a used chunk of the ring holds there, counts of 1 here,
+    /// reaches no dispatch.
     #[test]
     fn every_device_runs_a_held_range_across_two_blocks_of_counts() {
         const N: u32 = 5_600;
@@ -328,6 +330,9 @@ pub(crate) mod on_device {
             }
             let (first, count) = (5_457, 5);
             let range = buffers.of(&device, &words(&[0, first, count]));
+            // More than the execution takes: a take has a chunk of the first block with one free.
+            let filled = device.core().ring.fill_free();
+            assert!(filled > 3, "{name}: {filled} chunks of words of 1");
             dispatched(name, &device, &state, |e| {
                 scene.used(name, e);
                 e.execute_commands_in_buffer_with_range(&commands, &range, 4)
@@ -921,7 +926,14 @@ pub(crate) mod on_device {
                     "input" => (gap(IndirectCommandsKind::DispatchInput), [0, 1]),
                     _ => (Error::Refused(Refusal::NoPipeline), [1, 0]),
                 };
-                assert_eq!(format!("{errors:?}"), format!("{:?}", [wanted]), "{what}");
+                let types = descriptor().command_types;
+                assert_eq!(
+                    (errors.iter())
+                        .map(|refused| (refused.command_types, format!("{:?}", refused.error)))
+                        .collect::<Vec<_>>(),
+                    [(types, format!("{wanted:?}"))],
+                    "{what}"
+                );
                 assert_eq!(counted, by, "{what}");
                 assert!(
                     command_buffer.take_refused_executions().is_empty(),

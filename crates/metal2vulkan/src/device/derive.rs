@@ -12,8 +12,8 @@ use crate::device::description::{AllocationLimits, DeviceDescription};
 use crate::device::function_storage;
 use crate::device::metal::MetalDeviceProperties;
 use crate::device::profile::{
-    DescriptorCaps, DeviceProfile, EnabledCaps, FormatTable, FragmentCaps, ImageCaps, Independence,
-    LeafCaps, ProfileFields,
+    DescriptorCaps, DeviceProfile, EnabledCaps, Faults, FormatTable, FragmentCaps, ImageCaps,
+    Independence, LeafCaps, ProfileFields,
 };
 use crate::device::requirements::{
     ApiVersion, FloatControl, FloatWidth, FormatUsage, SubgroupOp, VkExtension, VkFeature, VkLimit,
@@ -60,9 +60,12 @@ impl Device {
     /// `shaderInt64`, which the identity domains need (`Unsupported{IdentityDomains}`).
     ///
     /// No identity decides anything: the description's `driver_id`, `driver_version`,
-    /// `vendor_id`, `device_id` and `device_name` are not read. The rasterizer splits clipped
-    /// coverage and the tessellator orders triangles as the device does (each module records its
-    /// static note, `PrecisionNote::ClippedCoverageSplit` and
+    /// `vendor_id`, `device_id` and `device_name` are not read; a fault the consumer knows its
+    /// driver to have it states as one ([`DeviceDescription::quantize_to_f16_unusable`],
+    /// [`DeviceDescription::counter_sums_unusable`],
+    /// [`DeviceDescription::integer_bounds_misread`]). The
+    /// rasterizer splits clipped coverage and the tessellator orders triangles as the device does
+    /// (each module records its static note, `PrecisionNote::ClippedCoverageSplit` and
     /// `PrecisionNote::TessellationTriangleOrder`), `InterpolateAtOffset` reads from the pixel's center as GLSL.std.450 states, and a thread's
     /// Function storage is the 16 KiB floor. Every stage output is 32-bit: a `half` color output
     /// reaches the device widened to `float`, whatever `storageInputOutput16` says.
@@ -88,7 +91,7 @@ impl Device {
         }
         crate::device::enables::check_invariants(&desc)?;
         identity_domains(&desc)?;
-        let profile = DeviceProfile::of(derive_fields(&desc));
+        let profile = DeviceProfile::of(derive_fields(&desc), Faults::of(&desc));
         let metal = MetalDeviceProperties::derive(&profile, &desc.allocation);
         Ok(Device(Arc::new(DeviceInner {
             fingerprint: profile.fingerprint(),

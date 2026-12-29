@@ -24,6 +24,7 @@ mod command_buffers;
 mod constant_choices;
 mod constant_fields;
 mod constant_hoist;
+mod constant_orders;
 mod constant_sets;
 mod conversions;
 mod expansions;
@@ -42,14 +43,17 @@ mod live_blocks;
 mod merged_calls;
 mod opencl;
 mod payloads;
+mod pointer_unions;
 mod private_memory;
 mod private_reach;
 mod promoted_fields;
 mod sampler_tables;
 mod shared_calls;
 mod shared_parts;
+mod short_arms;
 mod static_divisions;
 mod static_memory;
+mod static_sums;
 mod static_unknown;
 mod static_vectors;
 mod table_copies;
@@ -3479,12 +3483,21 @@ fn surviving_calls_are_refused_by_family_naming_the_callee() {
         assert_eq!(u.symbol, Some(DiagName::new(name)));
     }
 
-    let u = refusal(specialize_call(|m, fty| {
-        Callee::UnknownIntrinsic(m.declare("air.some_future_op", fty))
-    }));
-    assert_eq!(u.feature, Feature::UnknownIntrinsic);
-    assert_eq!(u.location, Some(at.clone()));
-    assert_eq!(u.symbol, Some(DiagName::new("air.some_future_op")));
+    // MSL 4.1's waits of a SIMD group and its critical sections among them.
+    for name in [
+        "air.some_future_op",
+        "air.atomic.private.wait.simdgroup.i32",
+        "air.atomic.private.notify.all.simdgroup.f32",
+        "air.yield_simdgroup",
+        "air.critical_section.private",
+    ] {
+        let u = refusal(specialize_call(|m, fty| {
+            Callee::UnknownIntrinsic(m.declare(name, fty))
+        }));
+        assert_eq!(u.feature, Feature::UnknownIntrinsic);
+        assert_eq!(u.location, Some(at.clone()));
+        assert_eq!(u.symbol, Some(DiagName::new(name)));
+    }
 
     // An undefined external function needs linking, one named as the tensor-ops library's included
     // where it is not in that library's section, `air.externally_defined`.

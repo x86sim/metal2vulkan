@@ -100,7 +100,7 @@ use crate::indirect::{
 use crate::joined::{OpenPass, PassState, Ranges, Uses};
 use crate::kept::{Handle, Lent, Loan, Uncounted};
 use crate::kernel_map::{Aliases, Chroma, Kinds, Layered, SlotForm};
-use crate::loops::Loops;
+use crate::loops::{Loop, Loops};
 use crate::memory::BlockId;
 use crate::mesh_draw::{self, Launch, MeshCall, MeshGrid};
 use crate::over::{self, Outside, Reached, Through};
@@ -1734,6 +1734,12 @@ pub struct RenderCommandEncoder {
     /// that samples an attachment's other levels then reads the attachment's own too
     /// ([`samples_beside`](Self::samples_beside)).
     contents_ordered: bool,
+    /// The aspects of the pass's depth and stencil attachment whose contents Metal leaves undefined
+    /// to every draw that writes them: the pass's load wrote the attachment whole, and no memory
+    /// barrier came in the pass. A draw then samples the image's other levels and layers beside the
+    /// ones it writes ([`samples_depth_beside`](Self::samples_depth_beside)). A pass cut in two
+    /// loads what it stored, and keeps them.
+    undefined: vk::ImageAspectFlags,
     /// The encoder goes on in a rendering an earlier one drew in (`crate::joined`), and no barrier
     /// has come since: a draw that writes memory ends the rendering for one first, as an earlier
     /// encoder's draws may read what it writes.
@@ -1973,6 +1979,11 @@ impl CommandBuffer {
         } = opened;
         let fresh_pass = fresh_pass && visibility.is_none();
         let begun = joined.is_some();
+        // A rendering an earlier encoder began holds what that one drew.
+        let undefined = match begun {
+            true => vk::ImageAspectFlags::empty(),
+            false => pass.whole_aspects(),
+        };
         let state = joined.unwrap_or_default();
         let (discard, results) = match source {
             Source::New(d) => (
@@ -2055,6 +2066,7 @@ impl CommandBuffer {
             planes_read: false,
             planes_late: false,
             contents_ordered: begun,
+            undefined,
             follows: state.pass_drew,
             read_before: false,
             begun,
@@ -2160,7 +2172,10 @@ impl InlineBarriers {
         self.spilled = Some(vec);
     }
 
-    fn extend(&mut self, iter: impl IntoIterator<Item = vk::ImageMemoryBarrier2<'static>>) {
+    pub(crate) fn extend(
+        &mut self,
+        iter: impl IntoIterator<Item = vk::ImageMemoryBarrier2<'static>>,
+    ) {
         for item in iter {
             self.push(item);
         }
@@ -2247,7 +2262,7 @@ fn begin(
                 .map(|buffer| unsafe { building.lend_buffer(buffer) })
         }
         Source::Continued(from) => {
-            *pass = from.pass.continued();
+            *pass = from.pass.continued(&building.device);
             // SAFETY: as above.
             (from.visibility.as_ref()).map(|buffer| unsafe { building.lend_buffer_object(buffer) })
         }
@@ -2687,17 +2702,22 @@ fn rendered(building: &mut Building, pass: &Pass, wrote: bool) {
 
 /// [`rendered`]'s note of one attachment.
 fn rendered_into(unordered: &mut Unordered, t: &Target) {
-    match t.stand_in.is_some() || t.ycbcr.is_some() || !t.texture.memory_alone() {
-        true => unordered.memory(),
-        false => unordered.image(t.attachment.image, t.range()),
+    let own = t.stand_in.is_none() && t.ycbcr.is_none();
+    match t.texture.levels_alone().filter(|_| own) {
+        Some(levels) => unordered.image(t.attachment.image, t.range(), levels),
+        None => unordered.memory(),
     }
 }
 
 /// [`rendered`]'s note of one resolve.
 fn resolved_into(unordered: &mut Unordered, r: &Resolve) {
-    match r.stand_in.is_some() || r.copy.is_some() || !r.texture.memory_alone() {
-        true => unordered.memory(),
-        false => unordered.image(r.attachment.image, crate::pass::range(&r.attachment)),
+    let own = r.stand_in.is_none() && r.copy.is_none();
+    match r.texture.levels_alone().filter(|_| own) {
+        Some(levels) => {
+            let range = crate::pass::range(&r.attachment);
+            unordered.image(r.attachment.image, range, levels);
+        }
+        None => unordered.memory(),
     }
 }
 
@@ -4297,6 +4317,11 @@ impl RenderCommandEncoder {
             self.dirty |= STENCIL;
         }
         self.tests = tests;
+        // The next draw may write what the rendering attaches read-only, which a full draw asks
+        // ([`render_still`](Self::render_still)).
+        if self.writes_still() {
+            self.settled = Settled::No;
+        }
         Ok(())
     }
 
@@ -4966,6 +4991,7 @@ impl RenderCommandEncoder {
     fn order_draws(&mut self) -> Result<(), Error> {
         self.building().overs_attachments_ordered();
         self.contents_ordered = true;
+        self.undefined = vk::ImageAspectFlags::empty();
         if self.drew {
             for shadowed in &mut self.shadowed {
                 shadowed.barrier();
@@ -5481,15 +5507,17 @@ impl RenderCommandEncoder {
     /// Before the rendering began, the moves go before it, but where the pass's load clears an
     /// image moved to the feedback layout: the rendering begins first, in the layouts the pass
     /// named, so the barrier orders the clear before the reads. The general layout is the one the
-    /// pass renders the attachment in already ([`samples_beside`](Self::samples_beside)), so the
-    /// attachment moves only where the pass's first barrier is still to come.
+    /// pass renders the attachment in already ([`samples_beside`](Self::samples_beside)), so
+    /// that one moves only where the pass's first barrier is still to come; a depth and stencil
+    /// attachment moves to it from its own ([`samples_depth_beside`](Self::samples_depth_beside)).
     fn attachment_moves(&mut self, moves: Vec<Moved>) -> Result<(), Error> {
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         // Before its attachments' layouts change below, which the next begin names.
         if (moves.iter()).any(|m| m.to == looped && self.pass.clears(m.image)) {
             self.rendering();
         }
-        let mut images = Vec::new();
+        let objects = self.general_depth(&moves)?;
+        let mut images: Vec<vk::ImageMemoryBarrier2> = Vec::new();
         // One an earlier pass left in the feedback layout, in which this one renders it, moves
         // nowhere: its first read is ordered behind the pass's draws and its clear, as a move is.
         let mut behind = false;
@@ -5510,7 +5538,10 @@ impl RenderCommandEncoder {
                 };
                 (t.at_home, t.layout) = (false, m.to);
                 let range = t.range();
-                if from != m.to {
+                // A stencil attachment is the depth attachment's image, at its level and layers.
+                let stated = (images.iter())
+                    .any(|b| b.image == m.image && same_range(b.subresource_range, range));
+                if from != m.to && !stated {
                     images.push(layout_barrier(m.image, range, from, m.to));
                 }
                 rest = (rest.into_iter())
@@ -5537,7 +5568,48 @@ impl RenderCommandEncoder {
         // Each range is in the layout it moves from: the attachment's in the layout the pass
         // rendered it in, or at home where the pass's first barrier is still owed; the rest of
         // the image at home.
-        self.ordered_by(&images, |_| {})
+        self.ordered_by(&images, |pass| {
+            if objects.is_some() {
+                pass.objects = objects;
+            }
+        })
+    }
+
+    /// The render pass objects the pass begins with once `moves` have its depth and stencil
+    /// attachment in the general layout, on a device without the feedback loop, whose render pass
+    /// objects name each attachment's layout: made before anything is recorded, so a failed make
+    /// leaves the pass as it was. `None` where the pass has none, or where they name that layout.
+    ///
+    /// Err: [`Error::Vulkan`] where they cannot be made or the command buffer cannot record.
+    fn general_depth(
+        &mut self,
+        moves: &[Moved],
+    ) -> Result<Option<crate::render_pass::Begun>, Error> {
+        let Some(inputs) = self.pass.objects.as_ref().map(|old| old.deferred_inputs) else {
+            return Ok(None);
+        };
+        let general = vk::ImageLayout::GENERAL;
+        let Some((image, was)) = (self.pass.depth.as_ref())
+            .or(self.pass.stencil.as_ref())
+            .map(|t| (t.attachment.image, t.layout))
+        else {
+            return Ok(None);
+        };
+        if was == general || !(moves.iter()).any(|m| m.to == general && m.image == image) {
+            return Ok(None);
+        }
+        let layout = |pass: &mut Pass, to: vk::ImageLayout| {
+            for t in (pass.depth.iter_mut()).chain(&mut pass.stencil) {
+                t.layout = to;
+            }
+        };
+        layout(&mut self.pass, general);
+        let objects = crate::render_pass::begun(&self.core, &self.pass, inputs);
+        layout(&mut self.pass, was);
+        let objects = objects?;
+        objects.resume(&self.core)?;
+        self.building().keep_render_pass(objects.held());
+        Ok(Some(objects))
     }
 
     /// For the device tests: where the encoder's textures may be read, whether or not one is.
@@ -5578,9 +5650,62 @@ impl RenderCommandEncoder {
     #[cold]
     #[inline(never)]
     fn loops_home(&mut self) -> Result<(), Error> {
+        let homes = recording(&mut self.building).loops().take_unread();
+        self.loops_moved(homes)
+    }
+
+    /// Takes out the images earlier passes left in the feedback layout that this one clears, or
+    /// doesn't care what they held, but those its first draw reads, whose `moves` to that layout
+    /// name them: they go home ahead of the rendering, which then clears them and draws into them
+    /// the driver's fast way. One the pass loads stays, as a later draw may read it.
+    #[cold]
+    #[inline(never)]
+    fn loops_cleared(&mut self, moves: &[Moved]) -> Vec<Loop> {
+        let pass = &self.pass;
+        recording(&mut self.building)
+            .loops()
+            .take_rendered(|image| {
+                let of = |t: &Target| t.attachment.image == image;
+                !moves.iter().any(|m| m.image == image)
+                    && (pass.targets()).any(|t| of(t) && t.load != vk::AttachmentLoadOp::LOAD)
+            })
+    }
+
+    /// Moves `homes`, images earlier passes left in the feedback layout, home.
+    ///
+    /// Err: as [`ordered`](Self::ordered).
+    fn loops_moved(&mut self, homes: Vec<Loop>) -> Result<(), Error> {
+        let images = self.loops_moves(homes);
+        self.earlier.looped = !self.building().loops().is_empty();
+        if images.is_empty() {
+            return Ok(());
+        }
+        let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
+        self.declared.held = held;
+        self.push_filled = false;
+        self.ordered_by(&images, |_| {})
+    }
+
+    /// Before the rendering of a pass that has no draw: moves home the images earlier passes left
+    /// in the feedback layout that it clears ([`loops_cleared`](Self::loops_cleared)).
+    #[cold]
+    #[inline(never)]
+    fn loops_undrawn(&mut self) {
+        let homes = self.loops_cleared(&[]);
+        let images = self.loops_moves(homes);
+        if !images.is_empty() {
+            let command = self.command;
+            let building = self.building();
+            building.order_rendering(command, &images, Metric::OtherBarriers, false);
+        }
+    }
+
+    /// The moves home of `homes`, images earlier passes left in the feedback layout, which the
+    /// caller records: an attachment of the pass to the layout it renders it in from here on.
+    fn loops_moves(&mut self, homes: Vec<Loop>) -> Vec<vk::ImageMemoryBarrier2<'static>> {
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         let mut images = Vec::new();
-        for l in recording(&mut self.building).loops().take_unread() {
+        for l in homes {
             let mut rest = vec![l.whole];
             for t in (self.pass.each_target_mut()).filter(|t| t.attachment.image == l.image) {
                 t.layout = crate::pass::rendered_in(l.home);
@@ -5594,14 +5719,7 @@ impl RenderCommandEncoder {
                 images.push(layout_barrier(l.image, range, looped, l.home));
             }
         }
-        self.earlier.looped = !self.building().loops().is_empty();
-        if images.is_empty() {
-            return Ok(());
-        }
-        let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
-        self.declared.held = held;
-        self.push_filled = false;
-        self.ordered_by(&images, |_| {})
+        images
     }
 
     /// The aspects of the pass's depth and stencil attachment the next draw may write.
@@ -5614,6 +5732,13 @@ impl RenderCommandEncoder {
             attached |= vk::ImageAspectFlags::STENCIL;
         }
         self.tests.writes() & attached
+    }
+
+    /// Whether the next draw may write an aspect the rendering attaches read-only, where a write
+    /// is lost to the store and unordered with the reads.
+    fn writes_still(&self) -> bool {
+        let still = self.pass.still();
+        !still.is_empty() && self.written_aspects().intersects(still)
     }
 
     /// Has the rendering attach each aspect of the depth and stencil attachment the next draw
@@ -7127,6 +7252,14 @@ impl RenderCommandEncoder {
         // enable to the colour aspect, and every other draw to none.
         let looped = reads.as_ref().is_some_and(|reads| reads.looped);
         if !self.facts.held {
+            // The first draw says whether the pass reads what an earlier one left in the feedback
+            // layout and this one clears.
+            if !self.begun && self.earlier.looped {
+                let homes = self.loops_cleared(reads.as_ref().map_or(&[], |reads| &reads.moves));
+                if !homes.is_empty() {
+                    self.loops_moved(homes)?;
+                }
+            }
             let holds = !executes;
             self.check_facts(binds)?;
             self.facts.held = holds;
@@ -7969,6 +8102,10 @@ impl RenderCommandEncoder {
         }
         // The rendering ended for this draw's writes where earlier draws may read what they reach.
         debug_assert!(!(self.follows || self.read_before) || !writes_memory);
+        debug_assert!(
+            !self.writes_still(),
+            "a draw writes what is attached read-only"
+        );
         // A draw through a content made for the kind of a texture has the next ask all it asks too:
         // it counts such draws, and asks the content of the samplers set since.
         if PLAIN && lasts && !asks && run == WordsRun::Plain && !separate_fetches && !of_kinds {
@@ -8374,7 +8511,8 @@ impl RenderCommandEncoder {
         let Self {
             // The next draw looks at these itself, whatever was called since (`draw_again`): the
             // facts and the push bytes, patched in place or found again; the vertex buffers and the
-            // dynamic state that moved; the topology; the open mode's query.
+            // dynamic state that moved; the topology; the open mode's query. Tests that write what
+            // the rendering attaches read-only have the next draw ask all as they are set.
             command_buffer: _,
             core: _,
             building: _,
@@ -8462,6 +8600,7 @@ impl RenderCommandEncoder {
             planes_read: _,
             planes_late: _,
             contents_ordered: _,
+            undefined: _,
             owed: _,
             moved: _,
             away: _,
@@ -8492,8 +8631,13 @@ impl RenderCommandEncoder {
             unsized_memory: _,
             blocks: _,
         } = self;
+        // But for an encoder that a test keeps from asking.
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let kept = self.core.stands.leaves_any();
+        #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
+        let kept = false;
         debug_assert!(
-            !chroma.any(),
+            kept || !chroma.any(),
             "a draw of a texture's kind has the next ask all"
         );
         !took_back && shadowed.is_empty() && !pass.boxes_draws
@@ -8614,6 +8758,10 @@ impl RenderCommandEncoder {
         // Once a pass's every stage waits, each of its barriers does (`order_rendering`), and the
         // draw that settled the encoder found none before it that does not (`early_ordered`).
         debug_assert!(self.early.is_none() || !self.building().unordered().waits());
+        debug_assert!(
+            !self.writes_still(),
+            "a draw writes what is attached read-only"
+        );
         let index = match indexed {
             Some((indices, count)) => {
                 Some((indices.buffer, index_place(&self.core, indices, count)?))
@@ -8624,11 +8772,12 @@ impl RenderCommandEncoder {
             self.facts.held = false;
             self.push_filled = false;
         }
+        // Nothing to record, and nothing to note of facts that are to be found again.
+        if none || instance_count == 0 {
+            return Ok(self.facts.held);
+        }
         if !self.facts.held && !self.facts_again()? {
             return Ok(false);
-        }
-        if none || instance_count == 0 {
-            return Ok(true);
         }
         (self.drew_here, self.fetch_hazards, self.fetch_tail) = (true, FETCH_RESTART, false);
         if self.core.tracks_no_copies() {
@@ -8784,23 +8933,54 @@ impl RenderCommandEncoder {
         range: std::ops::Range<u32>,
     ) -> Result<(), Error> {
         buffer.check_range(self.building().device.core(), &range)?;
-        if let Ok(layout) = buffer.meshes() {
-            return self.execute_meshes((buffer, layout), range, None);
+        let commands = range.end - range.start;
+        self.execute(buffer, range, None)?;
+        self.count_execution(commands);
+        Ok(())
+    }
+
+    /// Draws commands `range` of `buffer`, or, where a buffer holds the range (`held`, its offset
+    /// beside it), those of `range` in it.
+    ///
+    /// Err: as [`execute_commands_in_buffer_with_range`](Self::execute_commands_in_buffer_with_range).
+    fn execute(
+        &mut self,
+        buffer: &IndirectCommandBuffer,
+        range: Range<u32>,
+        held: Option<(&Buffer, u64)>,
+    ) -> Result<(), Error> {
+        if buffer.meshes().is_err() {
+            buffer.check_draws()?;
         }
-        buffer.check_draws()?;
-        buffer.states().drawn_alike(&range)?;
-        let sequences = range.end - range.start;
+        if buffer.states().chosen(&range)? && !range.is_empty() {
+            return self.execute_chosen(buffer, range, held);
+        }
         let runs = (buffer.states()).runs(self.building().uncommitted(), range);
-        self.keep_indices(&runs);
-        self.each_run(&runs, |encoder, _, run| match encoder.types_of(run) {
-            [] => {
-                let apart = encoder.draws_apart(buffer, run)?;
-                encoder.draw_run(buffer, run, None, apart)
+        self.execute_runs(buffer, &runs, held)
+    }
+
+    /// [`execute`](Self::execute) of the commands of `runs`.
+    fn execute_runs(
+        &mut self,
+        buffer: &IndirectCommandBuffer,
+        runs: &[Run],
+        held: Option<(&Buffer, u64)>,
+    ) -> Result<(), Error> {
+        match (buffer.meshes(), held) {
+            (Ok(layout), _) => self.execute_meshes((buffer, layout), runs, held)?,
+            (Err(_), Some(held)) => self.execute_held(buffer, runs, held)?,
+            (Err(_), None) => {
+                self.keep_indices(runs);
+                self.each_run(runs, |encoder, _, run| match encoder.types_of(run) {
+                    [] => {
+                        let apart = encoder.draws_apart(buffer, run)?;
+                        encoder.draw_run(buffer, run, None, apart)
+                    }
+                    types => encoder.draw_types(buffer, run, types, None),
+                })?;
             }
-            types => encoder.draw_types(buffer, run, types, None),
-        })?;
-        self.count_runs(buffer, &runs);
-        self.count_execution(sequences);
+        }
+        self.count_runs(buffer, runs);
         Ok(())
     }
 
@@ -8920,8 +9100,7 @@ impl RenderCommandEncoder {
         if !buffer.is_of(device) || !range_buffer.is_of(device) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
-        let meshes = buffer.meshes().ok();
-        if meshes.is_none() {
+        if buffer.meshes().is_err() {
             buffer.check_draws()?;
         }
         if offset % 4 != 0
@@ -8932,23 +9111,30 @@ impl RenderCommandEncoder {
             return Err(Error::Refused(Refusal::CommandRange));
         }
         range_buffer.argument_place(offset, 4)?;
-        if buffer.size() == 0 {
-            self.count_execution(0);
-            return Ok(());
+        // The range is the GPU's to read: the buffer's commands are the most it runs.
+        if buffer.size() != 0 {
+            self.execute(buffer, 0..buffer.size(), Some((range_buffer, offset)))?;
         }
-        if let Some(layout) = meshes {
-            let every = 0..buffer.size();
-            return self.execute_meshes((buffer, layout), every, Some((range_buffer, offset)));
-        }
+        self.count_execution(buffer.size());
+        Ok(())
+    }
+
+    /// Draws the draws of `runs`, of `buffer`, that lie in the range `range_buffer` holds at `offset`.
+    ///
+    /// Err: as [`execute_commands_in_buffer_with_range`](Self::execute_commands_in_buffer_with_range).
+    fn execute_held(
+        &mut self,
+        buffer: &IndirectCommandBuffer,
+        runs: &[Run],
+        (range_buffer, offset): (&Buffer, u64),
+    ) -> Result<(), Error> {
         let range = BufferObject::gpu_address(range_buffer).wrapping_add(offset);
-        buffer.states().drawn_alike(&(0..buffer.size()))?;
         // The parts of every run first, so that the rendering ends once for all their counts.
-        let runs = (buffer.states()).runs(self.building().uncommitted(), 0..buffer.size());
-        self.keep_indices(&runs);
+        self.keep_indices(runs);
         let mut counted = Vec::with_capacity(runs.len());
         // By run: whether its commands are draws of their own, and its place in `counted`.
         let mut parts = Vec::with_capacity(runs.len());
-        self.each_run(&runs, |encoder, _, run| {
+        self.each_run(runs, |encoder, _, run| {
             // Each execution of a command of several types has its count in the command's record,
             // and the vertex function returns outside the range.
             if !encoder.types_of(run).is_empty() {
@@ -8970,7 +9156,7 @@ impl RenderCommandEncoder {
         if !counted.is_empty() {
             self.execution_counts(range, &mut counted)?;
         }
-        self.each_run(&runs, |encoder, at, run| {
+        self.each_run(runs, |encoder, at, run| {
             let (apart, place) = parts[at];
             let range = (range_buffer, offset);
             match encoder.types_of(run) {
@@ -8980,11 +9166,7 @@ impl RenderCommandEncoder {
                 }
                 types => encoder.draw_types(buffer, run, types, Some(range)),
             }
-        })?;
-        self.count_runs(buffer, &runs);
-        // The range is the GPU's to read: the buffer's commands are the most it runs.
-        self.count_execution(buffer.size());
-        Ok(())
+        })
     }
 
     /// Whether each command of `run`, of `buffer`, is a draw of its own: its fragment function reads
@@ -9408,6 +9590,42 @@ impl RenderCommandEncoder {
         self.moved.iter().chain(moves).any(|m| m.image == image)
     }
 
+    /// Has each texture a draw reads of an image that is out of home in the general layout, by its
+    /// own moves (`found`) or an earlier draw's, take the element that names it there
+    /// ([`TextureObject::element_beside`]), a texture of a slot before the one that moves it among
+    /// them; not one read through a shadow.
+    ///
+    /// Err: [`Gap::Draw`] of [`DrawKind::AttachmentRead`] for a texture with no such element;
+    /// [`Error::Vulkan`] where its view cannot be made.
+    fn named_general(&self, found: &AttachmentReads, draws: &Draws) -> Result<(), Error> {
+        let general = |image| {
+            let mut moves = self.moved.iter().chain(&found.moves);
+            moves.any(|m| m.to == vk::ImageLayout::GENERAL && m.image == image)
+        };
+        if self.moved.is_empty() && found.moves.is_empty() {
+            return Ok(());
+        }
+        for &(table, slot, _) in &draws.textures {
+            let Some(texture) = self.tables[table].texture(slot) else {
+                continue;
+            };
+            if texture.texels()
+                || !general(texture.image())
+                || found.shadow_slots.contains(&(table, slot))
+                || draws.queried.binary_search(&(table, slot)).is_ok()
+            {
+                continue;
+            }
+            if texture.element_beside()?.is_none() {
+                return Err(attachment_read(match texture.depth_stencil_read() {
+                    Some(_) => AttachmentReadCause::DepthStencil,
+                    None => AttachmentReadCause::NoShadowView,
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a draw samples `texture`, of the image whose level and layers `target` renders,
     /// from the image itself, with nothing copied, on a device that reads attachments through
     /// shadows. Vulkan bars a draw from the subresource its pass renders alone ("it must not be
@@ -9460,6 +9678,40 @@ impl RenderCommandEncoder {
             && (moved || !self.declared.reads(&target.texture))
     }
 
+    /// Whether a draw that writes `aspect` of the depth and stencil attachment `target` samples
+    /// `texture`, of the same image and that aspect, from the image itself, with nothing copied:
+    /// a level of a pyramid of depths drawn from another one. Vulkan bars the draw from the
+    /// subresource it writes alone (`VUID-vkCmdDraw-None-10796` and `-12339`, `-10797` and
+    /// `-12340` for the stencil; vkspec 1.4.366, 8.10.2), and asks one layout of every
+    /// subresource the view reaches, the general one, as [`samples_beside`](Self::samples_beside)
+    /// says of a colour. So it does where the texture reaches more than the attachment, and Metal
+    /// leaves what the attachment holds undefined to the draw: the pass's load wrote it whole and
+    /// no memory barrier of the pass ordered it ([`undefined`](Self::undefined)). A function that reads
+    /// the attachment there all the same races it under Metal and Vulkan alike.
+    ///
+    /// Not where a resolve of the pass lies in the image's bytes, nor, before the pass `moved` the
+    /// image from a home that is not the general layout, where a read declaration covers it: a
+    /// read beyond the draw's slots names its home.
+    fn samples_depth_beside(
+        &self,
+        texture: &Arc<TextureInner>,
+        target: &Target,
+        aspect: vk::ImageAspectFlags,
+        moved: bool,
+    ) -> bool {
+        let a = &target.attachment;
+        let bytes = texture.texel_bytes_in();
+        let resolved =
+            self.pass.resolving && (self.pass.resolves()).any(|r| bytes.meet(&r.texture));
+        self.undefined.contains(aspect)
+            && !resolved
+            && !texture.reaches_alone(a.level, a.layer, a.layers)
+            && texture.image() == a.image
+            && (moved
+                || a.home == vk::ImageLayout::GENERAL
+                || !self.declared.reads(&target.texture))
+    }
+
     /// Whether a fragment function's read of the pass's colour attachment `target` can be in
     /// place: of its own input attachment (`crate::render_pass::own_input`), or, on a device with
     /// coherent tile-image reads (`floor::Capabilities::tile_image_color_read`), of the tile image of an
@@ -9475,7 +9727,8 @@ impl RenderCommandEncoder {
     /// function fetches, in place. Without the loop, a colour the pass renders as its own input
     /// attachment, which the function reads through that input where its word says so, is read
     /// so: where its image holds the format itself, so the input, an attachment view, reads what
-    /// the element reads. The shader moves an alpha held in red, or exchanges red and blue when
+    /// the element reads. The shader moves an alpha held in red, reads an
+    /// RGBX format's alpha as one, or exchanges red and blue when
     /// decoding single-plane XR codes, keeping alpha on `BGRA10_XR` and supplying one on either
     /// `BGR10_XR` format. A two-plane XR10 fetch decodes the colour codes and may take alpha from
     /// its own input. A tile image is read so too, which needs no usage and no layout of its
@@ -9603,11 +9856,24 @@ impl RenderCommandEncoder {
                 continue;
             }
             // A depth or stencil attachment is read from any function where the pass attaches the
-            // aspect read-only, which every draw that writes neither lets it; a draw that writes it
-            // reads a snapshot from before it, the image's shadow, where the device made one.
+            // aspect read-only, which every draw that does not write it lets it; and one the draw
+            // writes, beside the level and layers it writes (`samples_depth_beside`), or through a
+            // snapshot from before it (the image's shadow) where the device made one. A texture
+            // that reaches none reads the image in the general layout the pass moved it to, and
+            // asks nothing of what the pass attaches; none names another layout than its image's
+            // home (`TextureObject::read_elsewhere`), as a colour's alone may.
             if let Some(aspect) = texture.depth_stencil_read() {
+                if !reaches {
+                    continue;
+                }
                 if !self.written_aspects().intersects(aspect) {
                     found.still |= aspect;
+                    continue;
+                }
+                if self.samples_depth_beside(texture, target, aspect, moved) {
+                    if !moved && a.home != vk::ImageLayout::GENERAL {
+                        found.moves.push(Moved::beside(texture));
+                    }
                     continue;
                 }
                 if texture.looped() || texture.attachment_read_cause().is_some() {
@@ -9703,6 +9969,7 @@ impl RenderCommandEncoder {
                 }
             }
         }
+        self.named_general(&found, draws)?;
         let color_of = |color| (self.pass.colors.get(color as usize)).and_then(Option::as_ref);
         let fetched = || {
             Err(Error::Unsupported(Gap::Draw {
@@ -10070,8 +10337,8 @@ impl RenderCommandEncoder {
     /// a draw copied into the shadow of the attachment of hazard id `shadowed`, a heap texture:
     /// another attachment, which its draws render, or the visibility result buffer, which its end
     /// writes. Either may lie over the shadowed attachment's bytes. Every other attachment over a
-    /// buffer counts, its placement not asked: in place it has its buffer's, but in an image of its
-    /// own it has none, and its copy back writes the bytes all the same. The next pass's uses do not
+    /// buffer counts, its placement not asked: its buffer has none where the program placed it in
+    /// the heap's block and not in the heap. The next pass's uses do not
     /// always show it: they owe the shadowed attachment a move only where the other was marked
     /// written after it (`crate::alias`), and one pass marks its attachments in their order,
     /// whichever is over which.
@@ -10178,7 +10445,7 @@ impl RenderCommandEncoder {
         let met = self.away.met();
         self.move_images(&met)?;
         let mut split = false;
-        let (mut moves, over) = loop {
+        let (mut moves, over, copies) = loop {
             let Some(state) = &self.pipeline else {
                 return Ok(());
             };
@@ -10220,14 +10487,18 @@ impl RenderCommandEncoder {
                 continue;
             }
             let moves = building.alias_marks(&uses);
+            let copies = building.overs_taken(&uses, &moves);
             // A buffer's write over a texture's, in the pass: the barrier between them, which reaches
             // every command, interrupts it as a move does (`alias::takes_over`).
             let over = building.takes_over(&uses);
             if over {
                 building.heap_uses_moved(all(true));
             }
-            break (moves, over);
+            break (moves, over, copies);
         };
+        // Ahead of the moves: what a texture over a heap's buffer holds goes back to bytes that a
+        // texture the draw writes takes (`crate::over::Overs::taken`).
+        self.overs_between(copies, over::Sides::default())?;
         // An attachment of the pass is in the layout the pass renders it in, which a move from
         // undefined would leave: it stays as the pass's begin left it.
         let pass = &self.pass;
@@ -10549,9 +10820,7 @@ impl RenderCommandEncoder {
                 let building = recording(&mut self.building);
                 building.count(Metric::OtherBarriers);
                 let depth = self.pass.depth.as_ref().expect("a depth it clears apart");
-                if TextureObject::object(&depth.texture).depth_zeroed() {
-                    building.depths_cleared.push(depth.texture.clone());
-                }
+                building.clears_depth(TextureObject::object(&depth.texture).depth_zeroed());
             }
         }
         // A clear writes its attachment as a colour attachment (vkspec 1.4.366, 8.5, Render Pass
@@ -11110,8 +11379,12 @@ impl RenderCommandEncoder {
             return;
         }
         if !self.begun {
-            let owes = self.pass.clears_any() || self.pass.resolving || self.results.open();
+            let counts = self.results.open() && !self.results.paused();
+            let owes = self.pass.clears_any() || self.pass.resolving || counts;
             if owes && !self.resolve_loaded() {
+                if self.earlier.looped {
+                    self.loops_undrawn();
+                }
                 self.rendering();
             }
         }
@@ -11680,6 +11953,8 @@ fn planes_stored(building: &mut Building, t: &Target, y: &YCbCrTarget, whole: bo
 
 #[cfg(m2v_draws_checked)]
 pub(crate) mod checked;
+mod chosen_states;
+pub(crate) use chosen_states::Chosen;
 mod pass_cut;
 
 mod mesh_commands;
@@ -11755,7 +12030,8 @@ impl RenderCommandEncoder {
             let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("a word"));
             match value {
                 // Of an image an earlier pass left in the feedback layout, a texture that reaches
-                // none of this pass's attachments is read there with none set.
+                // none of this pass's attachments is read there with none set, until a draw of this
+                // pass reads an attachment of it through the loop.
                 FieldValue::TextureId(slot) => {
                     (self.tables[table].texture(slot)).is_some_and(|texture| {
                         let left = || {
@@ -11768,7 +12044,9 @@ impl RenderCommandEncoder {
                             a.image == texture.image()
                                 && texture.reaches(a.level, a.layer, a.layers)
                         };
-                        second(texture, word) && (!left() || self.pass.targets().any(attached))
+                        let read = || self.moves(&[], texture.image());
+                        second(texture, word)
+                            && (!left() || read() || self.pass.targets().any(attached))
                     })
                 }
                 FieldValue::FetchedColor(color) => (self.pass.colors.get(color as usize))
@@ -12398,6 +12676,18 @@ fn region(area: &Area, aspects: vk::ImageAspectFlags) -> vk::ImageCopy {
             depth: 1,
         },
     }
+}
+
+/// Whether two ranges name the same level, layers and aspects.
+fn same_range(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
+    let key = |r: vk::ImageSubresourceRange| {
+        (
+            r.aspect_mask,
+            [r.base_mip_level, r.level_count],
+            [r.base_array_layer, r.layer_count],
+        )
+    };
+    key(a) == key(b)
 }
 
 /// `whole` but `rendered`, one level and its layers: at most four ranges, and `whole` where

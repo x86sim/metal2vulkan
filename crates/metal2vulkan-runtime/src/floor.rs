@@ -1807,6 +1807,26 @@ pub enum DriverBug {
     /// ([`Metrics::textures_over_compressible_memory`](crate::Metrics::textures_over_compressible_memory)),
     /// as its texels may read scrambled.
     AliasCompression,
+    /// NVIDIA's driver (`VK_DRIVER_ID_NVIDIA_PROPRIETARY`), below 581.29: making a pipeline whose
+    /// shader holds `OpQuantizeToF16` can end the process in the driver's compiler. Reported on a
+    /// Tesla P4 at 528.24 and 536.25 on Windows, not reproduced by us; a GTX 1070 Max-Q at 581.29
+    /// ran the same guest system, and no version between was seen, nor one below. The translator's
+    /// modules round a `half` by integer arithmetic there, to Metal's value. They hold the
+    /// instruction on no device with `shaderFloat16`, so the row changes nothing on one.
+    QuantizeToF16,
+    /// NVIDIA's driver (`VK_DRIVER_ID_NVIDIA_PROPRIETARY`), every version: making a pipeline whose
+    /// shader holds a loop that only adds up 64-bit numbers which count up themselves, such as
+    /// `s += i`, can end the process in the driver's compiler. It does on an RTX 5080 Laptop GPU at
+    /// 615.71.09, and does not on an RTX 2080 at 620.85.02; no newer version was read on a card of
+    /// the first kind. The translator's modules add the halves of such a sum apart there
+    /// (`DeviceDescription::counter_sums_unusable`).
+    CounterSums,
+    /// Mesa's Intel and Radeon drivers (`VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA`,
+    /// `VK_DRIVER_ID_MESA_RADV`), from 26.2.0 to 26.2.6 and at 26.3.0: the compiler takes the largest
+    /// number a product by a constant that wraps can be too low, and drops a mask or a comparison by
+    /// it. Measured on an Iris Xe at 26.2.6; the range is read in the source. The translator's modules
+    /// compute such products there in a form without a bound (`DeviceDescription::integer_bounds_misread`).
+    IntegerBounds,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.

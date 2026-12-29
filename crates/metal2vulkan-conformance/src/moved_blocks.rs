@@ -13,7 +13,7 @@
 //! dma-buf into a sparse buffer, or whose host makes none, is skipped by name.
 
 use crate::case::{Answer, Failure};
-use crate::cut_work::{cases_of, differs, PARTS, VENUE};
+use crate::cut_work::{cases_of, differs, named, PARTS, VENUE};
 use crate::known_gaps;
 use crate::replay::replay;
 use crate::rt_side::{RtDevice, RtSide};
@@ -180,12 +180,11 @@ pub(crate) fn taken(device: &rt::Device, length: u64) -> Answer<Option<rt::Block
 /// Where the host reaches `buffer`, which lies in a block that moves: `None` for another.
 pub(crate) fn contents(buffer: &rt::Buffer) -> Option<NonNull<u8>> {
     MOVES.with_borrow(|moves| {
-        let address = buffer.gpu_address();
-        (moves.as_ref()?.blocks.iter()).find_map(|moved| {
-            let at = address.checked_sub(moved.address)?;
-            // SAFETY: a byte of the mapping.
-            (at < moved.pages.bytes).then(|| unsafe { moved.pages.mapped.add(at as usize) })
-        })
+        // By its block: a Managed buffer's address is its device copy's where it has one.
+        let of = (moves.as_ref()?.blocks.iter()).find(|moved| moved.block == buffer.block())?;
+        assert!(buffer.offset() + buffer.length() <= of.pages.bytes);
+        // SAFETY: a byte of the mapping, checked just above.
+        Some(unsafe { of.pages.mapped.add(buffer.offset() as usize) })
     })
 }
 
@@ -311,7 +310,7 @@ fn replayed_moved(part: usize) {
     }
     println!("part {part}: {all} blocks moved");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_ne!(all, 0, "nothing was moved");
+    assert!(all != 0 || named().is_some(), "nothing was moved");
 }
 
 /// A test of each part of the cases.

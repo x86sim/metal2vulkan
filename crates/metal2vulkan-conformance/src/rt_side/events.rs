@@ -394,7 +394,7 @@ impl RtSide<'_> {
         let draw = |instance: u32| {
             (commands.indirect_render_command(instance))
                 .and_then(|command| {
-                    command.draw_primitives(rt::PrimitiveType::Point, 0, 3, 1, instance)
+                    command.draw_primitives(rt::PrimitiveType::Triangle, 0, 3, 1, instance)
                 })
                 .map_err(of_rt)
         };
@@ -413,6 +413,7 @@ impl RtSide<'_> {
                 let params = PARAMS.map(u32::to_le_bytes).concat();
                 render.set_vertex_bytes(&params, 0).map_err(of_rt)?;
                 (render.set_vertex_buffer(Some(&drawn), 0, 1)).map_err(of_rt)?;
+                (render.draw_primitives(rt::PrimitiveType::Triangle, 3, 3, 1, 1)).map_err(of_rt)?;
                 self.ahead_of_a_draw(queue, held, &mut render)?;
                 (render.execute_commands_in_buffer(&commands, 0..2)).map_err(of_rt)?;
                 render.end_encoding();
@@ -691,6 +692,7 @@ impl RtSide<'_> {
             let _ = done.send(format!("{:?}", own.status()));
         }))
         .map_err(of_rt)?;
+        let before_the_commit = status(&command_buffer);
         command_buffer.commit().map_err(of_rt)?;
         let inside_the_handler =
             (entering.recv_timeout(ARRIVAL)).map_or(Status::NeverSettled, Status::read);
@@ -715,6 +717,7 @@ impl RtSide<'_> {
         let inside_the_completed_handler =
             (completing.recv_timeout(ARRIVAL)).map_or(Status::NeverSettled, Status::read);
         Ok(ScheduledHandlerOrder {
+            before_the_commit,
             inside_the_handler,
             while_the_handler_ran,
             wait_returned_while_the_handler_ran,

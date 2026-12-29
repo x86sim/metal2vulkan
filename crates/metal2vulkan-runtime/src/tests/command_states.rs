@@ -128,7 +128,7 @@ fn a_function_s_copies_take_what_the_cpu_set() {
         two.iter().map(several).collect::<Vec<_>>(),
         [vec![Triangle, Point]]
     );
-    assert!(into.drawn_alike(&(0..2)).is_ok());
+    assert!(matches!(into.chosen(&(0..2)), Ok(false)));
     drop(by);
 
     let by = Uncommitted::of(0);
@@ -150,14 +150,14 @@ fn a_function_s_copies_take_what_the_cpu_set() {
     assert!(from.set_primitives((0, 4), strip).is_ok());
     assert!((into.takes_copies(&by, &from.draws_copied_from(&by))).is_ok());
     assert!(matches!(
-        into.drawn_alike(&(1..2)),
+        into.chosen(&(1..2)),
         Err(Error::Unsupported(Gap::IndirectCommandBuffers {
             kind: IndirectCommandsKind::CommandCopies
         }))
     ));
     drop(by);
     into.reset(0..2);
-    assert!(into.drawn_alike(&(0..2)).is_ok(), "after a reset");
+    assert!(matches!(into.chosen(&(0..2)), Ok(false)), "after a reset");
 }
 
 /// A command read back names the type its record does and the strides it was bound with, whatever
@@ -174,11 +174,16 @@ fn a_command_read_back_names_its_record_s_type_and_strides() {
     put(layout.plain_draw(), 5);
     put(layout.plain_draw() + 4, 1);
     // The strips' words lie behind the one command copied.
-    record.extend([1, 0].into_iter().flat_map(u32::to_le_bytes));
+    record.extend([1, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes));
     let draws = CommandDraws::of(IndirectCommandType::DRAW).expect("draws");
     let states = CommandStates::new(1, true);
     let runs = states.snapshot(&Uncommitted::of(0), 0..1);
-    let records = CommandRecords::new((Records::Draws(layout), draws, 0), 0, 0..1, runs);
+    let records = CommandRecords::new(
+        (Records::Draws(layout), draws, 0),
+        0,
+        (0..1, runs),
+        (Vec::new(), None),
+    );
     let commands = records.commands(&record).expect("a record");
     assert_eq!(commands[0].vertex_strides, [0, 24]);
     let Some(RecordedDraw::Primitives { primitive_type, .. }) = commands[0].draw else {
@@ -614,9 +619,10 @@ mod on_device {
         });
     }
 
-    /// A command buffer keeps the states its executions draw with until it completes: held at an
-    /// event with both runs before it, it draws with the first states though the program then set
-    /// others and dropped its handles of the first.
+    /// A command buffer keeps the states its executions draw with until it completes. Held at a value
+    /// the host has yet to set, it takes no others: the program may give them and set the value
+    /// then, and Metal would draw with those. With the value set it can run, and draws with the
+    /// first states though the program then set others and dropped its handles of the first.
     #[test]
     fn every_device_keeps_the_states_of_an_execution_until_it_completes() {
         let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
@@ -656,13 +662,24 @@ mod on_device {
                 masked(name, &device, &indexed, ColorWriteMask::GREEN),
                 masked(name, &device, &indexed, ColorWriteMask::BLUE),
             ];
+            let own = ok(name, commands.indirect_render_command(0));
+            match own.set_render_pipeline_state(&others[0]) {
+                Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+                    kind: IndirectCommandsKind::StateAfterExecution,
+                })) => {}
+                other => panic!("{name}: a state behind the commit: {other:?}"),
+            }
+            ok(name, own.set_render_pipeline_state(&first[0]));
+            let work = &device.core().work;
+            work.pause();
+            release.set_signaled_value(1);
             set(name, &commands, &others, &of);
             drop(first);
             assert!(
                 held.iter().all(|state| state.strong_count() > 0),
                 "{name}: the command buffer keeps the states it draws with"
             );
-            release.set_signaled_value(1);
+            work.resume();
             finished(name, &command_buffer);
             assert_eq!(command_buffer.error(), None, "{name}");
             assert_eq!(read(&color, 16), wanted, "{name}: the first states' draws");
@@ -679,7 +696,7 @@ mod on_device {
     /// than a command has while a command buffer not yet committed executes it, where the same one
     /// is taken and any is once the command buffer is committed or let go; a copy between a buffer
     /// that inherits and one that does not; a function's copy by an encoder that declares no buffer,
-    /// while commands with a state live; and an execution of copies of commands of two states.
+    /// while commands with a state live. An execution of copies of commands of two states is taken.
     #[test]
     fn every_device_refuses_a_command_s_state_by_its_cause() {
         let indexed = library(&engine_dir().join("icb_merged_indexed.ll"));
@@ -763,7 +780,7 @@ mod on_device {
             ran(name, &command_buffer);
             // A function's copy of commands of two states: an encoder that declares no buffer is
             // refused it while such commands live, and one that does takes it; which of the states
-            // a command has then only the GPU knows, so an execution of any is refused.
+            // a command has then only the GPU knows, and an execution waits for it (`chosen_states`).
             set(name, &commands, &states, &[0, 1, 0, 1]);
             let copy = kernel(name, &device, &copier, "icb_copies_render");
             let into = ok(name, device.new_indirect_command_buffer(&own(), N));
@@ -799,13 +816,14 @@ mod on_device {
                 name,
                 command_buffer.render_command_encoder(&pass(&color, None)),
             );
-            refused(
-                e.execute_commands_in_buffer(&into, 0..1),
-                IndirectCommandsKind::CommandCopies,
-                "commands that may be of either state",
-            );
+            ok(name, e.execute_commands_in_buffer(&into, 0..1));
             e.end_encoding();
+            let trips = || device.counters().metrics().indirect_state_trips;
+            let before = trips();
             ran(name, &command_buffer);
+            assert_eq!(trips() - before, 1, "{name}: commands of either state");
+            let refused = command_buffer.take_refused_executions();
+            assert!(refused.is_empty(), "{name}: {refused:?}");
             drop(command_buffer);
             // A reset of every command, once nothing may write them, takes the copies back.
             ok(name, into.reset(0..N));

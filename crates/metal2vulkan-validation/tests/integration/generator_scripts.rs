@@ -1,6 +1,6 @@
 //! The generators under `scripts/` are held here where nothing else runs them: the lint of the
-//! committed device profiles, which rejects one edited by hand, each generator's own suite and the
-//! lavapipe image's.
+//! committed device profiles, which rejects one edited by hand, the conformance coverage, each
+//! generator's own suite and the lavapipe image's.
 //! None needs the network, a device or a pinned tool: the fixture generator's suite brings
 //! stand-ins of the compilers it calls.
 
@@ -45,6 +45,14 @@ fn every_generators_suite_passes() {
     }
 }
 
+/// The conformance suite's coverage is what the sources, the recordings and the committed tables
+/// derive, with a case or a word for every item, value and function; its derivations' suite passes.
+#[test]
+fn the_conformance_coverage_is_as_derived() {
+    python(&["scripts/conformance-coverage/coverage.py", "--selftest"]);
+    python(&["scripts/conformance-coverage/coverage.py", "--check"]);
+}
+
 /// The suite of the lavapipe image's test runner passes: a test ended by a signal ends the runner by
 /// the same one.
 #[test]
@@ -57,6 +65,13 @@ fn the_lavapipe_images_suite_passes() {
 fn the_functions_drawn_by_lot_are_as_drawn() {
     python(&["scripts/drawn-programs/drawn_programs.py", "--check"]);
     python(&["scripts/drawn-programs/threads_together.py", "--check"]);
+    python(&["scripts/drawn-programs/simd_flow.py", "--check"]);
+    python(&["scripts/drawn-programs/sampled_textures.py", "--check"]);
+    python(&["scripts/drawn-programs/specialized_functions.py", "--check"]);
+    python(&["scripts/drawn-programs/linked_functions.py", "--check"]);
+    python(&["scripts/drawn-programs/argument_graphs.py", "--check"]);
+    python(&["scripts/drawn-programs/mesh_payloads.py", "--check"]);
+    python(&["scripts/drawn-programs/drawn_pixels.py", "--check"]);
     python(&["scripts/drawn-programs/written_textures.py", "--check"]);
     python(&["scripts/drawn-programs/stage_links.py", "--check"]);
     python(&["scripts/drawn-programs/patch_points.py", "--check"]);

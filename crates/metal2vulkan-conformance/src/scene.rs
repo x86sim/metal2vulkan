@@ -840,6 +840,21 @@ impl Bench<'_> {
         })
     }
 
+    /// `resetWithRange:` of `count` commands of an indirect command buffer from `first`, which the host
+    /// makes at once.
+    pub fn reset_commands(
+        &mut self,
+        commands: Handle,
+        first: u32,
+        count: u32,
+    ) -> Result<(), Abort> {
+        let range = [first, count];
+        let words: Vec<u8> = range.iter().flat_map(|word| word.to_le_bytes()).collect();
+        self.make("reset-commands", &words, (), |side| {
+            side.reset_indirect_commands(commands, first.into(), count.into())
+        })
+    }
+
     /// Emit at `name` the `size` of an indirect command buffer: the commands it holds.
     pub fn shows_command_count(&mut self, name: &str, commands: Handle) -> Result<(), Abort> {
         let size = match &mut self.on {
@@ -916,15 +931,24 @@ impl Bench<'_> {
 
     /// [`Bench::render_on_queues`] with each command buffer committed as soon as it is encoded: what
     /// the host writes among the work of a later one is written while the earlier ones may run, so a
-    /// case writes nothing they use. A command buffer may wait for one before it alone.
+    /// case writes nothing they use, but what they use behind a wait for a value the host sets
+    /// ([`RenderWork::SetEvent`]) once it is written. A command buffer may wait for one before it,
+    /// or for such a value, alone.
     pub fn render_as_encoded(&mut self, queued: &[Queued]) -> Result<(), Abort> {
         self.queued(queued, CommitsAt::AsEncoded)
+    }
+
+    /// [`Bench::render_on_queues`] with each command buffer's place taken first, in their order, and
+    /// their work encoded and committed from the last to the first ([`CommitsAt::FromTheLast`]).
+    pub fn render_from_the_last(&mut self, queued: &[Queued]) -> Result<(), Abort> {
+        self.queued(queued, CommitsAt::FromTheLast)
     }
 
     fn queued(&mut self, queued: &[Queued], commits: CommitsAt) -> Result<(), Abort> {
         let mut words = match commits {
             CommitsAt::AfterTheLast => Vec::new(),
             CommitsAt::AsEncoded => b"committed-as-encoded".to_vec(),
+            CommitsAt::FromTheLast => b"committed-from-the-last".to_vec(),
         };
         for Queued { other, work } in queued {
             words.push(u8::from(*other));
@@ -1242,7 +1266,9 @@ fn piece_words(piece: &RenderWork, words: &mut Vec<u8>) {
         }
         RenderWork::Blit(pass) => words.extend(pass.words()),
         RenderWork::GenerateMipmaps(_) => {}
-        RenderWork::WaitForEvent(value) | RenderWork::SignalEvent(value) => {
+        RenderWork::WaitForEvent(value)
+        | RenderWork::SignalEvent(value)
+        | RenderWork::SetEvent(value) => {
             words.extend(value.to_le_bytes());
         }
         RenderWork::Compute { dispatching, steps } => {

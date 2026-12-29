@@ -78,6 +78,7 @@ pub mod narrow;
 pub mod ops;
 pub mod output_precision;
 pub mod pack;
+pub mod running;
 pub mod saturate;
 pub mod srgb;
 pub mod texel_round;
@@ -196,8 +197,8 @@ pub enum ArithStrategy {
         form: Form,
     },
     /// A sum, a difference or a step of 64-bit lanes held at the end of their type, computed from
-    /// other values than the instruction's operands, or a difference computed the other way round
-    /// ([`saturate`], [`difference`]).
+    /// other values than the instruction's operands, a difference computed the other way round, or a
+    /// step of a running sum computed in two parts ([`saturate`], [`difference`], [`running`]).
     Saturate {
         s: saturate::Saturation,
         form: Form,
@@ -708,11 +709,14 @@ pub struct ArithPlan {
     /// The value each forwarding `extractvalue` reads ([`aggregate::forwarded`]).
     pub forwards: BTreeMap<InstId, Value>,
     /// What each instruction that holds 64-bit lanes at the end of their type, or is one of
-    /// [`ArithPlan::turned`], computes ([`ArithStrategy::Saturate`]), whose values it reads instead
-    /// of its operands.
+    /// [`ArithPlan::turned`] or [`ArithPlan::running`], computes ([`ArithStrategy::Saturate`]), whose
+    /// values it reads instead of its operands.
     pub saturations: BTreeMap<InstId, saturate::Saturation>,
     /// The differences computed the other way round and negated ([`difference`]).
     pub turned: BTreeSet<InstId>,
+    /// The additions and subtractions of 64-bit running sums, and the steps of pointers, computed in
+    /// two parts ([`running`]), each with what it adds.
+    pub running: BTreeMap<InstId, Value>,
     /// The `half` additions, subtractions and products held at `float` precision, unrounded,
     /// between a chain's roundings on a device without `shaderFloat16` ([`half_chain`]).
     pub held_at_float: BTreeSet<InstId>,
@@ -740,7 +744,7 @@ pub struct ArithPlan {
     /// widening under the float controls that make it Metal's, else that conversion as it is
     /// where the profile has `shaderFloat16` (noted `NativeHalfConversion`), else the device's
     /// `OpQuantizeToF16` alone (noted `NativeHalfQuantize` on every such profile: a result below
-    /// the smallest normal half may be a zero).
+    /// the smallest normal half may be a zero), or integer arithmetic where that is unusable.
     pub quantize: QuantizeForm,
     /// Whether the function reads the sign of a `half`: its bits as an integer, as `signbit` and
     /// Metal's compiler do, or as `copysign`'s ([`ArithPlan::reads_half`]). Each rounding by the
@@ -1589,8 +1593,8 @@ fn sign(s: AirSign) -> Sign {
 }
 
 /// The strategy of instruction `at` (`inst`), with operands of form `f`, where it is a sum, a
-/// difference or a step held at the end of its type, or a difference computed the other way round
-/// ([`saturate`]); the plan records what it reads.
+/// difference or a step held at the end of its type, a difference computed the other way round, or
+/// a step of a running sum computed in two parts ([`saturate`]); the plan records what it reads.
 /// None is looked for in a chunked vector: Metal's integer vectors have at most four lanes.
 fn saturation(
     cx: &mut SelectCx<'_>,
@@ -1732,6 +1736,13 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
             LlvmFloatOp::Log2 => FloatFn::Log2,
             LlvmFloatOp::Sqrt => FloatFn::Sqrt,
             LlvmFloatOp::CopySign => FloatFn::CopySign,
+            LlvmFloatOp::Floor => FloatFn::Floor,
+            LlvmFloatOp::Ceil => FloatFn::Ceil,
+            LlvmFloatOp::Trunc => FloatFn::Trunc,
+            LlvmFloatOp::Round => FloatFn::Round,
+            LlvmFloatOp::Rint => FloatFn::Rint,
+            LlvmFloatOp::Exp => FloatFn::Exp,
+            LlvmFloatOp::Log => FloatFn::Log,
         }),
         LlvmIntrinsic::Int { op, .. } => Fun::Int(match op {
             LlvmIntOp::SMax => IntFn::Max(Sign::Signed),
@@ -1869,7 +1880,7 @@ fn select_call(
 ) -> Result<ArithStrategy, Error> {
     use crate::air::intrinsics::Precision;
     use crate::air::ir::Callee;
-    let mut fast = false;
+    let fast;
     let fun = match &call.callee {
         Callee::Air {
             op: AirIntrinsic::Math(m),
@@ -1897,7 +1908,12 @@ fn select_call(
             op: AirIntrinsic::Interleave(i),
             ..
         } if chunk.is_none() => return select_interleave(cx, inst, call, i.apart),
-        Callee::Llvm { op, .. } => llvm_math(op)?,
+        Callee::Llvm { op, .. } => {
+            let fun = llvm_math(op)?;
+            // One name for both modes: fast math is the call's flags, where `air` has a symbol.
+            fast = matches!(fun, Fun::Float(FloatFn::Exp | FloatFn::Log)) && every_flag(call.fmf);
+            fun
+        }
         _ => return Err(not_lowered()),
     };
     let arity = match &fun {

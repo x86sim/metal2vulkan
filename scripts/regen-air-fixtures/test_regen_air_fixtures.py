@@ -57,7 +57,7 @@ case "$(basename "$0")" in
         -o) out="$2"; shift ;;
         -S) typed=1 ;;
         -mmacosx-version-min=*) flags="$flags $1"; target="${1#*=}" ;;
-        -std=*|-fno-fast-math|-O0|-Xclang|-disable-O0-optnone|-g|-fdebug-compilation-dir=*|-fdebug-prefix-map=*|-I*) flags="$flags $1" ;;
+        -std=*|-fno-fast-math|-O0|-Os|-Xclang|-disable-O0-optnone|-g|-fdebug-compilation-dir=*|-fdebug-prefix-map=*|-I*) flags="$flags $1" ;;
         -*) ;;
         *) input="$1" ;;
       esac
@@ -189,6 +189,8 @@ class RegenAirFixturesTests(unittest.TestCase):
         (self.fixtures / "targeted.metal").write_text(
             "// metal-std: metal4.0\n// metal-macos-min: 26.2\nkernel\n")
         (self.fixtures / "plain.metal").write_text("// metal-optimize: off\nkernel\n")
+        (self.fixtures / "marked.metal").write_text("// metal-optimize: none\nkernel\n")
+        (self.fixtures / "small.metal").write_text("// metal-optimize: size\nkernel\n")
         (self.fixtures / "debug.metal").write_text("kernel\n// metal-debug-info: full\n")
         (self.fixtures / "shared.h").write_text("kernel\n")
         (self.fixtures / "included.metal").write_text(
@@ -204,6 +206,8 @@ class RegenAirFixturesTests(unittest.TestCase):
                             ("both", " -std=macos-metal2.2 -fno-fast-math" + pinned),
                             ("targeted", " -std=metal4.0 -mmacosx-version-min=26.2"),
                             ("plain", " -O0 -Xclang -disable-O0-optnone" + pinned),
+                            ("marked", " -O0" + pinned),
+                            ("small", " -Os" + pinned),
                             ("included", " -mmacosx-version-min=12.0"
                              f" -I{self.fixtures.resolve()}"),
                             ("debug", " -g -fdebug-compilation-dir=. -fdebug-prefix-map="
@@ -359,6 +363,39 @@ class RegenAirFixturesTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.committed(), {})
 
+    def test_a_compile_option_is_listed_before_the_compiler_s(self):
+        (self.fixtures / "gl.metal").write_text(
+            "// air-compile-option: air.compile.fast_math_disable\n"
+            "!air.compile_options = !{!8, !9}\n"
+            '!8 = !{!"air.compile.denorms_disable"}\n'
+            '!9 = !{!"air.compile.fast_math_enable"}\n')
+        result = self.run_script([self.pinned])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = self.committed()
+        for suffix in (".ll", ".air.ll"):
+            with self.subTest(file="gl" + suffix):
+                body = files["gl" + suffix].splitlines()
+                node, added = body[-1].split(" = ", 1)
+                self.assertEqual(added, '!{!"air.compile.fast_math_disable"}')
+                self.assertIn(f"!air.compile_options = !{{{node}, !8, !9}}", body)
+        check = self.run_script([self.pinned], "--check")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(self.committed(), files)
+
+    def test_a_compile_option_needs_a_name_and_one_list(self):
+        for text, message in (
+            ("// air-compile-option: fast_math_disable\n!air.compile_options = !{!8}\n",
+             "gl.metal: air-compile-option needs one air.compile.* name, not: fast_math_disable"),
+            ("// air-compile-option: air.compile.fast_math_disable\n!8 = !{}\n",
+             "gl.metal: air-compile-option: 0 lists of compile options, not one"),
+        ):
+            with self.subTest(text=text):
+                (self.fixtures / "gl.metal").write_text(text)
+                result = self.run_script([self.pinned])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.committed(), {})
+
     def test_a_fast_math_value_other_than_off_is_refused(self):
         (self.fixtures / "kernel.metal").write_text("// metal-fast-math: on\nkernel\n")
         for args in ((), ("--check",)):
@@ -368,13 +405,13 @@ class RegenAirFixturesTests(unittest.TestCase):
                 self.assertIn("kernel.metal: metal-fast-math must be off, not on", result.stderr)
                 self.assertEqual(self.committed(), {})
 
-    def test_an_optimize_value_other_than_off_is_refused(self):
+    def test_an_optimize_value_of_no_setting_is_refused(self):
         (self.fixtures / "kernel.metal").write_text("// metal-optimize: on\nkernel\n")
         for args in ((), ("--check",)):
             with self.subTest(args=args):
                 result = self.run_script([self.pinned], *args)
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("kernel.metal: metal-optimize must be off, not on", result.stderr)
+                self.assertIn("kernel.metal: metal-optimize must be off, none or size, not on", result.stderr)
                 self.assertEqual(self.committed(), {})
 
     def test_a_debug_info_value_other_than_full_is_refused(self):

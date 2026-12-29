@@ -66,7 +66,9 @@ CARGO_PROFILE_DEV_RUSTFLAGS='--cfg m2v_draws_checked' \
   cargo run -p metal2vulkan-conformance --bin conformance -- replay --cpu
 ```
 
-CI replays so on lavapipe as it is. A change of the draw path replays so once more through the shims
+CI replays so on lavapipe as it is, and the plain replay as a GeForce GTX 10 card too: through devtools'
+`gtx_10_icd`, whose devices answer no more than such a card does, so that the forms an older NVIDIA card
+takes together are compared with Metal without one. A change of the draw path replays so once more through the shims
 of `scripts/lavapipe-image/shimmed`, one that leaves the attachment feedback loop out and one that
 leaves unified image layouts out, where a pass takes other forms.
 
@@ -742,11 +744,11 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   `kernel_imageblock`, a kernel's acceleration structure or intersection-function table
   `kernel_acceleration_structure`, and a rasterization-rate map, a render pass's
   or one whose data a buffer holds, `rasterization_rate_map`: each the runtime's limit, run on
-  Metal alone. The runtime gives a pipeline state no `gpuResourceID` for an argument buffer to
-  hold (`argument_buffer_pipeline_state`): its limit too, run on Metal alone. It makes an indirect
-  command buffer of compute commands, of mesh draws and of other render commands, which this
-  executor does not map (`indirect_compute_commands`, `indirect_mesh_draws`,
-  `indirect_render_commands`): the candidate's own limit, run on Metal alone. A pixel format the runtime makes no image of on the device, and a sample count it makes no
+  Metal alone. The runtime makes an indirect command buffer of compute commands, of mesh draws and
+  of other render commands, and gives a pipeline state the `gpuResourceID` an argument buffer
+  holds, neither of which this executor maps (`indirect_compute_commands`, `indirect_mesh_draws`,
+  `indirect_render_commands`, `argument_buffer_pipeline_state`): the candidate's own limit, run on
+  Metal alone. A pixel format the runtime makes no image of on the device, and a sample count it makes no
   texture of (`Limit::TextureSamples`), records `not_enabled`. A vertex or fragment case of any
   sample count draws through the runtime the same way (`engine::runs_render_through_runtime`): its own
   stage's buffers, bound textures and samplers, argument buffers of buffers, textures and samplers

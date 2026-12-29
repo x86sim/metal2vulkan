@@ -18,6 +18,7 @@ mod attachment_after_reads;
 mod attachment_views;
 mod away_ranges;
 mod barycentrics;
+mod beside_depth_reads;
 mod beside_reads;
 mod bicubic;
 mod bicubic_draw;
@@ -35,8 +36,10 @@ mod buffer_blocks;
 mod buffer_makes;
 mod cache;
 mod capture_replay;
+mod changed_between;
 mod choice;
 mod chosen_handles;
+mod chosen_states;
 mod chroma_makes;
 mod chroma_pairs;
 mod chroma_time;
@@ -58,6 +61,8 @@ mod copies_of_two_bytes;
 mod copy_cause;
 mod copy_out;
 mod copy_over;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod counter_sums;
 mod cube_reads;
 mod cube_views;
 mod d3d11;
@@ -65,6 +70,8 @@ mod d3d11_reads;
 mod deep_threadgroups;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_copies;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod depth_levels;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_planes;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -90,6 +97,8 @@ mod dynamic;
 mod early_stages;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod encoded_ahead;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod enqueued_orders;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod event_values;
 mod execution_width;
@@ -123,6 +132,7 @@ mod free_windows;
 mod function_tables;
 mod gpu_span;
 mod half_fma;
+mod half_rounding;
 mod half_simd_reductions;
 mod handed_back;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -169,6 +179,8 @@ mod large_overs;
 mod last_used;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod late_ends;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod later;
 mod later_attachment_reads;
 mod later_cells;
 mod layer_reads;
@@ -344,6 +356,7 @@ mod staging;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod stands;
 mod state_answers;
+mod state_ids;
 mod stencil_export;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod stencil_over_freed;
@@ -360,6 +373,7 @@ mod surface_modifiers;
 mod suspend;
 mod swizzle;
 mod take_split;
+mod taken_bytes;
 mod target_barriers;
 mod texel_copies;
 mod texture;

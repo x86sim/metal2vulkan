@@ -25,7 +25,7 @@ pub enum PassCut {
 }
 
 /// Why a render pass is not cut ([`RenderCommandEncoder::pass_kept_whole`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KeptWhole {
     /// An attachment or a resolve texture is of `Memoryless` storage, whose contents last for one
@@ -121,6 +121,14 @@ impl RenderCommandEncoder {
         if self.results.open() {
             return Some(KeptWhole::Visibility);
         }
+        self.whole_in_place()
+    }
+
+    /// Why the pass does not go on in another rendering of its own command buffer, with commands no
+    /// one has recorded yet between the two: `None` where it does. A `Memoryless` attachment keeps
+    /// its contents there, as it does where a rendering is interrupted.
+    pub(super) fn whole_in_place(&self) -> Option<KeptWhole> {
+        let pass = &self.pass;
         if !self.moved.is_empty() || !self.shadowed.is_empty() {
             return Some(KeptWhole::AttachmentRead);
         }
@@ -134,7 +142,7 @@ impl RenderCommandEncoder {
     ///
     /// Err: [`Error::Vulkan`] where a heap's textures need a segment the command buffer cannot
     /// begin; as `Written::again`.
-    fn carry(&mut self, from: &mut RenderCommandEncoder) -> Result<(), Error> {
+    pub(super) fn carry(&mut self, from: &mut RenderCommandEncoder) -> Result<(), Error> {
         let RenderCommandEncoder {
             building: before,
             tables,
@@ -164,6 +172,7 @@ impl RenderCommandEncoder {
             depth_bias,
             declared,
             object_lengths,
+            undefined,
             // Every other field is named, with no `..`: the runtime does not compile with a new one
             // until it is said here whether the next piece takes it. The encoder's making gives
             // these: its command buffer and pass, whose attachments it loads, the visibility
@@ -251,9 +260,14 @@ impl RenderCommandEncoder {
         for &heap in &declared.heaps {
             self.read_heap(heap)?;
         }
+        if self.results.open() {
+            // Its result is written at this piece's end too.
+            self.results_owed()?;
+        }
         let building = super::recording(&mut self.building);
         declared.all.commands_again(building)?;
         self.declared = carried(declared, building);
+        self.declared.held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
         let mut bytes = false;
         for (table, held) in self.tables.iter_mut().zip(tables.iter()) {
             // SAFETY: the encoder of `building`'s command buffer holds the borrows.
@@ -264,6 +278,7 @@ impl RenderCommandEncoder {
         // the piece is ordered before it, so it reads nothing one of them wrote unordered.
         building.unordered().read_any();
         self.memoryless = *memoryless;
+        self.undefined = *undefined;
         self.samples_away = *samples_away;
         self.factors = (factors.as_ref()).map(|(buffer, offset)| {
             // SAFETY: as above.
@@ -301,7 +316,7 @@ impl RenderCommandEncoder {
 }
 
 /// The declarations `from` of an encoder of another command buffer, made again for one of
-/// `building`.
+/// `building`. Whether one covers an attachment out of its home layout is this one's to say.
 fn carried(from: &Declarations, building: &mut Building) -> Declarations {
     let mut each = Vec::with_capacity(from.all.each.len());
     for (id, access, texture, buffer, place) in &from.all.each {
@@ -324,6 +339,6 @@ fn carried(from: &Declarations, building: &mut Building) -> Declarations {
     Declarations {
         all: DeclaredResources::again(each, &from.all),
         heaps: from.heaps.clone(),
-        held: from.held,
+        held: false,
     }
 }
