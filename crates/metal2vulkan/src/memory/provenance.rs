@@ -927,7 +927,12 @@ pub(crate) fn gep_displacement(
 /// run-time index steps over the elements of an array its own type path names. `None` for any
 /// other GEP: one with no run-time index, a run-time pointer index (a flattened or byte offset),
 /// a run-time index over a vector's lanes, or a sum outside `i64`.
-fn array_extent(e: &Entry, layouts: &TypeLayouts, src_ty: TypeId, idx: &[Value]) -> Option<i64> {
+pub(crate) fn array_extent(
+    e: &Entry,
+    layouts: &TypeLayouts,
+    src_ty: TypeId,
+    idx: &[Value],
+) -> Option<i64> {
     let mut extent: Option<i64> = None;
     for step in e.module.gep_steps(layouts, src_ty, idx) {
         let Step::Elements {

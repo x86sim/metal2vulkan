@@ -31,10 +31,15 @@
 //! Every other instruction is divergent exactly when one of its operands is.
 //!
 //! **Held thread memory.** An alloca whose address only steps, loads, stores and copies take
-//! ([`held_memory`]) holds the same bytes in every invocation as long as each write of it puts a
+//! ([`HeldMemory`]) holds the same bytes in every invocation as long as each write of it puts a
 //! uniform value at a uniform address in a uniform block: the invocations then make the same writes
-//! in the same order. Its divergence is that of its bytes: one divergent write makes the alloca
-//! divergent, and with it every address stepped from it and every load through one.
+//! in the same order. It is judged by its words, so a structure may hold a texture every invocation
+//! picks alike beside a coordinate of each one's own: a divergent write makes the words it may touch
+//! divergent, and a load is divergent where it may read one of them. An access touches the words
+//! its constant offset names, with a run-time index those of the whole array it steps over, and
+//! every word where its offset is not known so. The elements of an array of less than a word may be
+//! a structure's bytes walked past the array's end (`memory::provenance::Indices`), so an index over
+//! one names every word. An alloca of more than [`MOST_WORDS`] words is judged as one.
 //!
 //! **Lanes.** A vector of at most [`LANES`] lanes is tracked lane by lane: a lane-wise operation
 //! (an arithmetic operation, comparison, cast, `select`, `freeze` or negation whose operands and
@@ -86,13 +91,14 @@ use crate::air::abi::{Builtin, Interpolation, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, LlvmIntrinsic, Sync, ThreadScope};
 use crate::air::ir::{
     AddrSpace, BlockId, Body, Callee, Const, ConstId, Idx, Inst, InstId, InstKind, Type, TypeId,
-    Users, Value,
+    TypeLayouts, Users, Value,
 };
 use crate::air::Entry;
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::graph::{LoopForest, PostDomTree};
 use crate::lower::sync::barrier::workgroup_scope;
+use crate::memory::provenance::{array_extent, gep_displacement};
 
 /// The workgroup uniformity of a kernel's blocks and values.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,88 +265,269 @@ fn per_invocation_arithmetic(callee: &Callee) -> bool {
     }
 }
 
-/// By instruction of `body`: whether it is an alloca whose address only steps, loads, stores and
-/// copies take, none volatile or atomic but loads, so that every write of it is known; and, for each
-/// such write, its alloca (`u32::MAX` for any other instruction). The module docs, "Held thread memory".
-fn held_memory(
-    body: &Body,
-    users: &Users,
-    m: &mut Meter,
-) -> Result<(Vec<bool>, Vec<u32>), Error> {
-    let mut held = vec![false; body.insts.len()];
-    let mut writes = vec![u32::MAX; body.insts.len()];
-    let (mut steps, mut found) = (Vec::new(), Vec::new());
-    for (alloca, inst) in body.insts.iter() {
-        if !matches!(inst.kind, InstKind::Alloca { .. }) {
-            continue;
+/// The most words of an alloca told apart.
+const MOST_WORDS: u64 = 1024;
+
+/// An access of a held alloca, by its place among [`HeldMemory::allocas`]: the words
+/// `first..last` it may touch, and whether it writes them.
+#[derive(Clone, Copy, Debug)]
+struct Access {
+    at: InstId,
+    alloca: u32,
+    first: u32,
+    last: u32,
+    writes: bool,
+}
+
+/// The allocas whose address only steps, loads, stores and copies take, none volatile or atomic but
+/// loads, so that every write of them is known (the module docs, "Held thread memory").
+#[derive(Default)]
+struct HeldMemory {
+    /// Each held alloca, in instruction order, with its first word among [`divergent`](Self::divergent).
+    allocas: Vec<(InstId, u32)>,
+    /// Every access, by instruction, a copy's read before its write.
+    accesses: Vec<Access>,
+    /// The same accesses' places, by alloca.
+    by_alloca: Vec<u32>,
+    /// By word of the held allocas: invocations may hold different bytes there.
+    divergent: Vec<bool>,
+}
+
+impl HeldMemory {
+    fn of(e: &Entry, body: &Body, users: &Users, m: &mut Meter) -> Result<HeldMemory, Error> {
+        let mut held = HeldMemory::default();
+        let alloca = |inst: &Inst| matches!(inst.kind, InstKind::Alloca { .. });
+        if !body.insts.values().any(alloca) {
+            return Ok(held);
         }
-        steps.clear();
-        found.clear();
-        m.grow(&mut steps, 1)?;
-        steps.push(alloca);
-        let mut known = true;
-        while let Some(p) = steps.pop() {
-            let address = Value::Inst(p);
-            for &at in users.get(p) {
-                m.tick(1)?;
-                let write = match body.insts.get(at).map(|user| &user.kind) {
-                    Some(InstKind::Gep { base, indices, .. })
-                        if *base == address && !indices.contains(&address) =>
-                    {
-                        m.grow(&mut steps, 1)?;
-                        steps.push(at);
-                        false
-                    }
-                    Some(InstKind::Load { .. }) => false,
-                    Some(InstKind::Store {
-                        val,
-                        volatile: false,
-                        atomic: None,
-                        ..
-                    }) if *val != address => true,
-                    Some(InstKind::Call(call)) => match &call.callee {
-                        Callee::Llvm {
-                            op:
-                                LlvmIntrinsic::Memcpy {
-                                    volatile: false, ..
+        let before = m.ledger();
+        let layouts = TypeLayouts::new(&e.layout, e.module.types(), m)?;
+        let taken = usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(0);
+        let found = held.find(e, body, users, &layouts, m);
+        m.release(taken);
+        found.map(|()| held)
+    }
+
+    fn find(
+        &mut self,
+        e: &Entry,
+        body: &Body,
+        users: &Users,
+        layouts: &TypeLayouts,
+        m: &mut Meter,
+    ) -> Result<(), Error> {
+        // An address stepped from the alloca, and the offsets it may have: the first and the bytes
+        // past it a run-time index may add; `None` where they are not known.
+        let mut steps: Vec<(InstId, Option<(i64, i64)>)> = Vec::new();
+        for (at, inst) in body.insts.iter() {
+            let InstKind::Alloca { ty, count, .. } = &inst.kind else {
+                continue;
+            };
+            let bytes = (layouts.alloc_size(*ty)).zip(e.module.int(*count));
+            let words = bytes
+                .and_then(|(size, count)| size.checked_mul(count))
+                .map(|bytes| bytes.div_ceil(4))
+                .filter(|words| *words <= MOST_WORDS)
+                .and_then(|words| u32::try_from(words).ok())
+                .unwrap_or(1);
+            let whole = bytes.is_none_or(|(size, count)| {
+                (size.checked_mul(count)).is_none_or(|bytes| bytes.div_ceil(4) > MOST_WORDS)
+            });
+            let index = u32::try_from(self.allocas.len()).unwrap_or(u32::MAX);
+            let before = self.accesses.len();
+            let access = |at, offsets: Option<(i64, i64)>, size: Option<u64>, writes| {
+                let range = offsets.zip(size).filter(|_| !whole).and_then(|((lo, past), size)| {
+                    let first = u64::try_from(lo).ok()?;
+                    let end = first.checked_add(u64::try_from(past).ok()?)?.checked_add(size)?;
+                    let last = u32::try_from(end.div_ceil(4)).ok()?;
+                    Some((u32::try_from(first / 4).ok()?, last)).filter(|_| last <= words)
+                });
+                let (first, last) = range.unwrap_or((0, words));
+                Access {
+                    at,
+                    alloca: index,
+                    first,
+                    last,
+                    writes,
+                }
+            };
+            steps.clear();
+            m.grow(&mut steps, 1)?;
+            steps.push((at, Some((0, 0))));
+            let mut known = true;
+            while let Some((p, offsets)) = steps.pop().filter(|_| known) {
+                let address = Value::Inst(p);
+                for &user in users.get(p) {
+                    m.tick(1)?;
+                    let kind = body.insts.get(user).map(|user| (&user.kind, user.ty));
+                    match kind {
+                        Some((
+                            InstKind::Gep {
+                                src_ty,
+                                base,
+                                indices,
+                                ..
+                            },
+                            _,
+                        )) if *base == address && !indices.contains(&address) => {
+                            let step = stepped(e, layouts, *src_ty, indices, offsets);
+                            m.grow(&mut steps, 1)?;
+                            steps.push((user, step));
+                        }
+                        Some((InstKind::Load { .. }, ty)) => {
+                            m.grow(&mut self.accesses, 1)?;
+                            let size = layouts.store_size(ty);
+                            self.accesses.push(access(user, offsets, size, false));
+                        }
+                        Some((
+                            InstKind::Store {
+                                val,
+                                volatile: false,
+                                atomic: None,
+                                ..
+                            },
+                            _,
+                        )) if *val != address => {
+                            m.grow(&mut self.accesses, 1)?;
+                            let ty = e.module.value_ty(e.func, *val);
+                            let size = ty.and_then(|ty| layouts.store_size(ty));
+                            self.accesses.push(access(user, offsets, size, true));
+                        }
+                        Some((InstKind::Call(call), _)) => {
+                            let Callee::Llvm {
+                                op:
+                                    LlvmIntrinsic::Memcpy {
+                                        volatile: false, ..
+                                    }
+                                    | LlvmIntrinsic::Memset {
+                                        volatile: false, ..
+                                    },
+                                ..
+                            } = &call.callee
+                            else {
+                                known = false;
+                                break;
+                            };
+                            let size = call.args.get(2).and_then(|len| e.module.int(*len));
+                            for (operand, writes) in [(1, false), (0, true)] {
+                                if call.args.get(operand) == Some(&address) {
+                                    m.grow(&mut self.accesses, 1)?;
+                                    self.accesses.push(access(user, offsets, size, writes));
                                 }
-                                | LlvmIntrinsic::Memset {
-                                    volatile: false, ..
-                                },
-                            ..
-                        } => call.args.first() == Some(&address),
+                            }
+                        }
                         _ => {
                             known = false;
                             break;
                         }
-                    },
-                    _ => {
-                        known = false;
-                        break;
                     }
-                };
-                if write {
-                    m.grow(&mut found, 1)?;
-                    found.push(at);
                 }
             }
             if !known {
-                break;
+                self.accesses.truncate(before);
+                continue;
             }
+            let start = u32::try_from(self.divergent.len()).unwrap_or(u32::MAX);
+            m.grow(&mut self.allocas, 1)?;
+            self.allocas.push((at, start));
+            m.grow(&mut self.divergent, words as usize)?;
+            self.divergent.resize(self.divergent.len() + words as usize, false);
         }
-        if known {
-            if let Some(h) = held.get_mut(alloca.index()) {
-                *h = true;
+        m.release(crate::budget::vec_bytes(&steps));
+        self.accesses.sort_unstable_by_key(|a| (a.at, a.writes, a.first));
+        m.grow(&mut self.by_alloca, self.accesses.len())?;
+        self.by_alloca.extend(0..u32::try_from(self.accesses.len()).unwrap_or(0));
+        let accesses = &self.accesses;
+        (self.by_alloca).sort_by_key(|&k| accesses.get(k as usize).map(|a| a.alloca));
+        Ok(())
+    }
+
+    /// The ledger bytes the tables hold.
+    fn ledger_bytes(&self) -> usize {
+        use crate::budget::vec_bytes;
+        vec_bytes(&self.allocas)
+            + vec_bytes(&self.accesses)
+            + vec_bytes(&self.by_alloca)
+            + vec_bytes(&self.divergent)
+    }
+
+    fn holds(&self, alloca: InstId) -> bool {
+        self.allocas.binary_search_by_key(&alloca, |(at, _)| *at).is_ok()
+    }
+
+    /// The accesses instruction `at` makes of held memory: the reads, or the writes.
+    fn made(&self, at: InstId, writes: bool) -> impl Iterator<Item = &Access> {
+        let first = self.accesses.partition_point(|a| (a.at, a.writes) < (at, writes));
+        (self.accesses.iter().skip(first)).take_while(move |a| (a.at, a.writes) == (at, writes))
+    }
+
+    fn words(&self, a: &Access) -> std::ops::Range<usize> {
+        let start = (self.allocas.get(a.alloca as usize)).map_or(0, |(_, start)| *start as usize);
+        start + a.first as usize..start + a.last as usize
+    }
+
+    /// Whether every word instruction `at` may read of held memory is the same in every invocation.
+    fn reads_uniform(&self, at: InstId) -> bool {
+        self.made(at, false).all(|a| {
+            let words = self.divergent.get(self.words(a));
+            words.is_some_and(|words| !words.contains(&true))
+        })
+    }
+
+    /// Marks the words `at` may write divergent, and pushes the reads of the allocas it marked new
+    /// words of.
+    fn write_divergent(
+        &mut self,
+        at: InstId,
+        work: &mut Vec<Item>,
+        m: &mut Meter,
+    ) -> Result<(), Error> {
+        let mut k = self.accesses.partition_point(|a| (a.at, a.writes) < (at, true));
+        while let Some(&a) = self.accesses.get(k).filter(|a| a.at == at) {
+            k += 1;
+            let words = self.words(&a);
+            let Some(words) = self.divergent.get_mut(words) else {
+                continue;
+            };
+            if !words.contains(&false) {
+                continue;
             }
-            for &at in &found {
-                if let Some(w) = writes.get_mut(at.index()) {
-                    *w = alloca.raw();
+            words.fill(true);
+            m.tick(a.last.saturating_sub(a.first))?;
+            let of = |k: u32| self.accesses.get(k as usize);
+            let first = (self.by_alloca).partition_point(|&k| of(k).is_some_and(|b| b.alloca < a.alloca));
+            for b in (self.by_alloca.iter().skip(first)).map_while(|&k| of(k)) {
+                if b.alloca != a.alloca {
+                    break;
+                }
+                m.tick(1)?;
+                if !b.writes && b.first < a.last && a.first < b.last {
+                    m.grow(work, 1)?;
+                    work.push(Item::Inst(b.at));
                 }
             }
         }
+        Ok(())
     }
-    m.release(crate::budget::vec_bytes(&steps) + crate::budget::vec_bytes(&found));
-    Ok((held, writes))
+}
+
+/// The offsets of `getelementptr src_ty, p, indices..` for a `p` at `offsets`, as
+/// [`HeldMemory::find`] holds them.
+fn stepped(
+    e: &Entry,
+    layouts: &TypeLayouts,
+    src_ty: TypeId,
+    indices: &[Value],
+    offsets: Option<(i64, i64)>,
+) -> Option<(i64, i64)> {
+    let (first, past) = offsets?;
+    let (constant, strides) = gep_displacement(e, layouts, src_ty, indices).ok()?;
+    let more = match strides.iter().min() {
+        None => 0,
+        Some(4..) => array_extent(e, layouts, src_ty, indices)?,
+        Some(_) => return None,
+    };
+    Some((first.checked_add(constant?)?, past.checked_add(more)?))
 }
 
 /// Whether `body` writes no memory but thread memory and textures: it holds no other store, no
@@ -408,9 +595,7 @@ struct State<'a> {
     /// Device memory holds, while the related invocations run, what it held before
     /// ([`Among::Quad`] of a function that [`writes_no_buffer`]).
     still: bool,
-    /// [`held_memory`]'s two answers.
-    held: Vec<bool>,
-    writes: Vec<u32>,
+    memory: HeldMemory,
     /// Blocks whose branch region was already marked.
     marked: Vec<bool>,
     work: Vec<Item>,
@@ -544,24 +729,24 @@ impl State<'_> {
         }
     }
 
-    /// The held alloca that instruction `i` writes, if it writes one.
-    fn written(&self, i: InstId) -> Option<InstId> {
-        let alloca = self.writes.get(i.index()).copied()?;
-        (alloca != u32::MAX).then(|| InstId::new(alloca))
+    /// Whether instruction `i` writes held memory.
+    fn writes_held(&self, i: InstId) -> bool {
+        self.memory.made(i, true).next().is_some()
     }
 
-    /// Whether the memory at `ptr`, a uniform address, holds the same in every invocation.
-    fn uniform_memory(&self, ptr: Value) -> bool {
+    /// Whether what instruction `i` reads at `ptr`, a uniform address, is the same in every
+    /// invocation.
+    fn uniform_memory(&self, i: InstId, ptr: Value) -> bool {
         match self.ptr_space(ptr) {
             Some(AddrSpace::Constant) => true,
             Some(AddrSpace::Device) => self.still,
-            _ => self.in_known_memory(ptr),
+            _ => self.in_known_memory(ptr) && self.memory.reads_uniform(i),
         }
     }
 
     /// Whether `ptr` steps from a parameter that holds an array of texture or sampler handles,
     /// which the API fills before the function runs and no invocation writes, or from held thread
-    /// memory, whose address is divergent where its bytes are.
+    /// memory.
     fn in_known_memory(&self, mut ptr: Value) -> bool {
         loop {
             match ptr {
@@ -575,9 +760,7 @@ impl State<'_> {
                 }
                 Value::Inst(i) => match self.body.insts.get(i).map(|inst| &inst.kind) {
                     Some(InstKind::Gep { base, .. }) => ptr = *base,
-                    Some(InstKind::Alloca { .. }) => {
-                        return self.held.get(i.index()).copied().unwrap_or(false);
-                    }
+                    Some(InstKind::Alloca { .. }) => return self.memory.holds(i),
                     _ => return false,
                 },
                 Value::Const(_) => return false,
@@ -591,13 +774,13 @@ impl State<'_> {
             return ALL;
         };
         if let InstKind::Alloca { .. } = &inst.kind {
-            return match self.held.get(i.index()) {
-                Some(true) => 0,
-                _ => ALL,
+            return match self.memory.holds(i) {
+                true => 0,
+                false => ALL,
             };
         }
         // A write of held memory: what it writes, where, and whether every invocation makes it.
-        if self.written(i).is_some() {
+        if self.writes_held(i) {
             let block = self.home.get(i.index()).copied().unwrap_or(u32::MAX);
             let copied = match &inst.kind {
                 InstKind::Call(call) => match &call.callee {
@@ -611,7 +794,7 @@ impl State<'_> {
             };
             let uniform = !self.any_operand(&inst.kind)
                 && !self.block_divergent(BlockId::new(block))
-                && copied.is_none_or(|src| self.uniform_memory(src));
+                && copied.is_none_or(|src| self.uniform_memory(i, src));
             return match uniform {
                 true => 0,
                 false => ALL,
@@ -631,14 +814,14 @@ impl State<'_> {
                 };
             }
         }
-        match self.eval_whole(inst) {
+        match self.eval_whole(i, inst) {
             true => ALL,
             false => 0,
         }
     }
 
     /// Whether `inst` is divergent as a whole under the current facts.
-    fn eval_whole(&self, inst: &Inst) -> bool {
+    fn eval_whole(&self, i: InstId, inst: &Inst) -> bool {
         match &inst.kind {
             InstKind::Phi { incoming, .. } => incoming
                 .iter()
@@ -651,7 +834,7 @@ impl State<'_> {
             } => {
                 *volatile
                     || atomic.is_some()
-                    || !self.uniform_memory(*ptr)
+                    || !self.uniform_memory(i, *ptr)
                     || self.value_divergent(*ptr)
             }
             InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } => true,
@@ -756,7 +939,7 @@ impl Uniformity {
         let nb = body.blocks.len();
         let users = Users::of(body, m)?;
         let table = users.ledger_bytes();
-        // The per-instruction homes, held memory and worklist items, and the per-block flags and
+        // The per-instruction homes and worklist items, and the per-block flags and
         // worklist items (each instruction and block turns divergent once; the users of a tracked
         // vector are queued once more per lane it turns divergent in after its first, a write of
         // held memory once more for its block).
@@ -771,7 +954,7 @@ impl Uniformity {
             .map(|(d, _)| users.get(d).len())
             .sum();
         let scratch = n
-            .saturating_mul(4 + 5 + 4 * 16)
+            .saturating_mul(4 + 4 * 16)
             .saturating_add(vector_uses.saturating_mul(16 * (LANES as usize - 1)))
             .saturating_add(nb.saturating_mul(2 + 16));
         // What the result keeps: the block, instruction, and argument flags.
@@ -780,14 +963,17 @@ impl Uniformity {
         let result = PostDomTree::compute(&e.cfg, m)
             .map_err(Error::from)
             .and_then(|pdom| {
-                let state = held_memory(body, &users, m)
-                    .map(|memory| State::new((e, body, users), memory, among, uniform));
-                let r = state
-                    .and_then(|state| match contract {
+                let r = HeldMemory::of(e, body, &users, m).and_then(|memory| {
+                    let bytes = memory.ledger_bytes();
+                    let state = State::new((e, body, users), memory, among, uniform);
+                    let r = match contract {
                         Some(loops) => state.pin(&pdom, loops, m),
                         None => Ok(state),
-                    })
+                    }
                     .and_then(|st| st.run(&pdom, m));
+                    m.release(bytes);
+                    r
+                });
                 m.release(pdom.ledger_bytes());
                 r
             });
@@ -810,7 +996,7 @@ impl Uniformity {
 impl<'a> State<'a> {
     fn new(
         (e, body, users): (&'a Entry, &'a Body, Users),
-        (held, writes): (Vec<bool>, Vec<u32>),
+        memory: HeldMemory,
         among: Among,
         uniform: &[u32],
     ) -> State<'a> {
@@ -860,8 +1046,7 @@ impl<'a> State<'a> {
             home,
             users,
             still: among == Among::Quad && writes_no_buffer(e, body),
-            held,
-            writes,
+            memory,
             marked: vec![false; nb],
             work: Vec::new(),
         }
@@ -963,13 +1148,8 @@ impl<'a> State<'a> {
                     }
                     let users = self.users.get(i);
                     self.work.extend(users.iter().copied().map(Item::Inst));
-                    // A divergent write: the bytes of its alloca are, and every address in it.
-                    if let Some(alloca) = self.written(i) {
-                        if let Some(d) = self.insts.get_mut(alloca.index()).filter(|d| **d != ALL) {
-                            *d = ALL;
-                            let users = self.users.get(alloca);
-                            self.work.extend(users.iter().copied().map(Item::Inst));
-                        }
+                    if self.writes_held(i) {
+                        self.memory.write_divergent(i, &mut self.work, m)?;
                     }
                 }
                 Item::Block(b) => {
@@ -979,7 +1159,7 @@ impl<'a> State<'a> {
                     if let Some(block) = body.blocks.get(b) {
                         for id in block.inst_ids() {
                             m.tick(1)?;
-                            if self.written(id).is_some() {
+                            if self.writes_held(id) {
                                 self.work.push(Item::Inst(id));
                             }
                         }

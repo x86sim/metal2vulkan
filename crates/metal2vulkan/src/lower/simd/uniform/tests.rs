@@ -269,9 +269,11 @@ fn thread_memory_holds_what_is_written() {
         Block,
         Read,
         Escapes,
+        Beside,
     }
     for case in [
         Case::Uniform,
+        Case::Beside,
         Case::Value,
         Case::Index,
         Case::Block,
@@ -312,6 +314,12 @@ fn thread_memory_holds_what_is_written() {
             let held = load(fb, t.i32, at);
             match case {
                 Case::Uniform | Case::Read => {}
+                // A divergent value beside what is read, at an offset known here.
+                Case::Beside => {
+                    let two = fb.module().const_int(t.i32, 2);
+                    let p = step(fb, two);
+                    store(fb, tid, p);
+                }
                 Case::Value => store(fb, tid, first),
                 Case::Index => {
                     let p = step(fb, tid);
@@ -335,7 +343,8 @@ fn thread_memory_holds_what_is_written() {
             .and_then(|f| f.body.as_ref())
             .expect("body");
         let u = Uniformity::of(&e, body, &mut meter()).expect("uniformity");
-        assert_eq!(u.is_uniform_value(&e, held), case == Case::Uniform, "{case:?}");
+        let uniform = matches!(case, Case::Uniform | Case::Beside);
+        assert_eq!(u.is_uniform_value(&e, held), uniform, "{case:?}");
     }
 }
 
