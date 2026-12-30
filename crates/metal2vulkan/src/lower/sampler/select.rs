@@ -402,7 +402,7 @@ pub fn select_sampling(
         }
     }
     let handles = tex_handle.into_iter().chain(smp_handle).collect();
-    switch(
+    let mut chosen = switch(
         cx,
         call,
         handles,
@@ -418,7 +418,26 @@ pub fn select_sampling(
             }
             _ => Err(cx.invariant("a texture operand with a sampler candidate")),
         },
-    )
+    )?;
+    note_pick(cx, smp, &mut chosen, m)?;
+    Ok(chosen)
+}
+
+/// Note switch `s` over sampler `smp` alone, whose arms differ in nothing else, where the sampler is
+/// the same in the invocations beside each other: it may be one sampling (`super::choice`).
+fn note_pick(
+    cx: &mut SelectCx<'_>,
+    smp: Value,
+    s: &mut TextureStrategy,
+    m: &mut Meter,
+) -> Result<(), Error> {
+    if let TextureStrategy::Switch(sw) = s {
+        if sw.sampler_picks().is_some() && cx.alike(smp, m)? {
+            sw.alike = true;
+            cx.families.sampler.picks = cx.families.sampler.picks.saturating_add(1);
+        }
+    }
+    Ok(())
 }
 
 /// Sampling `call` as a switch-at-use on `handles`: an arm for each of `cands`, the handle values
@@ -448,6 +467,7 @@ fn switch<A>(
         arms,
         null: NullArm::Zero(cx.lowered_repr(Value::Inst(call.at), call.inst.ty)?),
         prelude,
+        alike: false,
     })))
 }
 
@@ -458,6 +478,7 @@ fn null_texture(cx: &SelectCx<'_>, at: InstId, inst: &Inst) -> Result<TextureStr
         arms: Vec::new(),
         null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
         prelude: Prelude::Nothing,
+        alike: false,
     })))
 }
 
@@ -725,7 +746,9 @@ fn select_heap_through(
                     handle: smp_handle,
                     cands,
                 } => {
-                    let arms = select_heap_switch(cx, call, (group, handle), smp_handle, &cands)?;
+                    let mut arms =
+                        select_heap_switch(cx, call, (group, handle), smp_handle, &cands)?;
+                    note_pick(cx, smp, &mut arms, m)?;
                     return Ok(queried(arms, mixed));
                 }
             }

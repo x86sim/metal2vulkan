@@ -508,6 +508,80 @@ fn a_texture_of_few_slots_sampled_often_is_one_element() {
     }
 }
 
+/// A fragment `picked_sampler` that samples texture slot 0 `times` times through one of two constexpr
+/// samplers, which `by` picks.
+fn picked_sampler(times: u32, by: By) -> Vec<u8> {
+    let which = match by {
+        By::Pixel => "%px",
+        By::Primitive => "%prim",
+    };
+    let samples: String = (0..times)
+        .map(|i| {
+            format!(
+                r#"  %uv{i} = fadd <2 x float> %uv, splat (float {i}.0)
+  %r{i} = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv{i}, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %c{i} = extractvalue {{ <4 x float>, i8 }} %r{i}, 0
+  %v{next} = fadd <4 x float> %v{i}, %c{i}
+"#,
+                next = i + 1
+            )
+        })
+        .collect();
+    assemble(&format!(
+        r#"@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601020489, i64 0], align 8
+@__air_sampler_state.1 = internal addrspace(2) constant [2 x i64] [i64 34901797601017929, i64 0], align 8
+define <4 x float> @picked_sampler(<4 x float> %pos, ptr addrspace(1) %t, i32 %prim) {{
+  %x = extractelement <4 x float> %pos, i64 0
+  %px = fptoui float %x to i32
+  %w = and i32 {which}, 1
+  %k = icmp eq i32 %w, 0
+  %s = select i1 %k, ptr addrspace(2) @__air_sampler_state, ptr addrspace(2) @__air_sampler_state.1
+  %p = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %uv = fmul <2 x float> %p, splat (float 6.250000e-02)
+  %v0 = fsub <4 x float> %pos, %pos
+{samples}  ret <4 x float> %v{times}
+}}
+declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.fragment = !{{!0}}
+!air.sampler_states = !{{!10, !11}}
+!air.version = !{{!7}}
+!air.language_version = !{{!8}}
+!0 = !{{ptr @picked_sampler, !1, !3}}
+!1 = !{{!2}}
+!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}}
+!3 = !{{!4, !5, !9}}
+!4 = !{{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}}
+!5 = !{{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
+!9 = !{{i32 2, !"air.primitive_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"prim"}}
+!7 = !{{i32 2, i32 8, i32 0}}
+!8 = !{{!"Metal", i32 4, i32 0, i32 0}}
+!10 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}}
+!11 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state.1}}
+"#
+    ))
+}
+
+/// One of two constexpr samplers picked one time fewer than `CHOSEN_USES` is a switch at each sample;
+/// one that the pixels of a quad pick alike that often is one sample at each, whose sampler is chosen
+/// in the set-1 array; and one the pixel picks stays a switch, on every committed profile.
+#[test]
+fn a_sampler_picked_often_is_one_sample() {
+    let often = crate::memory::handles::CHOSEN_USES;
+    let ops = [OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_SWITCH];
+    for (stem, p) in committed_profiles().expect("profiles") {
+        for (times, by, expected) in [
+            (often - 1, By::Primitive, [2 * (often - 1), 0, often - 1]),
+            (often, By::Primitive, [often, 0, 0]),
+            (often, By::Pixel, [2 * often, 0, often]),
+        ] {
+            let a = compiled(&picked_sampler(times, by), "picked_sampler", &p);
+            let counts = ops.map(|op| count(&a, op) as u32);
+            assert_eq!(counts, expected, "{stem}: {times} times");
+            assert_no_tangled_in_a_switch(&a);
+        }
+    }
+}
+
 /// The forms of a sample of a texture chosen by element: its bias, its offset and its level clamp.
 const FORMS: [(&str, &str, &str); 4] = [
     PLAIN,

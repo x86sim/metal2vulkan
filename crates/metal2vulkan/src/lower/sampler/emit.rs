@@ -1520,9 +1520,16 @@ pub(super) fn identity_sampler_element(
             let id = sampler_id(cx, fb, n)?;
             fb.composite_extract(id, &[0])
         }
-        SamplerRef::Constexpr(_) => {
-            let c = CombinedSampler::new(sampler, use_.compare, use_.integer_texture);
-            cx.push_field(fb, crate::pipeline::sym::PushField::ConstexprSampler(c))
+        SamplerRef::Constexpr(words) => {
+            let index = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, words| {
+                let sampler = SamplerRef::Constexpr(words);
+                let c = CombinedSampler::new(sampler, use_.compare, use_.integer_texture);
+                cx.push_field(fb, crate::pipeline::sym::PushField::ConstexprSampler(c))
+            };
+            match super::choice::chosen(cx, fb, words, index)? {
+                Some(chosen) => Ok(chosen),
+                None => index(cx, fb, words),
+            }
         }
     }
 }

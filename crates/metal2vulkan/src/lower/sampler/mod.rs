@@ -146,6 +146,7 @@
 
 pub mod bicubic;
 mod border;
+pub(crate) mod choice;
 mod chroma;
 mod constexpr;
 mod emit;
@@ -719,6 +720,19 @@ impl Sampling {
         Some(k)
     }
 
+    /// This sampling with its constexpr sampler taken out, and the sampler's state words, where
+    /// samplings alike but for it may be one ([`choice`]): a bicubic sample is emulated by its
+    /// sampler's addressing.
+    pub(crate) fn sampler_pick(&self) -> Option<(Sampling, [u64; 2])> {
+        if matches!(self.op, SampleOp::Bicubic(_)) {
+            return None;
+        }
+        let (source, words) = choice::without_sampler(self.source)?;
+        let mut shape = self.clone();
+        shape.source = source;
+        Some((shape, words))
+    }
+
     /// The estimated words each arm of a switch-at-use that emulates once adds (SEMANTICS 1012):
     /// per dispatch its case, label, branch, and merge operands, and its binding's load, and in it
     /// the reads of the candidate's own image: the facts' size query and the bicubic filter's tap
@@ -986,6 +1000,8 @@ pub struct SamplerPlan {
     /// The arms of the entry's armed offsets together ([`OffsetArms`]), at most
     /// [`OFFSET_ARMS_PER_FUNCTION`].
     pub offset_arms: u32,
+    /// The switches over constexpr samplers that may be one sampling each ([`choice`]).
+    pub picks: u32,
     /// The level queries tied to their quad ([`query::tied`]), found at the first query.
     pub tied: Option<BTreeSet<InstId>>,
     /// Every combined binding the sampling operations read.

@@ -287,7 +287,7 @@ fn thread_memory_holds_what_is_written() {
                 InstKind::Alloca {
                     ty: t.i32,
                     count: four,
-                    align: Some(Align::from_bytes(4)),
+                    align: Align::from_bytes(4),
                 },
             );
             let step = |fb: &mut FunctionBuilder<'_>, at: Value| {

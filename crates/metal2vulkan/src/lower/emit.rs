@@ -227,6 +227,9 @@ pub struct EmitCx<'a> {
     /// While one lane's query of a quad's is emitted (`sampler::quad_query`): the texture handle it
     /// reads in place of its own, and that lane's heap handle.
     pub(crate) lane_handle: Option<(ValueId, SValue)>,
+    /// While a switch over constexpr samplers is emitted as one sampling: the samplers it chooses
+    /// among (`sampler::choice`).
+    pub(crate) sampler_choice: Option<crate::lower::sampler::choice::Choice>,
 }
 
 /// A value that is the same wherever an invocation computes it, so a block computes it once, and
@@ -328,6 +331,7 @@ impl<'a> EmitCx<'a> {
             quad: Default::default(),
             extents: Default::default(),
             lane_handle: None,
+            sampler_choice: None,
         }
     }
 
