@@ -16,6 +16,7 @@ use crate::lower::texture::{
     chosen_texture, texel_conv, AbsentArgument, ImageRef, NullArm, Prelude, Switch, TexelClass,
     TexelConv, TexelForm, TextureStrategy,
 };
+use crate::lower::texture::heap_groups;
 use crate::memory::handles::{chosen_by_element, Candidate};
 use crate::memory::provenance::HandleClass;
 use crate::pipeline::artifact::PrecisionNote;
@@ -349,8 +350,9 @@ pub fn select_sampling(
             .get(TexRole::Texture)
             .ok_or_else(|| cx.invariant("a sampling call without a texture"))?;
         let quads = (cx.profile.fields().subgroup).quad_instructions(Stage::Fragment);
+        let uses = heap_groups(cx, m)?.uses(tex);
         let mut alike = |v: Value, m: &mut Meter| cx.alike(v, m);
-        if chosen_by_element(&t.op, (tex, cands), quads, &mut alike, m)?
+        if chosen_by_element(&t.op, (tex, cands, uses), quads, &mut alike, m)?
             && !any_bicubic(cx, &bound)?
         {
             let (group, handle) = chosen_texture(cx, (tex, t), cands, m)?;

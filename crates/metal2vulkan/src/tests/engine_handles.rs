@@ -11,7 +11,8 @@
 //!   through a selected texture takes its gradients before the switch (`DPdx`/`DPdy`) and samples
 //!   with explicit gradients inside it; an LOD query, which has no gradient form, queries every
 //!   candidate before the switch, which selects one.
-//! - A texture chosen among `CHOSEN_SLOTS` slots or more is sampled and gathered from as one
+//! - A texture chosen among `CHOSEN_SLOTS` slots or more, or sampled `CHOSEN_USES` times or more by
+//!   one function, is sampled and gathered from as one
 //!   element of its class's set-1 array, whose index is the chosen slot's pushed resource ID, and
 //!   one of several slots is asked for its LOD so. Where the pixels of a quad may choose different
 //!   textures, a sample stays a switch and the LOD query is one a lane; an argument buffer's
@@ -381,7 +382,29 @@ enum By {
 
 /// A fragment `chosen_sample` of element `by` of an array of `n` textures at slot 0, through the
 /// runtime sampler, with the bias, offset and `min_lod_clamp` operands given as AIR text.
-fn sampled_of(n: u32, by: By, (bias, offset, clamp): (&str, &str, &str)) -> Vec<u8> {
+fn sampled_of(n: u32, by: By, form: (&str, &str, &str)) -> Vec<u8> {
+    sampled_times(1, n, by, form)
+}
+
+/// [`sampled_of`], sampled `times` times, each at a place of its own, and summed.
+fn sampled_times(
+    times: u32,
+    n: u32,
+    by: By,
+    (bias, offset, clamp): (&str, &str, &str),
+) -> Vec<u8> {
+    let samples: String = (0..times)
+        .map(|i| {
+            format!(
+                r#"  %uv{i} = fadd <2 x float> %uv, splat (float {i}.0)
+  %r{i} = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv{i}, i1 true, <2 x i32> {offset}, i1 false, float {bias}, float {clamp}, i32 0)
+  %c{i} = extractvalue {{ <4 x float>, i8 }} %r{i}, 0
+  %v{next} = fadd <4 x float> %v{i}, %c{i}
+"#,
+                next = i + 1
+            )
+        })
+        .collect();
     let which = match by {
         By::Pixel => "%px",
         By::Primitive => "%prim",
@@ -396,9 +419,8 @@ fn sampled_of(n: u32, by: By, (bias, offset, clamp): (&str, &str, &str)) -> Vec<
   %t = load ptr addrspace(1), ptr %pt, align 8
   %p = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
   %uv = fmul <2 x float> %p, splat (float 6.250000e-02)
-  %r = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %uv, i1 true, <2 x i32> {offset}, i1 false, float {bias}, float {clamp}, i32 0)
-  %v = extractvalue {{ <4 x float>, i8 }} %r, 0
-  ret <4 x float> %v
+  %v0 = fsub <4 x float> %pos, %pos
+{samples}  ret <4 x float> %v{times}
 }}
 declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
 !air.fragment = !{{!0}}
@@ -462,6 +484,27 @@ fn a_texture_of_many_slots_is_one_element() {
         assert_eq!(count(&a, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 1, "{stem}");
         assert_eq!(count(&a, OP_SWITCH), 0, "{stem}");
         assert_eq!(texture_slots(&a), Vec::from_iter(0..=few), "{stem}");
+    }
+}
+
+/// One of two textures sampled one time fewer than `CHOSEN_USES` is a switch at each sample, and one
+/// sampled that often is one element of its class's set-1 array at each, on every committed profile.
+#[test]
+fn a_texture_of_few_slots_sampled_often_is_one_element() {
+    let often = crate::memory::handles::CHOSEN_USES;
+    let samples = [OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_SWITCH];
+    for (stem, p) in committed_profiles().expect("profiles") {
+        for (times, by, expected) in [
+            (often - 1, By::Primitive, [2 * (often - 1), 0, often - 1]),
+            (often, By::Primitive, [0, often, 0]),
+            (often, By::Pixel, [2 * often, 0, often]),
+        ] {
+            let bc = sampled_times(times, 2, by, PLAIN);
+            let a = compiled(&bc, "chosen_sample", &p);
+            let counts = samples.map(|op| count(&a, op) as u32);
+            assert_eq!(counts, expected, "{stem}: {times} times");
+            assert_no_tangled_in_a_switch(&a);
+        }
     }
 }
 
