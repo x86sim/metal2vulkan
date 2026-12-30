@@ -353,9 +353,13 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
                 state,
                 next: Cell::new(first),
             });
-            let (_, optimal) = (device.core()).format_features(vk::Format::ASTC_4X4_UNORM_BLOCK);
+            // A device may have the format of one profile and not of the other.
+            let has = |format| !device.core().format_features(format).1.is_empty();
+            let ldr = has(vk::Format::ASTC_4X4_UNORM_BLOCK);
+            let hdr = has(vk::Format::ASTC_4X4_SFLOAT_BLOCK);
             let decodes = device.counters().metrics().astc_decodes;
-            assert_eq!(decodes == 0, !optimal.is_empty(), "{name}: {decodes}");
+            assert!(ldr || decodes != 0, "{name}: no decode");
+            assert!(!(ldr && hdr) || decodes == 0, "{name}: {decodes}");
         });
     }
 

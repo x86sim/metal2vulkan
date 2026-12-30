@@ -441,6 +441,8 @@ pub(crate) struct Building {
     /// The size of set 0 in that pipeline's layout, and whether set 1 is bound at the compute bind
     /// point with the layout of that size.
     sized: Option<Size>,
+    /// The texels of blocks decoded since a segment was last put apart ([`decodes`](Self::decodes)).
+    decoded: u64,
     arrays: bool,
     /// The set of set 0 written last, and whether the current segment's command buffer has it
     /// bound at the compute bind point (`crate::bound`).
@@ -1021,6 +1023,9 @@ pub(crate) struct Segment {
     /// It goes on with the encoder of the segment before it, which a check of a heap placement
     /// ended ([`Building::aliases`]): the encoder's bindings, noted for that one, are its too.
     continues: bool,
+    /// It goes in a `vkQueueSubmit2` after that of the segment before it, not in one with it: the
+    /// two may take too long for one ([`Building::decodes`]).
+    pub(crate) apart: bool,
     /// The checks at its head and its writes of heap placements with links (`crate::alias`),
     /// where it has any: staged, a command buffer of moves leads it where the checks find one
     /// owed.
@@ -1193,6 +1198,7 @@ impl CommandBuffer {
                         loops: Loops::default(),
                         bound: None,
                         sized: None,
+                        decoded: 0,
                         arrays: false,
                         views: crate::bound::Held::default(),
                         again: Again::default(),
@@ -2972,6 +2978,24 @@ impl Building {
         if last.command.is_some() || last.ahead.is_some() {
             self.split()?;
             self.last().continues = true;
+        }
+        Ok(())
+    }
+
+    /// Before the decode of `texels` texels of blocks: ends the segment here where those decoded
+    /// since the last such end are too many with them for one submission
+    /// ([`BAND_TEXELS`](crate::texture::BAND_TEXELS)), and has what follows go in another
+    /// ([`Segment::apart`]).
+    ///
+    /// Err: [`Error::Vulkan`] where the segment's commands cannot end.
+    pub(crate) fn decodes(&mut self, texels: u64) -> Result<(), Error> {
+        self.decoded += texels;
+        if self.decoded > crate::texture::BAND_TEXELS.into() && self.decoded > texels {
+            self.settle_pass();
+            self.split()?;
+            let next = self.last();
+            (next.continues, next.apart) = (true, true);
+            self.decoded = texels;
         }
         Ok(())
     }

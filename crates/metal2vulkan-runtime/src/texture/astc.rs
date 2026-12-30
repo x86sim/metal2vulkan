@@ -13,8 +13,8 @@
 //!
 //! The decode is the runtime's own kernel (`OwnKernel::AstcDecode`), which reaches memory by
 //! address alone: the region's blocks are copied into a scratch block, the kernel writes their
-//! texels after them, and those are copied into the image. Metal copies none of this; it is the
-//! last form of a device that has no other.
+//! texels after them, and those are copied into the image, a band of the region at a time
+//! ([`BAND_TEXELS`]). Metal copies none of this; it is the last form of a device that has no other.
 
 use super::{Image, Placed, Region, Texture, TextureDescriptor, TextureInner};
 use crate::blit::TexturePlace;
@@ -30,6 +30,13 @@ use metal2vulkan::metal::format::FormatEmulation;
 use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
 use metal2vulkan::pipeline::{AstcDecodeBlock, OwnKernel};
 use std::sync::Arc;
+
+/// The most texels one band has, where a row of blocks is no more, and about the most that one
+/// `vkQueueSubmit2` of a command buffer decodes ([`Building::decodes`](crate::command::Building)).
+/// Windows ends a device whose one submission runs for some seconds, as visionOS's 8184x8184 texture
+/// did on an integrated GPU, which decodes some 16 million texels a second; the scratch is no larger
+/// than a band needs, either. (Tests cut their small textures, too.)
+pub(crate) const BAND_TEXELS: u32 = if cfg!(test) { 1 << 10 } else { 4 << 20 };
 
 /// How the blocks of a texture of `pf` held as `emulation` decode into its image; `None` for a
 /// texture of any other format, or of an ASTC format the device holds itself.
@@ -170,17 +177,19 @@ impl Texture {
             // SAFETY: recording under the work lock, the upload holding both images, each moved
             // home, and the scratch; the kernel is of the device's layout, its push field in the
             // layout's push range.
-            let moves = unsafe {
-                decode.record(core, command, |pipeline, push| {
-                    let compute = vk::PipelineBindPoint::COMPUTE;
-                    device.cmd_bind_pipeline(command, compute, pipeline);
-                    device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
-                })
-            };
+            for band in decode.bands() {
+                let moves = unsafe {
+                    decode.record(core, command, &band, |pipeline, push| {
+                        let compute = vk::PipelineBindPoint::COMPUTE;
+                        device.cmd_bind_pipeline(command, compute, pipeline);
+                        device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
+                    })
+                };
+                core.counters
+                    .count_by(Metric::UploadBarriers, Decode::BARRIERS);
+                core.counters.count_by(Metric::HomeMoves, moves);
+            }
             core.counters.count(Metric::AstcDecodes);
-            core.counters
-                .count_by(Metric::UploadBarriers, Decode::BARRIERS);
-            core.counters.count_by(Metric::HomeMoves, moves);
         })?;
         // The scratch is held by the uploads not yet submitted alone, and counts against their
         // bytes.
@@ -199,6 +208,22 @@ pub(crate) struct Decode<'a> {
     scratch: Arc<Block>,
     /// The first texel's byte in the scratch.
     texels_at: u64,
+    /// The rows of blocks of each band but the last, which may be lower.
+    band: u32,
+}
+
+/// Some rows of a decode's blocks, and their texels ([`Decode::bands`]).
+pub(crate) struct Band {
+    blocks: Placed,
+    texels: Placed,
+}
+
+impl Band {
+    /// How many texels it decodes.
+    pub(crate) fn texels(&self) -> u64 {
+        let [width, height, _] = self.texels.size.map(u64::from);
+        width * height
+    }
 }
 
 impl BlockRegion {
@@ -213,8 +238,39 @@ impl BlockRegion {
 }
 
 impl<'a> Decode<'a> {
-    /// The barriers a decode records.
+    /// The barriers a band's decode records.
     pub(crate) const BARRIERS: u64 = 4;
+
+    /// The decode's bands, in order: the blocks and the texels of each.
+    pub(crate) fn bands(&self) -> impl Iterator<Item = Band> + '_ {
+        let (region, placed) = (&self.at.region, &self.at.placed);
+        let [_, block_height] = self.at.decode.block_extent();
+        // `rows` rows from `first` on, or as many as are left.
+        let part = |origin: [u32; 3], [width, height, depth]: [u32; 3], first: u32, rows: u32| {
+            let [x, y, z] = origin;
+            ([x, y + first, z], [width, rows.min(height - first), depth])
+        };
+        (0..region.size[1])
+            .step_by(self.band as usize)
+            .map(move |first| {
+                let (origin, size) = part(region.origin, region.size, first, self.band);
+                let blocks = Placed {
+                    level: 0,
+                    layer: self.at.slice,
+                    origin,
+                    size,
+                };
+                let (first, rows) = (first * block_height, self.band * block_height);
+                let (origin, size) = part(placed.origin, placed.size, first, rows);
+                let texels = Placed {
+                    level: placed.level,
+                    layer: placed.layer,
+                    origin,
+                    size,
+                };
+                Band { blocks, texels }
+            })
+    }
 
     /// The decode of `at`, a region of `texture`.
     ///
@@ -223,11 +279,14 @@ impl<'a> Decode<'a> {
     pub(crate) fn new(texture: &'a Texture, at: &'a BlockRegion) -> Result<Decode<'a>, Error> {
         let core = &texture.inner.core;
         let pipeline = (core.own).pipeline(core, OwnKernel::AstcDecode(at.decode))?;
-        let area = |[width, height, _]: [u32; 3]| u64::from(width) * u64::from(height);
-        let blocks = area(at.region.size) * u64::from(AstcDecode::BLOCK_BYTES);
+        let [_, block_height] = at.decode.block_extent();
+        let ([across, down, _], [width, height, _]) = (at.region.size, at.placed.size);
+        let band = (BAND_TEXELS / width.saturating_mul(block_height)).clamp(1, down);
+        let area = |width: u32, height: u32| u64::from(width) * u64::from(height);
+        let blocks = area(across, band) * u64::from(AstcDecode::BLOCK_BYTES);
         let texels_at = u64::from(AstcDecodeBlock::BLOCKS_AT) + blocks;
         let texel = u64::from(at.decode.texel_bytes());
-        let len = texels_at + area(at.placed.size) * texel;
+        let len = texels_at + area(width, height.min(band * block_height)) * texel;
         let memory = core.take_memory(MemoryClass::Private, len, Site::Texture)?;
         Ok(Decode {
             texture,
@@ -235,6 +294,7 @@ impl<'a> Decode<'a> {
             pipeline,
             scratch: Arc::new(Block::new(memory, Arc::clone(core))),
             texels_at,
+            band,
         })
     }
 
@@ -249,8 +309,8 @@ impl<'a> Decode<'a> {
         &self.scratch
     }
 
-    /// Records the decode into `command`, after every earlier command's writes to the blocks, its
-    /// texels visible to every later command; `bind` binds the pipeline it is given and pushes the
+    /// Records the decode of `band` into `command`, after every earlier command's writes to the
+    /// blocks and the scratch, its texels visible to every later command; `bind` binds the pipeline it is given and pushes the
     /// bytes. Answers the moves its barriers make that
     /// [`Metrics::home_moves`](crate::Metrics::home_moves) counts.
     ///
@@ -262,6 +322,7 @@ impl<'a> Decode<'a> {
         &self,
         core: &Core,
         command: vk::CommandBuffer,
+        Band { blocks, texels }: &Band,
         bind: impl FnOnce(vk::Pipeline, &[u8]),
     ) -> u64 {
         use vk::AccessFlags2 as Access;
@@ -270,17 +331,10 @@ impl<'a> Decode<'a> {
         let device = &core.device;
         let color = vk::ImageAspectFlags::COLOR;
         let (texture, store) = (&self.texture.inner, &self.at.store.inner);
-        let blocks = Placed {
-            level: 0,
-            layer: self.at.slice,
-            origin: self.at.region.origin,
-            size: self.at.region.size,
-        };
-        let placed = &self.at.placed;
         let (buffer, base) = self.scratch.memory.range(0);
-        let [width, height, _] = placed.size;
-        let texels = self.texels_at as u32;
-        let header = [width, height, texels, 0].map(u32::to_le_bytes).concat();
+        let [width, height, _] = texels.size;
+        let header = [width, height, self.texels_at as u32, 0];
+        let header = header.map(u32::to_le_bytes).concat();
         let address = (self.scratch.memory.info().gpu_address)
             .expect("a Private block of the pool's has an address");
         let region = |offset: u64, placed: &Placed| vk::BufferImageCopy {
@@ -293,10 +347,10 @@ impl<'a> Decode<'a> {
         };
         let (read, write) = (Layout::TRANSFER_SRC_OPTIMAL, Layout::TRANSFER_DST_OPTIMAL);
         let away = [
-            store.away(&blocks, read, Access::TRANSFER_READ),
-            texture.away_into(placed, color),
+            store.away(blocks, read, Access::TRANSFER_READ),
+            texture.away_into(texels, color),
         ];
-        let back = [store.back(&blocks, read), texture.back(placed, write)];
+        let back = [store.back(blocks, read), texture.back(texels, write)];
         let between = |from: (Stage, Access), to: (Stage, Access)| {
             [vk::MemoryBarrier2::default()
                 .src_stage_mask(from.0)
@@ -308,6 +362,10 @@ impl<'a> Decode<'a> {
         let filled = between(
             (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE),
             (compute, Access::SHADER_STORAGE_READ),
+        );
+        let again = between(
+            (Stage::COPY, Access::TRANSFER_READ),
+            (Stage::ALL_TRANSFER, Access::TRANSFER_WRITE),
         );
         let decoded = between(
             (compute, Access::SHADER_STORAGE_WRITE),
@@ -321,7 +379,9 @@ impl<'a> Decode<'a> {
         unsafe {
             device.cmd_pipeline_barrier2(
                 command,
-                &vk::DependencyInfo::default().image_memory_barriers(&away),
+                &vk::DependencyInfo::default()
+                    .memory_barriers(&again)
+                    .image_memory_barriers(&away),
             );
             device.cmd_update_buffer(command, buffer, base, &header);
             device.cmd_copy_image_to_buffer(
@@ -329,7 +389,7 @@ impl<'a> Decode<'a> {
                 from.image,
                 from.copy_layout(read),
                 buffer,
-                &[region(AstcDecodeBlock::BLOCKS_AT.into(), &blocks)],
+                &[region(AstcDecodeBlock::BLOCKS_AT.into(), blocks)],
             );
             device.cmd_pipeline_barrier2(
                 command,
@@ -346,7 +406,7 @@ impl<'a> Decode<'a> {
                 buffer,
                 into.image,
                 into.copy_layout(write),
-                &[region(self.texels_at, placed)],
+                &[region(self.texels_at, texels)],
             );
             device.cmd_pipeline_barrier2(
                 command,

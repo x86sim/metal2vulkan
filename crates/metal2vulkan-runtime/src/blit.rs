@@ -1423,21 +1423,25 @@ impl BlitCommandEncoder {
         let building = self.building();
         building.keep_texture(decode.texture());
         building.keep_block(decode.scratch());
-        let command = building.ordered_command()?;
-        // SAFETY: the command buffer records outside any render pass and keeps the texture, its
-        // blocks (the copy kept them) and the scratch until it retires; the pipeline is the
-        // device's own kernel, of its layout, its push field in the layout's push range.
-        let moves = unsafe {
-            decode.record(&core, command, |pipeline, push| {
-                building.bind_compute(&core, command, (pipeline, Size::Whole, false));
-                if building.push_needed(push) {
-                    (core.device).cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
-                }
-            })
-        };
+        for band in decode.bands() {
+            building.decodes(band.texels())?;
+            let command = building.ordered_command()?;
+            // SAFETY: the command buffer records outside any render pass and keeps the texture, its
+            // blocks (the copy kept them) and the scratch until it retires; the pipeline is the
+            // device's own kernel, of its layout, its push field in the layout's push range.
+            let moves = unsafe {
+                decode.record(&core, command, &band, |pipeline, push| {
+                    building.bind_compute(&core, command, (pipeline, Size::Whole, false));
+                    if building.push_needed(push) {
+                        let layout = core.layout;
+                        (core.device).cmd_push_constants(command, layout, PUSH_STAGES, 0, push);
+                    }
+                })
+            };
+            building.count_by(Metric::BlitBarriers, Decode::BARRIERS);
+            building.count_by(Metric::HomeMoves, moves);
+        }
         building.count(Metric::AstcDecodes);
-        building.count_by(Metric::BlitBarriers, Decode::BARRIERS);
-        building.count_by(Metric::HomeMoves, moves);
         Ok(())
     }
 
