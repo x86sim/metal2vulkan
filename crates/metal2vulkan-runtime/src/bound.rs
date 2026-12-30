@@ -288,8 +288,7 @@ struct Taken {
 
 /// One set of a pool, and the bindings of set 0 its last write left naming a buffer
 /// ([`Held::bind`]), bit `b` for binding `b`: the next write of the set nulls each of them it does
-/// not write. A set of set 3 keeps 0: its bindings are partially bound, so a descriptor its draws
-/// do not read names nothing they use, and its writes leave the others as they are. Only the
+/// not write. A set of set 3 keeps 0: each pass writes all of its bindings. Only the
 /// command buffer that holds the set reads or writes the bindings, and a set passes from one
 /// command buffer to the next under the pools' lock, so a relaxed access sees the last holder's.
 struct Pooled {

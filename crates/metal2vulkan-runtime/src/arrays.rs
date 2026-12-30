@@ -2268,8 +2268,8 @@ pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
 /// Runs `f` with set 3's layout, the input attachments' ([`INPUT_ATTACHMENT_SET`]): binding `c`
 /// the input attachment of colour attachment `c`, for each `c` below `count`
 /// (`floor::Capabilities::in_place_colors`), at the
-/// fragment stage, partially bound, so a pass writes those of its colours that are their own
-/// inputs alone (`crate::render_pass`). Input attachments are not updated after bind: a pass
+/// fragment stage, partially bound: a pass writes them all, those of colours that are not their own
+/// inputs with a view no draw reads (`crate::render_pass`). Input attachments are not updated after bind: a pass
 /// writes its set before its first draw that reads it, and its command buffer keeps the set until
 /// it retires (`crate::bound`).
 pub(crate) fn with_inputs_layout<R>(

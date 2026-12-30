@@ -293,16 +293,20 @@ fn a_function_that_only_stores_a_pointer_is_pushed_no_zero_range() {
     }
 }
 
-/// The carries of serialized module `words` (`psb::add_slot_offset`'s `OpIAddCarry`) made outside
-/// a function's first block, and each low word the module's carries add to, with whether a
-/// function's first block makes it.
-fn carries(words: &[u32]) -> (usize, Vec<(u32, bool)>) {
+/// The address adds of serialized module `words` (`psb::add_slot_offset`'s `OpIAdd` to a base
+/// bitcast from its two words) made outside a function's first block, and each low word they add
+/// to, with whether a function's first block makes it.
+fn address_adds(words: &[u32]) -> (usize, Vec<(u32, bool)>) {
     const FUNCTION: u32 = crate::spv::Op::Function as u32;
     const COMPOSITE_EXTRACT: u32 = crate::spv::Op::CompositeExtract as u32;
-    const IADD_CARRY: u32 = crate::spv::Op::IAddCarry as u32;
+    const COMPOSITE_CONSTRUCT: u32 = crate::spv::Op::CompositeConstruct as u32;
+    const BITCAST: u32 = crate::spv::Op::Bitcast as u32;
+    const IADD: u32 = crate::spv::Op::IAdd as u32;
     const LABEL: u32 = crate::spv::Op::Label as u32;
     let mut labels = 0;
     let (mut first, mut lows, mut elsewhere) = (BTreeSet::new(), BTreeSet::new(), 0);
+    // The low word of each pair, then of each base bitcast from a pair.
+    let (mut pairs, mut bases) = (BTreeMap::new(), BTreeMap::new());
     for (op, i) in insts(words) {
         match op {
             FUNCTION => labels = 0,
@@ -310,9 +314,19 @@ fn carries(words: &[u32]) -> (usize, Vec<(u32, bool)>) {
             COMPOSITE_EXTRACT if labels == 1 => {
                 first.insert(i[2]);
             }
-            IADD_CARRY => {
-                elsewhere += usize::from(labels > 1);
-                lows.insert(i[3]);
+            COMPOSITE_CONSTRUCT if i.len() == 5 => {
+                pairs.insert(i[2], i[3]);
+            }
+            BITCAST => {
+                if let Some(&low) = pairs.get(&i[3]) {
+                    bases.insert(i[2], low);
+                }
+            }
+            IADD => {
+                if let Some(&low) = bases.get(&i[3]).or(bases.get(&i[4])) {
+                    elsewhere += usize::from(labels > 1);
+                    lows.insert(low);
+                }
             }
             _ => {}
         }
@@ -323,12 +337,12 @@ fn carries(words: &[u32]) -> (usize, Vec<(u32, bool)>) {
     (elsewhere, lows)
 }
 
-/// A direct access adds its offset to its slot's base and the carry to the high word, and no more
+/// A direct access adds its offset to its slot's base in one 64-bit add, and no more
 /// (`lower::access::pointer::direct_base`): on every committed profile under the identity domains,
-/// `carries`' four accesses, in two blocks past the first, each add one carry, and every carry adds
-/// to one of the two slots' low words, each made once, in its function's first block.
+/// `carries`' four accesses, in two blocks past the first, each make one address add, and every one
+/// adds to one of the two slots' bases, whose words are made once, in its function's first block.
 #[test]
-fn an_access_adds_its_carry_to_a_slot_base_made_once_in_the_first_block() {
+fn an_access_adds_its_offset_to_a_slot_base_made_once_in_the_first_block() {
     let bc = llvm_assemble_text(&carries_kernel());
     let profiles = identity_profiles();
     assert!(!profiles.is_empty());
@@ -341,11 +355,11 @@ fn an_access_adds_its_carry_to_a_slot_base_made_once_in_the_first_block() {
             made, 4,
             "{stem}: the device-address accesses {loads:?} {writes:?}"
         );
-        let (elsewhere, lows) = carries(&a.module.words);
-        assert_eq!(elsewhere, made, "{stem}: carries past the first block");
+        let (elsewhere, lows) = address_adds(&a.module.words);
+        assert_eq!(elsewhere, made, "{stem}: address adds past the first block");
         assert!(
             lows.len() <= 2 && lows.iter().all(|&(_, first)| first),
-            "{stem}: the low words the carries add to, and whether the first block makes each: \
+            "{stem}: the low words the address adds use, and whether the first block makes each: \
              {lows:?}"
         );
     }
