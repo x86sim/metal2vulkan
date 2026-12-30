@@ -41,6 +41,11 @@
 //! a structure's bytes walked past the array's end (`memory::provenance::Indices`), so an index over
 //! one names every word. An alloca of more than [`MOST_WORDS`] words is judged as one.
 //!
+//! A write in a divergent block, of a uniform value at a uniform address, leaves its words as they
+//! were in the invocations that do not make it. It divides none that reads them where it is the one
+//! write of each word read, at a constant offset, and dominates the read: whoever reads made the
+//! write, and the read is the value written as a use of that value there would be.
+//!
 //! **Lanes.** A vector of at most [`LANES`] lanes is tracked lane by lane: a lane-wise operation
 //! (an arithmetic operation, comparison, cast, `select`, `freeze` or negation whose operands and
 //! result have its lane count, a scalar operand standing for every lane) is divergent in a lane
@@ -277,6 +282,9 @@ struct Access {
     first: u32,
     last: u32,
     writes: bool,
+    /// Of a write: its offset is a constant. Of a read: each word it may read has one write, which
+    /// is such a one and dominates it.
+    settled: bool,
 }
 
 /// The allocas whose address only steps, loads, stores and copies take, none volatile or atomic but
@@ -291,6 +299,8 @@ struct HeldMemory {
     by_alloca: Vec<u32>,
     /// By word of the held allocas: invocations may hold different bytes there.
     divergent: Vec<bool>,
+    /// By word: some invocations alone may have made a write of it.
+    partial: Vec<bool>,
 }
 
 impl HeldMemory {
@@ -305,7 +315,52 @@ impl HeldMemory {
         let taken = usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(0);
         let found = held.find(e, body, users, &layouts, m);
         m.release(taken);
-        found.map(|()| held)
+        found.and_then(|()| held.settle(e, body, m)).map(|()| held)
+    }
+
+    /// Says of each read whether it is settled ([`Access::settled`]).
+    fn settle(&mut self, e: &Entry, body: &Body, m: &mut Meter) -> Result<(), Error> {
+        const NONE: u32 = u32::MAX;
+        const SEVERAL: u32 = u32::MAX - 1;
+        let (mut writer, mut place) = (Vec::new(), Vec::new());
+        m.reserve_exact(&mut writer, self.divergent.len())?;
+        writer.resize(self.divergent.len(), NONE);
+        m.reserve_exact(&mut place, body.insts.len())?;
+        place.resize(body.insts.len(), (BlockId::new(0), 0u32));
+        for (b, block) in body.blocks.iter() {
+            for (k, id) in (0u32..).zip(block.inst_ids()) {
+                m.tick(1)?;
+                if let Some(p) = place.get_mut(id.index()) {
+                    *p = (b, k);
+                }
+            }
+        }
+        for (k, a) in (0u32..).zip(&self.accesses).filter(|(_, a)| a.writes) {
+            m.tick(a.last.saturating_sub(a.first))?;
+            for w in writer.get_mut(self.words(a)).into_iter().flatten() {
+                *w = if *w == NONE { k } else { SEVERAL };
+            }
+        }
+        for k in 0..self.accesses.len() {
+            let Some(read) = self.accesses.get(k).copied().filter(|a| !a.writes) else {
+                continue;
+            };
+            m.tick(read.last.saturating_sub(read.first))?;
+            let before = |w: &u32| {
+                let write = self.accesses.get(*w as usize).filter(|w| w.settled);
+                let places = write.and_then(|w| place.get(w.at.index()).zip(place.get(read.at.index())));
+                places.is_some_and(|((wb, wk), (rb, rk))| match wb == rb {
+                    true => wk < rk,
+                    false => e.dom.dominates(*wb, *rb),
+                })
+            };
+            let settled = writer.get(self.words(&read)).is_some_and(|w| w.iter().all(before));
+            if let Some(a) = self.accesses.get_mut(k) {
+                a.settled = settled;
+            }
+        }
+        m.release(crate::budget::vec_bytes(&writer) + crate::budget::vec_bytes(&place));
+        Ok(())
     }
 
     fn find(
@@ -349,6 +404,7 @@ impl HeldMemory {
                     first,
                     last,
                     writes,
+                    settled: writes && range.is_some() && offsets.is_some_and(|(_, past)| past == 0),
                 }
             };
             steps.clear();
@@ -432,6 +488,8 @@ impl HeldMemory {
             self.allocas.push((at, start));
             m.grow(&mut self.divergent, words as usize)?;
             self.divergent.resize(self.divergent.len() + words as usize, false);
+            m.grow(&mut self.partial, words as usize)?;
+            self.partial.resize(self.partial.len() + words as usize, false);
         }
         m.release(crate::budget::vec_bytes(&steps));
         self.accesses.sort_unstable_by_key(|a| (a.at, a.writes, a.first));
@@ -449,6 +507,7 @@ impl HeldMemory {
             + vec_bytes(&self.accesses)
             + vec_bytes(&self.by_alloca)
             + vec_bytes(&self.divergent)
+            + vec_bytes(&self.partial)
     }
 
     fn holds(&self, alloca: InstId) -> bool {
@@ -469,16 +528,16 @@ impl HeldMemory {
     /// Whether every word instruction `at` may read of held memory is the same in every invocation.
     fn reads_uniform(&self, at: InstId) -> bool {
         self.made(at, false).all(|a| {
-            let words = self.divergent.get(self.words(a));
-            words.is_some_and(|words| !words.contains(&true))
+            let none = |of: &[bool]| of.get(self.words(a)).is_some_and(|w| !w.contains(&true));
+            none(&self.divergent) && (a.settled || none(&self.partial))
         })
     }
 
-    /// Marks the words `at` may write divergent, and pushes the reads of the allocas it marked new
-    /// words of.
+    /// Marks the words `at` may write divergent, or, where only some invocations make the write
+    /// (`partial`), so, and pushes the reads of the words it marked.
     fn write_divergent(
         &mut self,
-        at: InstId,
+        (at, partial): (InstId, bool),
         work: &mut Vec<Item>,
         m: &mut Meter,
     ) -> Result<(), Error> {
@@ -486,7 +545,11 @@ impl HeldMemory {
         while let Some(&a) = self.accesses.get(k).filter(|a| a.at == at) {
             k += 1;
             let words = self.words(&a);
-            let Some(words) = self.divergent.get_mut(words) else {
+            let marks = match partial {
+                true => &mut self.partial,
+                false => &mut self.divergent,
+            };
+            let Some(words) = marks.get_mut(words) else {
                 continue;
             };
             if !words.contains(&false) {
@@ -734,6 +797,24 @@ impl State<'_> {
         self.memory.made(i, true).next().is_some()
     }
 
+    /// Whether write `i` of held memory puts a uniform value at a uniform address.
+    fn writes_uniform(&self, i: InstId) -> bool {
+        let Some(inst) = self.body.insts.get(i) else {
+            return false;
+        };
+        let copied = match &inst.kind {
+            InstKind::Call(call) => match &call.callee {
+                Callee::Llvm {
+                    op: LlvmIntrinsic::Memcpy { .. },
+                    ..
+                } => call.args.get(1).copied(),
+                _ => None,
+            },
+            _ => None,
+        };
+        !self.any_operand(&inst.kind) && copied.is_none_or(|src| self.uniform_memory(i, src))
+    }
+
     /// Whether what instruction `i` reads at `ptr`, a uniform address, is the same in every
     /// invocation.
     fn uniform_memory(&self, i: InstId, ptr: Value) -> bool {
@@ -775,27 +856,6 @@ impl State<'_> {
         };
         if let InstKind::Alloca { .. } = &inst.kind {
             return match self.memory.holds(i) {
-                true => 0,
-                false => ALL,
-            };
-        }
-        // A write of held memory: what it writes, where, and whether every invocation makes it.
-        if self.writes_held(i) {
-            let block = self.home.get(i.index()).copied().unwrap_or(u32::MAX);
-            let copied = match &inst.kind {
-                InstKind::Call(call) => match &call.callee {
-                    Callee::Llvm {
-                        op: LlvmIntrinsic::Memcpy { .. },
-                        ..
-                    } => call.args.get(1).copied(),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let uniform = !self.any_operand(&inst.kind)
-                && !self.block_divergent(BlockId::new(block))
-                && copied.is_none_or(|src| self.uniform_memory(i, src));
-            return match uniform {
                 true => 0,
                 false => ALL,
             };
@@ -1127,6 +1187,15 @@ impl<'a> State<'a> {
                     let Some(inst) = body.insts.get(i) else {
                         continue;
                     };
+                    if self.writes_held(i) {
+                        let home = self.home.get(i.index()).copied().unwrap_or(u32::MAX);
+                        if !self.writes_uniform(i) {
+                            self.memory.write_divergent((i, false), &mut self.work, m)?;
+                        } else if self.block_divergent(BlockId::new(home)) {
+                            self.memory.write_divergent((i, true), &mut self.work, m)?;
+                        }
+                        continue;
+                    }
                     let branch =
                         matches!(inst.kind, InstKind::CondBr { .. } | InstKind::Switch { .. });
                     // A value's divergent lanes only grow: a scalar's once, a vector's at most
@@ -1148,9 +1217,6 @@ impl<'a> State<'a> {
                     }
                     let users = self.users.get(i);
                     self.work.extend(users.iter().copied().map(Item::Inst));
-                    if self.writes_held(i) {
-                        self.memory.write_divergent(i, &mut self.work, m)?;
-                    }
                 }
                 Item::Block(b) => {
                     // Its branch is divergent wherever it leads, its successors' phis are

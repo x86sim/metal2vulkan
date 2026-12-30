@@ -270,10 +270,14 @@ fn thread_memory_holds_what_is_written() {
         Read,
         Escapes,
         Beside,
+        Built,
+        BuiltTwice,
     }
     for case in [
         Case::Uniform,
         Case::Beside,
+        Case::Built,
+        Case::BuiltTwice,
         Case::Value,
         Case::Index,
         Case::Block,
@@ -308,12 +312,41 @@ fn thread_memory_holds_what_is_written() {
             };
             let (tid, group) = (fb.arg(TID), fb.arg(GROUP));
             let first = step(fb, group);
+            // A table built and read where only some threads go: each that reads it built it, unless
+            // another write may have come between for some of them.
+            if let Case::Built | Case::BuiltTwice = case {
+                let (some, more, rest) = (fb.block(), fb.block(), fb.block());
+                let c = icmp(fb, t, IntPredicate::Eq, tid, one);
+                fb.cond_br(c, some, rest);
+                fb.switch_to(some);
+                let zero = fb.module().const_int(t.i32, 0);
+                for at in [zero, one] {
+                    let p = step(fb, at);
+                    store(fb, group, p);
+                }
+                let c = icmp(fb, t, IntPredicate::Ult, tid, four);
+                let read = fb.block();
+                fb.cond_br(c, more, read);
+                fb.switch_to(more);
+                if case == Case::BuiltTwice {
+                    let p = step(fb, one);
+                    store(fb, four, p);
+                }
+                fb.br(read);
+                fb.switch_to(read);
+                let at = step(fb, one);
+                let held = load(fb, t.i32, at);
+                fb.br(rest);
+                fb.switch_to(rest);
+                fb.ret(None);
+                return held;
+            }
             store(fb, group, first);
             // The read stands before the other write, which a loop could bring round.
             let at = step(fb, if case == Case::Read { tid } else { one });
             let held = load(fb, t.i32, at);
             match case {
-                Case::Uniform | Case::Read => {}
+                Case::Uniform | Case::Read | Case::Built | Case::BuiltTwice => {}
                 // A divergent value beside what is read, at an offset known here.
                 Case::Beside => {
                     let two = fb.module().const_int(t.i32, 2);
@@ -343,7 +376,7 @@ fn thread_memory_holds_what_is_written() {
             .and_then(|f| f.body.as_ref())
             .expect("body");
         let u = Uniformity::of(&e, body, &mut meter()).expect("uniformity");
-        let uniform = matches!(case, Case::Uniform | Case::Beside);
+        let uniform = matches!(case, Case::Uniform | Case::Beside | Case::Built);
         assert_eq!(u.is_uniform_value(&e, held), uniform, "{case:?}");
     }
 }
