@@ -1139,6 +1139,8 @@ pub(crate) struct Staged {
     /// not at all.
     pub(crate) ahead: Option<vk::CommandBufferSubmitInfo<'static>>,
     pub(crate) signals: Vec<vk::SemaphoreSubmitInfo<'static>>,
+    /// It starts another `vkQueueSubmit2` (`Segment::apart`).
+    pub(crate) apart: bool,
     pub(crate) segment: Option<(u64, usize)>,
     pub(crate) counted: Vec<(Arc<EventInner>, u64)>,
     pub(crate) moves: Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -1187,6 +1189,8 @@ pub(crate) struct Info<'a> {
     pub(crate) waits: &'a [vk::SemaphoreSubmitInfo<'static>],
     pub(crate) commands: Vec<vk::CommandBufferSubmitInfo<'static>>,
     pub(crate) signals: &'a [vk::SemaphoreSubmitInfo<'static>],
+    /// It goes in a `vkQueueSubmit2` after that of the info before it (`Segment::apart`).
+    pub(crate) apart: bool,
 }
 
 impl Info<'_> {
@@ -1202,14 +1206,14 @@ impl Info<'_> {
 /// The submit infos of a submission's segments, in order: a segment that waits on nothing joins
 /// the info before it where that one signals nothing, so only a signal, or a wait (a sparse
 /// bind's, or an `acquire_drawable` binary semaphore wait), starts a
-/// new one. The GPU runs the command buffers of one info in order, as it runs
+/// new one, or a segment put apart. The GPU runs the command buffers of one info in order, as it runs
 /// those of consecutive infos, and a driver may pay for each info: the UHD 630's paid about 160 us
 /// apiece, measured with a probe build of the runtime.
 pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
     let mut infos: Vec<Info<'_>> = Vec::with_capacity(1);
     for staged in segments {
         match infos.last_mut() {
-            Some(last) if staged.waits.is_empty() && last.signals.is_empty() => {
+            Some(last) if staged.waits.is_empty() && last.signals.is_empty() && !staged.apart => {
                 last.commands.extend(staged.commands());
                 last.signals = &staged.signals;
             }
@@ -1217,6 +1221,7 @@ pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
                 waits: &staged.waits,
                 commands: staged.commands().collect(),
                 signals: &staged.signals,
+                apart: staged.apart,
             }),
         }
     }
@@ -4266,6 +4271,7 @@ pub(crate) fn stage(
         command: segment.command.map(info),
         before: segment.before.iter().copied().map(info).collect(),
         ahead: segment.ahead.map(info),
+        apart: segment.apart,
         segment: Some(at),
         ..Staged::default()
     };
@@ -5446,7 +5452,14 @@ pub(crate) unsafe fn queue_submit2(
     if core.has_bug(DriverBug::WrongPages) {
         return core.turns.submit(core, infos, go);
     }
-    go(&infos.iter().map(Info::submit).collect::<Vec<_>>())
+    for (index, call) in infos.chunk_by(|_, next| !next.apart).enumerate() {
+        go(&call.iter().map(Info::submit).collect::<Vec<_>>()).map_err(|result| match index {
+            0 => result,
+            // What the calls before it took cannot be submitted again.
+            _ => vk::Result::ERROR_DEVICE_LOST,
+        })?;
+    }
+    Ok(())
 }
 
 /// The progress value that completes after a command buffer of `infos`: the last one signalled,

@@ -515,3 +515,42 @@ fn a_mask_of_some_codes_of_a_word_is_refused_on_every_device() {
     }
     assert!(refused >= stems.len() * formats.len() * masks.len() * 2);
 }
+
+/// A function that reads `[[sample_mask]]` in a multisampled pass whose blend it computes itself,
+/// which runs it once per sample: each invocation has its own sample's bit of the mask alone. It
+/// is made where the mask only reaches its own mask output, bit by bit (`coverage & 5`), and
+/// refused where the mask is also a color.
+#[test]
+fn a_blend_of_the_function_reads_the_mask_bit_by_bit() {
+    let text = std::fs::read_to_string(crate::pipeline::testing::engine_dir().join("stage_io.ll"))
+        .expect("fixture");
+    let colored = "<4 x i32> %15, i32 %5, i64 1";
+    assert_eq!(text.matches(colored).count(), 1);
+    let bitwise = text.replace(colored, "<4 x i32> %15, i32 3, i64 1");
+    let refused = Error::Unsupported(Unsupported::not_representable(
+        Feature::PixelCoverageAtSampleRate,
+    ));
+    for (text, want) in [(bitwise, Ok(())), (text, Err(refused))] {
+        let library =
+            Library::from_air(&metal2vulkan_devtools::llvm_assemble_text(&text)).expect("library");
+        let function = |name: &str| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("function"),
+            ))
+        };
+        for stem in ["nvidia-rtx50-linux", "lavapipe"] {
+            let mut d = RenderPipelineDescriptor::new(function("stage_io_vertex"));
+            d.fragment = Some(function("stage_io_fragment"));
+            d.vertex_descriptor = Some(crate::tests::engine_unattached_colors::vertex_descriptor());
+            let (one, over) = (BlendFactor::One, BlendFactor::OneMinusSourceAlpha);
+            d.color_attachments[0] = Some(attachment(
+                PixelFormat::BGR10XRSRGB,
+                Some([one, over, one, over]),
+                ColorWriteMask::ALL,
+            ));
+            d.raster_sample_count = 4;
+            let made = device(stem).compile_render_pipeline(&d, &Budget::standard());
+            assert_eq!(made.map(|_| ()), want, "{stem}");
+        }
+    }
+}
