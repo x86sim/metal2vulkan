@@ -256,6 +256,89 @@ fn a_quad_shares_its_primitives_inputs() {
     }
 }
 
+/// What a function's own thread memory holds at a uniform address is uniform where every write of it
+/// puts a uniform value at a uniform address in a uniform block, and divergent, wherever it is read,
+/// after one that does not, or where something else takes its address.
+#[test]
+fn thread_memory_holds_what_is_written() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Uniform,
+        Value,
+        Index,
+        Block,
+        Read,
+        Escapes,
+    }
+    for case in [
+        Case::Uniform,
+        Case::Value,
+        Case::Index,
+        Case::Block,
+        Case::Read,
+        Case::Escapes,
+    ] {
+        let (e, held) = kernel(|fb, t| {
+            let (thread, void) = (fb.module().ptr(AddrSpace::Thread), fb.module().void());
+            let one = fb.module().const_int(t.i32, 1);
+            let four = fb.module().const_int(t.i32, 4);
+            let memory = fb.push(
+                thread,
+                InstKind::Alloca {
+                    ty: t.i32,
+                    count: four,
+                    align: Some(Align::from_bytes(4)),
+                },
+            );
+            let step = |fb: &mut FunctionBuilder<'_>, at: Value| {
+                fb.push(
+                    thread,
+                    InstKind::Gep {
+                        src_ty: t.i32,
+                        base: memory,
+                        indices: Box::new([at]),
+                        inbounds: true,
+                    },
+                )
+            };
+            let store = |fb: &mut FunctionBuilder<'_>, val: Value, ptr: Value| {
+                fb.push(void, InstKind::store(val, ptr, Align::from_bytes(4)));
+            };
+            let (tid, group) = (fb.arg(TID), fb.arg(GROUP));
+            let first = step(fb, group);
+            store(fb, group, first);
+            // The read stands before the other write, which a loop could bring round.
+            let at = step(fb, if case == Case::Read { tid } else { one });
+            let held = load(fb, t.i32, at);
+            match case {
+                Case::Uniform | Case::Read => {}
+                Case::Value => store(fb, tid, first),
+                Case::Index => {
+                    let p = step(fb, tid);
+                    store(fb, group, p);
+                }
+                Case::Block => {
+                    let (some, rest) = (fb.block(), fb.block());
+                    let c = icmp(fb, t, IntPredicate::Eq, tid, one);
+                    fb.cond_br(c, some, rest);
+                    fb.switch_to(some);
+                    store(fb, group, first);
+                    fb.br(rest);
+                    fb.switch_to(rest);
+                }
+                Case::Escapes => store(fb, memory, fb.arg(DEVICE)),
+            }
+            fb.ret(None);
+            held
+        });
+        let body = (e.module.func(e.func))
+            .and_then(|f| f.body.as_ref())
+            .expect("body");
+        let u = Uniformity::of(&e, body, &mut meter()).expect("uniformity");
+        assert_eq!(u.is_uniform_value(&e, held), case == Case::Uniform, "{case:?}");
+    }
+}
+
 /// An `undef` operand may read a different value in each invocation.
 #[test]
 fn undef_is_divergent() {
