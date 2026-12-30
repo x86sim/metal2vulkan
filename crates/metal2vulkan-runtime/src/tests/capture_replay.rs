@@ -97,7 +97,7 @@ fn an_identity_names_the_part_that_differs() {
 /// a capture, and what a replay makes from them that the fields do not say. A change of any of it
 /// is another version: add a line, and never edit one a build was released with.
 #[cfg(unix)]
-const MEANT: [(u32, &str); 4] = [
+const MEANT: [(u32, &str); 6] = [
     (
     1,
     "BlockCaptureInfo { class: Private, alloc_len: 1, offset: 2, len: 3, gpu_address: 4, \
@@ -140,6 +140,30 @@ const MEANT: [(u32, &str); 4] = [
      1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], draws at 0x2c, 0x40 typed at [90, 94, 120, 98, 124], \
      patches at 0x10, 0x18, 0x20 scaled at 0x28, strides at 0x8 before 0x10 of 0x58, zeros 0x10000 less 0x80000000; dispatches [3, 1, 0, 80, b, 0, b, 0], slots at 0x0, counts at 0x8, \
      0x18, regions at 0x28, 0x48, 0x68; table [1, 3], entries from 0x8 by 0x4, null 0; \
+     states at 0x128, of dispatches at 0x14, 0x24, of meshes [3, 0, 1, 98, 10101, 0, b, 0] at 0x200",
+    ),
+    // A command of a buffer of dispatches holds its threadgroup memory lengths.
+    (
+    5,
+    "BlockCaptureInfo { class: Private, alloc_len: 1, offset: 2, len: 3, gpu_address: 4, \
+     opaque_buffer_address: 5, opaque_memory_address: 6, imported: true }; unit 0x1000000, granule \
+     0x10000; pool buffer 0x201ff flags 0x10, memory flags 0x6; import buffer 0x201ff flags 0x11; \
+     types 0 and 2, 1 and 3; commands [3, 1, 1, 50, a, 0, b, 0] 0x20, command [c, 0, c, 0, a, 0, 0, \
+     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], draws at 0x2c, 0x40 typed at [90, 94, 120, 98, 124], \
+     patches at 0x10, 0x18, 0x20 scaled at 0x28, strides at 0x8 before 0x10 of 0x58, zeros 0x10000 less 0x80000000; dispatches [3, 1, 2, 88, b, 0, b, 0], slots at 0x0, counts at 0x8, \
+     0x18, regions at 0x28, 0x48, 0x68, lengths from 0x80; table [1, 3], entries from 0x8 by 0x4, null 0; \
+     states at 0x128, of dispatches at 0x14, 0x24, of meshes [3, 0, 1, 98, 10101, 0, b, 0] at 0x200",
+    ),
+    // A patch command holds its count of control points in the word of its factor scale.
+    (
+    6,
+    "BlockCaptureInfo { class: Private, alloc_len: 1, offset: 2, len: 3, gpu_address: 4, \
+     opaque_buffer_address: 5, opaque_memory_address: 6, imported: true }; unit 0x1000000, granule \
+     0x10000; pool buffer 0x201ff flags 0x10, memory flags 0x6; import buffer 0x201ff flags 0x11; \
+     types 0 and 2, 1 and 3; commands [3, 1, 1, 50, a, 0, b, 0] 0x20, command [c, 0, c, 0, a, 0, 0, \
+     1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], draws at 0x2c, 0x40 typed at [90, 94, 120, 98, 124], \
+     patches at 0x10, 0x18, 0x20 scaled at 0x28 with 5 points as 3f800005, strides at 0x8 before 0x10 of 0x58, zeros 0x10000 less 0x80000000; dispatches [3, 1, 2, 88, b, 0, b, 0], slots at 0x0, counts at 0x8, \
+     0x18, regions at 0x28, 0x48, 0x68, lengths from 0x80; table [1, 3], entries from 0x8 by 0x4, null 0; \
      states at 0x128, of dispatches at 0x14, 0x24, of meshes [3, 0, 1, 98, 10101, 0, b, 0] at 0x200",
     ),
 ];
@@ -185,6 +209,7 @@ fn a_capture_s_version_moves_with_what_it_means() {
     let commands = IndirectDrawLayout::new(1, 1).expect("a layout");
     let strided = commands.with_strides(true);
     let dispatches = IndirectDispatchLayout::new(1).expect("a layout");
+    let dispatches = dispatches.with_lengths(2);
     let meshes = IndirectMeshLayout::new([1; 3]).expect("a layout");
     let typed: Vec<u64> = (PrimitiveType::ALL.iter())
         .map(|&of| commands.draws(3, 1, of))
@@ -192,9 +217,9 @@ fn a_capture_s_version_moves_with_what_it_means() {
     let entry = function_table_entry_offset;
     let written = format!(
         "commands {} {:#x}, command {}, draws at {:#x}, {:#x} typed at {typed:x?}, patches at {:#x}, \
-         {:#x}, {:#x} scaled at {:#x}, strides at {:#x} before {:#x} of {:#x}, zeros {:#x} less \
+         {:#x}, {:#x} scaled at {:#x} with 5 points as {:x}, strides at {:#x} before {:#x} of {:#x}, zeros {:#x} less \
          {:#x}; dispatches {}, slots at {:#x}, counts at {:#x}, {:#x}, regions at {:#x}, {:#x}, \
-         {:#x}; table {:x?}, entries from {:#x} by {:#x}, null {:x}; states at {:#x}, of dispatches \
+         {:#x}, lengths from {:#x}; table {:x?}, entries from {:#x} by {:#x}, null {:x}; states at {:#x}, of dispatches \
          at {:#x}, {:#x}, of meshes {} at {:#x}",
         words(&commands.header(3, 0xa, 0xb)),
         commands.command(0),
@@ -205,6 +230,7 @@ fn a_capture_s_version_moves_with_what_it_means() {
         commands.patch_indices(),
         commands.control_point_indices(),
         commands.factor_scale(),
+        IndirectDrawLayout::patch_word(1.0, 5),
         strided.vertex_stride(0),
         strided.fragment_slot(0),
         strided.stride(),
@@ -217,6 +243,7 @@ fn a_capture_s_version_moves_with_what_it_means() {
         dispatches.region(true),
         dispatches.region(false),
         dispatches.stage_in_region(),
+        dispatches.length(0),
         function_table_header(3),
         entry(0),
         entry(1) - entry(0),
@@ -272,10 +299,11 @@ pub(crate) mod on_device {
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::tests::import::on_device::HostImport;
     use crate::tests::skips::skipped;
+    use crate::tests::unit_waits::Told;
     use crate::{
-        BlockCaptureInfo, Buffer, BufferLayout, Device, DeviceOptions, Error, Gauges, IndexClass,
-        Limit, MemoryClass, PhysicalDevice, PixelFormat, Refusal, ReplayDiffers, ReplayGap,
-        TextureDescriptor, TexturePlace, TextureType, Unreplayable,
+        BlockCaptureInfo, BlockMappings, Buffer, BufferLayout, Device, DeviceOptions, Error,
+        Gauges, IndexClass, Limit, MakeCause, MemoryClass, PhysicalDevice, PixelFormat, Refusal,
+        ReplayDiffers, ReplayGap, TextureDescriptor, TexturePlace, TextureType, Unreplayable,
     };
     use std::process::{Command, ExitStatus};
     use std::sync::{Arc, Barrier};
@@ -872,6 +900,7 @@ pub(crate) mod on_device {
                 | RangeKind::Sparse
                 | RangeKind::TexelSwizzles
                 | RangeKind::HandleLevels
+                | RangeKind::HandleWords
                 | RangeKind::Preprocess => {
                     panic!("{name}: memory a replay could meet and not give up: {span:?}")
                 }
@@ -1020,7 +1049,12 @@ pub(crate) mod on_device {
                 skipped(name, "no capture and replay");
                 continue;
             };
-            let device = Device::new(physical, DeviceOptions::default())
+            let told = Arc::new(Told::default());
+            let options = DeviceOptions {
+                block_mappings: Some(Arc::clone(&told) as Arc<dyn BlockMappings>),
+                ..DeviceOptions::default()
+            };
+            let device = Device::new(physical, options)
                 .unwrap_or_else(|error| panic!("{name}: the later device: {error}"));
             device.core().pool.await_internals();
             let end = capture.gpu_address + capture.alloc_len;
@@ -1031,6 +1065,14 @@ pub(crate) mod on_device {
             let block = (device.take_block_replayed(capture, &identity))
                 .unwrap_or_else(|error| panic!("{name}: the replay of {capture:?}: {error}"));
             assert_eq!(block.gpu_address, Some(capture.gpu_address), "{name}");
+            let cause = (told.all().iter())
+                .find(|made| made.id == block.allocation)
+                .map(|made| made.make_cause);
+            assert_eq!(
+                cause,
+                Some(MakeCause::Replay),
+                "{name}: what asked for the allocation, as the consumer's map is told"
+            );
             println!(
                 "capture_replay: {name}: a block taken before the block-maker thread's first work \
                  taken again at {:#x}; the later device's ring lay there: {met}",

@@ -383,11 +383,15 @@ const ROWS: &[Row] = rows! {
     // driver allocates it uncompressed, and the open kernel module (580.196.07, 615.71.09 and
     // 620.85.02, src/nvidia/src/kernel/mem_mgr/virtual_mem.c) maps memory allocated so uncompressed
     // whatever the mapping asks. On the RTX 2080 the same memory with the capture-replay flag reads
-    // every picture right in it. No property of Vulkan's tells an affected card, so the row covers
-    // every card of the driver from 580, the oldest branch a report of such compression names (the
-    // row above), and is open at the end. There the blocks taken for buffers alone are of that type
-    // where it is on the Private type's heap (`floor::uncompressed`): on the RTX 5080 Laptop GPU
-    // its fills, copies, kernels and vertex reads took the same time within 2.1 % over 128 MiB.
+    // every picture right in it. Allocated as exportable too, with nothing exported or imported,
+    // the memory with that flag reads a gradient and one colour of 4032x3024 texels right there,
+    // where without it pictures of that size and down to 256x256 read wrong; but fills of 46 MiB of
+    // that card's ordinary memory take 0.53 ms as exportable against 0.49, so it is no form for
+    // every card. No property of Vulkan's tells an affected card, so the row covers every card of
+    // the driver from 580, the oldest branch a report of such compression names (the row above),
+    // and is open at the end. There the blocks taken for buffers alone are of that type where it is
+    // on the Private type's heap (`floor::uncompressed`): on the RTX 5080 Laptop GPU its fills,
+    // copies, kernels and vertex reads took the same time within 2.1 % over 128 MiB.
     DriverBug {
         bug: DriverBug::AliasCompression,
         driver: vk::DriverId::NVIDIA_PROPRIETARY,
@@ -476,6 +480,107 @@ const ROWS: &[Row] = rows! {
         repro: "crates/metal2vulkan-devtools/examples/integer_bounds_repro/main.rs",
         report: "https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16740",
         dies: "each_row_applies_to_its_own_driver_alone",
+    },
+    // RADV: a storage buffer and a linear image over one memory, both only read. Where one draw
+    // reads words of the buffer and another fetches texels of the image from the same cache line,
+    // with no barrier from shader reads to shader reads between them, 8-byte parts of the line come
+    // out exchanged, in the words or in the texels. Vulkan asks for no dependency between two reads,
+    // and a buffer and a linear image in the general layout "interpret the contents of the memory in
+    // consistent ways" (vkspec 1.4.366, Memory Aliasing). Of the repro's 2,560 pairs each at Mesa
+    // 26.3.2, a Radeon RX 550 got 2,409 to 2,523 wrong where fragments read both, texels first, and
+    // up to 320 where vertices read the texels; a Radeon 780M 106 to 147 of those of vertices, in
+    // either order, and as many with the rendering ended between the draws; an RX 7900 XTX up to 36
+    // of those. None was wrong with the barrier, nor on lavapipe. That a cache holds the line in the
+    // order of the one that fetched it is inferred; no line of the driver's source was found that
+    // says so, and no other card was run. No fixed driver is known, so the range is open. There a
+    // draw that reads such bytes the other way first takes the barrier (`crate::beside`).
+    DriverBug {
+        bug: DriverBug::WordsBesideTexels,
+        driver: vk::DriverId::MESA_RADV,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/words_beside_texels_repro/main.rs",
+    },
+    // Mesa's Intel driver (ANV): a chip before Xe2 has no 64-bit atomic of a typed surface, so the
+    // driver turns each into one of plain memory at an address the shader computes
+    // (`brw_nir_lower_texel_address`): from the image's address, its pitches, the texel's place and
+    // the view's first layer. The view's level is not among them, so an update through a view of a
+    // later level reaches the first level's texel at the same place, and the later level keeps what it
+    // held. Measured on an Iris Xe of RPL-P at 26.2.6 by the repro: a view of level 0 of a later layer
+    // is right, each view of level 1 wrong; reads and writes that are no atomic keep the level. By the
+    // source 26.3.3 does the same. No other form of the update reaches the texel: an image atomic names
+    // no level of its own, and Vulkan gives no address of an optimal image's texel. So the texture is
+    // refused where a function would update it so.
+    DriverBug {
+        bug: DriverBug::WordAtomicLevels,
+        driver: vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/word_atomic_level_repro.rs",
+    },
+    // Mesa's Intel driver (ANV): its compiler reads a `bool` that a loop carries wrong in two ways,
+    // each on every run. In `brw_opt_cse_defs` a comparison that writes only the flag register is
+    // dropped as a repeat of the last one, and whether the register it compares was written between
+    // is not looked at: a flag used as a condition, worked out anew and used again goes by its old
+    // value the second time (found by others,
+    // https://gitlab.freedesktop.org/mesa/mesa/-/issues/17463). In `brw_from_nir.cpp` the `not` of
+    // an `and`, `or` or `xor` (`nir_op_inot`) reads the inner instruction's sources again at the
+    // place of the `not`: of `c = !a && b; b = a && b; a = !c` the second reads the new `b`.
+    // Measured on an Iris Xe of RPL-P at 26.2.6, each of the repro's two shaders: 4 of 32 words.
+    // The range by reading the source alone: the second stands in 19.1.0, 20.0, 22.0, 23.0, 24.0.9,
+    // 24.2.8, 25.0.7, 26.2.6, 26.3.2 and `main` of 2026-12-28 and not in 19.0.0; the first from
+    // 24.2 on. No fixed driver exists. There every `bool` a loop carries is a 32-bit number
+    // (`DeviceDescription::loop_bools_misread`), which no comparison repeats and no `not` reads
+    // again. By that compiler it takes 0.2 % more instructions, where a Radeon's throughput falls
+    // by 4 to 5 % by RADV's own estimate, so the form is this row's alone.
+    DriverBug {
+        bug: DriverBug::LoopBools,
+        driver: vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        versions: 0x04c0_1000..,
+        repro: "crates/metal2vulkan-devtools/examples/loop_bools_repro/main.rs",
+        report: "https://gitlab.freedesktop.org/mesa/mesa/-/issues/17463",
+    },
+    // RADV: a blend of colour attachment 0 by the fragment shader's second output (index 1 of
+    // location 0) loses that output at some texels where the rendering has a colour attachment 1
+    // the shader does not write and whose write mask is empty. Vulkan allows it: the shader's
+    // outputs lie at location 0 alone, below `maxFragmentDualSrcAttachments`. Measured at Mesa
+    // 26.3.2. On a Radeon 780M and an RX 7900 XTX alike the repro's draw is wrong at 128 of 256
+    // texels, two of each 2x2, of an 8-bit, a 10-bit and a 16-bit UNORM attachment, with an
+    // attachment 1 of either format, and where dynamic rendering local read gives attachment 1 no
+    // location. It is right alone, with a hole at 1 and an attachment at 2, and with a full write
+    // mask at 1 whose writes `VK_EXT_color_write_enable` turns off in the pipeline. A Radeon RX 550
+    // draws an 8-bit one right in each of the forms. By the driver's source, read and not built
+    // with a change: on chips with RB+ an attachment of an empty mask has its shader export turned
+    // off (`radv_emit_rbplus_state`, `ac_set_sx_downconvert_state_for_mrt`), by the mask alone, and
+    // the second output leaves by attachment 1's. No other version is measured, and no fixed one is
+    // known, so the range is the whole of the driver, the cards without RB+ too, which its ID does
+    // not tell apart: a missed one draws a wrong picture, and one too many turns off writes that a
+    // mask turned off. There such a pipeline takes that form (`crate::render`'s `Fixed`).
+    DriverBug {
+        bug: DriverBug::SecondOutputBesideColors,
+        driver: vk::DriverId::MESA_RADV,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/dual_source_repro.rs",
+    },
+    // RADV: of a blended draw, an unblended draw and a blended draw over the same pixels, with no
+    // barrier between them, the last blends at a few texels over what the target held before the
+    // unblended one, where the first still runs. The first may be of an earlier rendering, into
+    // another target. The driver's clear of a small target of one sample is an unblended draw of
+    // its own, so of two renderings, each a clear and a blended draw, the second loses its clear.
+    // On a Radeon 780M at Mesa 26.3.2 the repro, with 4 ms between its steps, loses it in every one
+    // of 200 steps at 8, 16 and 42x30 texels a side; with an execution barrier from colour
+    // attachment output to colour attachment output between the renderings, or a first draw that
+    // does not blend, in none. In one rendering the same three draws lose the second in every step
+    // where its fragment takes its colour from a register and in none where it samples it, and in
+    // none where it blends by ONE and ZERO, which stores the same. A Radeon RX 550 loses none in
+    // any form, nor does lavapipe; no other Radeon was run. No cause was found: the rate the driver
+    // sets for blended draws, its dual quads and the target's format were each ruled out. No fixed
+    // driver is known, so the range is the whole of the driver, the cards without the fault too,
+    // which its ID does not tell apart: there the barrier costs a pass that clears no more than one
+    // of the runtime's own. There such a pass begins behind that barrier (`crate::render_encoder`).
+    DriverBug {
+        bug: DriverBug::UnblendedBetweenBlends,
+        driver: vk::DriverId::MESA_RADV,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/lost_clear_repro/main.rs",
     },
 };
 

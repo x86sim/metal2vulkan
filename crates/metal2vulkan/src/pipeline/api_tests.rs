@@ -260,6 +260,7 @@ mod serde_round_trips {
                 crate::metal::format::ExtendedRange::Bgr10 { srgb: false },
             )]),
             unattached_colors: BTreeSet::from([5, 7]),
+            stencil_color: Some(4),
             sample_mask: Some([0b1010, 0b0010, 0b1000, 0]),
             alpha_test: Some(metal::CompareFunction::GreaterEqual),
             depth_compare_clamp_mask: 0x8000_0005,
@@ -298,6 +299,7 @@ mod serde_round_trips {
             padded_handles: true,
             no_extended_slots: true,
             no_extended_handles: true,
+            extended_borders: true,
             input_attachments: BTreeMap::from([(0, SampledType::Float), (2, SampledType::Uint)]),
             tile_image_attachments: true,
             texture_rows: true,
@@ -387,7 +389,7 @@ mod serde_round_trips {
             rasterization_samples: vk::SampleCountFlags::COUNT_4,
             alpha_to_coverage: true,
             alpha_to_one: false,
-            rotated_blend_color: true,
+            blend_color_order: BlendColorOrder::Rotated,
             rasterizer_discard: false,
             dynamic_states: vec![vk::DynamicState::VIEWPORT],
             max_vertex_amplification_count: 2,
@@ -472,6 +474,7 @@ mod serde_round_trips {
             handle_float_images: true,
             handle_float_writes: true,
             handle_texel_reads: true,
+            handle_samplers: true,
         });
         round_trip(&RuntimeDependency {
             fact: RuntimeFact::StorageTextureNumericType {

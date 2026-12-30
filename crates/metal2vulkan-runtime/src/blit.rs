@@ -408,9 +408,7 @@ impl BlitCommandEncoder {
     /// covers a part of a chroma pair's texels; [`Refusal::AliasingCopy`]
     /// for a copy between two textures whose memory meets where one is placed in a heap, but a
     /// whole level's into a whole level, which Metal's validation stops; what making the texture
-    /// returns that such a level passes through; with a texture buffer,
-    /// what those calls refuse ([`Refusal::BufferCopyOverlap`] for regions of one buffer whose
-    /// bytes meet);
+    /// returns that such a level passes through; with a texture buffer, what those calls refuse;
     /// [`Error::Vulkan`] where the command buffer cannot record.
     pub fn copy_from_texture(
         &mut self,
@@ -925,19 +923,7 @@ impl BlitCommandEncoder {
                 let (Some((start_from, len)), Some((start_to, _))) = regions else {
                     return Ok(());
                 };
-                let at = |bytes: &Buffer, start: u64| {
-                    let (buffer, base) = bytes.device_range();
-                    (buffer, base + start)
-                };
-                if at(&bytes_from, start_from) != at(&bytes_to, start_to) {
-                    self.copy_from_buffer_to_buffer(
-                        &bytes_from,
-                        start_from,
-                        &bytes_to,
-                        start_to,
-                        len,
-                    )?;
-                }
+                self.copy_from_buffer_to_buffer(&bytes_from, start_from, &bytes_to, start_to, len)?;
             }
             (Some((bytes, first)), None) => {
                 let Some((start, len)) = row(source, from, first)? else {
@@ -981,8 +967,7 @@ impl BlitCommandEncoder {
     /// buffer's texels are its buffer's bytes
     /// ([`Buffer::new_texture`]): a copy into one, checked as any texture's copy is, is the
     /// region's bytes copied into that buffer as
-    /// [`copy_from_buffer_to_buffer`](Self::copy_from_buffer_to_buffer) copies them, refused as
-    /// that call refuses bytes that meet.
+    /// [`copy_from_buffer_to_buffer`](Self::copy_from_buffer_to_buffer) copies them.
     ///
     /// A texture of `Memoryless` storage, whatever the size, records nothing, answers `Ok`, and
     /// fails the command buffer with
@@ -994,8 +979,7 @@ impl BlitCommandEncoder {
     /// stops; [`Gap::TextureBytes`]; [`Refusal::AliasingCopy`] for a texture placed in a heap whose
     /// memory meets the region's bytes, as Metal's validation stops a copy between a buffer and a texture that
     /// alias in a placement heap;
-    /// [`Refusal::BufferCopyOverlap`] for a texture buffer over the buffer whose bytes meet the
-    /// region's;
+    /// for a texture buffer, what the copy between buffers refuses;
     /// [`Error::Vulkan`] where the command buffer cannot record.
     pub fn copy_from_buffer(
         &mut self,
@@ -1111,19 +1095,20 @@ impl BlitCommandEncoder {
     /// where the device keeps one), between a fill's two barriers. A size of 0 copies nothing. The
     /// command buffer keeps both buffers until it retires. Any offsets and any size copy, each byte
     /// of the range and no other, as plain Metal's copy does on macOS though its documentation
-    /// asks for multiples of 4 there. Two buffers whose ranges' bytes meet (placed over each other
-    /// in a heap, [`Device::new_heap_buffer`](crate::Device::new_heap_buffer), or in one block)
-    /// are aliases, which Metal's validation copies between ("blitting between aliasing resources
-    /// is defined on a placement heap only when using a blit method copying entire texture
-    /// surfaces, or when copying between buffers"): the copy leaves the source's bytes from before
-    /// it, as memmove does and an Apple M3 Max does, in chunks no longer than the shift between
-    /// the two ranges, one `vkCmdCopyBuffer` a chunk, the chunk at the end the shift points to
-    /// first, a barrier between two; a shift of `n` bytes takes `size / n` commands,
-    /// rounded up, 65,536 at most. The same bytes copy nothing.
+    /// asks for multiples of 4 there.
+    ///
+    /// Ranges whose bytes meet, of one buffer or of two (placed over each other in a heap,
+    /// [`Device::new_heap_buffer`](crate::Device::new_heap_buffer), or in one block), leave the
+    /// source's bytes from before the copy, as memmove does and an Apple M3 Max does. Apple's page
+    /// allows one buffer only "if size is less than the distance between sourceOffset and
+    /// destinationOffset", yet Metal runs the copy, its validation layer on as well; two buffers
+    /// are aliases, which that layer copies between. The copy goes in chunks no longer than the shift
+    /// between the two ranges, one `vkCmdCopyBuffer` a chunk, the chunk at the end the shift points
+    /// to first, a barrier between two; a shift of `n` bytes takes `size / n` commands, rounded up,
+    /// 65,536 at most. The same bytes copy nothing.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::BufferCopyRange`] for
-    /// a range past either buffer's end; [`Refusal::BufferCopyOverlap`] for one buffer's ranges
-    /// that share bytes; [`Limit::OverlappingCopy`] for two buffers' ranges that meet so closely
+    /// a range past either buffer's end; [`Limit::OverlappingCopy`] for ranges that meet so closely
     /// that the copy takes more than 65,536 commands;
     /// [`Error::Vulkan`] where the command buffer cannot record.
     pub fn copy_from_buffer_to_buffer(
@@ -1148,9 +1133,7 @@ impl BlitCommandEncoder {
             }
         };
         let (from, to) = (span(source), span(destination));
-        let same = source.id() == destination.id();
-        let Some(chunks) =
-            buffer_to_buffer(from, source_offset, to, destination_offset, size, same)?
+        let Some(chunks) = buffer_to_buffer(from, source_offset, to, destination_offset, size)?
         else {
             return Ok(());
         };
@@ -1824,8 +1807,9 @@ impl BlitCommandEncoder {
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's object; [`Refusal::CommandRange`] for a
     /// range past the buffer's commands; [`Refusal::BufferCopyRange`] for records past the end of
-    /// `destination`; [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::EncodedSizes`](crate::IndirectCommandsKind::EncodedSizes) for
-    /// dispatches a function gave a threadgroup memory length it found as it ran;
+    /// `destination`; [`Gap::IndirectCommandBuffers`] of
+    /// [`IndirectCommandsKind::CommandCopies`](crate::IndirectCommandsKind::CommandCopies) for
+    /// dispatches a kernel may have copied from ones with something no record holds;
     /// [`Error::Vulkan`] where the command buffer cannot record.
     pub fn copy_indirect_commands_to_buffer(
         &mut self,
@@ -1871,15 +1855,14 @@ impl BlitCommandEncoder {
             ),
         ];
         let copies =
-            copies.map(|(first, into, size)| buffer_to_buffer(from, first, to, into, size, false));
+            copies.map(|(first, into, size)| buffer_to_buffer(from, first, to, into, size));
         let [of_records, of_strips] = copies;
         let copies = [of_records?, of_strips?];
-        let drawn = (commands.states().chosen(&range)?).then(|| commands.drawn_states());
+        let drawn = (commands.states().chosen(&range)).then(|| commands.drawn_states());
         let runs = (commands.states()).snapshot(building.uncommitted(), range.clone());
         let mut named = Vec::new();
         for dispatches in runs.iter().filter_map(|run| run.dispatches()) {
             if let Some(encoded) = dispatches.encoded.as_deref() {
-                encoded.known_lengths()?;
                 encoded.states_of(&dispatches.dispatched, &dispatches.strides, &[])?;
                 if named.is_empty() && encoded.names_states() {
                     named = commands.named_states().0;
@@ -1888,7 +1871,6 @@ impl BlitCommandEncoder {
         }
         let read = CommandRecords::new(
             (commands.layout(), commands.draws(), commands.nil()),
-            commands.threadgroup_slots(),
             (range, runs),
             (named, drawn),
         );
@@ -1904,14 +1886,14 @@ impl BlitCommandEncoder {
         Ok(read)
     }
 
-    /// Copies what lies past the records of `commands`' render commands
-    /// ([`Records::strips`](crate::indirect::Records::strips)), as every command before this one left
-    /// it, to `destination`, which it fills.
+    /// Copies the memory of `commands`, a buffer of render commands, from its byte `first` on, as
+    /// every command before this one left it, to `destination`, which it fills.
     ///
     /// Err: [`Error::Vulkan`] where the command buffer cannot record.
-    pub(crate) fn copy_strips(
+    pub(crate) fn copy_records(
         &mut self,
         commands: &IndirectCommandBuffer,
+        first: u64,
         destination: &Buffer,
     ) -> Result<(), Error> {
         let (layout, capacity) = (commands.layout(), commands.size());
@@ -1927,8 +1909,7 @@ impl BlitCommandEncoder {
             base: at,
             len: destination.length(),
         };
-        let size = u64::from(capacity) * u64::from(layout.strip_bytes());
-        let chunks = buffer_to_buffer(from, layout.strips(capacity, 0), to, 0, size, false)?;
+        let chunks = buffer_to_buffer(from, first, to, 0, from.len - first)?;
         self.building().keep_commands(commands);
         if let Some(chunks) = chunks {
             let sides = reaches((records, reached), chunks);
@@ -2729,8 +2710,8 @@ impl ImageCopy {
 }
 
 /// Before a copy into `texture` whose first barrier makes the moves `away`: where it writes level 0
-/// of slice 0 of a depth image that passes render, an empty rendering of one texel attaches that
-/// level and slice, at home, loads it and stores nothing, so no texel changes.
+/// of slice 0 of a depth or stencil image that passes render, an empty rendering of one texel attaches
+/// that level and slice, at home, loads it and stores nothing, so no texel changes.
 ///
 /// NVIDIA's driver (620.85.02 on an RTX 3090, 615.71.09 on an RTX 5080 Laptop GPU) keeps a coarse
 /// depth of that level and slice alone, and a copy into them renews it only where they are what
@@ -2738,6 +2719,8 @@ impl ImageCopy {
 /// behind an earlier command buffer of the same submit info that cleared or drew them, a draw is
 /// tested against the depths from before the copy, though the copied depths read back right. No
 /// barrier, layout or image flag cures it; attached so, every shape is right, on every device.
+/// Of an image of a stencil alone it tests a draw so on an RTX 2080 (620.85.02), behind an earlier
+/// command buffer that drew the stencil.
 /// It takes no barrier of its own but where an earlier command wrote that level and slice and none
 /// ordered it since (`Unordered::may_load`): any other write there lies behind a barrier already,
 /// and the copy's own barrier orders the load before the copy's write.
@@ -2755,7 +2738,7 @@ fn attach_copied(
         let range = b.subresource_range;
         b.image == texture.image() && range.base_mip_level == 0 && range.base_array_layer == 0
     };
-    if !texture.renders_depth() || !away.iter().any(first) {
+    if !texture.renders_depth_or_stencil() || !away.iter().any(first) {
         return Ok(());
     }
     let attachment = texture.first_attachment()?;
@@ -2777,8 +2760,11 @@ fn attach_copied(
             }
             .into(),
         )
-        .layer_count(1)
-        .depth_attachment(&attached);
+        .layer_count(1);
+    let info = match attachment.aspects.contains(vk::ImageAspectFlags::DEPTH) {
+        true => info.depth_attachment(&attached),
+        false => info,
+    };
     let info = match attachment.aspects.contains(vk::ImageAspectFlags::STENCIL) {
         true => info.stencil_attachment(&attached),
         false => info,
@@ -2980,21 +2966,20 @@ impl Span {
 }
 
 /// Checks a copy of `size` bytes from `source_offset` in `source` to `destination_offset` in
-/// `destination`, `same` where they are one buffer: the `vkCmdCopyBuffer` regions to record,
-/// `None` for a size of 0 and for two buffers' ranges on the same bytes, every byte already its
-/// own. Ranges of two buffers whose bytes meet (two buffers placed over each other in a heap, or
-/// in one block) copy as memmove does, the answer an Apple M3 Max gives: in chunks no longer than
-/// the shift between them ([`BufferChunks`]).
+/// `destination`: the `vkCmdCopyBuffer` regions to record, `None` for a size of 0 and for two
+/// ranges on the same bytes, every byte already its own. Ranges whose bytes meet (one buffer's, or
+/// those of two placed over each other in a heap, or in one block) copy as memmove does, the
+/// answer an Apple M3 Max gives: in chunks no longer than the shift between them
+/// ([`BufferChunks`]).
 ///
-/// Err: [`Refusal::BufferCopyRange`]; [`Refusal::BufferCopyOverlap`] for one buffer's ranges
-/// whose bytes meet; [`Limit::OverlappingCopy`] for more than [`OVERLAP_COPIES`] chunks.
+/// Err: [`Refusal::BufferCopyRange`]; [`Limit::OverlappingCopy`] for more than [`OVERLAP_COPIES`]
+/// chunks.
 pub(crate) fn buffer_to_buffer(
     source: Span,
     source_offset: u64,
     destination: Span,
     destination_offset: u64,
     size: u64,
-    same: bool,
 ) -> Result<Option<BufferChunks>, Error> {
     for (span, offset) in [(source, source_offset), (destination, destination_offset)] {
         if offset.checked_add(size).is_none_or(|end| end > span.len) {
@@ -3013,13 +2998,6 @@ pub(crate) fn buffer_to_buffer(
         destination.base + destination_offset,
     );
     let meets = source.buffer == destination.buffer && from < to + size && to < from + size;
-    if meets && same {
-        return Err(Error::Refused(Refusal::BufferCopyOverlap {
-            source_offset,
-            destination_offset,
-            size,
-        }));
-    }
     if meets && from == to {
         return Ok(None);
     }
@@ -3042,9 +3020,9 @@ pub(crate) fn buffer_to_buffer(
     }))
 }
 
-/// The most chunks of a copy between two buffers whose ranges meet. Each is a command and a barrier
-/// that the call records, so a shift of a few bytes under a long range would hold the encoding
-/// thread and the command buffer's memory without bound.
+/// The most chunks of a copy between ranges that meet. Each is a command and a barrier that the
+/// call records, so a shift of a few bytes under a long range would hold the encoding thread and
+/// the command buffer's memory without bound.
 pub(crate) const OVERLAP_COPIES: u64 = 65_536;
 
 /// A copy between buffers, checked: `size` bytes from `from` to `to` in the `VkBuffer`s shaders
@@ -3859,6 +3837,18 @@ pub(crate) fn averaged(pf: PixelFormat, emulation: FormatEmulation) -> bool {
 /// it averages the format's values ([`averaged`]), and no second plane is left unmade.
 pub(crate) fn filtered(pf: PixelFormat, emulation: FormatEmulation) -> bool {
     averaged(pf, emulation) && formats::second_plane(pf).is_none()
+}
+
+/// The refusal of the levels of a texture of `d`, which neither the device's blits nor the
+/// runtime's draws make.
+pub(crate) fn unfiltered(d: &TextureDescriptor) -> Error {
+    Error::Unsupported(Gap::MipmapFilter {
+        pixel_format: d.pixel_format,
+        usage: d.usage,
+        texture_type: d.texture_type,
+        size: [d.width, d.height, d.depth],
+        levels: d.mipmap_level_count,
+    })
 }
 
 /// Whether the device's blits of the features `blits` make the levels of an image of `image` that

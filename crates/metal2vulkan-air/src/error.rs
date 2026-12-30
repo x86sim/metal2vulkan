@@ -887,7 +887,8 @@ pub enum Feature {
     /// one of the function's one payload argument.
     MeshShading,
     /// A tile's memory: an implicit imageblock, a tile's threadgroup memory reached by a tile or a
-    /// fragment function, or a tile pipeline of more than one sample.
+    /// fragment function, or a tile pipeline of more than one sample. A fragment function's place
+    /// in its tile (`[[pixel_position_in_tile]]`, `[[pixels_per_tile]]`, `[[tile_index]]`) too.
     TileShading,
     /// An imageblock outside the forms implemented, its cause named (`ImageblockCause`): a
     /// multisample imageblock's operation, a fragment function's imageblock view, or an explicit
@@ -907,11 +908,10 @@ pub enum Feature {
     /// render-target array index or follows tessellation, or any on a device without
     /// `shaderOutputViewportIndex`, `shaderDrawParameters` and `multiViewport`.
     RasterizationRateMap,
-    /// An indirect command encoded by a shader in a form not built (a pipeline state, a
-    /// dispatch's imageblock size, one encoded by a vertex or fragment function, a draw's
-    /// barrier, an object or mesh buffer, a kernel buffer's own stride, or an indexed draw of a
-    /// strip), or on a device without a feature it needs (the stage's stores,
-    /// `shaderDrawParameters`).
+    /// An indirect command encoded by a shader in a form not built (a draw's barrier or render
+    /// state other than its pipeline state, a dispatch's imageblock size, a kernel buffer's own
+    /// stride, or a dispatch encoded by a vertex or fragment function), or on a device without a
+    /// feature it needs (the stage's stores, `shaderDrawParameters`).
     GpuEncodedIndirectCommands,
 
     // ---- Device ----
@@ -991,8 +991,9 @@ pub enum Feature {
     FunctionConstantArgument,
     /// A use of Metal's bicubic filter that no Metal reading establishes: `min_lod_clamp` (Apple's
     /// device compiler fails to build the pipeline), a dynamic offset, a
-    /// comparison, an LOD query, a 3D, cube, depth, integer, or heap texture, min/max reduction, or
-    /// anisotropy; at bind time, a bound pixel format of no measured family. Every other bicubic
+    /// comparison, an LOD query, a 3D, cube or integer texture, an argument buffer's texture whose
+    /// resource ID the function holds in a form it reads no format from, or anisotropy; at bind
+    /// time, a bound pixel format of no measured family. Every other bicubic
     /// sample is Metal's measured filter emulated by fetches (`lower::sampler::bicubic`).
     SamplerBicubicFilter,
     /// A ray intersection through intersection functions: an intersection function table bound, or

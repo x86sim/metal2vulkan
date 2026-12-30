@@ -457,7 +457,7 @@ pub fn fragment_inputs(
     inputs.opaque_color = opaque.is_some();
     let r = opaque.as_ref().unwrap_or(r);
     inputs.held_colors = crate::pipeline::color_writes::held_colors(
-        &r.color_attachments,
+        crate::pipeline::color_writes::Attachments::written(&r.color_attachments),
         (
             r.alpha_to_coverage,
             r.alpha_to_one,
@@ -653,6 +653,9 @@ fn typed_module_of(
     crate::spirv::reread::fence_rereads(&mut module, m)?;
     if p.integer_bounds_misread() {
         crate::spirv::bounds::hide_misread(&mut module, m)?;
+    }
+    if p.loop_bools_misread() {
+        crate::spirv::carried_bools::keep_as_numbers(&mut module, m)?;
     }
     module.rederive()?;
     crate::spirv::verify::verify(&module, p, m)?;

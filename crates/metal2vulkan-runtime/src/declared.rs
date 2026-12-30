@@ -14,7 +14,7 @@ use crate::hazard::{Access, OVER};
 use crate::kept::{AddressHasher, Lent};
 use crate::memory::BlockId;
 use crate::over::{self, Reached, Through};
-use crate::texture::{StorageGap, Texture, TextureObject};
+use crate::texture::{LevelViews, StorageGap, Texture, TextureObject};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
@@ -66,9 +66,9 @@ pub(crate) struct DeclaredResources {
     pub(crate) samples_away: bool,
     /// Whether a command looks at the declarations' heap placements.
     pub(crate) apart: Apart,
-    /// How many of the declarations, from the first, have their textures' levels named
-    /// ([`DeclaredResources::name_levels`]).
-    named: usize,
+    /// How many of the declarations, from the first, have their textures' levels named, and how many
+    /// their 64-bit views ([`DeclaredResources::name_levels`]).
+    named: [usize; 2],
 }
 
 /// What few encoders have of declarations.
@@ -176,6 +176,30 @@ impl DeclaredResources {
             rare: from.rare.clone(),
             ..*from
         }
+    }
+
+    /// These, made again for an encoder of `building`, another command buffer, which keeps what they
+    /// name.
+    pub(crate) fn carried(&self, building: &mut Building) -> DeclaredResources {
+        let mut each = Vec::with_capacity(self.each.len());
+        for (id, access, texture, buffer, place) in &self.each {
+            let texture = texture.as_ref().map(|texture| {
+                if access.writes() {
+                    building.wrote_texture(&**texture);
+                }
+                // SAFETY: the declarations of `building`'s encoder hold the borrow.
+                unsafe { building.lend_texture_object(texture) }
+            });
+            let buffer = buffer.as_ref().map(|buffer| {
+                if access.writes() {
+                    building.wrote_buffer(&**buffer);
+                }
+                // SAFETY: as above.
+                unsafe { building.lend_buffer_object(buffer) }
+            });
+            each.push((*id, *access, texture, buffer, place.clone()));
+        }
+        DeclaredResources::again(each, self)
     }
 
     /// What an execution left for the commit (`crate::deferred`) takes of them: what the kernels it
@@ -408,15 +432,18 @@ impl DeclaredResources {
 
     /// Names the levels of each texture declared in the textures' level table
     /// ([`TextureObject::name_levels`]), for a function that reads or writes a storage texture
-    /// through a handle at a level other than the constant 0: of those declared since the last call.
+    /// through a handle at a level other than the constant 0, or its 64-bit views in theirs, for one
+    /// that updates a `ulong` texel through a handle: of those declared since the last call for
+    /// `views`.
     ///
     /// Err: as [`TextureObject::name_levels`]; the next call begins at the texture it met.
-    pub(crate) fn name_levels(&mut self) -> Result<(), Error> {
-        while let Some((_, _, texture, ..)) = self.each.get(self.named) {
+    pub(crate) fn name_levels(&mut self, views: LevelViews) -> Result<(), Error> {
+        let named = &mut self.named[views as usize];
+        while let Some((_, _, texture, ..)) = self.each.get(*named) {
             if let Some(texture) = texture {
-                texture.name_levels()?;
+                texture.name_levels(views)?;
             }
-            self.named += 1;
+            *named += 1;
         }
         Ok(())
     }

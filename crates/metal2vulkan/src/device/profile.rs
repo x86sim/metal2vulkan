@@ -54,6 +54,8 @@ pub(crate) struct Faults {
     counter_sums: bool,
     /// [`DeviceDescription::integer_bounds_misread`](crate::device::DeviceDescription::integer_bounds_misread).
     integer_bounds: bool,
+    /// [`DeviceDescription::loop_bools_misread`](crate::device::DeviceDescription::loop_bools_misread).
+    loop_bools: bool,
 }
 
 impl Faults {
@@ -63,6 +65,7 @@ impl Faults {
             quantize_to_f16: description.quantize_to_f16_unusable,
             counter_sums: description.counter_sums_unusable,
             integer_bounds: description.integer_bounds_misread,
+            loop_bools: description.loop_bools_misread,
         }
     }
 }
@@ -139,6 +142,14 @@ impl DeviceProfile {
         self.faults.integer_bounds
     }
 
+    /// Whether the device's compiler reads a `bool` that a loop carries wrong, as its description
+    /// says
+    /// ([`DeviceDescription::loop_bools_misread`](crate::device::DeviceDescription::loop_bools_misread)):
+    /// a module keeps each such `bool` as a number (`spirv::carried_bools`).
+    pub(crate) fn loop_bools_misread(&self) -> bool {
+        self.faults.loop_bools
+    }
+
     /// What the consumer enabled on the device, as the capability vocabulary
     /// [`Requirements`](crate::device::Requirements) uses: the features, extensions and
     /// properties a module compiled for the profile may rely on.
@@ -208,7 +219,7 @@ impl DeviceProfile {
     /// resources those, 196,608 storage images (the storage-image array's textures and level
     /// elements and the storage texel buffers), the occupancy buffer without native nulls,
     /// and the device's `maxColorAttachments`; and in all
-    /// pools those with 24,000 sampler descriptors. A device that answers otherwise holds no such
+    /// pools those with 32,000 sampler descriptors. A device that answers otherwise holds no such
     /// array: the format mapping refuses it a texture of a format held in two planes, naming the
     /// first limit it misses, and a layout whose stages read a second plane is refused the same
     /// way. The runtime's floor holds 196,608 sampled images, so a device can meet the floor and
@@ -245,6 +256,13 @@ impl DeviceProfile {
         ]
         .into_iter()
         .find_map(|(limit, required)| self.over(limit, u64::from(required)))
+    }
+
+    /// Whether the device enables `shaderImageInt64Atomics`: atomics of 64-bit image texels, which
+    /// Vulkan then requires of an optimally tiled `R64_UINT` image, and through which a texture
+    /// atomic updates a `ulong` texel.
+    pub fn image_int64_atomics(&self) -> bool {
+        self.fields().leaf.image_int64_atomics
     }
 
     /// Whether a kernel compiled for the profile reaches each constant-space buffer argument that
@@ -520,6 +538,9 @@ fn fingerprint_of(fields: &ProfileFields, faults: Faults) -> Hash256 {
     if faults.integer_bounds {
         h.0.update(b"\0integer-bounds-misread");
     }
+    if faults.loop_bools {
+        h.0.update(b"\0loop-bools-misread");
+    }
     h.0.finalize().into()
 }
 
@@ -610,6 +631,7 @@ pub struct LeafCaps {
     pub storage_buffer_16bit: bool,
     pub buffer_int64_atomics: bool,
     pub shared_int64_atomics: bool,
+    pub image_int64_atomics: bool,
     pub vertex_stores_and_atomics: bool,
     pub fragment_stores_and_atomics: bool,
 }

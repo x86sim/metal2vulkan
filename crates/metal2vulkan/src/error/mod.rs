@@ -902,8 +902,8 @@ pub enum AccessCause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TessellationCause {
     /// A post-tessellation vertex function's attribute whose step function its input has no
-    /// element for: a control-point attribute that steps per patch, per vertex or per instance, or
-    /// a patch attribute that steps per vertex or per patch control point.
+    /// element for: one that steps per vertex, or a patch attribute that steps per patch control
+    /// point.
     AttributeStep,
     /// A builtin of a post-tessellation vertex function other than those the evaluation stage
     /// hands it: the position in the patch, the patch's index, the instance, the base instance,
@@ -912,8 +912,6 @@ pub enum TessellationCause {
     /// A post-tessellation vertex function's control-point input used other than as the operand of
     /// a call to its control-point function, or that function called on another pointer.
     ControlPointInput,
-    /// A patch attribute that steps per instance at a rate above 1.
-    InstanceStepRate,
     /// A patch input (a patch's or its control points' stage input) or a patch builtin (the
     /// position in the patch, the patch's index) of a function that is not a post-tessellation
     /// vertex function.
@@ -922,9 +920,6 @@ pub enum TessellationCause {
     /// vertex function that is not a post-tessellation one, in fixed-function input or by a fetch
     /// in the shader: only a post-tessellation function has a patch to step by.
     PatchStep,
-    /// A function made for indirect command buffers whose patch states no control-point count
-    /// (`[[patch(kind)]]`, a patch of the draw's count): no command's record holds the count.
-    UncountedPatch,
     /// An attribute outside the patch input of a post-tessellation vertex function: a vertex
     /// input, which is not a post-tessellation input Metal defines.
     VertexInput,
@@ -997,7 +992,7 @@ pub enum FormatCause {
     /// function's own gives: any blend of one held raw (a padded form's, which the function would
     /// compute over an ordered read of the attachment, and that of an `_sRGB` twin whose `half`
     /// Metal's tile holds through the pass), and one of `BGR10_XR`, its twin or `BGRA10_XR` that
-    /// needs the blend colour or a second output of the function's own.
+    /// needs a second output of the function's own.
     ExtendedRangeBlend,
     /// A write mask of some of the channels one component of such an attachment's raw texel holds,
     /// or of some of a bfloat form's: no mask of the raw components keeps one code of a word and
@@ -1007,13 +1002,10 @@ pub enum FormatCause {
     /// raw texels: an imageblock slice's write, an atomic, a texture buffer's access, or a sampling
     /// the emulated filter does not build.
     ExtendedRangeTexture,
-    /// A blend of an `RGB10A8_2P_XR10` attachment whose color terms read what its color plane's
-    /// Vulkan blend cannot: the destination alpha, which its alpha plane holds (a source or
-    /// destination factor of it, or the saturated source alpha); the source color as a destination
-    /// factor, or a factor of Metal's second output, which needs a second output Vulkan takes at
-    /// color attachment 0 alone, with no attachment past it; the destination color outside a
-    /// multiply (`DestinationColor` and `Zero`, added), or the blend color; or a reverse
-    /// subtraction of the color.
+    /// A blend of an `RGB10A8_2P_XR10` attachment by a factor of the fragment function's second
+    /// output (`Source1Color`, `Source1Alpha` or one minus either), of the color or of the alpha:
+    /// the attachment is two of Vulkan's, its image and its alpha plane, and a second output is
+    /// blended at color attachment 0 alone, with none past it.
     TwoPlaneBlend,
     /// A fragment function reads an `RGB10A8_2P_XR10` attachment (`[[color(n)]]`) through a 2D
     /// array view (`LoweringInputs::arrayed_fetches`) and may use its alpha lane, which the
@@ -1034,15 +1026,9 @@ pub enum FormatCause {
     /// Alpha to coverage over such an attachment 0: Vulkan's coverage reads the output's alpha,
     /// which holds Metal's blue.
     RotatedCoverage,
-    /// A fragment output of fewer than four channels to such an attachment, or to one that holds
-    /// Metal's alpha in red (`A8Unorm`).
-    RotatedOutput,
     /// A fragment function reads (`[[color(n)]]`) such an attachment, whose texels its view gives
     /// in the image's order.
     RotatedRead,
-    /// A fragment function reads (`[[color(n)]]`) an attachment held as the unsigned integer words
-    /// of its texels (`metal::format::WordAttachment`), of which the read decodes none.
-    WordRead,
     /// A fragment function reads (`[[color(n)]]`) an attachment of a YCbCr format or of a packed
     /// 10-bit one (`R10Unorm_PACKED`, `RG10Unorm_PACKED`).
     VideoRead,
@@ -1085,8 +1071,8 @@ pub enum PartialThreadgroupsCause {
 pub enum StageIoCause {
     /// A stage-input attribute read into a type its format does not convert to: a kernel's
     /// `[[stage_in]]` attribute of a float-class format (float, half, normalized, packed) read as an
-    /// integer or of a 32-bit integer format read as a float, or a vertex attribute of a
-    /// signed-integer format fetched in fixed function
+    /// integer or of a 32-bit integer format read as a float, or a `bool` one of a format of no
+    /// signed integers; or a vertex attribute of a signed-integer format fetched in fixed function
     /// (`VertexFetch::SignedFixedFunction`) into a float attribute.
     AttributeClass,
     /// A builtin read under an interpolation qualifier it does not take: a fragment function's
@@ -1109,8 +1095,8 @@ pub enum StageIoCause {
     /// built-in a program-scope variable declares (Metal 3.1), read in a vertex or fragment
     /// function, which canonicalization makes a parameter of that builtin.
     ForeignBuiltin,
-    /// A stage input or output of a type the interface holds no form for: a `bool` attribute,
-    /// colour or builtin, a `double`, or any other value but a scalar or 2 to 4 lane vector of
+    /// A stage input or output of a type the interface holds no form for: a `bool` colour or
+    /// builtin, a `double`, or any other value but a scalar or 2 to 4 lane vector of
     /// integers of at most 32 bits or of 16- or 32-bit floats; or a clip distance array whose
     /// length passes 32 bits.
     InterfaceType,
@@ -1307,7 +1293,8 @@ pub enum DescriptorError {
     VertexAttribute { attribute: u32 },
     /// A vertex descriptor's buffer `layout` whose layout and attributes disagree as Metal stops
     /// at: a set attribute names it and it has no layout, or it has a layout of a nonzero or
-    /// dynamic stride and no set attribute names it.
+    /// dynamic stride and no set attribute names it, where the descriptor sets some attribute. One
+    /// that sets none makes the pipeline whatever its layouts state.
     VertexLayout { layout: u32 },
     /// Color attachment `index` and the pipeline's function or blend disagree, and Metal refuses
     /// the pipeline. `metal` is how, as plain Metal answers each case on an Apple M3 Max under
@@ -1379,7 +1366,8 @@ pub enum DescriptorError {
     StageInputAttribute { attribute: u32 },
     /// A stage-input descriptor's buffer `layout` whose layout and attributes disagree, as for
     /// [`DescriptorError::VertexLayout`]: a set attribute names it and the descriptor lacks its
-    /// layout, or its layout has a nonzero or dynamic stride and no set attribute names it.
+    /// layout, or its layout has a nonzero or dynamic stride and no set attribute names it, where
+    /// the descriptor sets some attribute.
     StageInputLayout { layout: u32 },
     /// A stage-input buffer layout that steps by thread position in the grid with a step rate of
     /// 0: no element is every 0th thread; or, but for Metal's unset layout, a constant step at a

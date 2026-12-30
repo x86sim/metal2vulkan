@@ -494,6 +494,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
     // A run of fills: the blit encoder notes it as it opens and closes it with its barrier.
     ("fill.rs", "record", Ordered::Caller),
     ("command_dispatch.rs", "record_range", Ordered::Taken),
+    ("deferred.rs", "copied", Ordered::Marked),
     ("encoder.rs", "record_dispatch", Ordered::Taken),
     ("encoder.rs", "record_either", Ordered::Taken),
     ("render_encoder.rs", "begin", Ordered::Marked),
@@ -509,6 +510,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
     ("render_encoder.rs", "shadow_copies", Ordered::Closed),
     ("render_encoder.rs", "store_converted", Ordered::Marked),
     ("visibility.rs", "write", Ordered::Marked),
+    ("stencil_values.rs", "store", Ordered::Marked),
     // The pass's own rendering: each function that ends one is a row of `ENDS`.
     ("pass.rs", "begin", Ordered::Caller),
     // Its depth and stencil clears alone, whose images the end of its own rendering notes.

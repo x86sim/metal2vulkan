@@ -428,8 +428,8 @@ pub struct ImageOperands {
     pub min_lod: Option<Value>,
 }
 
-/// The Vulkan memory model's texel operands of a storage-image access: an `OpImageRead` or
-/// `OpImageWrite`, the only instructions that carry one. They are kept out
+/// The Vulkan memory model's texel operands of an access of texels: an `OpImageRead`, an
+/// `OpImageWrite` or an `OpImageFetch`, the only instructions that carry one. They are kept out
 /// of [`ImageOperands`], which every image instruction holds: an IR instruction is as large as its
 /// largest form, so a field there grows every instruction. It is eight bytes, which keeps both
 /// storage accesses no larger than the sampling instruction.
@@ -494,19 +494,6 @@ impl TexelMemory {
             Self::Private { volatile }
             | Self::NonPrivate { volatile }
             | Self::Made { volatile, .. } => volatile,
-        }
-    }
-
-    /// These operands with `VolatileTexel` set to `volatile`.
-    pub fn with_volatile(self, volatile: bool) -> Self {
-        match self {
-            Self::Private { .. } => Self::Private { volatile },
-            Self::NonPrivate { .. } => Self::NonPrivate { volatile },
-            Self::Made { scope, id, .. } => Self::Made {
-                scope,
-                id,
-                volatile,
-            },
         }
     }
 

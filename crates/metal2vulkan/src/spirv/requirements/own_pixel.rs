@@ -206,7 +206,9 @@ pub fn own_pixel_textures(
     let mut out: BTreeSet<u32> = (placed.iter())
         .filter_map(|f| match (f.field, f.loc) {
             (PushField::SlotGuestBase(slot), PushLoc::ArgumentTable { .. })
-            | (PushField::TextureLevelBase(slot), _) => texture_index(slot),
+            | (PushField::TextureLevelBase(slot) | PushField::TextureWordBase(slot), _) => {
+                texture_index(slot)
+            }
             _ => None,
         })
         .filter(|slot| slots.contains(slot))
@@ -607,9 +609,9 @@ fn use_of(n: &InstNode, v: Value) -> Use<'_> {
         inst if carried_on(inst) == Some(v) && n.result.is_some() => Use::NoTexel,
         // A query of its size, levels or samples reads no texel.
         Inst::ImageQuery { image, .. } if *image == v => Use::NoTexel,
-        Inst::ImageFetch { image, coord, ops } if *image == v && *coord != v => {
-            Use::Fetch { coord: *coord, ops }
-        }
+        Inst::ImageFetch {
+            image, coord, ops, ..
+        } if *image == v && *coord != v => Use::Fetch { coord: *coord, ops },
         _ => Use::Elsewhere,
     }
 }

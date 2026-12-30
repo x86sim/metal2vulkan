@@ -40,7 +40,7 @@ use crate::pipeline::artifact::{
 use crate::pipeline::descriptor::TessellationDescriptor;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::graphics::{
-    BlendState, ColorAttachmentState, GraphicsState, TessellationState,
+    BlendColorOrder, BlendState, ColorAttachmentState, GraphicsState, TessellationState,
 };
 use crate::pipeline::interface::{
     AccessSet, BufferForm, BufferKind, BufferSlot, MeshOutputShape, NumberedSampler, PatchDomain,
@@ -835,12 +835,13 @@ codec_newtype!(AirUserKey, VaryingKey, PipelineKey, FunctionCompileKey);
 codec_enum! {
     Stage { Vertex, Fragment, Kernel, Object, Mesh }
     Axis { X, Y, Z }
+    BlendColorOrder { Metal, Rotated, Exchanged }
     SlotClass { Buffer, Texture, Sampler }
     ImageDim { D1, D2, D3, Cube, Buffer }
     SampledType { Float, Sint, Uint, Uint64 }
     ImageAccess { Sampled, Storage }
     StorageFormatClass { NotStorage, Unknown, Format(f0) }
-    HandleClass { Image(f0), SecondPlane(f0), Sampler { compare, integer }, FunctionTable, Occupancy }
+    HandleClass { Image(f0), SecondPlane(f0), Sampler { compare, integer }, FunctionTable, BorderSampler, Occupancy }
     ResourceKind {
         Buffer, Heap(f0), AccelerationStructure(f0), InputAttachment(f0),
     }
@@ -877,6 +878,7 @@ codec_enum! {
         IndirectBase,
         TextureLevelBase(f0),
         StencilBit,
+        StencilFaces,
         PatchIndexAddress,
         ControlPointIndexAddress,
         DepthRangeFold,
@@ -893,6 +895,11 @@ codec_enum! {
         CommandHeader,
         TexelSwizzles,
         HandleLevels,
+        TextureWordBase(f0),
+        HandleWords,
+        TexelBufferMemory(f0),
+        ViewportFolds,
+        BlendColor,
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -1042,7 +1049,7 @@ codec_struct! {
         stage, slots, push, descriptors, spec, io, tessellation, writes_memory, payload, reaches_command_buffers, writes_textures,
         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
         reaches_unbound_handles, numbered_samplers, own_pixel_textures,
-        private_bytes, handle_float_images, handle_float_writes, handle_texel_reads, in_place_colors,
+        private_bytes, handle_float_images, handle_float_writes, handle_texel_reads, handle_samplers, in_place_colors,
         in_place_textures, mesh_outputs,
     }
     MeshOutputShape { vertices, primitives, vertex_builtins, primitive_builtins }
@@ -1079,7 +1086,7 @@ codec_struct! {
     ExtendedUnormColor { pixel_format, blend, plane, exchanged }
     ExtendedUnormBlend {
         source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha,
-        alpha_operation,
+        alpha_operation, by_constants, without_second_output,
     }
     PulledInput { index, ty, fetch }
     StageInInput { index, ty, fetch }
@@ -1104,6 +1111,7 @@ codec_enum! {
         ViewportIndex, RenderTargetArrayIndex, PrimitiveVarying { user },
         PrimitiveId,
         IndirectCommand,
+        StencilValue { attachment },
     }
     IoInterpolation { Flat, Smooth { sampling, perspective } }
     IoSampling { Center, Centroid, Sample, Interpolant { center, centroid, sample } }
@@ -1115,6 +1123,7 @@ codec_enum! {
         Unorm { bits }, Snorm { bits, blended }, Srgb, FloatTowardZero { mantissa, signed }, Device,
         FloatNearestEven { mantissa, signed }, BlendedNearestEven { mantissa, signed },
         HalfUnorm { bits }, FloatBlend { source, destination, operation, has_alpha },
+        HalfTowardZero,
     }
     ExtendedRange {
         Bgr10 { srgb }, Bgra10 { srgb }, Planes { srgb }, R10X6, Rg10X12, R10X6Srgb, Rg10X12Srgb,
@@ -1157,6 +1166,7 @@ codec_enum! {
         GridTiles,
         PrivateArena { slot_bytes },
         StencilBitDraws,
+        StencilValues { color },
         RobustStorageBuffers,
         CommandCopies,
         DispatchCopies,
@@ -1168,6 +1178,7 @@ codec_enum! {
         EncodedObjectMemory { index, length },
         EncodedDispatchState,
         EncodedDrawState,
+        EncodedDrawBarrier,
     }
 }
 
@@ -1225,7 +1236,7 @@ codec_struct! {
         reads_unbound_resources, unbound_reading_stages, writes_unbound_resources,
         unbound_storage_textures,
         reaches_unbound_handles, writes_memory, numbered_samplers, stage_in, handle_float_images,
-        handle_float_writes, handle_texel_reads,
+        handle_float_writes, handle_texel_reads, handle_samplers,
     }
     PipelineLayout { sets, push_constants }
     DescriptorSetLayout { set, bindings, flags }
@@ -1239,7 +1250,7 @@ codec_struct! {
     PulledAttribute { attribute, buffer_index, format, offset, step_function, step_rate, stride }
     GraphicsState {
         topology, color_attachments, depth_format, stencil_format, rasterization_samples,
-        alpha_to_coverage, alpha_to_one, rotated_blend_color, rasterizer_discard, dynamic_states,
+        alpha_to_coverage, alpha_to_one, blend_color_order, rasterizer_discard, dynamic_states,
         max_vertex_amplification_count, declares_layer,
         tessellation, vertex_writes_memory, writes_viewport_index, writes_point_size,
         reads_barycentric_coord, reads_flat_input, reads_primitive_id, reads_base_vertex,

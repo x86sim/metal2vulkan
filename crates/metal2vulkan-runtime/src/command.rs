@@ -3,8 +3,9 @@
 
 use crate::agreed::Late;
 use crate::alias::{Aliased, Marks, Placement, Use};
+use crate::beside::Beside;
 use crate::blit::CopyRun;
-use crate::bound::Size;
+use crate::bound::{Likeness, Size};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::capture::{self, ByAddress};
 use crate::coherence::{self, Ranges};
@@ -28,7 +29,7 @@ use crate::kept::{empty, ByKind, Handle, Lent, Uncounted, KEPT_BOUND};
 use crate::later::Later;
 use crate::loops::Loops;
 use crate::memory::{Block, BlockId};
-use crate::over::{self, Outside, Overs, Reached, Through};
+use crate::over::{self, Outside, Overs, Reached, Span, Through};
 use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
 use crate::queue::QueueInner;
 use crate::record::{self, Reach, Recorder};
@@ -435,6 +436,9 @@ pub(crate) struct Building {
     /// The images its passes left in the feedback layout: none once a command buffer ends
     /// ([`close`](Self::close)).
     loops: Loops,
+    /// What its draws read as words and as texels of the same bytes, on a driver that mixes the two
+    /// up (`crate::beside`).
+    beside: Beside,
     /// The compute pipeline bound in the current segment's command buffer
     /// ([`bind_compute`](Self::bind_compute)).
     pub(crate) bound: Option<vk::Pipeline>,
@@ -578,8 +582,9 @@ pub(crate) struct Again {
     pub(crate) overs: Option<(usize, u64)>,
     /// The buffer slots (bit `i` slot `i`) that hold another buffer since the dispatch both are of.
     pub(crate) moved: u32,
-    /// The held set of set 0 begins with the dispatch's descriptors ([`Building::bind_views`]).
-    pub(crate) views: bool,
+    /// What is known of the dispatch's descriptors beside those the held set of set 0 begins with
+    /// ([`Building::bind_views`]).
+    pub(crate) views: Likeness,
 }
 
 /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
@@ -1073,6 +1078,9 @@ pub(crate) struct Pending {
     /// Scheduled while its queue held it, not staged, for room (`WorkState::hold`), numbered in
     /// the order of those holds: its staging schedules it no more.
     pub(crate) held: Option<u64>,
+    /// Its next segment is being recorded by a thread that gave up its place as the submit thread for
+    /// it (`submit::hand_over`).
+    pub(crate) out: bool,
     /// The host time at its commit ([`host_time`](crate::host_time)).
     pub(crate) committed: u64,
     /// What names the cause of its wait to be scheduled, set as it is committed
@@ -1191,6 +1199,7 @@ impl CommandBuffer {
                         owed: None,
                         unordered: Unordered::default(),
                         loops: Loops::default(),
+                        beside: Beside::default(),
                         bound: None,
                         sized: None,
                         arrays: false,
@@ -1948,6 +1957,7 @@ impl CommandBuffer {
             withdrawn: None,
             error: state.ended,
             held: None,
+            out: false,
             committed: state.times.kernel_start,
             since: Since::default(),
             uncommitted,
@@ -1978,10 +1988,9 @@ impl CommandBuffer {
         // lock that found the device not closed, so ahead of any stop: a stopped submit thread
         // ends what it holds before it stops the completion thread, which retires it.
         work.commit(&self.inner, pending);
-        drop(work);
+        core.work.wake(work);
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         crate::encoded::at(&core.work.commit_let_go);
-        core.work.wake();
         drop(core);
         drop(last);
         Ok(())
@@ -2961,6 +2970,16 @@ impl Building {
         Ok(left)
     }
 
+    /// Leaves one empty after the segment [`leaves_segment`](Self::leaves_segment) left, before any
+    /// command goes behind it: its place is the next.
+    ///
+    /// Err: as [`leaves_segment`](Self::leaves_segment).
+    pub(crate) fn leaves_another(&mut self) -> Result<(), Error> {
+        self.split()?;
+        self.last().continues = true;
+        Ok(())
+    }
+
     /// Ends the segment here, where it has commands and executions were left, for them to be
     /// recorded ahead of the next command, which goes in a new one.
     ///
@@ -3034,7 +3053,7 @@ impl Building {
 
     /// Whether an execution of `commands` was left.
     pub(crate) fn defers(&self, commands: &IndirectCommandBuffer) -> bool {
-        (self.deferred.iter()).any(|left| left.commands.is(commands))
+        (self.deferred.iter()).any(|left| left.execution.commands.is(commands))
     }
 
     /// Lists what each segment hands over of memory another API shares ([`Segment::handed`])
@@ -3423,6 +3442,15 @@ impl Building {
         }
     }
 
+    /// Before a rendering in `command`, the current segment's, that shares nothing with the ones
+    /// before it: its colour writes wait for theirs, by a barrier that makes nothing visible, so
+    /// what is unordered stays so ([`record::colors_after_colors`]).
+    pub(crate) fn order_colors(&mut self, command: vk::CommandBuffer) {
+        record::colors_after_colors(&self.device.core().device, command);
+        self.tally.count(Metric::PassStartBarriers);
+        self.unordered.colors_wait();
+    }
+
     /// Before the first mesh draw of a command buffer, outside any rendering of `command`, the
     /// current segment's: the barrier its task stage waits at, where none of all memory was
     /// recorded there yet (`crate::unordered`). What is unordered stays so.
@@ -3455,6 +3483,9 @@ impl Building {
         // each texture it uses until it retires; each image is in the layout its move leaves.
         unsafe { (self.device.core().device).cmd_pipeline_barrier2(command, &dependency) };
         self.tally.count(cause);
+        if images.is_none_or(|images| record::colors_wait(images.as_slice())) {
+            self.unordered.colors_wait();
+        }
         if images.is_none() {
             self.unordered.join();
         }
@@ -3587,6 +3618,12 @@ impl Building {
     pub(crate) fn aliases_for_test(&self) -> ([u64; 2], usize) {
         let marks = self.marks.as_ref().map_or(0, |marks| marks.count());
         ([self.segment, self.number], marks)
+    }
+
+    /// For the device tests: how many buffers its command buffer keeps.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn buffers_kept_for_test(&self) -> usize {
+        self.gpu.kept.buffers.len()
     }
 
     /// The number the current segment began with, and its next command's ([`number`](Self::number)).
@@ -3788,6 +3825,35 @@ impl Building {
         self.order(command, moves, Metric::OtherBarriers);
         self.count_by(Metric::HomeMoves, home_moves(moves));
         Ok(())
+    }
+
+    /// Whether each of its draws says what it reads (`crate::beside`).
+    pub(crate) fn looks_beside(&self) -> bool {
+        self.beside.looks()
+    }
+
+    /// A draw may read `texels` of a linear image over a buffer from here on (`crate::beside`).
+    pub(crate) fn holds_beside(&mut self, texels: Span) {
+        let kept = &self.gpu.kept.buffers;
+        let over = |lines: Span| kept.iter().any(|buffer| lines.meets(buffer.span()));
+        self.beside.hold(texels, over);
+    }
+
+    /// Whether a draw that reads `words` of buffers, and texels of linear images over others, needs
+    /// no barrier for it and leaves nothing to note (`crate::beside`).
+    #[inline]
+    pub(crate) fn apart_beside(&self, words: impl Iterator<Item = Span>) -> bool {
+        self.beside.apart(words)
+    }
+
+    /// A draw reads `texels` of linear images over buffers and `words` of buffers: whether a
+    /// barrier goes before it (`crate::beside`).
+    pub(crate) fn reads_beside(
+        &mut self,
+        texels: impl Iterator<Item = Span>,
+        words: impl Iterator<Item = Span> + Clone,
+    ) -> bool {
+        !self.beside.apart(words.clone()) && self.beside.read(texels, words)
     }
 
     /// The images its passes left in the feedback layout.
@@ -4060,8 +4126,8 @@ impl Building {
     /// Binds a set of set 0 whose first bindings hold `descriptors` into `command`, the current
     /// segment's command buffer, at the compute bind point: the set written last where it begins
     /// with them, else a new one of the command buffer's, written (`crate::bound`). Counted as
-    /// a bound dispatch, and as a set written or held. Where [`Again::views`] holds, they
-    /// are the last call's, and compared with none.
+    /// a bound dispatch, and as a set written or held. What [`Again::views`] knows of them
+    /// beside the last call's is not compared, and it knows them the last call's from now.
     ///
     /// # Safety
     ///
@@ -4073,7 +4139,7 @@ impl Building {
         command: vk::CommandBuffer,
         descriptors: &[crate::bound::Descriptor],
     ) -> Result<(), Error> {
-        let same = self.again.views;
+        let like = self.again.views;
         // The bound pipeline's.
         let size = self.sized.unwrap_or(Size::Whole);
         // SAFETY: by the caller; the sets are the command buffer's.
@@ -4081,10 +4147,10 @@ impl Building {
             self.views.bind(
                 core,
                 (command, &mut self.gpu.sets),
-                (descriptors, size, same),
+                (descriptors, size, like),
             )
         }?;
-        self.again.views = true;
+        self.again.views = Likeness::Same;
         self.tally.count(Metric::BoundDispatches);
         self.tally.count(match written {
             true => Metric::BufferSetsWritten,
@@ -4651,6 +4717,10 @@ impl Building {
     /// Shared type is not host-coherent (`TextureObject::shared_range`, `crate::coherence`). A
     /// texture with no Shared block takes nothing: it has no such range either.
     pub(crate) fn wrote_texture(&mut self, texture: &impl TextureObject) {
+        // The chroma plane a function's write of it stores into lies elsewhere in the same buffer.
+        if let Some(plane) = texture.object().stored_plane() {
+            self.wrote_texture(plane);
+        }
         if let Some(copy) = texture.over_buffer().and_then(|over| over.held().1) {
             copy.note_written();
         }
@@ -5186,8 +5256,12 @@ impl Building {
     /// A command writes `texture`: where it is over a Managed buffer's device copy in an image of
     /// its own, it owes its copy back to the later commands of the command buffer that reach the
     /// buffer before it signals an event, and from the segment's submission, where none of them
-    /// took it, to the readers submitted after (`crate::over::ManagedOvers`).
+    /// took it, to the readers submitted after (`crate::over::ManagedOvers`). So does the chroma
+    /// plane a function's write of it stores into (`TextureInner::stored_plane`).
     pub(crate) fn wrote_texture_managed(&mut self, texture: &impl TextureObject) {
+        if let Some(plane) = texture.object().stored_plane() {
+            self.wrote_texture_managed(plane);
+        }
         let (Some(buffer), Some((_, copy))) = (texture.managed_over(), texture.copied_over())
         else {
             return;

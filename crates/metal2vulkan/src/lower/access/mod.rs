@@ -839,7 +839,8 @@ pub struct AccessPlan {
     /// uniform read is a scalar load).
     pub unwritten: BTreeSet<usize>,
     /// Memory-plan slots read or written through a storage view whose memory no other argument and
-    /// no pointer reaches ([`unaliased_slots`]): the only view of one is not decorated `Aliased`.
+    /// no pointer reaches, nor another dispatch while this one runs ([`unaliased_slots`]): the only
+    /// view of one is not decorated `Aliased`.
     pub unaliased: BTreeSet<usize>,
     /// The loads of a block at neighbouring constant offsets, read from one pointer ([`joined`]).
     pub joined: joined::Joined,
@@ -950,8 +951,13 @@ impl AccessPlan {
         self.heap_two_plane = inputs.two_plane_handles;
         self.heap_srgb_planes = inputs.two_plane_handles && inputs.two_plane_srgb;
         self.heap_xr_srgb = inputs.xr_srgb_handles;
-        self.heap_uncoded =
-            inputs.no_extended_handles && !self.heap_two_plane && !self.heap_xr_srgb;
+        self.heap_uncoded = AccessPlan::uncoded_handles(inputs);
+    }
+
+    /// No handle names a texture whose codes a function lowered under `inputs` maps
+    /// (`lower::texture::extended_unorm`).
+    pub fn uncoded_handles(inputs: &crate::pipeline::LoweringInputs) -> bool {
+        inputs.no_extended_handles && !inputs.two_plane_handles && !inputs.xr_srgb_handles
     }
 
     /// The form of the function's heap texture handles: flagged where they carry the
@@ -1495,7 +1501,11 @@ fn unwritten_slots(
 /// slot reaches: a plain buffer argument the AIR declares unaliased ([`BUFFER_NO_ALIAS`]) whose
 /// address no access may come back as (`SlotPlan::wide`). A store to another argument leaves it as
 /// it was, and a store to it leaves the others. A buffer-table element and a pulled fetch's source
-/// are left out.
+/// are left out, and so is a slot that nothing in the function writes and an atomic, volatile or
+/// coherent access reads (`AccessPlan::ordered`): another dispatch or draw may write it while this
+/// one runs. Mesa's Radeon and Intel drivers (`nir_opt_access`, read from 20.2.0 to 26.3.3) take a
+/// buffer that is not `Aliased`, in a shader that does not write it, for one nobody writes, and move
+/// even an atomic load that acquires out of the loop that waits on it.
 fn unaliased_slots(
     cx: &SelectCx<'_>,
     lowering: &[Option<SlotLowering>],
@@ -1509,10 +1519,11 @@ fn unaliased_slots(
         .iter()
         .zip(lowering)
         .enumerate()
-        .filter(|&(_, (plan, l))| {
+        .filter(|&(i, (plan, l))| {
             matches!(l, Some(SlotLowering::View))
                 && plan.element.is_none()
                 && !(plan.wide.read || plan.wide.write)
+                && (plan.access.write || !cx.families.access.ordered.contains(&i))
                 && !sources.contains(&plan.slot)
                 && unaliased(cx.entry, plan.param)
         })

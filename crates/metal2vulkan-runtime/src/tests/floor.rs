@@ -9,9 +9,9 @@ use crate::floor::{
     DriverBug, Features, Group, IndirectCommandForm, IndirectCommandLimits, MemoryTypes, Missing,
     Queried, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS,
     BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES, CALIBRATED_TIMESTAMP_EXTENSIONS,
-    DEPTH_CLIP_CONTROL,
-    DEPTH_CLIP_CONTROL_EXTENSIONS, DEVICE_EXTENSIONS, GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS,
-    INSTANCE_EXTENSIONS, LINE_EXTENSIONS, LIST_RESTART, LIST_RESTART_EXTENSIONS, MEMORY_FLAG_NAMES, MESH_EXTENSIONS,
+    COLOR_WRITES, COLOR_WRITE_EXTENSIONS, DEPTH_CLIP_CONTROL, DEPTH_CLIP_CONTROL_EXTENSIONS,
+    DEVICE_EXTENSIONS, GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS, INSTANCE_EXTENSIONS,
+    LINE_EXTENSIONS, LIST_RESTART, LIST_RESTART_EXTENSIONS, MEMORY_FLAG_NAMES, MESH_EXTENSIONS,
     MESH_STAGES, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_LIBRARIES,
     PIPELINE_LIBRARY_EXTENSIONS, PIPELINE_ROBUSTNESS, PORTABILITY, PORTABILITY_STATED,
     PRIVATE_MEMORY, PROMOTED, PROMOTED_DYNAMIC_STATES, PROVOKING_VERTEX,
@@ -177,12 +177,12 @@ pub(super) fn at_the_floor() -> Queried {
             .max_descriptor_set_update_after_bind_sampled_images(3 * 65_536)
             .max_per_stage_descriptor_update_after_bind_storage_images(3 * 65_536)
             .max_descriptor_set_update_after_bind_storage_images(3 * 65_536)
-            .max_per_stage_descriptor_update_after_bind_samplers(3 * 8000)
-            .max_descriptor_set_update_after_bind_samplers(3 * 8000)
+            .max_per_stage_descriptor_update_after_bind_samplers(4 * 8000)
+            .max_descriptor_set_update_after_bind_samplers(4 * 8000)
             // x86Sim: one more of each for the occupancy words, the floor's device having no
             // null descriptors.
             .max_per_stage_update_after_bind_resources(6 * 65_536 + 9)
-            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000 + 1),
+            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 4 * 8000 + 1),
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
@@ -554,6 +554,7 @@ fn a_device_at_the_floor_is_above_it() {
     assert!(!capabilities.storage_read_without_format);
     assert!(!capabilities.buffer_int64_atomics);
     assert!(!capabilities.shared_int64_atomics);
+    assert!(!capabilities.image_int64_atomics);
     assert!(!capabilities.float64);
     assert!(!capabilities.maximal_reconvergence);
     assert!(!capabilities.subgroup_uniform_control_flow);
@@ -969,15 +970,15 @@ fn each_low_limit_is_named() {
         (
             |d| {
                 d.vulkan12
-                    .max_per_stage_descriptor_update_after_bind_samplers = 23_999
+                    .max_per_stage_descriptor_update_after_bind_samplers = 31_999
             },
             "maxPerStageDescriptorUpdateAfterBindSamplers",
-            24_000,
+            32_000,
         ),
         (
-            |d| d.vulkan12.max_descriptor_set_update_after_bind_samplers = 23_999,
+            |d| d.vulkan12.max_descriptor_set_update_after_bind_samplers = 31_999,
             "maxDescriptorSetUpdateAfterBindSamplers",
-            24_000,
+            32_000,
         ),
         (
             |d| d.properties.limits.max_sampler_allocation_count = 3999,
@@ -991,9 +992,9 @@ fn each_low_limit_is_named() {
             6 * 65_536 + 9,
         ),
         (
-            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 24_000,
+            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 32_000,
             "maxUpdateAfterBindDescriptorsInAllPools",
-            6 * 65_536 + 24_001,
+            6 * 65_536 + 32_001,
         ),
         (
             |d| d.properties.limits.max_compute_work_group_invocations = 1023,
@@ -1696,6 +1697,9 @@ fn a_group_is_enabled_whole_or_not_at_all() {
             (device.provoking_vertex).provoking_vertex_mode_per_pipeline = vk::TRUE;
             (device.vulkan12).max_per_stage_update_after_bind_resources = u32::MAX;
             device.features.unified_layouts.unified_image_layouts_video = vk::TRUE;
+            if group.0 == COLOR_WRITE_EXTENSIONS {
+                device.driver_bugs = vec![DriverBug::SecondOutputBesideColors];
+            }
             if group.0 == TILE_IMAGE_EXTENSIONS {
                 offer(&mut device, &GROUPS[0]);
             }
@@ -1971,6 +1975,41 @@ fn the_last_provoking_vertex_takes_the_extension_the_feature_and_the_property() 
     }
 }
 
+/// The colour write enable is asked for on a driver of the row
+/// `DriverBug::SecondOutputBesideColors` alone, where the device lists the extension and reports
+/// the feature: on every other driver neither is enabled, whatever the device offers, and the
+/// translator is told of neither.
+#[test]
+fn the_colour_write_enable_is_asked_for_under_its_row_alone() {
+    use crate::floor::shader_enables;
+    let bug = DriverBug::SecondOutputBesideColors;
+    let answer = |row: bool, listed: bool, reported: bool| {
+        let mut device = at_the_floor();
+        if listed {
+            (device.extensions).extend(COLOR_WRITE_EXTENSIONS.iter().map(|&n| n.to_owned()));
+        }
+        device.features.color_writes.color_write_enable = vk::Bool32::from(reported);
+        if row {
+            device.driver_bugs = vec![bug];
+        }
+        let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+        assert_eq!(
+            shader_enables(&capabilities),
+            shader_enables(&decide(&at_the_floor()).expect("the floor")),
+            "the translator is told of neither"
+        );
+        assert_eq!(capabilities.driver_bugs.contains(&bug), row);
+        (
+            (capabilities.extensions).contains(&COLOR_WRITE_EXTENSIONS[0]),
+            capabilities.features.color_writes.color_write_enable == vk::TRUE,
+        )
+    };
+    assert_eq!(answer(true, true, true), (true, true), "under the row");
+    assert_eq!(answer(false, true, true), (false, false), "without it");
+    assert_eq!(answer(true, false, true), (false, false), "not listed");
+    assert_eq!(answer(true, true, false), (false, false), "not reported");
+}
+
 /// Lists that restart take their extension and feature, with a restart index's or without: a device
 /// that lacks either of the two enables neither, and the patch lists' feature beside it is never
 /// enabled.
@@ -2039,6 +2078,26 @@ fn a_depth_clip_control_takes_its_extension_and_its_feature() {
     let mut device = offering();
     device.features.depth_clip_control.depth_clip_control = vk::FALSE;
     assert_eq!(answer(&device), [false; 3], "without depthClipControl");
+}
+
+/// A 64-bit texel's update takes its feature, whose extension is enabled where it is listed, and
+/// nothing for sparse images.
+#[test]
+fn a_64_bit_texel_s_update_takes_its_feature() {
+    let name = ash::ext::shader_image_atomic_int64::NAME;
+    for offered in [true, false] {
+        let mut device = at_the_floor();
+        device.extensions.push(name.to_owned());
+        let texels = &mut device.features.image_atomic_int64;
+        texels.shader_image_int64_atomics = vk::Bool32::from(offered);
+        texels.sparse_image_int64_atomics = vk::TRUE;
+        let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+        let enabled = capabilities.features.image_atomic_int64;
+        assert_eq!(capabilities.image_int64_atomics, offered);
+        assert_eq!(enabled.shader_image_int64_atomics == vk::TRUE, offered);
+        assert_eq!(enabled.sparse_image_int64_atomics, vk::FALSE);
+        assert!(capabilities.extensions.contains(&name));
+    }
 }
 
 /// A set layout the created device does not support is named by its set.
@@ -2293,6 +2352,12 @@ fn the_readme_states_the_floor() {
                 "device, where listed with its last vertex, chosen per pipeline",
             )
         }))
+        .chain(COLOR_WRITE_EXTENSIONS.iter().map(|name| {
+            (
+                name,
+                "device, on a driver of its row, where listed with its feature",
+            )
+        }))
         .map(|(name, place)| (name.to_string_lossy().into_owned(), place.to_string()))
         .collect();
     let created: BTreeSet<String> = creation_extensions()
@@ -2312,6 +2377,7 @@ fn the_readme_states_the_floor() {
     let reported: &[&str] = &[
         "Step-rate feature",
         "Min-LOD feature",
+        "Image-atomic feature",
         "Fill-mode feature",
         "Alpha-to-one feature",
         "Quad-control feature",
@@ -2322,7 +2388,7 @@ fn the_readme_states_the_floor() {
         "Maintenance feature",
         "Reported feature",
     ];
-    let tables: [(&[&str], &[crate::floor::Feature]); 19] = [
+    let tables: [(&[&str], &[crate::floor::Feature]); 20] = [
         (&["Bresenham-line feature"], BRESENHAM_LINES),
         (&["Feature"], REQUIRED),
         (&["Optional feature"], OPTIONAL),
@@ -2342,6 +2408,7 @@ fn the_readme_states_the_floor() {
         (&["Unified-layout feature"], UNIFIED_LAYOUTS),
         (&["Pipeline-library feature"], PIPELINE_LIBRARIES),
         (&["Provoking-vertex feature"], PROVOKING_VERTEX),
+        (&["Colour-write feature"], COLOR_WRITES),
     ];
     for (headers, features) in tables {
         let stated: BTreeSet<(String, String)> = (headers.iter())
@@ -2599,8 +2666,8 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         };
         println!(
             "floor: {name} ({version}, {info}) is above the floor; float16 {}, storage reads \
-             without format {}, 64-bit atomics on buffers {} and threadgroup memory {}, float64 \
-             {}; queue family {}; Private memory type {} (flags {:#x}), Shared memory type {} \
+             without format {}, 64-bit atomics on buffers {}, threadgroup memory {} and images {}, \
+             float64 {}; queue family {}; Private memory type {} (flags {:#x}), Shared memory type {} \
              (flags {:#x}), ring memory type {} (flags {:#x}); extensions enabled {:?}; \
              portability features enabled: imageViewFormatSwizzle {}, \
              mutableComparisonSamplers {}, multisampleArrayImage {}, imageView2DOn3DImage {}",
@@ -2608,6 +2675,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
             capabilities.storage_read_without_format,
             capabilities.buffer_int64_atomics,
             capabilities.shared_int64_atomics,
+            capabilities.image_int64_atomics,
             capabilities.float64,
             capabilities.queue_family,
             memory.private,

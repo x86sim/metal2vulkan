@@ -8,8 +8,10 @@ use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::command::Building;
 use crate::encoder::{bounds, BUFFER_SLOTS, SAMPLER_SLOTS, TEXTURE_SLOTS};
 use crate::error::{Error, Refusal};
+use crate::index_tables::{IndexTable, IndexTables};
 use crate::kept::{Handle, Lent};
 use crate::over;
+use crate::pipeline::FieldValue;
 use crate::render::TABLES;
 use crate::ring::Placed;
 use crate::sampler::SamplerState;
@@ -34,8 +36,33 @@ pub(crate) enum Bound {
     Bytes(Placed, u32, u64),
 }
 
+impl Bound {
+    /// The same, lent by `building`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Building::lend_buffer`]: the slot is of an encoder of `building`'s command buffer.
+    pub(crate) unsafe fn lent_by(&self, building: &mut Building) -> Bound {
+        match self {
+            Bound::Buffer {
+                buffer,
+                offset,
+                stride,
+            } => Bound::Buffer {
+                // SAFETY: the caller's.
+                buffer: unsafe { building.lend_buffer_object(buffer) },
+                offset: *offset,
+                stride: *stride,
+            },
+            other => other.clone(),
+        }
+    }
+}
+
 /// One function's argument tables: their objects borrowed from what the command buffer keeps
-/// (`crate::kept`). A binding only replaces a slot.
+/// (`crate::kept`). A binding only replaces a slot. A copy borrows as they do, for as long as that
+/// command buffer records.
+#[derive(Clone)]
 pub(crate) struct Tables {
     pub(crate) buffers: [Bound; BUFFER_SLOTS as usize],
     pub(crate) textures: [Option<Lent<Texture>>; TEXTURE_SLOTS as usize],
@@ -141,24 +168,13 @@ impl Tables {
         while buffers != 0 {
             let slot = buffers.trailing_zeros() as usize;
             buffers &= buffers - 1;
-            let bound = match &from.buffers[slot] {
-                Bound::Buffer {
-                    buffer,
-                    offset,
-                    stride,
-                } => Bound::Buffer {
-                    // SAFETY: the caller's.
-                    buffer: unsafe { building.lend_buffer_object(buffer) },
-                    offset: *offset,
-                    stride: *stride,
-                },
-                &Bound::Bytes(placed, length, stride) => {
-                    bytes = true;
-                    Bound::Bytes(placed, length, stride)
-                }
-                Bound::Empty => continue,
-            };
-            self.set_buffer(slot, bound);
+            let bound = &from.buffers[slot];
+            if matches!(bound, Bound::Empty) {
+                continue;
+            }
+            bytes |= matches!(bound, Bound::Bytes(..));
+            // SAFETY: the caller's.
+            self.set_buffer(slot, unsafe { bound.lent_by(building) });
         }
         while textures != 0 {
             let slot = textures.trailing_zeros();
@@ -370,8 +386,56 @@ impl Tables {
     }
 
     /// The first of the level elements of the texture at slot `slot`, 0 where nothing is bound: a
-    /// texture of several levels holds its run, which the draw's or dispatch's checks took.
-    pub(crate) fn level_base(&self, slot: u32) -> u32 {
-        self.texture(slot).map_or(0, |t| t.level_base())
+    /// texture of several levels holds its run, which the draw's or dispatch's checks took. `read`
+    /// where the function reads the slot as storage.
+    pub(crate) fn level_base(&self, slot: u32, read: bool) -> u32 {
+        self.texture(slot).map_or(0, |t| t.level_base(read))
+    }
+
+    /// The first element of the run of 64-bit views of the texture at `slot`
+    /// ([`TextureObject::word_base`]), 0 where none is.
+    pub(crate) fn word_base(&self, slot: u32) -> u32 {
+        self.texture(slot).map_or(0, |t| t.word_base())
+    }
+
+    /// The memory of the texture buffer at `slot` ([`TextureObject::texel_memory`]), zeros where
+    /// none is.
+    pub(crate) fn texel_memory(&self, slot: u32) -> [u32; 4] {
+        self.texture(slot).map_or([0; 4], |t| t.texel_memory())
+    }
+
+    /// Writes `value` at the start of `bytes`, where it is one of those that few functions read: the
+    /// address of a table of the device (`named`), a texture's run of level elements (`read` says
+    /// whether the function reads a slot as storage), or a texture buffer's memory.
+    ///
+    /// Out of line: a launch that pushes none of them pays nothing for them.
+    #[inline(never)]
+    pub(crate) fn write_seldom(
+        &self,
+        named: &IndexTables,
+        value: FieldValue,
+        read: impl Fn(u32) -> bool,
+        bytes: &mut [u8],
+    ) {
+        let table = |which| {
+            let at = named.at(which);
+            [at as u32, (at >> 32) as u32, 0, 0]
+        };
+        let (words, len) = match value {
+            FieldValue::TexelSwizzles => (table(IndexTable::TexelSwizzles), 2),
+            FieldValue::HandleLevels => (table(IndexTable::HandleLevels), 2),
+            FieldValue::HandleWords => (table(IndexTable::HandleWords), 2),
+            FieldValue::TextureLevelBase(slot) => ([self.level_base(slot, read(slot)), 0, 0, 0], 1),
+            FieldValue::TextureWordBase(slot) => ([self.word_base(slot), 0, 0, 0], 1),
+            FieldValue::TexelBufferMemory(slot) => (self.texel_memory(slot), 4),
+            _ => {
+                debug_assert!(false, "a field another arm writes");
+                ([0; 4], 0)
+            }
+        };
+        let places = bytes.as_chunks_mut::<4>().0.iter_mut();
+        for (to, word) in places.zip(words).take(len) {
+            *to = word.to_le_bytes();
+        }
     }
 }

@@ -66,6 +66,7 @@ use crate::error::{
     DrawInputCause, Error, Gap, Limit, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
 };
 use crate::fault::{Held, PipelinePart};
+use crate::floor::DriverBug;
 use crate::hazard::Access;
 use crate::kernel_map::{
     under_bindings, Aliases, Chroma, Handles, KernelKey, Kinds, Layered, MadeFor, MEMO_ENTRIES,
@@ -83,7 +84,7 @@ use crate::reaper::{Free, Job};
 use crate::ring::CHUNK;
 use crate::sampler::constexpr_notes;
 use crate::state_ids::{self, PipelineStateId, PipelineStateIdRefused, StateId};
-use crate::texture::TextureObject;
+use crate::texture::{LevelViews, TextureObject};
 use crate::times::host_time;
 use crate::unordered::Early;
 use ash::vk;
@@ -93,10 +94,10 @@ use metal2vulkan::metal::{
     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
 };
 use metal2vulkan::pipeline::{
-    specialize, Axis, BufferKind, CombinedSampler, LinkedFunctions, LoweringInputs,
-    MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline,
-    RenderPipelineDescriptor, RenderStageInputs, RuntimeFact, SamplerRef, SlotClass, SlotInterface,
-    SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
+    specialize, Axis, BlendColorOrder, BufferKind, CombinedSampler, LinkedFunctions,
+    LoweringInputs, MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc,
+    RenderPipeline, RenderPipelineDescriptor, RenderStageInputs, RuntimeFact, SamplerRef,
+    SlotClass, SlotInterface, SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
 };
 use std::collections::BTreeMap;
 use std::ffi::CStr;
@@ -410,6 +411,8 @@ impl IdLayout {
                 | FieldValue::TextureLevels(slot)
                 | FieldValue::TextureSize(slot)
                 | FieldValue::TextureLevelBase(slot)
+                | FieldValue::TextureWordBase(slot)
+                | FieldValue::TexelBufferMemory(slot)
                 | FieldValue::TextureRows(slot) => (slot, Self::NOWHERE),
                 FieldValue::SamplerId(slot) => {
                     if let Some(held) = Self::slot_mut(&mut layout.samplers, table, slot) {
@@ -536,22 +539,28 @@ pub(crate) struct Addresses {
     pub(crate) zero: bool,
     /// A field is [`FieldValue::IndirectRange`].
     pub(crate) whole: bool,
-    /// A field is [`FieldValue::TexelSwizzles`].
-    pub(crate) texels: bool,
-    /// A field is [`FieldValue::HandleLevels`].
-    pub(crate) levels: bool,
+    /// The device's tables whose addresses are among the fields, a bit each (`IndexTable::bit`):
+    /// those a draw makes first. `levels` says of the same fields which runs it names in them.
+    pub(crate) tables: u8,
+    /// A field is [`FieldValue::HandleLevels`], and one is [`FieldValue::HandleWords`]: a bit each,
+    /// [`LevelViews`]'s.
+    pub(crate) levels: u8,
 }
 
 impl Addresses {
     pub(crate) fn of(fields: &[(DrawPlace, usize, FieldValue)]) -> Addresses {
-        let mut of = Addresses::default();
+        let tables = crate::pipeline::tables_of(fields.iter().map(|&(_, _, value)| value));
+        let mut of = Addresses {
+            tables,
+            ..Addresses::default()
+        };
         for &(_, table, value) in fields {
             match value {
                 FieldValue::BufferAddress { slot, mask } => of.slots.push((table, slot, mask)),
                 FieldValue::ZeroAddress => of.zero = true,
                 FieldValue::IndirectRange => of.whole = true,
-                FieldValue::TexelSwizzles => of.texels = true,
-                FieldValue::HandleLevels => of.levels = true,
+                FieldValue::HandleLevels => of.levels |= 1 << LevelViews::Own as u8,
+                FieldValue::HandleWords => of.levels |= 1 << LevelViews::Words as u8,
                 _ => {}
             }
         }
@@ -627,11 +636,12 @@ pub(crate) struct Draws {
     /// and whose texture a draw's checks refuse where the filter's treatment of its format is not
     /// established (`Gap::BicubicTexels`). Empty for every other content.
     pub(crate) bicubic: Vec<(usize, u32)>,
-    /// Each texture slot a function writes or reads at a level other than the constant 0, with its
-    /// function: the slots whose `PushField::TextureLevelBase` a draw writes, the first element
-    /// of the bound texture's run of level elements, which a draw's checks hold first. Empty for
-    /// every other content.
-    pub(crate) levels: Vec<(usize, u32)>,
+    /// Each texture slot a function writes or reads at a level other than the constant 0, or updates
+    /// `ulong` texels of, with its function: the slots whose `PushField::TextureLevelBase` or
+    /// `PushField::TextureWordBase` a draw writes, the first element of the bound texture's run of
+    /// level elements of those views, which a draw's checks hold first. Empty for every other
+    /// content.
+    pub(crate) levels: Vec<(usize, u32, LevelViews)>,
     /// Each fixed-function vertex binding: its binding, the vertex buffer index it reads, and its
     /// stride.
     pub(crate) bindings: Vec<DrawBinding>,
@@ -642,9 +652,11 @@ pub(crate) struct Draws {
     pub(crate) strides: bool,
     /// Whether a function reads through an address that is not one of its slots.
     pub(crate) reads_unbound: bool,
-    /// The draws' blend constants are Metal's blend color rotated
-    /// (`GraphicsState::rotated_blend_color`).
-    pub(crate) rotated_blend_color: bool,
+    /// The order of Metal's blend color in the draws' blend constants
+    /// (`GraphicsState::blend_color_order`).
+    pub(crate) blend_color_order: BlendColorOrder,
+    /// Whether the fragment function reads the encoder's blend color (`PushField::BlendColor`).
+    pub(crate) pushes_blend_color: bool,
     /// Why, where a stage before the fragments may touch what an earlier pass rendered, or write what
     /// an earlier command reads: it uses a texture slot, writes memory, or reads through something
     /// other than its slots. A pass that draws it waits for the passes before
@@ -675,6 +687,11 @@ pub(crate) struct Draws {
     /// (`PipelineInterface::handle_texel_reads`): while one that reads through a swizzle lives on
     /// the device, a draw runs the content lowered under `LoweringInputs::texel_swizzles`.
     pub(crate) handle_texel_reads: bool,
+    /// Whether a function may sample a colour texture through a sampler it reaches through a handle
+    /// (`PipelineInterface::handle_samplers`): while a sampler state that reads a border lives
+    /// beside an extended-range texture, a draw runs the content lowered under
+    /// `LoweringInputs::extended_borders`.
+    pub(crate) handle_samplers: bool,
     /// Whether each table's function looks up the swizzle of a texture buffer it reads
     /// (`PushField::TexelSwizzles`).
     pub(crate) texel_swizzles: [bool; TABLES],
@@ -760,9 +777,14 @@ pub(crate) struct Draws {
     /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
     /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
     pub(crate) stencil_bit: Option<u32>,
+    /// The colour location the fragment function writes its stencil output to, where it runs once
+    /// (`RuntimeFact::StencilValues`), whose attachment the pass's rendering holds for each draw of
+    /// the content (`crate::stencil_values`).
+    pub(crate) stencil_values: Option<StencilOutput>,
     /// Whether a draw of the content asks nothing that its base instance or the stencil reference
-    /// may change, and nothing each draw does again: it draws no patches, takes any base instance,
-    /// draws by no bits, copies no commands and pushes no level element
+    /// may change, and nothing each draw does again: it reads no patches' record, takes any base
+    /// instance, draws by no bits, writes no stencil value, copies no commands and pushes no level
+    /// element
     /// (`crate::render_encoder`'s `settles`). What it may reach past its slots, each draw looks at
     /// ([`RenderCompiled::past_slots`]).
     pub(crate) lasts: bool,
@@ -796,7 +818,24 @@ pub(crate) struct SplitReads {
     pub(crate) base_instance: bool,
 }
 
+/// A fragment function's stencil output that goes to a colour location ([`Draws::stencil_values`]).
+#[derive(Clone, Copy)]
+pub(crate) struct StencilOutput {
+    /// The location.
+    pub(crate) color: u32,
+    /// The push offset of the word that says what each face writes there
+    /// (`PushField::StencilFaces`).
+    pub(crate) at: u32,
+}
+
 impl Draws {
+    /// Whether the vertex function reads a fold of its position that `pushed` names, or every
+    /// viewport's of each fold it was lowered for ([`FieldValue::ViewportFolds`]).
+    fn folds(&self, pushed: impl Fn(FieldValue) -> bool) -> bool {
+        (self.fields.iter())
+            .any(|&(_, _, value)| pushed(value) || matches!(value, FieldValue::ViewportFolds))
+    }
+
     /// Whether every image its functions may read or write, but the pass's own attachments, is at a
     /// slot of [`textures`](Self::textures), which they read alone, and no function writes memory:
     /// what a draw touches is then what its slots hold ([`slots_alone`](Self::slots_alone)).
@@ -816,6 +855,7 @@ impl Draws {
             handle_float_images,
             handle_float_writes,
             handle_texel_reads,
+            handle_samplers,
             // What a draw reads of buffers: a write of one orders itself (`crate::unordered`).
             constant_data: _,
             buffers: _,
@@ -830,7 +870,8 @@ impl Draws {
             levels: _,
             bindings: _,
             strides: _,
-            rotated_blend_color: _,
+            blend_color_order: _,
+            pushes_blend_color: _,
             texel_swizzles: _,
             push_len: _,
             fields: _,
@@ -851,6 +892,7 @@ impl Draws {
             selects_viewport: _,
             stencil_bit: _,
             reads_front_facing: _,
+            stencil_values: _,
             // What it reads of its pass's attachments, which the pass answers for.
             fetched: _,
             split_reads: _,
@@ -874,7 +916,8 @@ impl Draws {
             && encodes.is_empty()
             && !(*reads_unbound || *writes_unbound || *unbound_storage || *reaches_unbound)
             && !(*writes_memory || *copies_commands)
-            && !(*handle_float_images || *handle_float_writes || *handle_texel_reads)
+            && !(*handle_float_images || *handle_float_writes)
+            && !(*handle_texel_reads || *handle_samplers)
     }
 
     /// What its functions may reach through a handle that only a content lowered for it reads or
@@ -884,6 +927,8 @@ impl Draws {
             reads: self.handle_float_images,
             writes: self.handle_float_writes,
             texels: self.handle_texel_reads,
+            samplers: self.handle_samplers,
+            border: true,
         }
     }
 }
@@ -1645,6 +1690,9 @@ pub(crate) struct PipelineCall {
     pub(crate) last_vertex: bool,
     /// Its colour write masks, four bits an attachment from the lowest; 0 for a link, as above.
     pub(crate) masks: u32,
+    /// It turns an attachment's writes off by `VkPipelineColorWriteCreateInfoEXT`; false for a
+    /// link, as above.
+    pub(crate) writes_off: bool,
 }
 
 /// For the device tests: the meeting of the two forms' makes of one make of both
@@ -1738,6 +1786,7 @@ impl Main {
         if let Some(pipeline) = self.get() {
             return Ok(pipeline);
         }
+        crate::submit::hand_over();
         let began = host_time();
         let pipeline = self.waited(make)?;
         let ended = host_time();
@@ -1901,6 +1950,10 @@ struct Fixed {
     /// every sample or the fragment function applies it itself.
     sample_mask: Option<u32>,
     blends: Vec<vk::PipelineColorBlendAttachmentState>,
+    /// Whether each attachment's writes are on (`VkPipelineColorWriteCreateInfoEXT`), of a content
+    /// that turns attachment 1's off ([`Fixed::beside_a_second_output`]); empty for every other,
+    /// whose masks alone say what is written.
+    writes: Vec<vk::Bool32>,
     /// The logic operation the translator states (private render state), the device's own
     /// (`logicOp`, which the floor requires); `None` with the operation off, or copy or no-op,
     /// which the attachments' states already draw.
@@ -1911,6 +1964,10 @@ struct Fixed {
     colors: Vec<vk::Format>,
     /// How many of `colors`' last entries are second planes.
     planes: usize,
+    /// The location of the colour that takes the fragment function's stencil output
+    /// ([`Draws::stencil_values`]), none of `colors`' (its entry there `UNDEFINED`): its
+    /// `VkPipeline`s render `R8G8_UNORM` there ([`rendered`](Fixed::rendered)).
+    values: Option<u32>,
     /// Bit `c` for each Metal colour `c` of a pixel format no texture of the runtime has
     /// (`Footprint::NoTexture`: the packed 10-bit formats), whose entry in `colors` is another
     /// format's, named so that the `VkPipeline` can be made: no pass attaches it.
@@ -1918,6 +1975,8 @@ struct Fixed {
     /// Bit `c` for each Metal colour `c` a draw of the content writes: an attachment the fragment
     /// function has an output for and whose write mask is not none, or whose second plane's is not.
     written: u8,
+    /// Whether a draw of the content blends a colour it writes, by the blend the driver is given.
+    blended: bool,
     /// A patch list's control points per patch (`patchControlPoints`), 0 but for a
     /// post-tessellation vertex function's content.
     patch_control_points: u32,
@@ -1925,7 +1984,8 @@ struct Fixed {
     depth: vk::Format,
     stencil: vk::Format,
     /// Whether the vertex function folds the viewport's depth range into its position
-    /// (`PushField::DepthRangeFold`): its clip distances clip what Metal's clip volume clips,
+    /// (`PushField::DepthRangeFold`, or its viewport's of `PushField::ViewportFolds`): its clip
+    /// distances clip what Metal's clip volume clips,
     /// and every `VkPipeline` of the content takes `depthClampEnable`, which clamps the depth to
     /// the viewport's `[0, 1]` as Metal stores it, in place of the depth clip.
     fold: bool,
@@ -1947,11 +2007,14 @@ impl Fixed {
             alpha_to_one,
             sample_mask,
             blends,
+            writes,
             logic_op,
             colors,
             planes: _,
+            values,
             imageless: _,
             written: _,
+            blended: _,
             patch_control_points,
             depth,
             stencil,
@@ -2006,6 +2069,10 @@ impl Fixed {
                 ]);
             }
             states.extend(colors.iter().map(|color| color.as_raw() as u32));
+            // None, or one for each of `blends`, whose count stands above: no list reads as
+            // another, and a content that turns none off keeps its key.
+            states.extend(writes);
+            states.extend(values);
         }
         Key::of(&states)
     }
@@ -2430,6 +2497,7 @@ fn draws(
     // The slot's address, rounded down to a multiple of its argument's alignment.
     let mut aligned = Vec::new();
     let mut encodes = Stated::default();
+    let (mut stencil_color, mut stencil_faces) = (None, None);
     for dependency in &pipeline.dependencies {
         match dependency.fact {
             RuntimeFact::AddressAlignment {
@@ -2444,8 +2512,10 @@ fn draws(
                 aligned.push((table(stage)?, index, u64::from(align) - 1))
             }
             // A fragment function's stencil output on a device without stencil export, which each
-            // draw takes by bits through its push field (`Draws::stencil_bit`).
+            // draw takes by bits through its push field (`Draws::stencil_bit`), or which the
+            // pass's rendering takes as a colour (`Draws::stencil_values`).
             RuntimeFact::StencilBitDraws => {}
+            RuntimeFact::StencilValues { color } => stencil_color = Some(color),
             // A copy of a render command (`Draws::copies_commands`).
             RuntimeFact::CommandCopies => {}
             // What a function encodes that no command's record holds (`Draws::encodes`).
@@ -2556,7 +2626,12 @@ fn draws(
                 let of = table(stage)?;
                 match value {
                     FieldValue::BicubicTexels(slot) => bicubic.push((of, slot)),
-                    FieldValue::TextureLevelBase(slot) => levels.push((of, slot)),
+                    FieldValue::TextureLevelBase(slot) => {
+                        levels.push((of, slot, LevelViews::Own));
+                    }
+                    FieldValue::TextureWordBase(slot) => {
+                        levels.push((of, slot, LevelViews::Words));
+                    }
                     _ => {}
                 }
                 fields.push((offset, of, value));
@@ -2617,6 +2692,7 @@ fn draws(
                     FieldValue::TexelSwizzles
                 }
                 PushField::HandleLevels => FieldValue::HandleLevels,
+                PushField::HandleWords => FieldValue::HandleWords,
                 PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
                 PushField::TessellationFactorInstanceStride => FieldValue::TessellationFactorStride,
                 PushField::TessellationFactorScale => {
@@ -2631,6 +2707,18 @@ fn draws(
                 // The encoder's reference, which a fragment function under the private alpha test
                 // compares its color 0's alpha with.
                 PushField::AlphaTestReference => FieldValue::AlphaTestReference,
+                // The encoder's blend color, by which a fragment function that blends an
+                // attachment itself weighs a term.
+                PushField::BlendColor if at == FRAGMENT => FieldValue::BlendColor,
+                // What each face of a draw leaves of a stencil output at its colour location, which
+                // the draw writes over the 0 here. One in the parameter block is not supplied.
+                PushField::StencilFaces if at == FRAGMENT => match offset {
+                    DrawPlace::Push(pushed) => {
+                        stencil_faces = Some(pushed);
+                        FieldValue::Word(0)
+                    }
+                    DrawPlace::Block(..) => return Err(draw_input(DrawInputCause::PushField)),
+                },
                 // The pass's sample positions, which a fragment function reads by index.
                 PushField::SamplePositions if at == FRAGMENT => FieldValue::SamplePositions,
                 // The element a fragment function reads a colour attachment through, which the
@@ -2658,6 +2746,8 @@ fn draws(
                 PushField::DepthRangeFold if at == VERTEX => FieldValue::DepthRangeFold,
                 // The map of a viewport Vulkan takes no form of, which a viewport twin's folds.
                 PushField::ViewportFold if at == VERTEX => FieldValue::ViewportFold,
+                // Both of each viewport, for one that selects its viewport.
+                PushField::ViewportFolds if at == VERTEX => FieldValue::ViewportFolds,
                 // An object or mesh function's region: its draw's threadgroup size, and the object
                 // function's threads per grid and partial flag where its draw states them.
                 PushField::DispatchRegion if at == OBJECT || at == MESH => {
@@ -2747,6 +2837,10 @@ fn draws(
     fetched.dedup();
     planes_fetched.sort_unstable();
     planes_fetched.dedup();
+    for (table, slot, asked) in &mut usages {
+        let of = (fields.iter()).filter(|(_, of, _)| *of == *table);
+        *asked |= crate::pipeline::updates(of.map(|&(_, _, value)| value), *slot);
+    }
     let read = |&(table, slot, access): &(usize, u32, Access)| {
         let asked = (usages.iter()).find(|&&(of, at, _)| (of, at) == (table, slot));
         access == Access::Read
@@ -2760,7 +2854,9 @@ fn draws(
     let pushes_levels = (fields.iter()).any(|&(_, _, value)| {
         matches!(
             value,
-            FieldValue::TextureLevels(_) | FieldValue::TextureLevelBase(_)
+            FieldValue::TextureLevels(_)
+                | FieldValue::TextureLevelBase(_)
+                | FieldValue::TextureWordBase(_)
         )
     });
     let addresses = Addresses::of(&fields);
@@ -2803,7 +2899,8 @@ fn draws(
         bindings,
         strides: per_bind_strides(pipeline),
         reads_unbound: translated.reads_unbound_resources,
-        rotated_blend_color: pipeline.graphics.rotated_blend_color,
+        blend_color_order: pipeline.graphics.blend_color_order,
+        pushes_blend_color: pushes(pipeline, PushField::BlendColor),
         early,
         copies_commands: (pipeline.dependencies.iter())
             .any(|dependency| dependency.fact == RuntimeFact::CommandCopies),
@@ -2812,6 +2909,7 @@ fn draws(
         handle_float_images: translated.handle_float_images,
         handle_float_writes: translated.handle_float_writes,
         handle_texel_reads: translated.handle_texel_reads,
+        handle_samplers: translated.handle_samplers,
         texel_swizzles,
         planes: reads_second_planes(&pipeline.layout.sets),
         inputs: reads_input_attachments(&pipeline.layout.sets),
@@ -2844,6 +2942,8 @@ fn draws(
             && pipeline.graphics.tessellation.is_some(),
         selects_viewport: pipeline.graphics.writes_viewport_index,
         stencil_bit,
+        stencil_values: (stencil_color.zip(stencil_faces))
+            .map(|(color, at)| StencilOutput { color, at }),
         asks_textures: false,
         lasts: false,
         plain: false,
@@ -2864,10 +2964,11 @@ fn draws(
     for &(table, slot, _) in &draws.textures {
         draws.texture_slots[table] |= 1 << slot;
     }
-    draws.lasts = !(draws.patches
+    draws.lasts = !(draws.patch_records
         || draws.first_instance_zero
         || draws.pushes_levels
-        || draws.stencil_bit.is_some());
+        || draws.stencil_bit.is_some()
+        || draws.stencil_values.is_some());
     draws.plain = draws.lasts
         && draws.fetched.is_empty()
         && draws.offsets.is_some()
@@ -3093,15 +3194,47 @@ impl Fixed {
     /// made against holds (`crate::render_pass`).
     fn form(&self) -> crate::render_pass::Form {
         crate::render_pass::Form {
-            colors: self.colors.clone(),
+            colors: self.rendered(),
             depth: self.depth,
             stencil: self.stencil,
             samples: self.samples,
         }
     }
 
-    /// The fixed-function state the translator states for `pipeline`.
-    fn of(pipeline: &RenderPipeline) -> Fixed {
+    /// The colour formats its `VkPipeline`s render: its attachments', and that of its stencil
+    /// values.
+    fn rendered(&self) -> Vec<vk::Format> {
+        let mut colors = self.colors.clone();
+        if let Some(at) = self.values.map(|color| color as usize) {
+            if colors.len() <= at {
+                colors.resize(at + 1, vk::Format::UNDEFINED);
+            }
+            colors[at] = vk::Format::R8G8_UNORM;
+        }
+        colors
+    }
+
+    /// The same state for a content whose fragment function writes its stencil output to the colour
+    /// location `values`, which is none of the pass's.
+    fn with_values(mut self, values: Option<u32>) -> Fixed {
+        if let Some(at) = values.map(|color| color as usize) {
+            self.written &= !(1 << at);
+            if at + 1 == self.colors.len() {
+                self.colors.pop();
+                while self.colors.last() == Some(&vk::Format::UNDEFINED) {
+                    self.colors.pop();
+                }
+            } else {
+                self.colors[at] = vk::Format::UNDEFINED;
+            }
+        }
+        self.values = values;
+        self
+    }
+
+    /// The fixed-function state the translator states for `pipeline`, whose vertex function folds
+    /// the depth range where `fold`.
+    fn of(pipeline: &RenderPipeline, fold: bool) -> Fixed {
         let g = &pipeline.graphics;
         let bindings = (pipeline.vertex_input.bindings.iter())
             .map(|binding| vk::VertexInputBindingDescription {
@@ -3161,7 +3294,7 @@ impl Fixed {
                     _ => state,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
         let colors = (g.color_attachments.iter())
             .map(|attachment| {
                 attachment
@@ -3176,6 +3309,10 @@ impl Fixed {
                 vk::Format::from_raw(format.as_raw())
             })
         };
+        let written = |state: &vk::PipelineColorBlendAttachmentState| {
+            state.blend_enable == vk::TRUE && !state.color_write_mask.is_empty()
+        };
+        let blended = blends.iter().any(written);
         Fixed {
             bindings,
             divisors,
@@ -3187,17 +3324,71 @@ impl Fixed {
             alpha_to_one: g.alpha_to_one,
             sample_mask: g.sample_mask,
             blends,
+            writes: Vec::new(),
             logic_op,
             colors,
             planes: 0,
+            values: None,
             imageless: 0,
             written: 0,
+            blended,
             depth: format(g.depth_format),
             stencil: format(g.stencil_format),
-            fold: (pipeline.interface.push.iter())
-                .flat_map(|stage| &stage.fields)
-                .any(|field| field.field == PushField::DepthRangeFold),
+            fold,
         }
+    }
+}
+
+impl Fixed {
+    /// These states, on a driver of the row [`DriverBug::SecondOutputBesideColors`] with attachment
+    /// 1's writes turned off by the pipeline (`VkPipelineColorWriteCreateInfoEXT`) under a full
+    /// write mask, where attachment 0 blends by a second output of the fragment function and
+    /// attachment 1 stands beside it with an empty mask: that driver takes such a mask for leave to
+    /// drop the second output. Neither form writes attachment 1. Any other content's states, and
+    /// every content's on another driver, are what they were.
+    ///
+    /// Err: [`RenderPipelineKind::SecondOutput`] for such a content on such a driver without the
+    /// extension's feature.
+    fn beside_a_second_output(mut self, core: &Core) -> Result<Fixed, Error> {
+        let reads_second = |factor: vk::BlendFactor| {
+            matches!(
+                factor,
+                vk::BlendFactor::SRC1_COLOR
+                    | vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+                    | vk::BlendFactor::SRC1_ALPHA
+                    | vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+            )
+        };
+        let stands = (self.colors.get(1)).is_some_and(|&color| color != vk::Format::UNDEFINED);
+        let count = self.blends.len();
+        let [first, second, ..] = &mut self.blends[..] else {
+            return Ok(self);
+        };
+        let by_second = first.blend_enable == vk::TRUE
+            && [
+                first.src_color_blend_factor,
+                first.dst_color_blend_factor,
+                first.src_alpha_blend_factor,
+                first.dst_alpha_blend_factor,
+            ]
+            .into_iter()
+            .any(reads_second);
+        if !(by_second
+            && stands
+            && second.color_write_mask.is_empty()
+            && core.has_bug(DriverBug::SecondOutputBesideColors))
+        {
+            return Ok(self);
+        }
+        if core.capabilities.features.color_writes.color_write_enable != vk::TRUE {
+            return Err(Error::Unsupported(Gap::RenderPipeline {
+                kind: RenderPipelineKind::SecondOutput,
+            }));
+        }
+        *second = vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        self.writes = (0..count).map(|at| vk::Bool32::from(at != 1)).collect();
+        Ok(self)
     }
 }
 
@@ -3719,18 +3910,22 @@ impl RenderCompiled {
             _ => None,
         };
         let planes = metal2vulkan::metal::format::second_plane_attachments(&content.colors);
+        let folds = content.made_for.fold.depth()
+            && draws.folds(|value| matches!(value, FieldValue::DepthRangeFold));
         let fixed = Fixed {
             planes: planes.len(),
             imageless: imageless_colors(&content.colors),
             written: written_colors(pipeline, &planes),
-            ..Fixed::of(pipeline)
-        };
+            ..Fixed::of(pipeline, folds)
+        }
+        .with_values(draws.stencil_values.map(|output| output.color));
         let mut own = FormSets {
             pass: None,
             plain,
             words,
         };
         let mut no_inputs = None;
+        let fixed = fixed.beside_a_second_output(core)?;
         if !core.capabilities.feedback_loop {
             let passes = &core.render_passes;
             let pass = passes.compat(core, &fixed.form(), true)?;
@@ -3950,6 +4145,11 @@ impl RenderCompiled {
         self.own.pass.is_some() && self.bare.is_none()
     }
 
+    /// Whether a draw of the content blends a colour it writes.
+    pub(crate) fn blends(&self) -> bool {
+        self.fixed.blended
+    }
+
     /// Bit `c` for each Metal colour `c` a draw of the content writes (`Fixed::written`).
     pub(crate) fn written_colors(&self) -> u8 {
         self.fixed.written
@@ -4068,9 +4268,10 @@ impl RenderCompiled {
     }
 
     /// Whether a draw through handles still runs this content, of the kinds `held`, and its plain
-    /// `VkPipeline`: what lives on the device now and a heap declared (`heaps`) ask nothing else.
-    pub(crate) fn stands(&self, held: Kinds, heaps: bool) -> bool {
-        let through = self.draws.through_handles();
+    /// `VkPipeline`: what lives on the device now and a heap declared (`heaps`) ask nothing else,
+    /// with `border` as the encoder last found it ([`Handles::borders`]).
+    pub(crate) fn stands(&self, held: Kinds, border: bool, heaps: bool) -> bool {
+        let through = self.draws.through_handles().at_border(border);
         let words = self.word_handles && self.own.words.is_some();
         Kinds::reached(&self.core.counters, through, false).reads_under(held)
             && WordsRun::of(&self.core, false, words, heaps) == WordsRun::Plain
@@ -4504,6 +4705,7 @@ impl RenderCompiled {
             line_width: false,
             last_vertex: false,
             masks: 0,
+            writes_off: false,
         });
         let began = host_time();
         // The libraries hold what the driver compiled: a link has nothing of its own to list.
@@ -4707,6 +4909,11 @@ impl RenderCompiled {
         if let Some(op) = fixed.logic_op {
             blend = blend.logic_op_enable(true).logic_op(op);
         }
+        let mut writes =
+            vk::PipelineColorWriteCreateInfoEXT::default().color_write_enables(&fixed.writes);
+        if !fixed.writes.is_empty() {
+            blend = blend.push_next(&mut writes);
+        }
         // A state without rasterization takes its discard as dynamic state, which the encoder sets
         // at each bind: a static discard would leave the fragment shader and output state out of
         // the pipeline, its attachment formats and the dynamic depth, stencil and blend state above
@@ -4755,8 +4962,9 @@ impl RenderCompiled {
             .chain(line_width.then_some(vk::DynamicState::LINE_WIDTH))
             .collect();
         let dynamic_states = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+        let colors = fixed.rendered();
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&fixed.colors)
+            .color_attachment_formats(&colors)
             .depth_attachment_format(fixed.depth)
             .stencil_attachment_format(fixed.stencil);
         let mut info = vk::GraphicsPipelineCreateInfo::default();
@@ -4816,6 +5024,7 @@ impl RenderCompiled {
             last_vertex: raster.last,
             masks: (fixed.blends.iter().rev())
                 .fold(0, |all, blend| all << 4 | blend.color_write_mask.as_raw()),
+            writes_off: fixed.writes.contains(&vk::FALSE),
         });
         if subset.is_empty() {
             return made_through_cache(core, &self.origin, key, CREATE, |cache, feedback| {
@@ -5206,8 +5415,8 @@ impl RenderPipelineState {
                 Err(error) => return Err(error),
             };
             let twin = &state.inner.compiled;
-            let mapped = (twin.draws.fields.iter())
-                .any(|(_, _, value)| matches!(value, FieldValue::ViewportFold));
+            let mapped = fold.viewport()
+                && (twin.draws).folds(|value| matches!(value, FieldValue::ViewportFold));
             // A function that stores no position rasterizes nothing: it has nothing to fold.
             if (twin.fixed.fold, mapped) != (fold.depth(), fold.viewport()) && !twin.fixed.discard {
                 return Err(refused());

@@ -423,8 +423,8 @@ pub(crate) mod on_device {
     /// Waits until the device made its internals and holds a wholly free unit of each class, and
     /// holds the pool there, so its allocations move only with the test's own calls.
     ///
-    /// The idle clock is held first. A device quiet for a second gives back the unit of a class
-    /// that holds no block and makes no other before its next event, so a wait for the units with
+    /// The idle clock is held first. A device that holds no block, quiet for a second, gives back
+    /// each class's unit and makes no other before its next event, so a wait for the units with
     /// the clock running never ends on a host that runs the test or the block-maker thread a
     /// second late. A class whose make failed (a card whose memory others hold) gets none before
     /// its next take, so a failed make is tried again.
@@ -523,7 +523,8 @@ pub(crate) mod on_device {
         /// device places GPU times by its completions (`times::Calibration`).
         Calibration,
         /// `VK_EXT_shader_stencil_export`: the device draws a fragment function's `[[stencil]]`
-        /// output by bits (`depth_stencil::BitDraws`).
+        /// output by bits (`depth_stencil::BitDraws`), or takes it through a colour
+        /// (`crate::stencil_values`).
         StencilExport,
         /// `VK_EXT_attachment_feedback_loop_layout`: the device renders through render pass
         /// objects, and a draw reads an attachment of its pass in place through its input
@@ -7549,6 +7550,73 @@ pub(crate) mod on_device {
             finished(name, &x);
             println!("{name}: a listener's round poked no submit pass, X held");
             drop((first, x, busy, event, held, target, arena, device));
+        });
+    }
+
+    /// A commit wakes the submit thread where it sleeps, and makes no call for one that is awake
+    /// (`Work::wake`): it takes the command buffer all the same.
+    #[test]
+    fn every_device_wakes_the_submit_thread_for_a_commit_only_where_it_sleeps() {
+        each_device(|name, _, device| {
+            let queue = queue(&device);
+            let work = &device.core().work;
+            let commit = || {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                (command_buffer.record_for_test(&[], |_, _| {})).expect("its commands");
+                let before = work.wakes.load(Ordering::SeqCst);
+                command_buffer.commit().expect("a commit");
+                (command_buffer, work.wakes.load(Ordering::SeqCst) - before)
+            };
+            work.pause();
+            let resume = Resume(work);
+            let (first, asleep) = commit();
+            drop(resume);
+            finished(name, &first);
+            let (parker, go) = park_submits(&device);
+            let (second, awake) = commit();
+            drop(go);
+            for command_buffer in [&parker, &second] {
+                finished(name, command_buffer);
+            }
+            assert_eq!(
+                (asleep, awake),
+                (1, 0),
+                "{name}: the wakes of a commit that meets the thread asleep, and awake"
+            );
+            drop((first, parker, second, queue, device));
+        });
+    }
+
+    /// Commits that come at every moment of the submit thread's way to sleep are each taken: a wake
+    /// spared for a thread about to sleep would leave its command buffer for good.
+    #[test]
+    fn every_device_takes_each_commit_made_as_the_submit_thread_goes_to_sleep() {
+        const TURNS: u32 = 2_000;
+        each_device(|name, _, device| {
+            thread::scope(|threads| {
+                for nth in 0..2 {
+                    let queue = queue(&device);
+                    threads.spawn(move || {
+                        for turn in 0..TURNS {
+                            let command_buffer = queue.command_buffer().expect("a command buffer");
+                            command_buffer.commit().expect("a commit");
+                            // No sleep between them, which the thread's own would be over by.
+                            let began = Instant::now();
+                            while command_buffer.status() != CommandBufferStatus::Completed
+                                && began.elapsed() < Duration::from_millis(1)
+                            {
+                                thread::yield_now();
+                            }
+                            finished(name, &command_buffer);
+                            for _ in 0..(turn * (nth + 1)) % 509 {
+                                std::hint::spin_loop();
+                            }
+                        }
+                    });
+                }
+            });
+            println!("{name}: {TURNS} commits on each of two threads, each taken");
+            drop(device);
         });
     }
 
