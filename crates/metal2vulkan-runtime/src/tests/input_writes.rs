@@ -26,18 +26,17 @@ fn in_place_reads_keep_each_metal_colour_and_the_texture_slots() {
 }
 
 #[test]
-fn input_writes_keep_the_binding_of_each_view_past_holes() {
+fn input_writes_leave_no_binding_of_the_layout_as_it_was() {
     let set = vk::DescriptorSet::from_raw(71);
-    for mask in 0..1u32 << IN_PLACE_COLORS {
-        let views = (0..IN_PLACE_COLORS).map(|color| {
+    for (count, mask) in (1..=IN_PLACE_COLORS).flat_map(|n| (0..1u32 << n).map(move |m| (n, m))) {
+        let views = (0..count).map(|color| {
             (mask & (1 << color) != 0).then(|| vk::ImageView::from_raw(100 + u64::from(color)))
         });
         let mut calls = 0;
-        with_input_writes(set, views, |writes| {
+        with_input_writes(set, count, views, |writes| {
             calls += 1;
-            assert_eq!(writes.len(), mask.count_ones() as usize);
-            let colors = (0..IN_PLACE_COLORS).filter(|color| mask & (1 << color) != 0);
-            for (w, color) in writes.iter().zip(colors) {
+            assert_eq!(writes.len(), if mask == 0 { 0 } else { count as usize });
+            for (w, color) in writes.iter().zip(0..) {
                 assert_eq!(w.dst_set, set);
                 assert_eq!(w.dst_binding, color);
                 assert_eq!(w.dst_array_element, 0);
@@ -50,7 +49,12 @@ fn input_writes_keep_the_binding_of_each_view_past_holes() {
                 assert!(!w.p_image_info.is_null());
                 // SAFETY: with_input_writes holds one image info per write through this call.
                 let info = unsafe { &*w.p_image_info };
-                assert_eq!(info.image_view.as_raw(), 100 + u64::from(color));
+                // A colour that is not its own input has the first one's view.
+                let named = match mask & (1 << color) {
+                    0 => mask.trailing_zeros(),
+                    _ => color,
+                };
+                assert_eq!(info.image_view.as_raw(), 100 + u64::from(named));
                 assert_eq!(
                     info.image_layout.as_raw(),
                     vk::ImageLayout::GENERAL.as_raw()

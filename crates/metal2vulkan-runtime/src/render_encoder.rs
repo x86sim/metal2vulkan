@@ -5040,15 +5040,16 @@ impl RenderCommandEncoder {
         if self.inputs.is_none() {
             let set = building.input_set(core)?;
             // Keep the holes in the pass's colours, including through its second planes.
+            let count = core.capabilities.in_place_colors;
             let views = self
                 .pass
-                .input_colors(core.capabilities.in_place_colors)
+                .input_colors(count)
                 .map(|target| {
                     target
                         .filter(|t| crate::render_pass::own_input(t))
                         .map(|t| t.attachment.view)
                 });
-            with_input_writes(set, views, |writes| {
+            with_input_writes(set, count, views, |writes| {
                 // SAFETY: the set is the command buffer's, which no pending work names. It keeps
                 // the pass's attachments and their views until it retires.
                 unsafe { core.device.update_descriptor_sets(writes, &[]) };
@@ -11970,29 +11971,37 @@ mod offset_tests;
 mod input_tests;
 
 /// Set 3, binding `c` for colour `c` where the pass renders it as its own input, in the general
-/// layout it renders it in. Leave the other bindings unwritten. `Pass::input_colors` yields at
-/// most `IN_PLACE_COLORS` entries, holes included. The image infos live through `update`.
+/// layout it renders it in. The others of the layout's `count` bindings name the pass's first input: no draw reads them, but
+/// sets are used again, and one left alone would keep naming an image that is gone, which a driver
+/// that copies the whole set may still look at. A pass without inputs writes nothing.
+/// `count` is at most `IN_PLACE_COLORS`, and `Pass::input_colors` yields no more entries, holes
+/// included. The image infos live through `update`.
 fn with_input_writes(
     set: vk::DescriptorSet,
+    count: u32,
     views: impl Iterator<Item = Option<vk::ImageView>>,
     update: impl FnOnce(&[vk::WriteDescriptorSet<'_>]),
 ) {
-    let mut infos = [vk::DescriptorImageInfo::default(); IN_PLACE_COLORS as usize];
-    let mut writes = [vk::WriteDescriptorSet::default(); IN_PLACE_COLORS as usize];
-    let mut count = 0;
-    for (color, (view, info)) in views.zip(&mut infos).enumerate() {
-        let Some(view) = view else { continue };
-        *info = vk::DescriptorImageInfo::default()
-            .image_view(view)
-            .image_layout(vk::ImageLayout::GENERAL);
-        writes[count] = vk::WriteDescriptorSet::default()
+    let mut inputs = [None; IN_PLACE_COLORS as usize];
+    for (input, view) in inputs.iter_mut().zip(views) {
+        *input = view;
+    }
+    let Some(first) = inputs.iter().find_map(|&view| view) else {
+        return update(&[]);
+    };
+    let infos = inputs.map(|view| {
+        vk::DescriptorImageInfo::default()
+            .image_view(view.unwrap_or(first))
+            .image_layout(vk::ImageLayout::GENERAL)
+    });
+    let writes: [_; IN_PLACE_COLORS as usize] = std::array::from_fn(|color| {
+        vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(color as u32)
             .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
-            .image_info(std::slice::from_ref(info));
-        count += 1;
-    }
-    update(&writes[..count]);
+            .image_info(std::slice::from_ref(&infos[color]))
+    });
+    update(&writes[..count.min(IN_PLACE_COLORS) as usize]);
 }
 
 impl Drop for RenderCommandEncoder {
