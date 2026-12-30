@@ -1110,7 +1110,7 @@ codec_enum! {
     ColorForm {
         Own, Raw(f0), Unorm(f0), Word(f0), Rotated { alpha_in_red, inexact }, XChannel,
     }
-    CoverageLoop { NotNeeded, Looped, Unlooped, Refused(f0) }
+    CoverageLoop { NotNeeded, BitByBit, Looped, Unlooped, Refused(f0) }
     ChannelWrite {
         Unorm { bits }, Snorm { bits, blended }, Srgb, FloatTowardZero { mantissa, signed }, Device,
         FloatNearestEven { mantissa, signed }, BlendedNearestEven { mantissa, signed },

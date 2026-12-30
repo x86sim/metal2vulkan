@@ -44,7 +44,7 @@ fn device(stem: &str) -> Device {
 // ---- Render pipelines --------------------------------------------------------------------------
 
 /// `stage_io_vertex`'s attributes: one interleaved per-vertex buffer at index 0.
-fn vertex_descriptor() -> VertexDescriptor {
+pub(super) fn vertex_descriptor() -> VertexDescriptor {
     let mut d = VertexDescriptor::new();
     d.layouts
         .insert(0, VertexBufferLayoutDescriptor::new(Some(24)));
