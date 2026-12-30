@@ -63,15 +63,26 @@ pub fn split(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<Pair> {
 }
 
 /// A device address as a `u64`: `base` (its low and high words) plus the `u32` `offset` read as
-/// unsigned ([`FunctionBuilder::add_words`]).
+/// unsigned, in one 64-bit add. Not the low words' `OpIAddCarry` ([`FunctionBuilder::add_words`]): a driver may keep
+/// that carry per invocation, and so the address of a read that every invocation shares. A constant
+/// offset is added by words, as AMD's driver for Windows reads a 64-bit add's 32-bit immediate as
+/// signed.
 pub(super) fn add_slot_offset(
     fb: &mut FunctionBuilder<'_>,
     base: Pair,
     offset: Value,
 ) -> BResult<Value> {
-    let words = fb.add_words([base.lo, base.hi], offset)?;
     let address = fb.uint_ty(64)?;
-    fb.convert(ConvOp::Bitcast, words, address)
+    if fb.is_const(offset)? {
+        let words = fb.add_words([base.lo, base.hi], offset)?;
+        return fb.convert(ConvOp::Bitcast, words, address);
+    }
+    let u32_ = fb.uint_ty(32)?;
+    let uvec2 = fb.vec_of(u32_, 2)?;
+    let words = fb.composite_construct(uvec2, &[base.lo, base.hi])?;
+    let base = fb.convert(ConvOp::Bitcast, words, address)?;
+    let offset = fb.convert(ConvOp::UConvert, offset, address)?;
+    fb.binary(BinOp::IAdd, base, offset)
 }
 
 /// The most bytes a load reads at the zero range (`PushField::ZeroAddress`) where its check fails:
