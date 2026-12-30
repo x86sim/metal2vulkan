@@ -250,6 +250,7 @@ impl Settle {
             waits: &[],
             commands: vec![vk::CommandBufferSubmitInfo::default().command_buffer(own.command)],
             signals: &[at_all(timeline, value)],
+            apart: false,
         };
         // SAFETY: the queue is held; the command buffer is executable and made for simultaneous
         // use; the value is above every value the timeline was given, all under this lock.

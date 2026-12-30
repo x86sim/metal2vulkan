@@ -377,6 +377,10 @@ pub enum CoverageLoop {
     /// The function does not both read `[[sample_mask]]` and run once per sample on Metal.
     #[default]
     NotNeeded,
+    /// Metal runs the function once per pixel, and it only combines the mask bit by bit into its
+    /// own `[[sample_mask]]` output. Where a blend it computes runs it once per sample
+    /// (`ChannelWrite::FloatBlend`), each invocation's own bit is all it needs.
+    BitByBit,
     /// Compiled for a multisampled pipeline (`LoweringInputs::multisampled`), the function runs
     /// once per pixel, without sample shading, and runs its body once per covered sample. Its
     /// outputs are the last pass's, written to each covered sample whose pass's sample mask keeps

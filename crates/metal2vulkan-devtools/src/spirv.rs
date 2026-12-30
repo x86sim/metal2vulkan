@@ -108,7 +108,7 @@ pub fn check_l3(
     requirements: &str,
 ) -> Result<(), L3Failure> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = scratch("m2v_spirv_val", &NEXT, words).map_err(L3Failure::Tooling)?;
+    let path = scratch("m2v_l3", &NEXT, words).map_err(L3Failure::Tooling)?;
     let result = check_l3_file(&path, envs, relaxations, options, requirements);
     let _ = std::fs::remove_file(&path);
     result

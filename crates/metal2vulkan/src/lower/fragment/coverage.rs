@@ -79,10 +79,13 @@
 //! once per pixel, records `PrecisionNote::ClippedCoverageSplit` on every device: no Vulkan query
 //! tells Apple's rasterizer apart, so a device that draws through Metal records it too.
 
+use std::collections::BTreeSet;
+
 use crate::air::abi::{
-    Builtin, Interpolation as AirInterp, ParamRole, Sampling as AirSampling, Stage as AirStage,
+    Builtin, Interpolation as AirInterp, OutputRole, ParamRole, Sampling as AirSampling,
+    Stage as AirStage,
 };
-use crate::air::ir::{ArgIdx, Body, Value};
+use crate::air::ir::{ArgIdx, BinOp as AirBin, Body, InstKind, Value};
 use crate::device::requirements::VkFeature;
 use crate::error::{invariant, Error};
 use crate::lower::arith::legal::form_on;
@@ -215,7 +218,11 @@ pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         return Ok(());
     }
     if !per_sample {
-        // Metal runs it once per pixel, which reads the pixel's coverage as Vulkan's does.
+        // Metal runs it once per pixel, which reads the pixel's coverage as Vulkan's does. A blend
+        // the function computes itself runs it once per sample here, which reads that sample's bit.
+        if mask_bit_by_bit(cx) {
+            cx.families.stage_io.interface.coverage_loop = CoverageLoop::BitByBit;
+        }
         return Ok(());
     }
     let p = cx.profile.fields();
@@ -263,6 +270,48 @@ pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         samples_before_loop,
     });
     Ok(())
+}
+
+/// Whether every use of `[[sample_mask]]` in `cx`'s function combines it bit by bit, or picks it
+/// whole, on its way to the function's own `[[sample_mask]]` output: then bit `s` of the output
+/// depends on no other bit of the input, and nothing else depends on the input at all.
+fn mask_bit_by_bit(cx: &SelectCx<'_>) -> bool {
+    let e = cx.entry;
+    let mut from_mask: BTreeSet<Value> = (e.ep.params.iter())
+        .filter(|b| matches!(b.role, ParamRole::Builtin(Builtin::SampleMaskIn)))
+        .map(|b| Value::Arg(ArgIdx::new(b.param)))
+        .collect();
+    let kept = (e.ep.outputs.iter())
+        .find(|o| matches!(o.role, OutputRole::SampleMask))
+        .map(|o| o.field);
+    loop {
+        let before = from_mask.len();
+        for (id, inst) in cx.body.insts.iter() {
+            let is = |v: &Value| from_mask.contains(v);
+            let mut used = false;
+            inst.kind.for_each_value(|v| used |= is(&v));
+            if !used {
+                continue;
+            }
+            match &inst.kind {
+                InstKind::BinOp {
+                    op: AirBin::And | AirBin::Or | AirBin::Xor,
+                    ..
+                }
+                | InstKind::Phi { .. }
+                | InstKind::Freeze(_) => {}
+                InstKind::Select { c, .. } if !is(c) => {}
+                InstKind::InsertValue { indices, .. } if indices.first().copied() == kept => {
+                    continue
+                }
+                _ => return false,
+            }
+            from_mask.insert(Value::Inst(id));
+        }
+        if from_mask.len() == before {
+            return true;
+        }
+    }
 }
 
 /// The most samples a pipeline of a device with `limits` may rasterize: the largest of the

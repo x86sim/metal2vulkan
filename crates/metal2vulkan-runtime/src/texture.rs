@@ -94,7 +94,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod astc;
 mod contents;
 
-pub(crate) use astc::{BlockRegion, Decode};
+pub(crate) use astc::{BlockRegion, Decode, BAND_TEXELS};
 pub use contents::TextureContentsInfo;
 
 /// `MTLStorageMode` of a texture. Shared, Managed, Private and Memoryless textures are all device

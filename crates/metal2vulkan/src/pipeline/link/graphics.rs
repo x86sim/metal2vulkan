@@ -971,6 +971,7 @@ fn sample_invocations(
     if io.builtins.contains(&StageBuiltin::SampleMaskIn) {
         match io.coverage_loop {
             CoverageLoop::Looped => return Ok(()),
+            CoverageLoop::BitByBit => {}
             CoverageLoop::Unlooped => return Err(Error::NeedsInput(RuntimeInput::Multisampled)),
             CoverageLoop::Refused(r) => return Err(r.error()),
             CoverageLoop::NotNeeded => {
