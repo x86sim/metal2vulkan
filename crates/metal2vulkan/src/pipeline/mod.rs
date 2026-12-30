@@ -110,7 +110,9 @@ pub use descriptor::{
     StageInputLayoutDescriptor, StageSource, TessellationDescriptor, TileRenderPipelineDescriptor,
     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
-pub use graphics::{BlendState, ColorAttachmentState, GraphicsState, TessellationState};
+pub use graphics::{
+    BlendColorOrder, BlendState, ColorAttachmentState, GraphicsState, TessellationState,
+};
 pub use indirect_dispatches::IndirectDispatchLayout;
 pub use indirect_draws::IndirectDrawLayout;
 pub(crate) use indirect_draws::{type_word, TypeWord};
@@ -132,14 +134,15 @@ pub use link::{
 };
 pub use lower_inputs::{
     AliasView, ChannelWrite, ColorForm, ExtendedRangeColor, ExtendedUnormBlend, ExtendedUnormColor,
-    FactorLane, HeldColor, KernelVariant, LoweringInputs, StorageImageChoice, StorageImageClass,
-    VertexFetch, VertexFetchProjection, XrSrgbSamplers, XrSrgbState,
+    FactorLane, HeldColor, KernelVariant, LoweringInputs, PlaneStore, StorageImageChoice,
+    StorageImageClass, VertexFetch, VertexFetchProjection, XrSrgbSamplers, XrSrgbState,
 };
+pub(crate) use own::plane_texels;
 pub use own::{
-    own_draw, own_kernel, own_level_draw, own_ycbcr_draw, AstcDecodeBlock, ConvertedLayout, ConvertedPlanes,
-    ExecutionCounts, LevelBlock, LevelSource, LevelTexels, OwnDrawModules, OwnKernel, RangeDispatches,
-    SampleAspect, SampleBytes, SampleWrite, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw,
-    YCbCrStoreBlock,
+    own_draw, own_kernel, own_level_draw, own_stencil_draw, own_ycbcr_draw, AstcDecodeBlock,
+    ConvertedLayout, ConvertedPlanes, ExecutionCounts, LevelBlock, LevelSource, LevelTexels,
+    OwnDrawModules, OwnKernel, RangeDispatches, SampleAspect, SampleBytes, SampleWrite,
+    StencilBlock, TexelBytes, TexelOrder, VisibilityResults, YCbCrDraw, YCbCrStoreBlock,
 };
 pub use table::FunctionHandle;
 // The vocabulary the pipeline surface reaches: render-pipeline keys, runtime facts, and

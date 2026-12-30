@@ -22,7 +22,8 @@
 //!   start are involved. A `ushort` parameter holds the input's low 16 bits zero-extended.
 //! - `[[attribute(n)]]` patch inputs (`air.patch_input`) are pulled: fetched once in the function's
 //!   first block from their source buffer at element `patch_id` for a `PerPatch` layout,
-//!   `instance_id` for a `PerInstance` layout of step rate 1, or no element for a `Constant` one,
+//!   `base + (instance_id - base) / rate` for a `PerInstance` layout, whose `base` is the draw's base
+//!   instance and is read where the rate is above 1, or no element for a `Constant` one,
 //!   through the same source-buffer slots and decoding as a vertex function's pulled attributes
 //!   (`stage_io::fetch`, `access::pulled`).
 //! - Control points (`patch_control_point<T>`, `air.patch_control_point_input`): the body calls
@@ -69,9 +70,7 @@
 //! (`NeedsInput(VertexDescriptor)`), since an evaluation shader has no fixed-function input.
 //!
 //! Refused, `NotImplemented(Tessellation)`: other builtins, an attribute outside the patch input,
-//! a function that does not state its control-point count made for indirect command buffers, whose
-//! commands' records hold no count, a per-instance patch input of step rate above 1, and a step
-//! function the attribute's kind does not name.
+//! and a step function the attribute's kind does not name.
 //!
 //! A SIMD-group or quad-group operation runs as a vertex function's does, over the vertices the
 //! device packs into a subgroup of the evaluation stage (`PrecisionNote::VertexSimdgroupGrouping`),
@@ -101,7 +100,7 @@ use crate::lower::arith::{self, ops, FloatFmt, Form, Held};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::stage_io;
-use crate::lower::stage_io::fetch::{self, Encoding, PulledRead, Step, Stride};
+use crate::lower::stage_io::fetch::{self, AttributeClass, Encoding, PulledRead, Step, Stride};
 use crate::lower::strategy::FamilyStrategy;
 use crate::metal::VertexStepFunction;
 use crate::pipeline::interface::{PatchDomain, TessellationStage};
@@ -123,13 +122,14 @@ fn not_implemented(cause: TessellationCause) -> Error {
     Unsupported::tessellation(cause).into()
 }
 
-/// The element index a pulled patch attribute reads.
+/// The element index a pulled attribute of a patch or of its control points reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Element {
     /// The patch index (`PerPatch`).
     Patch,
-    /// The instance index (`PerInstance`, step rate 1).
-    Instance,
+    /// The instance index `i` (`PerInstance`), or, of a draw from instance `b` at a step `rate`
+    /// above 1, `b + (i - b) / rate`.
+    Instance { rate: u32 },
     /// `patch · N + k` for the control-point index `k` of the call (`PerPatchControlPoint`).
     ControlPoint,
     /// None: the attribute's offset alone (`Constant`), for a patch input or a control point.
@@ -384,10 +384,10 @@ fn control_point_reads(e: &Entry, body: &Body) -> BTreeMap<InstId, Reads> {
 }
 
 /// The Metal attribute indices the specialized post-tessellation vertex function `e` reads, with
-/// the numeric class it reads each as: its used patch inputs and every control-point field some
+/// the class it reads each as: its used patch inputs and every control-point field some
 /// call's result has read and Metal does not mark unused (the attributes [`select_param`] and
 /// [`select`] fetch). Empty for any other function.
-pub fn attributes_read(e: &Entry) -> BTreeMap<u32, IoNumeric> {
+pub fn attributes_read(e: &Entry) -> BTreeMap<u32, AttributeClass> {
     let mut out = BTreeMap::new();
     if patch_of(e).is_none() {
         return out;
@@ -399,12 +399,8 @@ pub fn attributes_read(e: &Entry) -> BTreeMap<u32, IoNumeric> {
         return out;
     };
     let types = e.module.types();
-    let numeric = |ty: AirTypeId| {
-        if arith::legal::form_of(types, ty).is_ok_and(|f| f.is_float()) {
-            IoNumeric::Float
-        } else {
-            IoNumeric::Uint
-        }
+    let class = |ty: AirTypeId| {
+        arith::legal::form_of(types, ty).map_or(AttributeClass::Int, AttributeClass::of)
     };
     let used = crate::lower::users::params_used(body);
     for b in &e.ep.params {
@@ -413,7 +409,7 @@ pub fn attributes_read(e: &Entry) -> BTreeMap<u32, IoNumeric> {
         };
         if let (AbiInt::Const(a), true) = (location.index, used.contains(&b.param)) {
             if let Some(ty) = e.module.value_ty(e.func, Value::Arg(ArgIdx::new(b.param))) {
-                out.insert(a, numeric(ty));
+                out.insert(a, class(ty));
             }
         }
     }
@@ -446,7 +442,7 @@ pub fn attributes_read(e: &Entry) -> BTreeMap<u32, IoNumeric> {
                 continue;
             }
             if let AbiInt::Const(a) = field.location.index {
-                out.insert(a, numeric(*member));
+                out.insert(a, class(*member));
             }
         }
     }
@@ -454,16 +450,11 @@ pub fn attributes_read(e: &Entry) -> BTreeMap<u32, IoNumeric> {
 }
 
 /// Plan a post-tessellation vertex function: check the profile and record, for each control-point
-/// call, the members of its result the body reads. A patch that states no count (`[[patch(kind)]]`)
-/// is one of the draw's (`PushField::PatchControlPoints`), which no command's record holds: a
-/// function of one is not implemented for indirect command buffers.
+/// call, the members of its result the body reads.
 pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     let Some((domain, control_points)) = patch_of(cx.entry) else {
         return Ok(());
     };
-    if control_points.is_none() && cx.inputs.indirect_range {
-        return Err(not_implemented(TessellationCause::UncountedPatch));
-    }
     // Without `tessellationShader` the device has no stage to run the function in.
     if !cx.profile.fields().fragment.tessellation_shader {
         return Err(Unsupported::needs(
@@ -516,14 +507,15 @@ fn counted(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     }
 }
 
-/// The form of an interface value of AIR type `ty`: a scalar or 2-4-lane vector held in 32 bits
-/// (as `stage_io` declares interface values).
+/// The form of an attribute of AIR type `ty`: a scalar or 2-4-lane vector held in 32 bits (as
+/// `stage_io` declares interface values) or of `bool`s.
 fn io_form(cx: &SelectCx<'_>, ty: AirTypeId) -> Result<Form, Error> {
     refuse_int64_interface(cx.entry, ty)?;
     let f = form_on(cx.entry, cx.profile, ty)?;
     match f.held {
         Held::Int { container: 32, .. } => Ok(f),
         Held::Float(ff) if ff.container() == 32 => Ok(f),
+        Held::Bool => Ok(f),
         _ => Err(not_lowered()),
     }
 }
@@ -575,22 +567,19 @@ fn pulled_read(
         }));
     };
     let encoding = fetch::encoding(format)?;
-    if form.is_bool() {
-        return Err(not_lowered());
-    }
-    fetch::class_match(encoding, form.is_float(), attribute)?;
+    fetch::class_match(encoding, AttributeClass::of(form), attribute)?;
     fetch::decode_notes(cx, encoding, form);
     let element = match (kind, step_function) {
         (Kind::ControlPoint, VertexStepFunction::PerPatchControlPoint) => Element::ControlPoint,
-        (Kind::Patch, VertexStepFunction::PerPatch) => Element::Patch,
-        (Kind::Patch, VertexStepFunction::PerInstance) => match step_rate {
+        // A control point's attribute of such a layout is one element for all of its patch's.
+        (Kind::Patch | Kind::ControlPoint, VertexStepFunction::PerPatch) => Element::Patch,
+        (Kind::Patch | Kind::ControlPoint, VertexStepFunction::PerInstance) => match step_rate {
             0 => {
                 return Err(Error::InvalidDescriptor(DescriptorError::VertexStepRate {
                     step_rate,
                 }))
             }
-            1 => Element::Instance,
-            _ => return Err(not_implemented(TessellationCause::InstanceStepRate)),
+            rate => Element::Instance { rate },
         },
         (Kind::Patch | Kind::ControlPoint, VertexStepFunction::Constant) => Element::None,
         _ => return Err(not_implemented(TessellationCause::AttributeStep)),
@@ -630,7 +619,13 @@ fn pulled_read(
     match element {
         Element::Patch => declares(cx, Input::Patch)?,
         Element::ControlPoint => declares(cx, Input::Elements)?,
-        Element::Instance => declares(cx, Input::Instance)?,
+        Element::Instance { rate } => {
+            declares(cx, Input::Instance)?;
+            if rate > 1 {
+                declares(cx, Input::BaseInstance)?;
+                stage_io::draw_bases_enabled(cx)?;
+            }
+        }
         Element::None => {}
     }
     Ok(PatchRead {
@@ -884,6 +879,35 @@ fn load(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, input: Input) -> BRes
     fb.load(p, MemAccess::default())
 }
 
+/// The element a patch's attribute of step `element` reads, and each of its control points' alike:
+/// `None` for a constant step. The index it steps by is loaded here.
+fn patch_element(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    element: Element,
+) -> BResult<Option<SValue>> {
+    Ok(match element {
+        Element::Patch => Some(load(cx, fb, Input::Patch)?),
+        Element::Instance { rate } => {
+            let i = load(cx, fb, Input::Instance)?;
+            Some(match rate {
+                1 => i,
+                _ => {
+                    let base = load(cx, fb, Input::BaseInstance)?;
+                    let past = fb.binary(BinOp::ISub, i, base)?;
+                    let rate = fb.u32_value(rate)?;
+                    let steps = fb.binary(BinOp::UDiv, past, rate)?;
+                    fb.binary(BinOp::IAdd, base, steps)?
+                }
+            })
+        }
+        Element::None => None,
+        Element::ControlPoint => {
+            return Err(cx.fail("a control-point read planned as a patch input"))
+        }
+    })
+}
+
 /// The value of read `r` at element `element` (`None` for a constant step), fetched in the open
 /// block.
 fn fetch_at(
@@ -923,14 +947,7 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
         let Some(v) = cx.plan.values.id(Value::Arg(ArgIdx::new(param))) else {
             return Err(cx.fail(format!("patch input {param} is out of range")));
         };
-        let element = match r.element {
-            Element::Patch => Some(load(cx, fb, Input::Patch)?),
-            Element::Instance => Some(load(cx, fb, Input::Instance)?),
-            Element::None => None,
-            Element::ControlPoint => {
-                return Err(cx.fail("a control-point read planned as a patch input"))
-            }
-        };
+        let element = patch_element(cx, fb, r.element)?;
         let x = fetch_at(cx, fb, &r, element)?;
         cx.hold(v, x);
     }
@@ -1039,7 +1056,8 @@ pub fn emit(
         return Err(cx.fail("a control-point struct that is not a composite"));
     };
     // Control point `k`'s element, as the control stage hands it: component `k % 4` of element
-    // `k / 4`, `k` at most `N - 1` (the module docs). A field on a `Constant` layout reads none.
+    // `k / 4`, `k` at most `N - 1` (the module docs). A field on a layout of another
+    // step reads one element for all of its patch's.
     let per_point = members
         .iter()
         .flatten()
@@ -1061,8 +1079,13 @@ pub fn emit(
     let mut values = Vec::with_capacity(members.len());
     for (m, part) in members.iter().zip(parts.iter()) {
         let x = match (m, element) {
-            (Some(r), _) if r.element == Element::None => fetch_at(cx, fb, r, None)?,
-            (Some(r), Some(e)) => fetch_at(cx, fb, r, Some(e))?,
+            (Some(r), Some(e)) if r.element == Element::ControlPoint => {
+                fetch_at(cx, fb, r, Some(e))?
+            }
+            (Some(r), _) => {
+                let own = patch_element(cx, fb, r.element)?;
+                fetch_at(cx, fb, r, own)?
+            }
             _ => {
                 let Some(t) = arith::spirv_type(fb.module(), part)? else {
                     return Err(cx.fail("a control-point member without a lowered type"));
@@ -1070,6 +1093,13 @@ pub fn emit(
                 let z = fb.module().constant(Constant::Null { ty: t })?;
                 fb.module().const_value(z)?
             }
+        };
+        // A struct holds a `bool` vector as `u32` lanes (`legal::as_member`).
+        let x = match m {
+            Some(r) if r.form.is_bool() && r.form.lanes > 1 => {
+                ops::bools_to_member(fb, x, r.form.lanes)?
+            }
+            _ => x,
         };
         values.push(x);
     }

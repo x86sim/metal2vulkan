@@ -40,7 +40,9 @@
 //!
 //! `replay --alone` runs the runtime's side of each case once and prints its answers beside no
 //! recording ([`run::alone`]): the way a case runs on lavapipe before a Mac records it. A note
-//! nothing declares is printed as `undeclared CASE: CODE`.
+//! nothing declares is printed as `undeclared CASE: CODE`, and a word Metal's validation layer would
+//! say of the case as `layer CASE: CALL: KIND: PLACE`
+//! ([`metal2vulkan_conformance::layer_says`]).
 //!
 //! `replay --built DIR` gives the runtime's side the builds `DIR` holds of the fixtures
 //! ([`fixture::take_builds_from`]), such as those for an older macOS, against the same recordings;
@@ -178,6 +180,9 @@ fn command() -> Result<bool, String> {
     let mut cases = run::selected(&names)?;
     if verb == "replay" && names.len() == 1 {
         metal2vulkan_conformance::gpu_fault::says_sites();
+    }
+    if cases.len() == 1 {
+        metal2vulkan_conformance::held_memory::bound();
     }
     if built && names.is_empty() {
         cases.retain(|case| {
@@ -355,6 +360,9 @@ fn record(cases: &[Box<dyn metal2vulkan_conformance::case::Case>]) -> Result<boo
                 println!("{case}: {why}");
             }
         }
+    }
+    if let Some(seen) = metal2vulkan_conformance::held_memory::seen() {
+        println!("it held {} MiB at most", seen >> 20);
     }
     Ok(all)
 }

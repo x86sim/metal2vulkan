@@ -316,6 +316,9 @@ pub(crate) struct Core {
     /// The completion side's threads beside its two, each until one after it starts or the teardown
     /// joins it ([`stand_by`]).
     standbys: Mutex<Vec<Runner>>,
+    /// The threads that took the submit thread's place, each until one after it starts or the
+    /// teardown joins it ([`take_over`]).
+    successors: Mutex<Vec<Runner>>,
     pub(crate) counters: Counters,
     /// What the device's timestamps count.
     pub(crate) ticks: Ticks,
@@ -651,7 +654,8 @@ pub struct DeviceOptions {
     /// enables none of them and every answer that reads them is that device's: without the
     /// floor's calibration extensions (`floor::CALIBRATED_TIMESTAMP_EXTENSIONS`) the completion
     /// thread pairs the clocks at completions, without `VK_EXT_shader_stencil_export` a
-    /// `[[stencil]]` output is drawn by bits, and without any of the attachment feedback loop's
+    /// `[[stencil]]` output is drawn by bits or goes through a colour (`crate::stencil_values`),
+    /// and without any of the attachment feedback loop's
     /// (`floor::ATTACHMENT_READ_EXTENSIONS`) the device has neither the loop nor a tile image's
     /// colour read, renders every pass through a render pass object, and orders an input
     /// attachment read within a draw where it lists the raster-order extension and reports its
@@ -748,8 +752,8 @@ impl Device {
     /// first staging region (16 MiB) is made by the first
     /// copy between a texture and the CPU, on its thread, and a further one (16 MiB, at most three)
     /// by a copy that finds no room in those made. After that the thread makes a class's next
-    /// allocation while the class holds no wholly free unit (16 MiB that no block holds) and the
-    /// device is in use.
+    /// allocation while the class holds no wholly free unit (16 MiB that no block holds), the
+    /// device is in use, and the last one it made with as many units in use was not freed unused.
     ///
     /// Err: [`Error::BelowFloor`] with every item the device lacks; [`Error::Vulkan`] where a
     /// Vulkan call fails; [`Error::Thread`]; [`Error::Translation`] where the translator takes no
@@ -1160,6 +1164,7 @@ impl Device {
             lazily_allocated,
             unified_memory,
             standbys: Mutex::new(Vec::new()),
+            successors: Mutex::new(Vec::new()),
             render_area_granularity,
             counters,
             ticks,
@@ -1770,7 +1775,9 @@ impl Device {
     /// that is longer, whose rest later blocks share, which [`BlockMappings::map`] maps before the
     /// call returns. The block-maker thread makes a class's next allocation of 16 MiB off every
     /// caller's path while the class holds no wholly free unit, an allocation of 16 MiB that no
-    /// block holds, so a take of up to 16 MiB lands in memory made ahead once it has made it; a
+    /// block holds, so a take of up to 16 MiB lands in memory made ahead once it has made it. It
+    /// makes none with as many units in use as when it made one that was then freed unused, until a
+    /// take finds no room and makes the next unit in its own call. A
     /// small take that breaks the class's last whole unit sets off an allocation beside the
     /// consumer's next calls.
     ///
@@ -1813,11 +1820,21 @@ impl Device {
     /// ([`Refusal::BuffersOnlyBlock`]) whether or not the driver has the fault.
     /// [`BlockInfo::buffers_only`](crate::BlockInfo::buffers_only) answers it, and
     /// [`BlockCaptureInfo::buffers_only`](crate::BlockCaptureInfo::buffers_only) carries it to a
-    /// replay.
+    /// replay. [`Device::keeps_buffer_blocks_apart`] says whether it changes the block's memory.
     ///
     /// Err: as [`Device::take_block`].
     pub fn take_buffer_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error> {
         self.take_for(class, len, Holds::Buffers)
+    }
+
+    /// No Metal counterpart: whether a Private block taken for buffers alone
+    /// ([`Device::take_buffer_block`]) is of another memory type than one taken for anything, in
+    /// allocations of its own: true on a device whose driver has the fault that call names and
+    /// whose host-visible device memory is of the Private memory's heap, for the device's life.
+    /// False on every other device: there both calls take the same memory, so a consumer that keeps
+    /// blocks of its own for reuse needs none apart for buffers.
+    pub fn keeps_buffer_blocks_apart(&self) -> bool {
+        self.shared.core.buffer_memory.is_some()
     }
 
     /// A block of `class` for `len` bytes that the consumer places what `holds` says in
@@ -1897,11 +1914,13 @@ impl Device {
     /// committed), after [`BlockMappings::unmap`] of it, one at a time and whatever the device's
     /// queues are doing; a take that lands in an idle allocation before then ends its idle time.
     /// While the device is in use, each class keeps a reserve that it does not free, its wholly
-    /// free unit: the last idle 16 MiB allocation in the order the allocations were made. A long
+    /// free unit: the last idle 16 MiB allocation in the order the allocations were made, one that
+    /// held a block before one that never did. A long
     /// allocation, which a take longer than 16 MiB made for itself, is never the reserve. Once the
     /// device is quiet, with no command buffer in flight and no event for a second, the thread
-    /// frees every idle allocation but the reserve of a class that holds a block, which it keeps
-    /// through the quiet, so the take that ends it lands in memory made ahead.
+    /// frees every idle allocation but, while the device holds a block, each class's reserve, which
+    /// it keeps through the quiet, so the take that ends it lands in memory made ahead. A device
+    /// that holds no block gives the reserves back too.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's block, whose handle is dropped all the
     /// same.
@@ -1995,7 +2014,10 @@ pub(crate) const COMPILE_STACK: usize = 8 << 20;
 /// Starts a thread of the runtime's by `builder`, which names it and runs `body` holding a slot of
 /// the device's [`Gauges::threads`](crate::Gauges::threads) until it ends: every thread the runtime
 /// starts starts here. It returns once the thread holds its slot, so a reading of the gauge
-/// counts every thread started before it.
+/// counts every thread started before it, and no library the caller loads next holds the thread up:
+/// on Linux a new thread registers a thread-local's destructor under the lock that glibc's `dlopen`
+/// holds until it returns, and the caller goes on into the driver, which may load its compiler, or
+/// into a handler of the program's.
 pub(crate) fn start(
     builder: thread::Builder,
     counters: &Counters,
@@ -2046,6 +2068,26 @@ pub(crate) fn stand_by(core: &Arc<Core>) {
         }
         Err(_) => core.done.one_less(&core.counters),
     }
+}
+
+/// Starts a thread that takes the place of the submit thread, which the calling thread is, and joins
+/// those of its like that have ended. False where the system starts none.
+pub(crate) fn take_over(core: &Arc<Core>) -> bool {
+    let Ok(runner) = spawn("m2v-submit", core, Role::Submit, submit::run) else {
+        return false;
+    };
+    let ended: Vec<Runner> = {
+        let mut successors = lock(&core.successors);
+        let ended = successors.extract_if(.., |kept| kept.handle.is_finished());
+        let ended = ended.collect();
+        successors.push(runner);
+        ended
+    };
+    for kept in ended {
+        // A thread that panicked has ended all the same.
+        let _ = kept.handle.join();
+    }
+    true
 }
 
 /// Starts a runtime thread that serves `core` in `role`. One that runs the consumer's handlers or
@@ -2169,7 +2211,8 @@ fn halt(
     let mut left = Threads::default();
     // Submission stops: what is ready goes, and what is held ends.
     core.work.stop();
-    let submitted = finish(submit, core, deadline, &mut left.submit);
+    let submitted = finish(submit, core, deadline, &mut left.submit)
+        && finish_each(&core.successors, core, deadline);
     let mut idle = submitted;
     core.pool.stop();
     idle &= finish(blocks, core, deadline, &mut left.blocks);
@@ -2188,7 +2231,7 @@ fn halt(
     // The one of the completion side's threads that ends last, whichever it is, ends the others.
     idle &= finish(complete, core, deadline, &mut left.complete);
     idle &= finish(host, core, deadline, &mut left.host);
-    idle &= finish_standbys(core, deadline);
+    idle &= finish_each(&core.standbys, core, deadline);
     core.reaper.stop();
     core.cache_thread.stop(deadline);
     idle &= finish(reaper, core, deadline, &mut left.reaper);
@@ -2232,12 +2275,13 @@ fn finish(
     true
 }
 
-/// [`finish`] of every standby started ([`stand_by`]), those another starts before it ends among them:
-/// one not joined stays in the core's list.
-fn finish_standbys(core: &Arc<Core>, deadline: Option<Instant>) -> bool {
+/// [`finish`] of every thread of `list`, the standbys ([`stand_by`]) or those that took the submit
+/// thread's place ([`take_over`]), those another starts before it ends among them: one not joined
+/// stays in the list.
+fn finish_each(list: &Mutex<Vec<Runner>>, core: &Arc<Core>, deadline: Option<Instant>) -> bool {
     let mut kept = Vec::new();
     loop {
-        let Some(runner) = lock(&core.standbys).pop() else {
+        let Some(runner) = lock(list).pop() else {
             break;
         };
         let mut left = None;
@@ -2245,7 +2289,7 @@ fn finish_standbys(core: &Arc<Core>, deadline: Option<Instant>) -> bool {
         kept.extend(left);
     }
     let all = kept.is_empty();
-    lock(&core.standbys).extend(kept);
+    lock(list).extend(kept);
     all
 }
 
@@ -2263,22 +2307,26 @@ fn join(core: &Arc<Core>, threads: Threads) {
         reaper,
         cache,
     } = threads;
-    for runner in [submit, blocks, complete, host, reaper, cache] {
+    let mut own = None;
+    finish(submit, core, None, &mut own);
+    finish_each(&core.successors, core, None);
+    for runner in [own, blocks, complete, host, reaper, cache] {
         let mut own = None;
         finish(runner, core, None, &mut own);
         if let Some(own) = own {
             core.instance.teardowns().hand(own);
         }
     }
-    finish_standbys(core, None);
+    finish_each(&core.standbys, core, None);
 }
 
 /// The description of `raw` the translator is made of, with what device creation enables of
-/// `capabilities`: its Vulkan queries, and of the driver-bug rows the three the translator works
+/// `capabilities`: its Vulkan queries, and of the driver-bug rows the four the translator works
 /// around ([`DriverBug::QuantizeToF16`], [`DriverBug::CounterSums`],
-/// [`DriverBug::IntegerBounds`]); no other driver or GPU identity, and no fact measured on one,
-/// applies. `Device::from_queries` makes the translator of it: a buffer argument is the guest's
-/// address of the buffer, a push field, and a texture or a sampler its resource ID.
+/// [`DriverBug::IntegerBounds`], [`DriverBug::LoopBools`]); no other driver or GPU identity, and no
+/// fact measured on one, applies. `Device::from_queries` makes the translator of it: a buffer
+/// argument is the guest's address of the buffer, a push field, and a texture or a sampler its
+/// resource ID.
 ///
 /// # Safety
 ///
@@ -2303,6 +2351,8 @@ unsafe fn description(
                 (capabilities.driver_bugs).contains(&DriverBug::CounterSums);
             description.integer_bounds_misread =
                 (capabilities.driver_bugs).contains(&DriverBug::IntegerBounds);
+            description.loop_bools_misread =
+                (capabilities.driver_bugs).contains(&DriverBug::LoopBools);
             description
         })
         .map_err(Error::translation)
@@ -3020,6 +3070,7 @@ impl Drop for Core {
         // SAFETY: the device is idle; nothing reads the ring.
         let ring_blocks = unsafe { self.ring.destroy(&self.device) };
         let mut owned: Vec<_> = self.arrays.tables.take().collect();
+        let tables = owned.len();
         owned.extend(self.zero_source.take());
         // SAFETY: the device is idle, and nothing made from it is left but these objects.
         let owned = unsafe {
@@ -3040,7 +3091,7 @@ impl Drop for Core {
             self.device.destroy_device(None);
             owned
         };
-        // The ring's, the zero source's and the swizzle table's gauges fall last, once the `VkDevice` is destroyed:
+        // The ring's, the zero source's and the tables' gauges fall last, once the `VkDevice` is destroyed:
         // where the block-maker thread made them, every gauge reads zero only when the teardown
         // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
         // wait for that before it exits.
@@ -3048,6 +3099,7 @@ impl Drop for Core {
             self.counters.fall(Gauge::Blocks);
         }
         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);
+        self.counters.fall_by(Gauge::IndexTables, tables as u64);
     }
 }
 

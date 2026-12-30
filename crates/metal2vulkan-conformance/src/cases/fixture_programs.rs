@@ -17,7 +17,10 @@
 //!
 //! And one more is stated: `"argument_buffer_bound"` has a member of an argument buffer name a
 //! resource the row binds too, `{"buffer_binding": 1, "field_offset": 24, "names": {"buffer": 6}}`,
-//! so that what the kernel writes through the member can be an answer.
+//! so that what the kernel writes through the member can be an answer. The resource may be such a
+//! buffer itself, whose own members are stated before the member that names it. One the kernel
+//! does not declare as an argument is stated past Metal's tables, a buffer from 31 on and a texture
+//! from 128 on, and is made resident and not bound.
 //!
 //! `why` says what a row's inputs are there to show, where the fixture's own comment does not. A
 //! case is one fixture, so a crash or a refusal names the shader; **to rerun a row that differs**,
@@ -49,6 +52,7 @@ const NOTICES: &[(Degradation, &[&str])] = &[
     (
         Degradation::ArgumentPixelSamplerScaling,
         &[
+            "fixture-forms-handles-by-reference",
             "fixture-held-members-macos11",
             "fixture-held-members-macos26",
             "fixture-msf-runtime-samplers",
@@ -93,7 +97,11 @@ const NOTICES: &[(Degradation, &[&str])] = &[
     ),
     (
         Degradation::F16FmaDoubleRounding,
-        &["fixture-forms-matrix-numbers", "fixture-simd-matrix"],
+        &[
+            "fixture-forms-matrix-numbers",
+            "fixture-forms-seldom-operands",
+            "fixture-simd-matrix",
+        ],
     ),
     (
         Degradation::PixelSamplerScaling,
@@ -127,7 +135,10 @@ const NOTICES: &[(Degradation, &[&str])] = &[
         Degradation::ReductionOrder,
         &[
             "fixture-forms-group-functions",
+            "fixture-forms-group-numbers",
             "fixture-forms-matrix-numbers",
+            "fixture-forms-products-of-odd-numbers",
+            "fixture-forms-seldom-operands",
             "fixture-rows-attend",
             "fixture-simd-matrix",
             "fixture-simd-ops",
@@ -139,6 +150,8 @@ const NOTICES: &[(Degradation, &[&str])] = &[
     (
         Degradation::RestrictedDepthRange,
         &[
+            "fixture-forms-arrays-of-texture-shapes",
+            "fixture-forms-shapes-in-argument-buffers",
             "fixture-msf-compare-filter",
             "fixture-rows",
             "fixture-sampling",
@@ -149,9 +162,11 @@ const NOTICES: &[(Degradation, &[&str])] = &[
         Degradation::RestrictedDepthUpload,
         &[
             "fixture-depth-fill",
+            "fixture-forms-arrays-of-texture-shapes",
             "fixture-forms-block-reads",
             "fixture-forms-level-queries",
             "fixture-forms-null-textures",
+            "fixture-forms-shapes-in-argument-buffers",
             "fixture-forms-texture-functions",
             "fixture-handles",
             "fixture-kernel-block-read",

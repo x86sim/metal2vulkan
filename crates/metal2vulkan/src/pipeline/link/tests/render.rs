@@ -3,6 +3,7 @@
 use super::*;
 use crate::device::requirements::VkFeature;
 use crate::error::{Attachment, Capability, Location, MetalAnswer};
+use crate::lower::stage_io::fetch::AttributeClass;
 use crate::metal::{PixelFormat, VertexFormat, VertexStepFunction};
 use crate::pipeline::descriptor::{VertexAttributeDescriptor, VertexBufferLayoutDescriptor};
 use crate::pipeline::lower_inputs::VertexFetch;
@@ -544,8 +545,8 @@ fn descriptor() -> VertexDescriptor {
 }
 
 /// Every attribute of `attrs` read as `float`.
-fn floats(attrs: &[u32]) -> BTreeMap<u32, IoNumeric> {
-    attrs.iter().map(|a| (*a, IoNumeric::Float)).collect()
+fn floats(attrs: &[u32]) -> BTreeMap<u32, AttributeClass> {
+    attrs.iter().map(|a| (*a, AttributeClass::Float)).collect()
 }
 
 /// A vertex stage reading `attrs` as `float4`, compiled under their projection on `p`: an
@@ -803,26 +804,26 @@ fn the_format_class_must_match_the_declared_type() {
     d.layouts
         .insert(0, VertexBufferLayoutDescriptor::new(Some(64)));
     let cases = [
-        (VertexFormat::UChar4, IoNumeric::Uint, Want::Fixed),
-        (VertexFormat::UShort2, IoNumeric::Uint, Want::Fixed),
+        (VertexFormat::UChar4, AttributeClass::Int, Want::Fixed),
+        (VertexFormat::UShort2, AttributeClass::Int, Want::Fixed),
         (
             VertexFormat::UChar4Normalized,
-            IoNumeric::Float,
+            AttributeClass::Float,
             Want::Fixed,
         ),
-        (VertexFormat::Half2, IoNumeric::Float, Want::Fixed),
-        (VertexFormat::Float3, IoNumeric::Float, Want::Fixed),
-        (VertexFormat::Char2, IoNumeric::Float, Want::Fixed),
-        (VertexFormat::UShort2, IoNumeric::Float, Want::Fixed),
-        (VertexFormat::Short4, IoNumeric::Float, Want::Fixed),
-        (VertexFormat::Char4, IoNumeric::Uint, Want::Signed),
-        (VertexFormat::Int, IoNumeric::Uint, Want::Signed),
-        (VertexFormat::UInt, IoNumeric::Float, Want::Pulled),
-        (VertexFormat::Int3, IoNumeric::Float, Want::Pulled),
-        (VertexFormat::Float2, IoNumeric::Uint, Want::Invalid),
+        (VertexFormat::Half2, AttributeClass::Float, Want::Fixed),
+        (VertexFormat::Float3, AttributeClass::Float, Want::Fixed),
+        (VertexFormat::Char2, AttributeClass::Float, Want::Fixed),
+        (VertexFormat::UShort2, AttributeClass::Float, Want::Fixed),
+        (VertexFormat::Short4, AttributeClass::Float, Want::Fixed),
+        (VertexFormat::Char4, AttributeClass::Int, Want::Signed),
+        (VertexFormat::Int, AttributeClass::Int, Want::Signed),
+        (VertexFormat::UInt, AttributeClass::Float, Want::Pulled),
+        (VertexFormat::Int3, AttributeClass::Float, Want::Pulled),
+        (VertexFormat::Float2, AttributeClass::Int, Want::Invalid),
         (
             VertexFormat::Short2Normalized,
-            IoNumeric::Uint,
+            AttributeClass::Int,
             Want::Invalid,
         ),
     ];
@@ -891,9 +892,9 @@ fn unaligned_attributes_are_pulled() {
             .expect("encoding")
             .is_float()
         {
-            IoNumeric::Float
+            AttributeClass::Float
         } else {
-            IoNumeric::Uint
+            AttributeClass::Int
         };
         // Aligned, the format's own fetch decides (some formats are not vertex-buffer formats
         // on the profile); the plain float formats are.
@@ -986,7 +987,7 @@ fn portability_stride_alignment_pulls_static_strides() {
             0,
             VertexAttributeDescriptor::new(VertexFormat::UChar4, 0, 0),
         );
-        vertex::vertex_fetch_projection(Some(&d), &BTreeMap::from([(0, IoNumeric::Uint)]), p)
+        vertex::vertex_fetch_projection(Some(&d), &BTreeMap::from([(0, AttributeClass::Int)]), p)
             .map(|proj| proj.attributes[&0])
     };
     let fixed = Ok(VertexFetch::FixedFunction);
@@ -1789,7 +1790,7 @@ fn attachment_states_are_identical_or_need_independent_blend() {
 /// from a second output the function adds on a device with `dualSrcBlend`, but lavapipe takes a
 /// second output only where the function writes at most two colors (`maxFragmentDualSrcAttachments`
 /// 2, Dozen's 1). Where the function writes four more, the blend is the function's
-/// (`extended_blend::no_second_output`), as QuartzCore's `path_blit_frag_lph` needs in WebKit's
+/// (`Attachments::second_output`), as QuartzCore's `path_blit_frag_lph` needs in WebKit's
 /// GPU process: the pipeline links with no Vulkan blend at color 0 and no `dualSrcBlend`. Where it
 /// writes color 0 alone, Vulkan blends the codes through the second output, beside attachments it
 /// does not write as well (backboardd's pipelines).
@@ -2891,12 +2892,12 @@ fn tied(u: Unsupported, attachment: Attachment) -> Error {
 /// blend reads them in Metal's order, but not beside one the draw writes nothing of.
 #[test]
 fn one_pipeline_reads_the_blend_color_in_one_order() {
-    use super::super::graphics::rotated_blend_color;
+    use super::super::graphics::blend_color_order;
     use crate::error::FormatCause;
     use crate::metal::state::blend_factors;
     use crate::metal::BlendFactor as F;
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
-    use crate::pipeline::graphics::ColorAttachmentState;
+    use crate::pipeline::graphics::{BlendColorOrder, ColorAttachmentState};
 
     let p = profile("moltenvk-m3").expect("profile");
     let blended = |format, factor| {
@@ -2920,11 +2921,11 @@ fn one_pipeline_reads_the_blend_color_in_one_order() {
         r.color_attachments[0] = Some(*beside);
         r.color_attachments[2] = Some(turned);
         let states = [Some(state(beside, mask)), None, Some(state(&turned, all))];
-        rotated_blend_color(&r, &states, &p)
+        blend_color_order(&r, &states, &p)
     };
-    assert_eq!(of(&turned, all), Ok(true));
+    assert_eq!(of(&turned, all), Ok(BlendColorOrder::Rotated));
     for beside in [&kept, &plain] {
-        assert_eq!(of(beside, none), Ok(true));
+        assert_eq!(of(beside, none), Ok(BlendColorOrder::Rotated));
         let Err(Error::Unsupported(u)) = of(beside, all) else {
             panic!("{beside:?}");
         };
@@ -2935,5 +2936,8 @@ fn one_pipeline_reads_the_blend_color_in_one_order() {
     let mut r = RenderLinkInputs::new();
     r.color_attachments[0] = Some(plain);
     let states = [Some(state(&plain, all))];
-    assert_eq!(rotated_blend_color(&r, &states, &p), Ok(false));
+    assert_eq!(
+        blend_color_order(&r, &states, &p),
+        Ok(BlendColorOrder::Metal)
+    );
 }

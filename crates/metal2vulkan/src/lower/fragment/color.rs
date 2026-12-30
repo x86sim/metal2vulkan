@@ -19,6 +19,12 @@
 //! `fragment::input`) is coherent, ordered as Metal's, and records
 //! `PrecisionNote::UndefinedFetchInHelpers` instead, where a color input reads it.
 //!
+//! **Conversion**. The device converts the texel's codes, as in a texture's read: a `float` color
+//! input records `PrecisionNote::DeviceTexelConversion`, a `half` one
+//! `PrecisionNote::HalfTexelConversion` and `PrecisionNote::DeviceNanEncoding`
+//! ([`note_conversion`]), whatever the attachment's format, but one whose codes the read decodes
+//! itself (below).
+//!
 //! **Per sample**. Metal runs a function that reads a color attachment of a multisampled pass once
 //! per covered sample, reading its own sample (measured). Compiled for such a pipeline
 //! (`LoweringInputs::multisampled`), each element is a multisampled image, read at the invocation's
@@ -70,6 +76,13 @@
 //! Vulkan's Component Swizzle): the read is Metal's `(0, 0, 0, a)` already, converted by nothing
 //! and recorded nowhere.
 //!
+//! **An attachment rendered as its word** (`ColorForm::Word`: `RGB9E5Float`, the packed 16-bit
+//! formats and `R8Unorm_sRGB` where the device samples and does not render them) is read through
+//! its element, whose view is of the attachment's own format: the device decodes the word there,
+//! as it does for every sample of the texture. No read of one is in place, as its input attachment
+//! or tile image holds the word (`color_writes::input_attachments`). The function records
+//! `PrecisionNote::SrgbTexelDecode` for `R8Unorm_sRGB`, whose attachment names the word's format.
+//!
 //! **An RGBX attachment** (`ColorForm::XChannel`) holds the bits of green in its image's alpha
 //! lane, where a read gives alpha 1: its element's view gives one there, and a read in place puts
 //! one in its place ([`HeldAlpha::One`]).
@@ -95,7 +108,7 @@ use crate::lower::select::SelectCx;
 use crate::lower::stage_io;
 use crate::lower::texture::extended_unorm::{self, Fields};
 use crate::lower::texture::{ImageDecl, TexelClass};
-use crate::metal::format::ExtendedRange;
+use crate::metal::format::{ExtendedRange, WordAttachment};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::lower_inputs::{ColorForm, ExtendedUnormColor, StorageImageClass};
 use crate::pipeline::sym::{
@@ -178,11 +191,6 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
     let form = param_form(cx, b)?;
     let held = cx.inputs.held(color);
     let extended = held.raw();
-    // A word attachment's element holds the word, which the read decodes none of.
-    if held.word().is_some() {
-        let refused = Unsupported::format_use(FormatCause::WordRead);
-        return Err(refused.at_attachment(Attachment::Color(color)).into());
-    }
     let (codes, plane) = match held.unorm() {
         Some(e) => {
             let (fields, plane) = extended_unorm_read(cx, b, (color, form), e)?;
@@ -247,7 +255,27 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         return Err(not_lowered());
     }
     plan_fetch(cx, color, form, plane)?;
+    // The device converts the texel's codes, but of a form whose codes the read decodes itself.
+    if codes.is_none() && extended.is_none() {
+        note_conversion(cx, form);
+    }
     Ok(input)
+}
+
+/// Records what a color input of `form` is of its attachment's texel, as a texture's read does: a
+/// `float` one the device's conversion of the texel's codes, a `half` one that `float` rounded to
+/// nearest even, its NaN the device's. An integer one is exact.
+fn note_conversion(cx: &mut SelectCx<'_>, form: Form) {
+    match form.held {
+        Held::Float(FloatFmt::F32) => {
+            cx.precision.insert(PrecisionNote::DeviceTexelConversion);
+        }
+        Held::Float(_) => {
+            cx.precision.insert(PrecisionNote::HalfTexelConversion);
+            cx.precision.insert(PrecisionNote::DeviceNanEncoding);
+        }
+        Held::Int { .. } | Held::Bool => {}
+    }
 }
 
 /// Plan the attachment read shared by a color input and a shader blend. Either can
@@ -302,6 +330,14 @@ pub(crate) fn plan_fetch(
     // attachment is such a format (`color_writes::pipeline_writes`).
     if form.is_float() && cx.inputs.held(color).raw().is_none() {
         cx.families.stage_io.interface.decoded_fetches.insert(color);
+    }
+    // An 8-bit sRGB format rendered as its word: the pipeline's attachment names the word's format,
+    // so the function records the decode itself.
+    if matches!(
+        cx.inputs.held(color).word(),
+        Some(WordAttachment::Srgb8 { .. })
+    ) {
+        cx.precision.insert(PrecisionNote::SrgbTexelDecode);
     }
     super::fetch::plan_sample(cx)?;
     Ok(())
@@ -371,18 +407,20 @@ fn extended_unorm_read(
     Ok((fields, plane))
 }
 
-/// Where a read of `RGB10A8_2P_XR10` attachment `e`, color `color`, takes its alpha: from the
-/// second-plane array's element where the profile has the feedback loop, else from the alpha
-/// plane's input attachment beside the color's. Refused without either, and through a 2D array
-/// view or a 3D one, as the array's elements are 2D views.
+/// Where a read of the alpha of color `color`, the `RGB10A8_2P_XR10` attachment `e`, a color
+/// input's or a blend's, takes it: the alpha plane's element of set 2 in the feedback layout, or
+/// its own input attachment where the subpass takes both planes. Refused at the attachment with
+/// neither (`FramebufferFetch`, needing the loop) and through a 2D array view or a 3D one
+/// ([`extended_unorm_read`]).
 pub(crate) fn alpha_plane(
     cx: &SelectCx<'_>,
     color: u32,
     e: ExtendedUnormColor,
 ) -> Result<AlphaPlane, Error> {
-    let at = |refused: Unsupported| refused.at_attachment(Attachment::Color(color)).into();
-    if cx.inputs.arrayed_fetches.contains(&color) || cx.inputs.volume_fetches.contains(&color) {
-        return Err(at(Unsupported::format_use(FormatCause::TwoPlaneAlphaRead)));
+    let layered = [&cx.inputs.arrayed_fetches, &cx.inputs.volume_fetches];
+    if layered.iter().any(|colors| colors.contains(&color)) {
+        let refused = Unsupported::format_use(FormatCause::TwoPlaneAlphaRead);
+        return Err(refused.at_attachment(Attachment::Color(color)).into());
     }
     let looped = VkFeature::AttachmentFeedbackLoopLayout;
     if cx.profile.fields().enabled.features.contains(&looped) {
@@ -392,17 +430,14 @@ pub(crate) fn alpha_plane(
         slot < crate::pipeline::IN_PLACE_COLORS
             && cx.inputs.input_attachments.get(&slot) == Some(&SampledType::Float)
     };
-    (e.plane)
-        .filter(|&slot| {
-            !cx.inputs.tile_image_attachments && color < slot && input(color) && input(slot)
-        })
-        .map(AlphaPlane::Input)
-        .ok_or_else(|| {
-            at(Unsupported::needs(
-                Feature::FramebufferFetch,
-                Capability::Feature(looped),
-            ))
-        })
+    let both = |&slot: &u32| {
+        !cx.inputs.tile_image_attachments && color < slot && input(color) && input(slot)
+    };
+    if let Some(slot) = e.plane.filter(both) {
+        return Ok(AlphaPlane::Input(slot));
+    }
+    let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
+    Err(refused.at_attachment(Attachment::Color(color)).into())
 }
 
 /// Whether the entry may use lane 3 (alpha) of the four-lane color input parameter `param`: any

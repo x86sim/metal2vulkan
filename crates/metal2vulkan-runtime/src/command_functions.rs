@@ -24,14 +24,18 @@
 //! (`compute_command::set_compute_pipeline_state`), any whose ID the program asked for
 //! ([`NamedStates`]). A command's record names its state by a word
 //! (`IndirectDispatchLayout::state`), so commands that may be of several run once under each, the
-//! range kernel giving each run the counts of the commands of its state, as of its size.
+//! range kernel giving each run the counts of the commands of its state, as of its size, or, where
+//! the program asked many for their ID, under the one its word names once the CPU has read it
+//! (`crate::deferred`).
 //!
 //! A function copies draws so too (`render_command::copy_command`,
 //! [`Written::copies_draws`]): the types, the barriers and the pipeline states of the ones it may
 //! copy go to the buffers it may write. It gives one a state too
 //! (`render_command::set_render_pipeline_state`, [`Types::states`]). Draws keep their order, so
 //! commands that may be of several states are not run once under each: an execution of them is
-//! recorded once the GPU wrote which is whose (`crate::render_encoder::chosen_states`).
+//! recorded once the GPU wrote which is whose (`crate::render_encoder::chosen_states`). And it gives
+//! one a barrier (`render_command::set_barrier`), which no record holds: any command of the buffers
+//! it may write may have it ([`CommandStates::takes_barrier`]).
 //!
 //! A draw's primitive type is the one thing of a function's draw that a pipeline is made for: the
 //! types ([`Types`], `RuntimeFact::EncodedDraw`) join a buffer of draws the same way, and an
@@ -44,35 +48,43 @@
 //! memory they set.
 //!
 //! [`CommandStates::join`]: crate::command_states::CommandStates::join
+//! [`CommandStates::takes_barrier`]: crate::command_states::CommandStates::takes_barrier
 //! [`CommandStates::reset`]: crate::command_states::CommandStates::reset
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Weak};
 
 use metal2vulkan::metal::PrimitiveType;
 use metal2vulkan::pipeline::{RuntimeFact, Stage};
 
 use crate::command::Building;
-use crate::command_states::{Dispatched, HeldDraws, Uncommitted};
+use crate::command_states::{strips, Dispatched, HeldDraws, Uncommitted};
 use crate::device::lock;
 use crate::error::{Error, Gap, IndirectCommandsKind, Refusal};
 use crate::indirect::{IndirectCommandBuffer, Records};
 use crate::pipeline::ComputePipelineState;
 
 /// The primitive types functions may give the draws of a buffer: a bit for each
-/// `MTLPrimitiveType`. And whether they may give one its pipeline state.
+/// `MTLPrimitiveType`. And whether one may be an indexed strip, and whether they may give one its
+/// pipeline state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Types(u8);
 
 impl Types {
     /// The bit of triangles, the type of a command nothing else is known of.
     const TRIANGLES: u8 = 1 << PrimitiveType::Triangle as u8;
-    /// The bit of a pipeline state, past every type's.
+    /// The bit of an indexed strip, past every type's: only its record says where its indices lie.
+    const STRIPS: u8 = 1 << 6;
+    /// The bit of a pipeline state.
     const STATE: u8 = 1 << 7;
 
     /// Takes `fact`, of a function. Answers whether it is of a draw the function encodes.
     pub(crate) fn state(&mut self, fact: RuntimeFact) -> bool {
-        let primitive_type = match fact {
-            RuntimeFact::EncodedDraw { primitive_type, .. } => primitive_type,
+        let (primitive_type, indexed) = match fact {
+            RuntimeFact::EncodedDraw {
+                primitive_type,
+                indexed,
+            } => (primitive_type, indexed),
             RuntimeFact::EncodedDrawState => {
                 self.0 |= Self::STATE;
                 return true;
@@ -82,6 +94,9 @@ impl Types {
         for of in PrimitiveType::ALL {
             if primitive_type.is_none_or(|own| own == *of) {
                 self.add(*of);
+                if indexed && strips(*of) {
+                    self.add_strips();
+                }
             }
         }
         true
@@ -95,6 +110,16 @@ impl Types {
     /// Takes `primitive_type` too.
     pub(crate) fn add(&mut self, primitive_type: PrimitiveType) {
         self.0 |= 1 << primitive_type.as_raw();
+    }
+
+    /// Takes an indexed strip too, whose type it holds.
+    pub(crate) fn add_strips(&mut self) {
+        self.0 |= Self::STRIPS;
+    }
+
+    /// Whether one of them may be an indexed strip.
+    pub(crate) fn strips(self) -> bool {
+        self.0 & Self::STRIPS != 0
     }
 
     /// Whether a function may give a draw its pipeline state.
@@ -144,12 +169,18 @@ pub(crate) struct Stated {
     meshes: Option<Named>,
     /// The primitive types of the other draws; none where they encode none.
     draws: Types,
+    /// Whether they give a draw, or a mesh draw, a barrier.
+    barrier: bool,
 }
 
 impl Stated {
     /// Takes `fact`, of a function. Answers whether it is one of what the function encodes.
     pub(crate) fn state(&mut self, fact: RuntimeFact) -> bool {
         if self.draws.state(fact) {
+            return true;
+        }
+        if fact == RuntimeFact::EncodedDrawBarrier {
+            self.barrier = true;
             return true;
         }
         let of = match fact {
@@ -166,7 +197,7 @@ impl Stated {
 
     /// Whether it holds nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.dispatches.is_none() && self.meshes.is_none() && self.draws.is_empty()
+        self.dispatches.is_none() && self.meshes.is_none() && self.draws.is_empty() && !self.barrier
     }
 
     /// Takes what `other` holds.
@@ -183,6 +214,7 @@ impl Stated {
             }
         }
         self.draws = self.draws.joined(other.draws);
+        self.barrier |= other.barrier;
     }
 
     /// `commands`, which `building`'s command buffer lets functions write that encode these, take
@@ -192,10 +224,14 @@ impl Stated {
         building: &mut Building,
         commands: &IndirectCommandBuffer,
     ) -> Result<(), Error> {
-        if self.draws.states() && commands.dispatches().is_err() {
-            building.chooses(commands);
+        let strips = self.draws.strips() && commands.check_draws().is_ok();
+        if strips || self.draws.states() && commands.dispatches().is_err() {
+            building.chooses(commands, strips);
         }
         let by = building.uncommitted();
+        if self.barrier && commands.dispatches().is_err() {
+            commands.keeps(commands.states().takes_barrier(by)?);
+        }
         let named = match commands.layout() {
             Records::Draws(_) => {
                 let first = commands.states().join_draws(by, self.draws)?;
@@ -364,7 +400,7 @@ impl Written {
     /// Functions the encoder that records into `building` runs encode `stated`.
     ///
     /// Err: [`IndirectCommandsKind::UndeclaredCommands`] where the encoder declares no buffer of
-    /// their kind written, but for draws of triangles that keep their state; as
+    /// their kind written, but for draws of triangles that keep their state and have no barrier; as
     /// [`CommandStates::join`](crate::command_states::CommandStates::join) and
     /// [`CommandStates::join_draws`](crate::command_states::CommandStates::join_draws).
     pub(crate) fn encode(&mut self, building: &mut Building, stated: &Stated) -> Result<(), Error> {
@@ -373,7 +409,8 @@ impl Written {
             || stated.meshes.is_some() && !declares(|own| own.meshes().is_ok())
             || !stated.draws.without_states().beyond_triangles().is_empty()
                 && !declares(|own| own.check_draws().is_ok())
-            || stated.draws.states() && !declares(|own| own.dispatches().is_err())
+            || (stated.draws.states() || stated.barrier)
+                && !declares(|own| own.dispatches().is_err())
         {
             return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
                 kind: IndirectCommandsKind::UndeclaredCommands,
@@ -575,11 +612,21 @@ impl Named {
     }
 }
 
-/// Puts `state` among `states`, where it is not among them.
-fn add(states: &mut Vec<ComputePipelineState>, state: &ComputePipelineState) {
-    if !states.iter().any(|own| own.is(state)) {
-        states.push(state.clone());
+/// Puts each of `more` among `states` that is not among them: every one once, in the order given.
+fn add<'a>(
+    states: &mut Vec<ComputePipelineState>,
+    more: impl IntoIterator<Item = &'a ComputePipelineState>,
+) {
+    let mut more = more.into_iter().peekable();
+    if more.peek().is_some() {
+        let mut held: HashSet<_> = states.iter().map(place).collect();
+        states.extend(more.filter(|state| held.insert(place(state))).cloned());
     }
+}
+
+/// What tells a pipeline state from every other that lives.
+fn place(state: &ComputePipelineState) -> *const () {
+    Arc::as_ptr(&state.inner).cast()
 }
 
 impl Encoded {
@@ -600,20 +647,20 @@ impl Encoded {
             copied: true,
             ..Encoded::default()
         };
-        for (own, barrier, strides) in dispatched {
+        let mut states = Vec::new();
+        let given = dispatched.filter_map(|(own, barrier, strides)| {
             if let Some(size) = own.size {
                 encoded.named.size(size, own.ragged);
             }
             for &(index, length) in &own.lengths {
                 encoded.named.length(index, length);
             }
-            if let Some(state) = &own.state {
-                add(&mut encoded.states, state);
-            }
             encoded.named.barrier |= barrier;
             encoded.apart |= strides || set_apart(own);
-        }
-        encoded
+            own.state.as_ref()
+        });
+        add(&mut states, given);
+        Encoded { states, ..encoded }
     }
 
     /// The same, for commands that inherit the encoder's pipeline state, which take none.
@@ -658,14 +705,8 @@ impl Encoded {
             }));
         }
         let mut states = Vec::from_iter(own.state.clone());
-        for state in &self.states {
-            add(&mut states, state);
-        }
-        if self.named.state {
-            for state in named {
-                add(&mut states, state);
-            }
-        }
+        let named = if self.named.state { named } else { &[] };
+        add(&mut states, self.states.iter().chain(named));
         Ok(states)
     }
 
@@ -687,9 +728,7 @@ impl Encoded {
         joined.named = self.named.joined(&other.named);
         joined.copied |= other.copied;
         joined.apart |= other.apart;
-        for state in &other.states {
-            add(&mut joined.states, state);
-        }
+        add(&mut joined.states, &other.states);
         joined
     }
 
@@ -704,7 +743,14 @@ impl Encoded {
         self.named.barrier
     }
 
-    /// Checks that functions named every threadgroup memory length they gave as a constant.
+    /// Whether a function gave a command a threadgroup size, a threadgroup memory length or the index
+    /// of one that it found as it ran, which the command's record alone says.
+    pub(crate) fn found(&self) -> bool {
+        self.named.read.is_some() || self.named.lengths_read
+    }
+
+    /// Checks that functions named every threadgroup memory length they gave mesh draws' object
+    /// functions as a constant.
     ///
     /// Err: [`IndirectCommandsKind::EncodedSizes`] for a length, or the index of one, that a
     /// function found as it ran.
@@ -749,17 +795,18 @@ impl Encoded {
     /// What the pipelines are made for that run commands of which the CPU encoded `own`, whichever
     /// of it and the functions encoded each last: one for each size, or one for all where the
     /// kernel, which takes threadgroup memory where `memory`, runs in `tiles`, whatever the size.
-    ///
-    /// Err: [`IndirectCommandsKind::EncodedSizes`] for a size, or a length the kernel takes, that a
-    /// function found as it ran.
+    /// And whether a command may need another, as a function [`found`](Self::found) its size or a
+    /// length the kernel takes: none is made for sure where that is a length. No command does where
+    /// `found` is false, as of an execution ahead of the function.
     pub(crate) fn runs(
         &self,
         own: &Dispatched,
         tiles: bool,
         memory: bool,
-    ) -> Result<Vec<Dispatched>, Error> {
-        if memory {
-            self.known_lengths()?;
+        found: bool,
+    ) -> (Vec<Dispatched>, bool) {
+        if found && memory && self.named.lengths_read {
+            return (Vec::new(), true);
         }
         let mut base = Dispatched {
             lengths: self.lengths(&own.lengths),
@@ -768,11 +815,11 @@ impl Encoded {
         if tiles {
             let size = own.size.or(self.named.sizes.first().map(|&(size, _)| size));
             base.size = Some(size.unwrap_or([1; 3]));
-            return Ok(vec![base]);
+            return (vec![base], false);
         }
-        if self.named.read.is_some() {
-            return Err(sizes());
-        }
+        // A size found of a grid in threads may be any of these, its last threadgroup partial.
+        let partial = found && self.named.read == Some(true);
+        base.ragged |= partial;
         let mut runs = Vec::with_capacity(self.named.sizes.len() + 1);
         if let Some(size) = own.size {
             if !self.named.sizes.iter().any(|&(of, _)| of == size) {
@@ -783,12 +830,12 @@ impl Encoded {
             let mut run = base.clone();
             // What the CPU's dispatch of the size asks, it asks beside the functions'.
             let same = own.size == Some(size);
-            run.ragged = threads || same && own.ragged;
+            run.ragged = threads || partial || same && own.ragged;
             run.beyond = [false, same && own.beyond[1]];
             run.size = Some(size);
             runs.push(run);
         }
-        Ok(runs)
+        (runs, found && self.named.read.is_some())
     }
 }
 

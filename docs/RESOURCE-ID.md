@@ -60,7 +60,7 @@ displaced form is for that window.
 ## The arrays
 
 Under the identity domains set 1 has one layout for every pipeline: binding 0 is the sampled-image
-array of 65,536 elements, binding 1 the storage-image array of 65,536, bindings 2, 3 and 4 the
+array of 65,536 elements, binding 1 the storage-image array of 65,536, bindings 2, 3, 4 and 7 the
 sampler arrays of 4,000 elements each, and bindings 5 and 6 the uniform and the storage
 texel-buffer arrays of 65,536 elements each, every one partially bound, updated after binding and
 while unused elements are pending, and seen by every stage. Shaders declare the arrays unsized, so
@@ -80,7 +80,11 @@ has nothing pushed for it: it reads entry `i`, the ID's index, of a table of 65,
 address the consumer pushes (`PushField::HandleLevels`), a `metal::resource_word::HandleLevels`: the
 run's first element in bits 0-23 and the last level in bits 24-31, or 0, one level. It takes level
 0 from element `i`, as its accesses at the constant level 0 and its atomics do, so that one
-descriptor holds each texel, and each later level from the run.
+descriptor holds each texel, and each later level from the run. A function that updates a `ulong`
+texel by a texture atomic takes every level from a run of `R64_UINT` views of the texture's levels
+instead, in the same elements: at a slot from element `PushField::TextureWordBase` on, and through an
+ID from the run its entry names in a second table of the same form (`PushField::HandleWords`), where
+0 is a texture without such views, which its reads and writes then reach at element `i`.
 No ID reaches a level element. Element `i` of each image array is the
 texture whose ID holds index `i`, and element `i` of each texel-buffer array the texture buffer
 whose ID holds it (a read texture buffer is a uniform texel buffer, a written one a storage texel
@@ -95,7 +99,8 @@ compares with `NEVER`) in each sampler array, as Vulkan has no null sampler, and
 nobody owns, nil, freed or stale, reads as nil and cannot reach a destroyed view or sampler. Each
 texture class a shader declares (its shape, numeric type and depth
 comparison, sampled, or storage without a format, or storage of `R32Uint` or `R32Sint` for a
-texture atomic or of `RG32Uint` for a `ulong` texture's reads and writes; a texture buffer's of
+texture atomic, of `R64_UINT` for one of a `ulong` texture, or of `RG32Uint` for a `ulong` texture's
+reads and writes; a texture buffer's of
 the same, a texel buffer) is a variable of its descriptor type's binding.
 
 A shader takes a texture slot's ID from the slot's push field (`PushField::SlotGuestBase`), and an
@@ -122,13 +127,14 @@ the program writes an argument buffer's, so the shader masks its index to its lo
 ID reads the element at `index & 0xFFFF`, never one outside the arrays.
 
 Element `i` of each sampler array is a device sampler made of the sampler whose ID holds index `i`,
-one per use, which the shader picks by the instruction and the texture's numeric type: binding 2
-for a plain sample, 3 for a depth comparison, and 4 for a texture of an integer format, every
-filter nearest. The consumer makes each from the descriptor (its reduction mode and anisotropy
-included); a min or mag filter of `Cubic`, Metal's undeclared raw value 2, is made as nearest
-(`docs/API.md`, accepted differences). A shader takes a runtime sampler slot's ID from the slot's
-push field, samples through the element its low word indexes, and reads the word's fields where a
-sample depends on them (pixel coordinates, a nearest pixel sampler).
+one per use, which the shader picks by the instruction and the texture's numeric type: binding 2 for
+a plain sample, 3 for a depth comparison, 4 for a texture of an integer format, every filter
+nearest, and 7 beside 2 for a sample of an extended-range texture that reads a border, the plain
+one's sampler with another border color. The consumer makes each from the descriptor (its reduction
+mode and anisotropy included); a min or mag filter of `Cubic`, Metal's undeclared raw value 2, is
+made as nearest (`docs/API.md`, accepted differences). A shader takes a runtime sampler slot's ID
+from the slot's push field, samples through the element its low word indexes, and reads the word's
+fields where a sample depends on them (pixel coordinates, a nearest pixel sampler).
 
 A sampled cube's or cube array's element, a depth cube's or depth cube array's included, is its cube
 view, whose texels no fetch addresses, so a `read` of it by face (`read(coord, face, lod)`, and with
@@ -168,9 +174,9 @@ red, green or blue reads 0 and a missing alpha reads 1; `A8Unorm`'s alpha is the
 format held rotated (`ARGB8Unorm`) reads red from the color's green, green from its blue, blue from
 its alpha and alpha from its red; a depth or stencil format reads as red, green and blue, alpha 1.
 Bits 13-15 are 0 for every format but a two-plane YCbCr one held as its planes
-(`metal::format::plane_formats`: `YCBCR10_420_2P`, `RGB10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`,
-`RGB8_444_2P`, `YCBCR8_444_2P`, and the `_sRGB` twins of the `YCBCR` ones), whose format code scopes
-them:
+(`metal::format::plane_formats`: `YCBCR8_420_2P`, `YCBCR8_422_2P`, `YCBCR8_444_2P`,
+`YCBCR10_420_2P`, `YCBCR10_422_2P`, `YCBCR10_444_2P`, the `_sRGB` twins of these, `RGB8_420_2P`,
+`RGB8_444_2P` and `RGB10_420_2P`), whose format code scopes them:
 `TextureWord::of_ycbcr(pixelFormat, swizzle, range, matrix)` takes the surface's range and matrix
 beside the descriptor, as Metal makes such a texture only over a surface, and
 `TextureWord::ycbcr_conversion` reads them back, refusing the reserved matrix value 3
@@ -245,6 +251,12 @@ word's bits, bit 30 clear, and its reads answer the image's raw UNORM fields. It
 | `YCBCR10_420_2P_sRGB` (525) | `0x3081_0005` |
 | `YCBCR8_420_2P_sRGB` (520) | `0x3089_0005` |
 | `YCBCR8_444_2P_sRGB` (523) | `0x30b9_0005` |
+| `YCBCR8_422_2P` (502) | `0x3019_0005` |
+| `YCBCR10_422_2P` (506) | `0x3011_0005` |
+| `YCBCR10_444_2P` (507) | `0x3031_0005` |
+| `YCBCR8_422_2P_sRGB` (522) | `0x3099_0005` |
+| `YCBCR10_422_2P_sRGB` (526) | `0x3091_0005` |
+| `YCBCR10_444_2P_sRGB` (527) | `0x30b1_0005` |
 
 ## The texture buffer word
 

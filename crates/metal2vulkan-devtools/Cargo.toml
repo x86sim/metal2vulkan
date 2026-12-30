@@ -32,8 +32,9 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 # `examples/capture_replay_repro/`, `examples/multisample_stencil_copy_repro.rs`,
 # `examples/multisample_format_copy_repro.rs`, `examples/plane_resolve_repro.rs`,
 # `examples/alias_compression_repro.rs`,
-# `examples/counter_sum_repro.rs`,
-# `examples/wrong_pages_repro/`,
+# `examples/counter_sum_repro.rs`, `examples/words_beside_texels_repro/`,
+# `examples/word_atomic_level_repro.rs`, `examples/loop_bools_repro/`,
+# `examples/wrong_pages_repro/`, `examples/lost_clear_repro/`,
 # `examples/input_attachment_layer_repro.rs`, `examples/raster_order_repro.rs`, on Android too, `examples/indirect_patch_instances_repro.rs`,
 # on macOS too, and `examples/drawless_resolve_repro.rs` on all four platforms) use Vulkan's types
 # and the loader loaded through ash.
@@ -169,3 +170,32 @@ name = "counter_sum_repro"
 # and exits.
 [[example]]
 name = "integer_bounds_repro"
+
+# A program, for the driver-bug table's row of words and texels of the same bytes
+# (`metal2vulkan-runtime/src/driver_bugs.rs`, its `repro`): a minimal repro of a driver that gives a
+# buffer's words or a linear image's texels in another order where draws read both with no barrier
+# between them, with no part of this repository in it. Linux; elsewhere it says so and exits.
+[[example]]
+name = "words_beside_texels_repro"
+
+# A program, for the driver-bug table's row of 64-bit image atomics through a view of a later level
+# (`metal2vulkan-runtime/src/driver_bugs.rs`, its `repro`): a minimal repro of a driver that updates the
+# first level in its place, with no part of this repository in it. Linux and Windows; elsewhere it says
+# so and exits.
+[[example]]
+name = "word_atomic_level_repro"
+
+# A program, for the driver-bug table's row of second outputs beside other attachments
+# (`metal2vulkan-runtime/src/driver_bugs.rs`, its `repro`): a minimal repro of a driver that loses a
+# fragment shader's second output where the rendering has a colour attachment 1 it does not write,
+# with no part of this repository in it. Linux and Windows; elsewhere it says so and exits.
+[[example]]
+name = "dual_source_repro"
+
+# A program, for the driver-bug table's row of an unblended draw between two blended ones
+# (`metal2vulkan-runtime/src/driver_bugs.rs`, its `repro`): a minimal repro of a driver whose
+# rendering loses its clear at a few texels under a blended draw, where a blended draw of the
+# rendering before it still runs, with no part of this repository in it. Linux and Windows; elsewhere
+# it says so and exits.
+[[example]]
+name = "lost_clear_repro"

@@ -56,7 +56,9 @@
 //!   has array length `N`; a `texture2d_array` has array length 1.
 //! - **Argument buffers.** A member's argument index is its `[[id]]` (implicit ids count up in
 //!   declaration order), relative to the struct that holds it; an array member's argument index
-//!   stride is the number of ids one element takes. An array's stride is its element size, except
+//!   stride is the number of ids one element takes. A pointer member's data size is its element's,
+//!   and that of a reference to an array of a known length (`constant T (&)[4]`) the whole array's.
+//!   An array's stride is its element size, except
 //!   that a pipeline's answer gives an array of textures, samplers or pointers, or of structs
 //!   that hold such resources alone, stride 0; an array of structs that hold a constant, of their
 //!   own or in a struct they hold, keeps its element size. A render or compute pipeline state
@@ -73,13 +75,15 @@
 //!   struct type, [`Binding::is_argument`] false, and [`Binding::is_used`] true exactly when one
 //!   of its attributes is one the function reads: not one it declares and never reads, one a
 //!   constant gates off, one it does not declare, or a post-tessellation function's control-point
-//!   or patch input. An attribute whose buffer has no layout stops Metal at an assertion ("has no
-//!   stride"), read or not and without API validation too: the crate's answer is the descriptor's
-//!   error (`DescriptorError::VertexLayout`, `DescriptorError::StageInputLayout`).
+//!   or patch input. A layout no attribute names is no binding. A set attribute whose buffer has
+//!   no layout stops Metal at an assertion ("has no stride"), read or not and without API
+//!   validation too: the crate's answer is the descriptor's error (`DescriptorError::VertexLayout`,
+//!   `DescriptorError::StageInputLayout`).
 //! - **Compiled stages.** A stage the compile layer already compiled (`StageSource::Compiled`)
 //!   answers what its compile kept of the entry it compiled, the same as its function's stage.
 //!
-//! Not answered: tensor bindings and reference types (no tensor support).
+//! Not answered: tensor bindings and reference types (no tensor support). A tensor that a structure
+//! of plain data holds answers `DataType::None`, as Metal's does.
 
 mod derive;
 mod function;

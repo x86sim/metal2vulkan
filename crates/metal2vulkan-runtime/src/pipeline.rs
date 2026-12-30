@@ -73,6 +73,7 @@ use crate::encoder::{
 use crate::error::{Error, Gap, KernelInputKind, Refusal};
 use crate::fault::{Held, HeldKernel, PipelinePart};
 use crate::hazard::Access;
+use crate::index_tables::IndexTable;
 use crate::kernel_map::{
     bound_slots, under_bindings, Chroma, Handles, KernelKey, MadeFor, MEMO_ENTRIES,
 };
@@ -80,7 +81,7 @@ use crate::last_used::{take_idle, LastUsed};
 use crate::made::Made;
 use crate::reaper::{Free, Job};
 use crate::ring::CHUNK;
-use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
+use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr, Uses};
 use crate::stage::{Create, Heavy};
 use crate::state_ids::{self, PipelineStateId, PipelineStateIdRefused, StateId};
 use crate::times::host_time;
@@ -360,6 +361,9 @@ pub(crate) fn writes_no_more<S: PartialEq>(
         })
 }
 
+/// The border sampler array, of a plain use's samplers with another border colour.
+const BORDER_ARRAY: usize = 3;
+
 /// The sampler array of a constexpr sampler's use: 0 plain, 1 comparison, 2 integer texture.
 fn sampler_array(sampler: &CombinedSampler) -> usize {
     match (sampler.compare, sampler.integer) {
@@ -435,14 +439,19 @@ fn constexpr_uses(
     uses: &[(usize, CombinedSampler)],
     at: usize,
     gap: fn() -> Error,
-) -> Result<[Option<metal2vulkan::vk::SamplerDesc>; 3], Error> {
-    let mut held = [None; 3];
+) -> Result<Uses<metal2vulkan::vk::SamplerDesc>, Error> {
+    let mut held = Uses::default();
     for (_, sampler) in uses.iter().filter(|(place, _)| *place == at) {
         let desc = sampler
             .constexpr_sampler(profile)
             .map_err(Error::translation)?
             .ok_or_else(gap)?;
         held[sampler_array(sampler)] = Some(canonical(desc));
+        // Beside a plain use's, the sampler of another border colour at the same index.
+        let border = (sampler.constexpr_border_sampler(profile)).map_err(Error::translation)?;
+        if let Some(border) = border {
+            held[BORDER_ARRAY] = Some(canonical(border));
+        }
     }
     Ok(held)
 }
@@ -962,9 +971,10 @@ pub(crate) struct Interface {
     /// [`FieldValue::BindOffset`]'s `mask`: no field carries it, since the view starts at the
     /// slot's address, so the dispatch checks the address against it here.
     pub(crate) uniform_masks: Vec<(u32, u64)>,
-    /// Each slot whose address its fields or its uniform view hold to an alignment, with that less
-    /// 1 ([`masks_of`]): what a moved buffer's address is checked against.
-    pub(crate) slot_masks: Vec<(u32, u64)>,
+    /// What the kernel takes of each slot of Metal's buffer table, by slot, through the last it
+    /// uses ([`slot_uses`]): all that a bind, and the dispatch behind it, look at where another
+    /// buffer, or the same at another offset, is bound there.
+    pub(crate) slots: Box<[SlotUse]>,
     /// Each texture slot the kernel uses, with its access.
     pub(crate) textures: Vec<(u32, Access)>,
     /// Each texture slot the kernel uses, with the usage Metal asks of the texture bound there
@@ -1027,6 +1037,11 @@ pub(crate) struct Interface {
     /// (`PipelineInterface::handle_texel_reads`): while one that reads through a swizzle lives on
     /// the device, a dispatch runs the content lowered under `LoweringInputs::texel_swizzles`.
     pub(crate) handle_texel_reads: bool,
+    /// Whether the kernel may sample a colour texture through a sampler it reaches through a handle
+    /// (`PipelineInterface::handle_samplers`): while a sampler state that reads a border lives
+    /// beside an extended-range texture, a dispatch runs the content lowered under
+    /// `LoweringInputs::extended_borders`.
+    pub(crate) handle_samplers: bool,
     /// Whether the kernel reads set 1, the texture and sampler arrays ([`reads_arrays`]): its
     /// pipeline's bind binds set 1 first where its command buffer has not.
     pub(crate) arrays: bool,
@@ -1069,14 +1084,14 @@ pub(crate) struct Interface {
     /// Those of them a dispatch gives values of its own whatever the encoder has bound
     /// ([`of_each_dispatch`]).
     pub(crate) own_fields: Vec<Field>,
-    /// Those of [`Interface::other_fields`] a buffer that moves gives other values
-    /// ([`of_a_buffer`]).
-    pub(crate) buffer_fields: Vec<Field>,
     /// Whether the encoder's stage-in region is one of them.
     pub(crate) stage_in_region: bool,
     /// Those of them that ask something of a bound texture beside its ID and its format's word
     /// ([`of_textures`]).
     pub(crate) texture_fields: Vec<Field>,
+    /// The device's tables whose addresses are among them, a bit each (`IndexTable::bit`,
+    /// [`tables_of`]).
+    pub(crate) tables: u8,
     /// The bytes of each invocation's slot in the kernel's private arena
     /// (`RuntimeFact::PrivateArena`), where its private memory passes the translator's floor: a
     /// dispatch of it takes the runtime's arena (`crate::arena`, [`FieldValue::PrivateArena`]).
@@ -1120,6 +1135,8 @@ impl Interface {
             reads: self.handle_float_images,
             writes: self.handle_float_writes,
             texels: self.handle_texel_reads,
+            samplers: self.handle_samplers,
+            border: true,
         }
     }
 }
@@ -1304,6 +1321,14 @@ pub(crate) enum FieldValue {
     /// levels of the texture bound at the slot, 0 where none is (`PushField::TextureLevelBase`);
     /// the dispatch or the draw holds the texture's run first.
     TextureLevelBase(u32),
+    /// A `u32`: the first element of the run of the same array that holds the 64-bit views of the
+    /// levels of the `RG32Uint` texture bound at the slot, 0 where none is
+    /// (`PushField::TextureWordBase`): a slot whose `ulong` texels a texture atomic updates, held
+    /// likewise.
+    TextureWordBase(u32),
+    /// Four `u32`s: the address of the first texel of the texture buffer bound at the slot, its
+    /// width in texels and 0; zeros where none is (`PushField::TexelBufferMemory`).
+    TexelBufferMemory(u32),
     /// A `u32`: the sampler index the consumer gave the constexpr sampler at this place of the
     /// state's numbered samplers (a render state's: the vertex function's, then the fragment
     /// function's).
@@ -1344,8 +1369,9 @@ pub(crate) enum FieldValue {
     /// the control stage of a state with `tessellationFactorScaleEnabled` reads it
     /// (`metal2vulkan::bind::tessellation_factor_scale`).
     TessellationFactorScale,
-    /// An `f32`: a patch command's own factor scale, as the control stage of a state made for
-    /// indirect command buffers reads it: a direct draw's is 1.
+    /// A `u32`: the word of a patch command's own factor scale and count of control points
+    /// (`IndirectDrawLayout::patch_word`), as the control stage of a state made for indirect command
+    /// buffers reads it: a direct draw's scale is 1.
     CommandFactorScale,
     /// A `u32`: a patch draw's `numberOfPatchControlPoints`, from 1 to 32, which the control stage
     /// of a post-tessellation vertex function that states no count of control points reads.
@@ -1363,6 +1389,10 @@ pub(crate) enum FieldValue {
     /// 8-bit unorm code a fragment function under the private alpha test compares its color 0's
     /// alpha with (`metal2vulkan::bind::alpha_test_code`), Metal's 1 until the encoder sets it.
     AlphaTestReference,
+    /// Four `f32`s: the render encoder's blend color (`setBlendColorRed:green:blue:alpha:`), red
+    /// first, for a fragment function that blends an attachment itself by a factor of it
+    /// (`PushField::BlendColor`).
+    BlendColor,
     /// Four `u32`s: where the pass's samples lie, for a fragment function that calls
     /// `get_sample_position()` (`PushField::SamplePositions`, `crate::positions::words`).
     SamplePositions,
@@ -1394,6 +1424,9 @@ pub(crate) enum FieldValue {
     /// `PushField::HandleLevels`); the dispatch or the draw names in it first the levels of each
     /// texture the function may reach through a handle (`TextureObject::name_levels`).
     HandleLevels,
+    /// A `u64`: the address of the device's table of the 64-bit views of the textures' levels
+    /// (`crate::index_tables`, `PushField::HandleWords`), in which those views are named likewise.
+    HandleWords,
     /// A `u32`: the viewports the render encoder set (`setViewports:count:`, at least 1), at or
     /// past which a vertex function's `[[viewport_array_index]]` stores `ViewportIndex` 0
     /// (`PushField::ViewportCount`).
@@ -1406,6 +1439,10 @@ pub(crate) enum FieldValue {
     /// that of the one the draw records, which a viewport twin's vertex function folds into its
     /// position (`PushField::ViewportFold`, `crate::RenderPipelineState::folded`).
     ViewportFold,
+    /// Those of every viewport the encoder set, 32 bytes each, `[DepthRangeFold, ViewportFold]`,
+    /// for a twin's vertex function that writes `[[viewport_array_index]]`
+    /// (`PushField::ViewportFolds`), in its parameter block.
+    ViewportFolds,
     /// A `u64`: the address of the execution range the vertex function of a state made for
     /// indirect command buffers tests its command against (`PushField::IndirectRange`): the
     /// ring's range of every command (`Ring::whole`) for a direct draw and an execution over a
@@ -2412,6 +2449,7 @@ pub(crate) fn interface(
                 }
                 (PushField::TexelSwizzles, _) => FieldValue::TexelSwizzles,
                 (PushField::HandleLevels, _) => FieldValue::HandleLevels,
+                (PushField::HandleWords, _) => FieldValue::HandleWords,
                 (
                     PushField::TextureRows(SlotRef {
                         stage: Stage::Kernel,
@@ -2424,6 +2462,9 @@ pub(crate) fn interface(
             };
             fields.push(Field { place, value });
         }
+    }
+    for (slot, asked) in &mut usages {
+        *asked |= updates((fields.iter()).map(|field| field.value), *slot);
     }
     // A command's kernel reaches its buffers at the addresses its record holds.
     let records = (fields.iter()).any(|field| matches!(field.value, FieldValue::IndirectRecords));
@@ -2517,8 +2558,8 @@ pub(crate) fn interface(
     let metal_max_total_threads = required.unwrap_or(info.metal_max_total_threads_per_threadgroup);
     Ok(Interface {
         constant_data: stage.constant_data.clone().map(Constants::new),
+        slots: slot_uses(&buffers, &fields, &views, &uniform_masks),
         buffers,
-        slot_masks: masks_of(&fields, &uniform_masks),
         uniform_masks,
         reaches_textures: !textures.is_empty() || translated.reaches_unbound_handles,
         textures,
@@ -2539,6 +2580,7 @@ pub(crate) fn interface(
         handle_float_images: translated.handle_float_images,
         handle_float_writes: translated.handle_float_writes,
         handle_texel_reads: translated.handle_texel_reads,
+        handle_samplers: translated.handle_samplers,
         arrays: reads_arrays(&pipeline.layout.sets),
         planes: reads_second_planes(&pipeline.layout.sets),
         writes_unbound: translated.writes_unbound_resources || writes_records,
@@ -2557,10 +2599,10 @@ pub(crate) fn interface(
             .collect(),
         views,
         own_fields: of_each_dispatch(&fields),
-        buffer_fields: of_a_buffer(&fields),
         stage_in_region: (fields.iter())
             .any(|field| matches!(field.value, FieldValue::StageInRegion)),
         texture_fields: of_textures(&fields),
+        tables: tables_of(fields.iter().map(|field| field.value)),
         fields,
         constants,
         words,
@@ -2574,32 +2616,111 @@ pub(crate) fn interface(
     })
 }
 
-/// Those of `fields` that take a bound buffer's address or its bounds.
-pub(crate) fn of_a_buffer(fields: &[Field]) -> Vec<Field> {
-    let of = |field: &&Field| {
-        matches!(
-            field.value,
-            FieldValue::BufferAddress { .. } | FieldValue::BufferBounds(_)
-        )
-    };
-    fields.iter().filter(of).copied().collect()
+/// What a kernel takes of a slot of Metal's buffer table ([`Interface::slots`]): nothing, of one it
+/// does not use.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SlotUse {
+    /// The alignment its fields or its uniform view take the slot's address to have, less 1; 0
+    /// where none does.
+    pub(crate) mask: u64,
+    /// Whether the kernel writes the buffer.
+    pub(crate) writes: bool,
+    /// Where its address goes ([`FieldValue::BufferAddress`]).
+    pub(crate) address: Option<Place>,
+    /// Where its bounds go ([`FieldValue::BufferBounds`]).
+    pub(crate) bounds: Option<Place>,
+    pub(crate) view: Option<SlotView>,
 }
 
-/// Each slot `fields` or `uniforms`, the uniform views' masks, hold to an alignment, with that less
-/// 1, once each: a slot's mask is one wherever it is named.
-pub(crate) fn masks_of(fields: &[Field], uniforms: &[(u32, u64)]) -> Vec<(u32, u64)> {
-    let named = (fields.iter()).filter_map(|field| match field.value {
-        FieldValue::BufferAddress { slot, mask } | FieldValue::BindOffset { slot, mask } => {
-            Some((slot, mask))
+/// The view of set 0 a kernel reaches a slot through ([`Interface::views`]).
+#[derive(Clone, Copy)]
+pub(crate) struct SlotView {
+    /// Its place in set 0.
+    pub(crate) place: u32,
+    /// Whether it is a uniform buffer's, which starts at the slot's address, or a storage one's.
+    pub(crate) uniform: bool,
+    /// Where the slot's bind offset goes ([`Interface::view_words`]).
+    pub(crate) word: Option<Place>,
+}
+
+/// A kernel's [`Interface::slots`], of its `buffers`, `fields` and `views` and the masks of its
+/// uniform ones, `uniforms`: one entry a slot, at most the table's, through the last the kernel
+/// uses.
+pub(crate) fn slot_uses(
+    buffers: &[(u32, Access)],
+    fields: &[Field],
+    views: &[(u32, bool)],
+    uniforms: &[(u32, u64)],
+) -> Box<[SlotUse]> {
+    /// The entry of `slot`; none of one past Metal's table, where nothing moves alone
+    /// (`crate::past`).
+    fn entry(slots: &mut Vec<SlotUse>, slot: u32) -> Option<&mut SlotUse> {
+        if slot >= BUFFER_SLOTS {
+            return None;
         }
-        _ => None,
-    });
-    let mut masks: Vec<(u32, u64)> = (named.chain(uniforms.iter().copied()))
-        .filter(|&(_, mask)| mask != 0)
-        .collect();
-    masks.sort_unstable();
-    masks.dedup();
-    masks
+        let at = slot as usize;
+        if slots.len() <= at {
+            slots.resize(at + 1, SlotUse::default());
+        }
+        slots.get_mut(at)
+    }
+    let mut slots = Vec::new();
+    for &(slot, access) in buffers {
+        if let Some(slot) = entry(&mut slots, slot) {
+            slot.writes |= access.writes();
+        }
+    }
+    for field in fields {
+        let (slot, mask) = match field.value {
+            FieldValue::BufferAddress { slot, mask } | FieldValue::BindOffset { slot, mask } => {
+                (slot, mask)
+            }
+            FieldValue::BufferBounds(slot) => (slot, 0),
+            _ => continue,
+        };
+        let Some(slot) = entry(&mut slots, slot) else {
+            continue;
+        };
+        slot.mask |= mask;
+        let once = match field.value {
+            FieldValue::BufferAddress { .. } => slot.address.replace(field.place),
+            FieldValue::BufferBounds(_) => slot.bounds.replace(field.place),
+            _ => None,
+        };
+        debug_assert!(
+            once.is_none(),
+            "a slot's address and bounds are one field each"
+        );
+    }
+    let words = words_of(views, fields);
+    for ((place, &(slot, uniform)), word) in (0..).zip(views).zip(words) {
+        if let Some(slot) = entry(&mut slots, slot) {
+            let view = SlotView {
+                place,
+                uniform,
+                word,
+            };
+            let once = slot.view.replace(view);
+            debug_assert!(once.is_none(), "a slot has one view");
+        }
+    }
+    for &(slot, mask) in uniforms {
+        if let Some(slot) = entry(&mut slots, slot) {
+            slot.mask |= mask;
+        }
+    }
+    slots.into_boxed_slice()
+}
+
+/// The device's tables whose addresses are among `values`, the values of a function's or a state's
+/// pushed words: a bit each (`IndexTable::bit`).
+pub(crate) fn tables_of(values: impl Iterator<Item = FieldValue>) -> u8 {
+    values.fold(0, |tables, value| match value {
+        FieldValue::TexelSwizzles => tables | IndexTable::TexelSwizzles.bit(),
+        FieldValue::HandleLevels => tables | IndexTable::HandleLevels.bit(),
+        FieldValue::HandleWords => tables | IndexTable::HandleWords.bit(),
+        _ => tables,
+    })
 }
 
 /// Those of `fields` a dispatch looks at a bound texture for before it runs: a bicubic sample's
@@ -2612,7 +2733,9 @@ pub(crate) fn of_textures(fields: &[Field]) -> Vec<Field> {
             FieldValue::BicubicTexels(_)
                 | FieldValue::TextureLevels(_)
                 | FieldValue::TextureLevelBase(_)
+                | FieldValue::TextureWordBase(_)
                 | FieldValue::HandleLevels
+                | FieldValue::HandleWords
         )
     };
     fields.iter().filter(asks).copied().collect()
@@ -2793,6 +2916,10 @@ pub(crate) fn slot_value(
         PushField::TextureLevelBase(slot) => {
             (slot, SlotClass::Texture, FieldValue::TextureLevelBase)
         }
+        PushField::TextureWordBase(slot) => (slot, SlotClass::Texture, FieldValue::TextureWordBase),
+        PushField::TexelBufferMemory(slot) => {
+            (slot, SlotClass::Texture, FieldValue::TexelBufferMemory)
+        }
         _ => return None,
     };
     (slot.class == class).then(|| (slot.stage, value(slot.index)))
@@ -2821,6 +2948,19 @@ pub(crate) fn slot_usage(slot: &TextureSlot) -> TextureUsage {
         (false, _) => TextureUsage::SHADER_READ,
         (true, false) => TextureUsage::SHADER_WRITE,
         (true, true) => TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
+    }
+}
+
+/// The usage the texture at slot `slot` takes beside [`slot_usage`]'s where a function whose pushed
+/// words are `fields` updates its `ulong` texels: `ShaderAtomic`, which alone gives a texture the
+/// 64-bit views a texture atomic reaches them through. A texture buffer's are updated in its buffer's
+/// memory and ask none, as Metal takes them.
+pub(crate) fn updates(fields: impl Iterator<Item = FieldValue>, slot: u32) -> TextureUsage {
+    let mut held =
+        fields.filter(|field| matches!(field, FieldValue::TextureWordBase(of) if *of == slot));
+    match held.next() {
+        Some(_) => TextureUsage::SHADER_ATOMIC,
+        None => TextureUsage::empty(),
     }
 }
 
@@ -3794,6 +3934,7 @@ impl Kernel {
         if let Ok(pipeline) = variants.in_cells(key) {
             return Ok(pipeline);
         }
+        crate::submit::hand_over();
         let began = host_time();
         let waited = |core: &Core| {
             let ended = host_time();

@@ -60,7 +60,6 @@ use crate::pipeline::descriptor::{
     LinkedFunctions, LinkedList, MeshPipelineDescriptor, RenderPipelineDescriptor,
     VertexDescriptor,
 };
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{SlotInterface, StageInterface};
 use crate::pipeline::sym::{SlotClass, VaryingKey};
 use crate::reflection;
@@ -2417,13 +2416,13 @@ fn params_used(spec: &air::Entry) -> BTreeSet<u32> {
 
 /// The Metal attribute indices the specialized vertex entry `spec` reads: its `[[attribute(n)]]`
 /// parameters that survived function-constant specialization and that an instruction uses (the
-/// parameters `lower::stage_io` plans), each with the numeric class it is declared with. Empty for
+/// parameters `lower::stage_io` plans), each with the class it is declared with. Empty for
 /// any other stage. An attribute whose value reaches only an output the constants gate off is not
 /// among them, as Metal reports it inactive: specialization inserts `undef` in that output's field.
 pub(crate) fn declared_attributes(
     spec: &air::Entry,
-) -> std::collections::BTreeMap<u32, crate::pipeline::stage_io::IoNumeric> {
-    use crate::pipeline::stage_io::IoNumeric;
+) -> std::collections::BTreeMap<u32, crate::lower::stage_io::fetch::AttributeClass> {
+    use crate::lower::stage_io::fetch::AttributeClass;
     let mut out = std::collections::BTreeMap::new();
     if !matches!(spec.ep.stage, AbiStage::Vertex { .. }) {
         return out;
@@ -2436,9 +2435,7 @@ pub(crate) fn declared_attributes(
         if let ParamRole::VertexInput { location } = &b.role {
             if let AbiInt::Const(index) = location.index {
                 if used.contains(&b.param) {
-                    // The class the attribute is declared with: float for float forms, else the
-                    // held unsigned integer (as `lower::stage_io` declares it). A type stage IO
-                    // cannot hold is refused when the entry lowers.
+                    // A type stage IO cannot hold is refused when the entry lowers.
                     let types = spec.module.types();
                     let form = match types.get(func.ty) {
                         Some(air::ir::Type::Function { params, .. }) => params
@@ -2446,15 +2443,7 @@ pub(crate) fn declared_attributes(
                             .and_then(|t| crate::lower::arith::legal::form_of(types, *t).ok()),
                         _ => None,
                     };
-                    let float = form.is_some_and(|f| f.is_float());
-                    out.insert(
-                        index,
-                        if float {
-                            IoNumeric::Float
-                        } else {
-                            IoNumeric::Uint
-                        },
-                    );
+                    out.insert(index, form.map_or(AttributeClass::Int, AttributeClass::of));
                 }
             }
         }
@@ -2490,7 +2479,8 @@ pub(crate) fn stage_in_attributes(spec: &air::Entry) -> BTreeSet<u32> {
 /// keyed under names them and nothing else. It decodes and specializes only (the entry `entries`
 /// holds, or one made there now), as a key before compiling does.
 ///
-/// `inputs` without a stage-input descriptor is its own answer, decoding nothing: a kernel that
+/// `inputs` without a stage-input descriptor, or with one that sets no attribute, which is as none
+/// (`StageInputDescriptor::check_layouts`), is its own answer, decoding nothing: a kernel that
 /// states none, and every other stage, keep the inputs they were given.
 pub(crate) fn kernel_inputs_read(
     fd: &FunctionDescriptor,
@@ -2499,7 +2489,8 @@ pub(crate) fn kernel_inputs_read(
     m: &mut Meter,
 ) -> Result<LowerInputs, Error> {
     guarded(|| {
-        let Some(given) = inputs.stage_input.as_ref() else {
+        let stated = inputs.stage_input.as_ref();
+        let Some(given) = stated.filter(|s| s.sets_an_attribute()) else {
             return Ok(inputs.clone());
         };
         let depth = inputs.max_call_stack_depth.unwrap_or(1);
@@ -2593,12 +2584,14 @@ fn colors_fetched(spec: &air::Entry) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-/// A fragment stage's lowering inputs under variant `v` on `p` that need no decoded entry: the
-/// key's, whether pass `d` rasterizes more than one sample (`LoweringInputs::multisampled`), and
-/// how its color attachments hold what it writes (`LoweringInputs::held_colors`).
+/// A fragment stage's lowering inputs under variant `v` on `p` that need no more of its decoded
+/// entry than the colors it writes, `written`: the key's, whether pass `d` rasterizes more than one
+/// sample (`LoweringInputs::multisampled`), and how its color attachments hold what it writes
+/// (`LoweringInputs::held_colors`).
 pub(crate) fn fragment_inputs(
     d: FragmentPass<'_>,
     v: &VariantKey,
+    written: impl IntoIterator<Item = u32>,
     p: &DeviceProfile,
 ) -> LowerInputs {
     let mut out = v.lowering_inputs(crate::pipeline::sym::Stage::Fragment);
@@ -2618,14 +2611,15 @@ pub(crate) fn fragment_inputs(
         alpha_to_one: d.alpha_to_one && opaque.is_none(),
         ..d
     };
-    // Every attachment's, whether the function writes it or not: the map needs no decode, and the
-    // function records the entries of those it writes.
+    // Every attachment's, whether the function writes it or not: the function records the entries
+    // of those it writes.
     let modes = (
         d.alpha_to_coverage,
         d.alpha_to_one,
         d.texture_write_rounding_mode,
     );
-    out.held_colors = crate::pipeline::color_writes::held_colors(d.color_attachments, modes, p);
+    let attachments = crate::pipeline::color_writes::Attachments::of(d.color_attachments, written);
+    out.held_colors = crate::pipeline::color_writes::held_colors(attachments, modes, p);
     let inputs = u32::from(v.input_attachments);
     if inputs > 0 || v.tile_image_attachments {
         out.input_attachments = crate::pipeline::color_writes::input_attachments(
@@ -2646,6 +2640,21 @@ pub(crate) fn fragment_inputs(
     // The floor's one render range moves the fragment function's fields.
     out.push_base = d.push_base;
     out
+}
+
+/// The color location a stencil output's value takes in a render pipeline of the attachments
+/// `colors` (`LoweringInputs::stencil_color`); `None` where they leave none.
+fn stencil_color(colors: &[Option<ColorAttachmentDescriptor>; 8]) -> Option<u32> {
+    let formats = colors.map(|color| color.map(|c| c.pixel_format));
+    let used = formats
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |i| i + 1);
+    let past = used + crate::metal::format::second_plane_attachments(&formats).len();
+    match past.max(1) {
+        past if past < formats.len() => Some(past as u32),
+        _ => (1..used).find(|&i| formats[i].is_none()).map(|i| i as u32),
+    }
 }
 
 /// The attributes the vertex function `spec` fetches in fixed function under `inputs` from
@@ -2791,7 +2800,21 @@ fn lower_inputs_with(
             Ok(key::canonical_inputs(&out))
         }
         InputsFrom::Fragment(d, variant, written, primitive, varyings, uniform) => {
-            let mut out = fragment_inputs(d, variant, p);
+            // The colors written that the pipeline stores nothing of (`color_writes::stored_nowhere`):
+            // no attachment, or an empty write mask beside a second output; but color 0
+            // under alpha to coverage, whose alpha Metal's coverage reads with or without the
+            // attachment. They keep no output, so they take no room from a second one either, as
+            // link counts them.
+            let nowhere = |a: &u32| {
+                crate::pipeline::color_writes::stored_nowhere(
+                    d.color_attachments,
+                    d.alpha_to_coverage,
+                    *a,
+                    p,
+                )
+            };
+            let stored = colors_written(spec).filter(|a| !nowhere(a));
+            let mut out = fragment_inputs(d, variant, stored, p);
             let color = |a: u32| d.color_attachments.get(a as usize).copied().flatten();
             // The colors of a signed-integer pixel format, written or read: an integer read
             // fetches the attachment's own view through an `int` image (`lower::fragment::color`'s
@@ -2804,20 +2827,15 @@ fn lower_inputs_with(
                 .chain(colors_fetched(spec))
                 .filter(signed)
                 .collect();
-            // The colors written that the pipeline stores nothing of (`color_writes::stored_nowhere`):
-            // no attachment, or an empty write mask beside a second output; but color 0
-            // under alpha to coverage, whose alpha Metal's coverage reads with or without the
-            // attachment.
-            out.unattached_colors = colors_written(spec)
-                .filter(|&a| {
-                    crate::pipeline::color_writes::stored_nowhere(
-                        d.color_attachments,
-                        d.alpha_to_coverage,
-                        a,
-                        p,
-                    )
-                })
-                .collect();
+            out.unattached_colors = colors_written(spec).filter(nowhere).collect();
+            // Where a stencil output goes on a device without stencil export, where that is not
+            // the place it takes unasked: a function drawn by bits compiles as one for either.
+            let stencil = |o: &air::abi::OutputBinding| matches!(o.role, OutputRole::Stencil);
+            if !p.fields().fragment.stencil_export && spec.ep.outputs.iter().any(stencil) {
+                let unasked = (1..8).find(|&at| colors_written(spec).all(|color| color != at));
+                out.stencil_color =
+                    stencil_color(d.color_attachments).filter(|&color| Some(color) != unasked);
+            }
             let read = raw_indices_read(spec);
             out.viewport_index_varying = written.viewport && read.viewport;
             out.render_target_array_index_varying = written.layer && read.layer;
@@ -3135,13 +3153,13 @@ impl Analyzed {
     fn select(
         &self,
         p: &DeviceProfile,
-        widest: crate::lower::simd::WidestPin,
+        forms: impl Into<crate::lower::select::Forms>,
         m: &mut Meter,
     ) -> Result<(Plan, KernelFacts), Error> {
         let (spec, analysis) = (self.spec(), &*self.analysis);
         let memory = &analysis.memory;
         let plan = m.weighted(weights::SELECT, |m| {
-            crate::lower::select::select(spec, memory, p, (&self.inputs, &self.uniform, widest), m)
+            crate::lower::select::select(spec, memory, p, (&self.inputs, &self.uniform, forms), m)
         })?;
         let kernel = KernelFacts {
             max_total_threads: spec.ep.stage.max_total_threads(),
@@ -3321,11 +3339,6 @@ fn lower_bounded<K>(
     drop(ordered);
     // The function's own side effects.
     let writes_memory = crate::spirv::requirements::writes_memory(&module, &fence_words)?;
-    // A stencil output drawn by bits runs the function once more for each bit, so its memory
-    // writes would be made again.
-    if writes_memory && plan.facts.contains(&RuntimeFact::StencilBitDraws) {
-        return Err(crate::lower::stage_io::stencil_export_refused());
-    }
     // A fragment function's texture slots read only at the fragment's own pixel, as the module
     // emitted without in-place reads proved them (`stage_bound::emit`).
     let own_pixel_textures = own_pixel.unwrap_or_default();
@@ -3671,6 +3684,7 @@ fn stage_interface(
         handle_float_images: plan.families.access.heap_extended,
         handle_float_writes: plan.families.texture.handle_float_writes,
         handle_texel_reads: plan.families.texture.handle_texel_reads,
+        handle_samplers: plan.families.sampler.handle_samplers,
     }
 }
 

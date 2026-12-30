@@ -703,14 +703,15 @@ pub fn param_family(stage: Stage, role: &ParamRole) -> Result<LowerFamily, Error
         {
             LowerFamily::StageIo
         }
-        // A mesh function's amplification is a render stage's: its id from the push word the
-        // consumer writes for each amplification it draws, its count the specialization constant.
+        // An object or mesh function's amplification is a render stage's: a mesh function's id from
+        // the push word the consumer writes for each amplification it draws, the count the
+        // specialization constant. The AIR ABI refuses the id in an object function.
         ParamRole::Builtin(Builtin::AmplificationId | Builtin::AmplificationCount)
-            if stage == Stage::Mesh =>
+            if matches!(stage, Stage::Object | Stage::Mesh) =>
         {
             LowerFamily::StageIo
         }
-        // An object or mesh function's builtins are a kernel's.
+        // An object or mesh function's other builtins are a kernel's.
         ParamRole::Builtin(_) if matches!(stage, Stage::Kernel | Stage::Object | Stage::Mesh) => {
             LowerFamily::Dispatch
         }
@@ -1152,15 +1153,36 @@ fn function_storage(
     Ok((required > storage).then_some(PrecisionNote::FunctionStorageAssumed))
 }
 
-/// Select the plan of `e` under `inputs`, a kernel weighed for the `Emulated` tier in place of its
-/// widest mode's pin or keeping it as `widest_pin` says.
+/// The forms a plan takes that a plan made again gives another way (`pipeline::compile`'s stage
+/// bound), each by what the module of the first showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forms {
+    /// A kernel's widest mode.
+    pub widest: simd::WidestPin,
+    /// A fragment function's `[[stencil]]` output on a device without stencil export.
+    pub stencil: stage_io::StencilForm,
+}
+
+impl From<simd::WidestPin> for Forms {
+    fn from(widest: simd::WidestPin) -> Forms {
+        Forms {
+            widest,
+            stencil: stage_io::StencilForm::ByBits,
+        }
+    }
+}
+
+/// Select the plan of `e` under `inputs`, in `forms`: a kernel weighed for the `Emulated` tier in
+/// place of its widest mode's pin or keeping it, and a fragment function's stencil output drawn by
+/// bits where it may be, or not.
 pub fn select(
     e: &Entry,
     mp: &MemoryPlan,
     p: &DeviceProfile,
-    (inputs, uniform, widest_pin): (&LowerInputs, &BTreeSet<VaryingKey>, simd::WidestPin),
+    (inputs, uniform, forms): (&LowerInputs, &BTreeSet<VaryingKey>, impl Into<Forms>),
     m: &mut Meter,
 ) -> Result<Plan, Error> {
+    let forms = forms.into();
     let func = e
         .module
         .func(e.func)
@@ -1229,7 +1251,7 @@ pub fn select(
         uniformity: &uniformity,
         quads: &quads,
     };
-    let result = select_entry(cx, body, widest_pin, m);
+    let result = select_entry(cx, body, forms, m);
     for known in [&uniformity, &quads] {
         m.release(known.get().map_or(0, Uniformity::ledger_bytes));
     }
@@ -1241,7 +1263,7 @@ pub fn select(
 fn select_entry(
     mut cx: SelectCx<'_>,
     body: &Body,
-    widest_pin: simd::WidestPin,
+    forms: Forms,
     m: &mut Meter,
 ) -> Result<Plan, Error> {
     // A vertex or mesh function of a module stating `agx.allow_mismatched_component_counts` as 1,
@@ -1252,7 +1274,7 @@ fn select_entry(
     // The framebuffer-fetch forms first: a write the function computes over its input attachment
     // decides its output's interface variable.
     fragment::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
-    stage_io::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
+    stage_io::plan_entry(&mut cx, forms.stencil).map_err(|e| located_param(e, &cx, None))?;
     mesh::plan_entry(&mut cx).map_err(|e| located_param(e, &cx, None))?;
 
     // The strategy table, and the walk's scratch: which parameters are read, and the block of
@@ -1279,7 +1301,7 @@ fn select_entry(
     let mut fact_bytes = Growth::default();
     let selected = select_body(&mut cx, body, &mut fact_bytes, m);
     // The facts are held until `finish` moves them into the plan.
-    let result = selected.and_then(|sel| finish(cx, sel, widest_pin, &mut fact_bytes, m));
+    let result = selected.and_then(|sel| finish(cx, sel, forms.widest, &mut fact_bytes, m));
     m.release(phi_bytes);
     // The plan holds the strategy table and the facts through emission and serialization: they
     // stay on the ledger.
@@ -1710,7 +1732,8 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// pushed: the dispatch's region, a texture's size (`PushField::TextureSize`), a storage texture's
 /// integer channel widths, its level count
 /// and the first element of its levels' run in set 1's storage array (`PushField::TextureLevels`,
-/// `PushField::TextureLevelBase`), the compute
+/// `PushField::TextureLevelBase`, `PushField::TextureWordBase` for the 64-bit views of a `ulong` texture
+/// an atomic updates, whose texture buffer's memory is `PushField::TexelBufferMemory`), the compute
 /// encoder's stage-in region's address (`PushField::StageInRegionAddress`) and the stride a kernel's stage-in layout
 /// of `MTLBufferLayoutStrideDynamic` reads its buffer's bind at (`PushField::StageInStride`), the
 /// stride of a vertex layout whose
@@ -1718,24 +1741,27 @@ fn identity_unsourced(f: &RuntimeFact) -> bool {
 /// control points and patches, and a plain vertex function's layouts that a pipeline made for
 /// indirect command buffers pulls; the render encoder's alpha test
 /// reference code a fragment function under the private alpha test compares with
-/// (`PushField::AlphaTestReference`); the positions of the pass's samples
+/// (`PushField::AlphaTestReference`); the encoder's blend color, by which one that blends an
+/// attachment itself weighs a term (`PushField::BlendColor`); the positions of the pass's samples
 /// (`PushField::SamplePositions`); the index of the sampled-texture array's element a
 /// fragment function reads a colour attachment through (`PushField::FetchedColor`, framebuffer
 /// fetch on a device with neither ordered form), and the second-plane array's element of its
 /// alpha plane where the attachment holds one (`PushField::FetchedPlane`); the stencil bit a fragment function whose
-/// stencil output is drawn by bits keeps (`PushField::StencilBit`); the render pass's length, at
-/// or past which a
+/// stencil output is drawn by bits keeps (`PushField::StencilBit`), and the word that says what
+/// each face's fragments leave of one at its color location (`PushField::StencilFaces`); the render
+/// pass's length, at or past which a
 /// vertex function that writes `[[render_target_array_index]]` stores `Layer` 0
 /// (`PushField::RenderTargetArrayLength`); the address of the runtime's memory that holds a
 /// kernel's private arena past the floor (`PushField::PrivateArenaAddress`), and of the
 /// pipeline's constant data (`PushField::ConstantDataAddress`); the address of the texture
 /// buffers' swizzle table (`PushField::TexelSwizzles`) and of the textures' level table
-/// (`PushField::HandleLevels`); the draw's viewport
+/// (`PushField::HandleLevels`) and of their 64-bit views (`PushField::HandleWords`); the draw's viewport
 /// count, at or past which a vertex function that writes `[[viewport_array_index]]` stores
 /// `ViewportIndex` 0 (`PushField::ViewportCount`); the draw's viewport depth range, which a
 /// vertex function under the depth range fold folds into its position
 /// (`PushField::DepthRangeFold`), and the map of its viewport, which one under the viewport fold
-/// does (`PushField::ViewportFold`); and a vertex function's indirect command buffer
+/// does (`PushField::ViewportFold`), or both of each viewport for one that selects its viewport
+/// (`PushField::ViewportFolds`); and a vertex function's indirect command buffer
 /// execution range and command (`PushField::IndirectRange`, `PushField::IndirectSequence`,
 /// `PushField::IndirectBase`), or its commands' records and their layout
 /// (`PushField::IndirectRecords`, `PushField::IndirectLayout`), which a fragment function reads
@@ -1793,6 +1819,8 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::TextureLevels(_)
         | PushField::TextureSize(_)
         | PushField::TextureLevelBase(_)
+        | PushField::TextureWordBase(_)
+        | PushField::TexelBufferMemory(_)
         | PushField::BicubicTexels(_)
         | PushField::TextureRows(_)
         | PushField::ConstexprSampler(_)
@@ -1800,18 +1828,22 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::StageInStride(_)
         | PushField::VertexBufferStride(_)
         | PushField::AlphaTestReference
+        | PushField::BlendColor
         | PushField::SamplePositions
         | PushField::FetchedColor { .. }
         | PushField::FetchedPlane { .. }
         | PushField::StencilBit
+        | PushField::StencilFaces
         | PushField::RenderTargetArrayLength
         | PushField::PrivateArenaAddress
         | PushField::ConstantDataAddress
         | PushField::TexelSwizzles
         | PushField::HandleLevels
+        | PushField::HandleWords
         | PushField::ViewportCount
         | PushField::DepthRangeFold
         | PushField::ViewportFold
+        | PushField::ViewportFolds
         | PushField::IndirectRange
         | PushField::IndirectSequence
         | PushField::IndirectBase

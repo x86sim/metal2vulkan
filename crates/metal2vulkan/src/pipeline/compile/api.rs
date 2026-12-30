@@ -213,7 +213,8 @@ impl Device {
     }
 
     /// The key of render pipeline descriptor `d` on this device for the runtime on
-    /// [`Device::from_queries`], without decoding: every field of `d`, each `Function` stage by its
+    /// [`Device::from_queries`], without decoding: every field of `d` (a vertex descriptor that
+    /// sets no attribute as none, which Metal never looks at), each `Function` stage by its
     /// [`Device::function_compile_key`] under the default lowering inputs (its AIR hash, entry
     /// name, constants, linked functions and dynamic libraries), each `Compiled` stage by its key,
     /// with this device's profile fingerprint and
@@ -301,8 +302,8 @@ impl Device {
     /// It decodes and specializes the kernel's AIR under `b`, reading the stage's specialized
     /// entry from `entries` (the one a key or check of the same creation made, charged to `b`
     /// what making it charged, else one made there now), so a sweep of states over one kernel
-    /// decodes once. Inputs without a stage-input descriptor are their own answer, decoding
-    /// nothing.
+    /// decodes once. Inputs without a stage-input descriptor, or with one that sets no attribute,
+    /// are their own answer, decoding nothing.
     ///
     /// Refused by the decode's and the specialization's own errors.
     pub fn kernel_inputs_read(
@@ -391,8 +392,9 @@ impl Device {
     /// Compile the compute pipeline `d` under budget `b`. A `Function` kernel compiles under
     /// `d`'s stage-input descriptor and `maxCallStackDepth`; a `Compiled` kernel whose recursion's
     /// call stack was sized for another depth (`RuntimeFact::CallStackDepth`) is
-    /// `InvalidDescriptor(MaxCallStackDepth)`. A stage-input attribute whose buffer has no layout,
-    /// read or not, is `InvalidDescriptor(StageInputLayout)`, where Metal stops at an assertion.
+    /// `InvalidDescriptor(MaxCallStackDepth)`. A set stage-input attribute whose buffer has no
+    /// layout, read or not, is `InvalidDescriptor(StageInputLayout)`, where Metal stops at an
+    /// assertion.
     pub fn compile_compute_pipeline(
         &self,
         d: &ComputePipelineDescriptor,
@@ -638,7 +640,7 @@ impl Device {
             .map(|stage| Some(stage.inputs))
     }
 
-    /// Compile the render pipeline `d` under budget `b`. A vertex attribute whose buffer has no
+    /// Compile the render pipeline `d` under budget `b`. A set vertex attribute whose buffer has no
     /// layout, read by the vertex function or not, is `InvalidDescriptor(VertexLayout)`, where
     /// Metal stops at an assertion. Each stage's recursion is sized for `d`'s
     /// `maxVertexCallStackDepth` or `maxFragmentCallStackDepth`, as a compute kernel's is for its
@@ -768,7 +770,7 @@ impl Device {
             }
             None => None,
         };
-        refuse_stencil_bits(fragment.as_ref())?;
+        refuse_stencil(fragment.as_ref(), !d.support_indirect_command_buffers)?;
         let compiled: Vec<&CompiledFunction> = object
             .iter()
             .chain(std::iter::once(&mesh))
@@ -881,7 +883,7 @@ impl Device {
     ) -> Result<ComputePipeline, Error> {
         check_required_threads(d)?;
         let p = self.profile();
-        // Any attribute whose buffer has no layout, read or not, stops Metal.
+        // Any set attribute whose buffer has no layout, read or not, stops Metal.
         if let Some(stage_input) = &d.stage_input {
             stage_input.check_layouts()?;
         }
@@ -1102,7 +1104,7 @@ impl Device {
             check_call_stack(f.artifact(), d.max_fragment_call_stack_depth)?;
         }
         if d.support_indirect_command_buffers {
-            refuse_stencil_bits(fragment.as_ref())?;
+            refuse_stencil(fragment.as_ref(), false)?;
         }
         let compiled: Vec<&CompiledFunction> = std::iter::once(&vertex).chain(&fragment).collect();
         let artifacts: Vec<&FunctionArtifact> = compiled.iter().map(|c| c.artifact()).collect();
@@ -1147,6 +1149,9 @@ impl Device {
             d,
             fragment.as_ref().map(|f| f.artifact()),
         )?;
+        if logic.is_some() {
+            refuse_stencil_values(fragment.as_ref())?;
+        }
         graphics.logic_op = logic;
         crate::pipeline::private_state::note_vulkan_codes(d, &graphics, &mut stages);
         crate::pipeline::private_state::note_tile_store(d, &mut stages);
@@ -1671,11 +1676,26 @@ fn check_open_cl_mode(a: &FunctionArtifact, given: bool) -> Result<(), Error> {
     Ok(())
 }
 
-/// A fragment stage whose stencil output is drawn by bits (`RuntimeFact::StencilBitDraws`) in a
-/// pipeline whose draws do not take the repeats, a mesh pipeline or one made for indirect command
-/// buffers, refuses the output as a device without stencil export does (`Feature::StencilExport`).
-fn refuse_stencil_bits(fragment: Option<&CompiledFunction>) -> Result<(), Error> {
+/// A fragment stage's stencil output, on a device without stencil export, in a pipeline whose draws
+/// do not take what the output needs, a mesh pipeline or one made for indirect command buffers,
+/// refuses the output (`Feature::StencilExport`): one drawn by bits (`RuntimeFact::StencilBitDraws`)
+/// in both, and one at a color location (`RuntimeFact::StencilValues`) unless `once`, where each
+/// draw is one of the consumer's own.
+fn refuse_stencil(fragment: Option<&CompiledFunction>, once: bool) -> Result<(), Error> {
+    if !once {
+        refuse_stencil_values(fragment)?;
+    }
     match fragment.is_some_and(|f| (f.artifact().facts).contains(&RuntimeFact::StencilBitDraws)) {
+        true => Err(crate::lower::stage_io::stencil_export_refused()),
+        false => Ok(()),
+    }
+}
+
+/// A fragment stage whose stencil output goes to a color location (`RuntimeFact::StencilValues`)
+/// under a logic operation, which would operate on the value, refuses the output so too.
+fn refuse_stencil_values(fragment: Option<&CompiledFunction>) -> Result<(), Error> {
+    let to_color = |fact: &RuntimeFact| matches!(fact, RuntimeFact::StencilValues { .. });
+    match fragment.is_some_and(|f| f.artifact().facts.iter().any(to_color)) {
         true => Err(crate::lower::stage_io::stencil_export_refused()),
         false => Ok(()),
     }
@@ -1711,13 +1731,14 @@ fn check_call_stack(a: &FunctionArtifact, given: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// The compute descriptor fields the artifact depends on: its Metal info and the call stack depth
-/// (0 is Metal's default, 1).
+/// The compute descriptor fields the artifact depends on: its stage-input descriptor where it sets
+/// an attribute (one that sets none is as none), its Metal info and the call stack depth (0 is
+/// Metal's default, 1).
 fn compute_fields(d: &ComputePipelineDescriptor) -> String {
     format!(
         "{:?}",
         (
-            d.stage_input.as_ref(),
+            d.stage_input.as_ref().filter(|s| s.sets_an_attribute()),
             d.max_total_threads_per_threadgroup,
             d.threadgroup_size_is_multiple_of_execution_width,
             d.support_indirect_command_buffers,

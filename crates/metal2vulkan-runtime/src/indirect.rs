@@ -251,7 +251,8 @@ impl std::ops::BitOr for IndirectCommandType {
 /// is [`Gap::IndirectCommandBuffers`] at
 /// [`Device::new_indirect_command_buffer`]. The other render states the commands draw with are the
 /// executing encoder's, whatever Metal's `inherit*` properties say, as an M4's commands draw with
-/// them.
+/// them. A command that sets those states itself (`setCullMode:` and the like) is the Apple10
+/// family's alone, which the runtime does not stand for.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndirectCommandBufferDescriptor {
@@ -407,11 +408,12 @@ impl Records {
     }
 
     /// The buffer slots a command holds: the vertex and the fragment function's, the kernel's
-    /// and 0, or the object and mesh functions' and the fragment function's.
+    /// and its threadgroup memory indices, or the object and mesh functions' and the fragment
+    /// function's.
     fn slots(self) -> [u32; 2] {
         match self {
             Records::Draws(layout) => [layout.vertex_slots(), layout.fragment_slots()],
-            Records::Dispatches(layout) => [layout.slots(), 0],
+            Records::Dispatches(layout) => [layout.slots(), layout.lengths()],
             Records::Meshes(layout) => {
                 let [object, mesh, fragment] = layout.slots();
                 [object + mesh, fragment]
@@ -444,7 +446,7 @@ struct IcbInner {
     /// The kinds of draw its commands may make; none of a buffer of dispatches or of mesh draws.
     draws: CommandDraws,
     capacity: u32,
-    /// `maxKernelThreadgroupMemoryBindCount`, of mesh draws `maxObjectThreadgroupMemoryBindCount`.
+    /// `maxObjectThreadgroupMemoryBindCount`, of mesh draws; a dispatch's records hold its own.
     threadgroup_slots: u32,
     /// What the CPU set of the commands that their records do not hold (`crate::command_states`).
     states: CommandStates,
@@ -798,8 +800,8 @@ impl IndirectCommandBuffer {
         self.inner.inherits_buffers
     }
 
-    /// The threadgroup memory indices of a dispatch (`maxKernelThreadgroupMemoryBindCount`), or of a
-    /// mesh draw's object function (`maxObjectThreadgroupMemoryBindCount`).
+    /// The threadgroup memory indices of a mesh draw's object function
+    /// (`maxObjectThreadgroupMemoryBindCount`).
     pub(crate) fn threadgroup_slots(&self) -> u32 {
         self.inner.threadgroup_slots
     }
@@ -1755,8 +1757,8 @@ pub(crate) const DIRECT_RECORD: u64 = 64;
 
 /// The record a direct draw of patches reads in place of a command's
 /// (`IndirectDrawLayout::new(0, 0)`): its factors', patch indices' and control-point indices'
-/// addresses, a factor scale of 1, and zeros.
-pub(crate) fn direct_record([factors, patches, points]: [u64; 3]) -> [u8; 64] {
+/// addresses, a factor scale of 1 beside its `count` control points a patch, and zeros.
+pub(crate) fn direct_record([factors, patches, points]: [u64; 3], count: u32) -> [u8; 64] {
     let layout = IndirectDrawLayout::new(0, 0).expect("no slots are within the most");
     let mut record = [0; 64];
     for (at, address) in [
@@ -1766,7 +1768,8 @@ pub(crate) fn direct_record([factors, patches, points]: [u64; 3]) -> [u8; 64] {
     ] {
         record[at as usize..][..8].copy_from_slice(&address.to_le_bytes());
     }
-    record[layout.factor_scale() as usize..][..4].copy_from_slice(&1f32.to_le_bytes());
+    let word = IndirectDrawLayout::patch_word(1.0, count);
+    record[layout.factor_scale() as usize..][..4].copy_from_slice(&word.to_le_bytes());
     record
 }
 
@@ -2068,7 +2071,7 @@ pub(crate) fn command_copy(
     let (of, into) = (source.size(), destination.size());
     let copy = |from, to, bytes| {
         let size = u64::from(count) * u64::from(bytes);
-        buffer_to_buffer(span(source), from, span(destination), to, size, false)
+        buffer_to_buffer(span(source), from, span(destination), to, size)
     };
     Ok([
         copy(
@@ -2276,6 +2279,7 @@ fn commands_of(
         else {
             return refuse(IndirectCommandsKind::BindCount);
         };
+        let layout = layout.with_lengths(descriptor.max_kernel_threadgroup_memory_bind_count);
         return Ok((CommandDraws::NONE, Records::Dispatches(layout)));
     }
     let meshes =
@@ -2373,7 +2377,7 @@ fn command_buffer(
         Records::Draws(_) => (CommandStates::new(capacity, inherits), 0),
         Records::Dispatches(layout) => (
             CommandStates::of_dispatches(capacity, layout.slots(), inherits),
-            descriptor.max_kernel_threadgroup_memory_bind_count,
+            0,
         ),
         Records::Meshes(_) => (
             CommandStates::of_meshes(capacity, inherits),

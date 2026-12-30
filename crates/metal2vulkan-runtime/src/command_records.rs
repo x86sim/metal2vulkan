@@ -5,12 +5,12 @@
 //! copies the records of a range of commands into a buffer of the program's, and answers a
 //! [`CommandRecords`], which reads those bytes once the command buffer completed. The records hold a
 //! command's draws, their primitive type and the addresses and strides of its buffers, or its
-//! dispatch, the addresses of its buffers and its stage-in region, and the word of its pipeline
-//! state. What they do not hold is the CPU's (`crate::command_states`): a command's barrier, and of
-//! a dispatch its strides, its threadgroup memory lengths and its imageblock's size; and what
-//! functions encode of a dispatch that no record holds is known of the buffer's commands together
-//! (`crate::command_functions`). The [`CommandRecords`] keeps all of it as it was when the copy was
-//! encoded.
+//! dispatch, the addresses of its buffers, its threadgroup memory lengths and its stage-in region,
+//! and the word of its pipeline state. What they do not hold is the CPU's
+//! (`crate::command_states`): a command's barrier, and of a dispatch its strides and its
+//! imageblock's size; and that a function gives a command a barrier is known of the buffer's
+//! commands together (`crate::command_functions`). The [`CommandRecords`] keeps all of it as it was
+//! when the copy was encoded.
 
 use std::collections::HashMap;
 
@@ -19,7 +19,6 @@ use metal2vulkan::pipeline::{IndirectDispatchLayout, IndirectDrawLayout, NONUNIF
 
 use crate::command_functions::Encoded;
 use crate::command_states::{Run, Runs};
-use crate::encoder::BUFFER_SLOTS;
 use crate::error::{Error, Refusal};
 use crate::indirect::{CommandDraw, CommandDraws, Records};
 use crate::pipeline::{address_word, ComputePipelineState};
@@ -33,8 +32,6 @@ use crate::texture::Region;
 pub struct CommandRecords {
     layout: Records,
     draws: CommandDraws,
-    /// The threadgroup memory indices of a dispatch.
-    threadgroup_slots: u32,
     /// The address a nil buffer's is written as.
     nil: u64,
     /// The commands copied.
@@ -77,7 +74,8 @@ pub struct CommandRecord {
     /// function gave the command an ID the program kept past its state, or one of an earlier
     /// process. The record keeps such a number until the command is given another state or reset.
     pub render_pipeline_state_id: u64,
-    /// `setBarrier`.
+    /// `setBarrier`. Which command a function gave one only the GPU knew, so every command of a
+    /// buffer that such a function may have written has one.
     pub barrier: bool,
 }
 
@@ -116,12 +114,14 @@ pub enum RecordedDraw {
         /// `baseInstance`.
         base_instance: u32,
     },
-    /// `drawPatches:...` or `drawIndexedPatches:...`. A record holds neither the control points per
-    /// patch nor the factors' instance stride. The factor scale a function encoded is not reported;
+    /// `drawPatches:...` or `drawIndexedPatches:...`. A record does not hold the factors' instance
+    /// stride. The factor scale a function encoded is not reported;
     /// a draw whose scale draws no patch holds no instances. Of a buffer that holds both kinds of
     /// patch draw it does not hold which this is either: `control_point_indices` is then what an
     /// indexed patch draw last wrote there.
     Patches {
+        /// `numberOfPatchControlPoints`, from 1 to 32.
+        number_of_patch_control_points: u32,
         /// `patchStart`.
         patch_start: u32,
         /// `patchCount`.
@@ -155,11 +155,11 @@ pub enum RecordedDraw {
 /// itself still encodes the dispatch with its own grid.
 ///
 /// Of a command a function encoded (`compute_command`), over one the CPU had encoded too, its
-/// dispatch, its buffers, its stage-in region and the state it was last given are the command's
-/// own, and its strides and imageblock size, which no function sets, the CPU's. Its threadgroup memory lengths and its barrier no record holds:
-/// which command a function gave one only the GPU knew, so every command of a buffer a function
-/// wrote has the largest length a function or the CPU gave the index, and a barrier where a
-/// function that wrote the buffer sets one, as an execution runs them.
+/// dispatch, its buffers, its threadgroup memory lengths, its stage-in region and the state it was
+/// last given are the command's own, and its strides and imageblock size, which no function sets,
+/// the CPU's. Its barrier no record holds: which command a function gave one only the GPU knew, so
+/// every command of a buffer a function wrote has a barrier where a function that wrote the buffer
+/// sets one, as an execution runs them.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct DispatchRecord {
@@ -221,7 +221,7 @@ pub enum RecordedDispatch {
 }
 
 /// The 32-bit word at `at` of `record`.
-fn word(record: &[u8], at: u32) -> u32 {
+pub(crate) fn word(record: &[u8], at: u32) -> u32 {
     let at = at as usize;
     u32::from_le_bytes(std::array::from_fn(|i| record[at + i]))
 }
@@ -237,13 +237,12 @@ fn axes(record: &[u8], at: u32) -> [u32; 3] {
 }
 
 impl CommandRecords {
-    /// Those of commands `range` of a buffer of `layout` and `draws`, whose nil slot is `nil`, with
-    /// `threadgroup_slots` threadgroup memory slots, and `runs` of what the records do not hold, to
-    /// which a kernel may have given one of the states `named`, or, where which state a draw has
-    /// its record alone names, a function one of `drawn`, by its word.
+    /// Those of commands `range` of a buffer of `layout` and `draws`, whose nil slot is `nil`, and
+    /// `runs` of what the records do not hold, to which a kernel may have given one of the states
+    /// `named`, or, where which state a draw has its record alone names, a function one of `drawn`,
+    /// by its word.
     pub(crate) fn new(
         (layout, draws, nil): (Records, CommandDraws, u64),
-        threadgroup_slots: u32,
         (range, runs): (std::ops::Range<u32>, Runs),
         (named, drawn): (
             Vec<ComputePipelineState>,
@@ -253,7 +252,6 @@ impl CommandRecords {
         CommandRecords {
             layout,
             draws,
-            threadgroup_slots,
             nil,
             range,
             runs,
@@ -348,16 +346,6 @@ impl CommandRecords {
         let dispatches = run.and_then(|(run, _)| run.dispatches());
         let own = dispatches.map(|dispatches| &dispatches.dispatched);
         let encoded = dispatches.and_then(|dispatches| dispatches.encoded.as_deref());
-        let mut lengths = vec![0; self.threadgroup_slots.min(BUFFER_SLOTS) as usize];
-        let given = own.map(|own| match encoded {
-            Some(encoded) => encoded.lengths(&own.lengths),
-            None => own.lengths.clone(),
-        });
-        for (index, length) in given.into_iter().flatten() {
-            if let Some(held) = lengths.get_mut(index as usize) {
-                *held = length;
-            }
-        }
         let region = layout.stage_in_region();
         DispatchRecord {
             dispatch: recorded(layout, record).or_else(|| {
@@ -381,7 +369,9 @@ impl CommandRecords {
                 None => dispatches.dispatched.state.clone(),
             }),
             compute_pipeline_state_id: word(record, layout.state(false)).into(),
-            threadgroup_memory_lengths: lengths,
+            threadgroup_memory_lengths: (0..layout.lengths())
+                .map(|index| word(record, layout.length(index)))
+                .collect(),
             imageblock_size: own.map_or([1, 1], |own| own.imageblock),
             stage_in_region: Region {
                 origin: axes(record, region),
@@ -489,7 +479,9 @@ impl CommandRecords {
             });
         }
         let indexed = self.draws.holds(CommandDraw::IndexedPatches);
+        let points = IndirectDrawLayout::patch_points(word(record, layout.factor_scale()));
         Some(RecordedDraw::Patches {
+            number_of_patch_control_points: points,
             patch_start: word(record, draw + 8),
             patch_count: count,
             instance_count: word(record, draw + 4),
@@ -504,7 +496,7 @@ impl CommandRecords {
 
 /// The dispatch `record`, of `layout`, holds: in its threadgroups' form, which every dispatch has
 /// beside its tiles'.
-fn recorded(layout: IndirectDispatchLayout, record: &[u8]) -> Option<RecordedDispatch> {
+pub(crate) fn recorded(layout: IndirectDispatchLayout, record: &[u8]) -> Option<RecordedDispatch> {
     let threadgroups_per_grid = axes(record, layout.counts(false));
     if threadgroups_per_grid.contains(&0) {
         return None;

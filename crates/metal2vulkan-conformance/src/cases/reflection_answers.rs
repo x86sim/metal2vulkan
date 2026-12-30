@@ -21,25 +21,34 @@
 //! | case | what its fixture is for |
 //! |---|---|
 //! | `reflection-annotations` | `[[user_annotation]]`, with and without |
+//! | `reflection-arrays-of-holders` | structures that hold pointers, references to arrays, a texture and a sampler, taken as an array of no length by reference, which AIR describes as plain data, and by a pointer and a plain reference, which it describes as argument buffers |
+//! | `reflection-arrays-in-argument-buffers` | the members of an argument buffer that lead to argument buffers, to handles alone, to an empty structure and to arrays of numbers |
+//! | `reflection-arrays-of-pointers` | arrays of pointers in the constant and the device space, whose metadata states a pointer's size beside the members of the structure it leads to |
 //! | `reflection-buffers` | struct, matrix, atomic, packed and unused buffers; a gated one; bindings declared out of index order; threadgroup memory |
+//! | `reflection-buffers-of-handles` | buffers of textures, samplers, function tables, command buffers and acceleration structures themselves, a rate map's data, and a structure the program only declares |
 //! | `reflection-constant-branches`, `-initializers`, `-loops`, `-pointers` | which functions list a constant that a module's initializer reads: by a branch, a definedness query, a loop, a stored pointer |
 //! | `reflection-encoders`, `reflection-encoder-reads` | buffers of each plain struct, argument buffers of a texture and each constant type, and argument buffers whose every member is read |
 //! | `reflection-filled-tables` | a kernel that binds a buffer to an intersection function table |
+//! | `reflection-folded-operations` | a buffer whose every read goes into an operation a constant NaN or zero decides |
 //! | `reflection-function-addresses` | a kernel lists no constant of a visible function it calls or takes the address of, and lists those of a plain function it calls |
 //! | `reflection-function-kinds` | required and optional constants, and the attributes and patch of triangle and quad patches of 3, 16 and 32 points |
 //! | `reflection-leftovers` | explicit imageblocks of a tile function and a kernel, a fragment function's imageblock, pipeline states in an argument buffer, and indices a constant shifts or computes |
 //! | `reflection-linked-functions` | a visible and an intersection function, no stages of a pipeline, with a user annotation and without |
+//! | `reflection-holders-of-objects` | what `reflection-arrays-of-holders` leaves out of its structures: acceleration structures, function tables, pipeline states, arrays of these, C arrays of pointers and textures, and arrays of numbers |
 //! | `reflection-gated-points` | a patch's control points a constant leaves unread, a field of which another gates |
 //! | `reflection-more-types` | the texture types of layers, faces and samples together, integer and `half` texels of each access, textures and buffers in raster order groups, and a structure five pointers below its argument buffer |
 //! | `reflection-of-a-library-for-macos-N` | one source of a binding of each kind, built for eight versions of macOS: 10.11 to 12 state no address space, 10.11 to 10.15 name an attribute's placeholder, 12 and older call a SIMD group's width otherwise, 10.11 has no constants and 10.12 no argument buffers |
 //! | `reflection-open-patch` | a quad patch whose function states no count of control points |
 //! | `reflection-pixel-types` | buffers, members, argument buffers and threadgroup memory of the sixteen packed pixel types (`rgba8unorm<half4>`) |
+//! | `reflection-references-to-arrays` | references to arrays of a known length, of none and of arrays, and pointers to arrays: one element's size and members of each, of constant, device and threadgroup memory, in kernels, a vertex and a fragment function, and as members of an argument buffer |
 //! | `reflection-render` | a vertex descriptor's buffers beside the functions' own: undeclared attributes, shared buffers, buffer order, a dynamic stride, an instance step |
 //! | `reflection-specialized-inputs`, `-reads` | what a false constant leaves unread: a stage input, a patch's fields, control points, and a binding of each kind |
 //! | `reflection-stage-in` | a stage input descriptor's buffers, its orders and strides |
 //! | `reflection-tables` | a visible function table, and the visible function itself |
+//! | `reflection-tensors-in-plain-data` | a structure of tensors, by reference to an array of no length |
 //! | `reflection-tessellation` | a patch's vertex descriptor, in a pipeline of no fragment function |
 //! | `reflection-vertex-inputs` | an attribute no instruction reads, and one a constant gates |
+//! | `reflection-without-optimization` | bindings a function reads through its own variables and passes to functions of its own, as a build without optimization keeps them |
 //!
 //! Two answers of these fixtures are left out. `reflection_computed_indices`' library reflection
 //! gives indices no value of its constant makes (28, 4294967236 and 18), so there is no answer to
@@ -64,7 +73,7 @@ use crate::render::{
 };
 use crate::transcript::{Node, NodeName, Observed, Sites};
 use metal2vulkan::metal::{
-    AttributeFormat, DataType, StepFunction, VertexFormat, VertexStepFunction,
+    AttributeFormat, DataType, PixelFormat, StepFunction, VertexFormat, VertexStepFunction,
 };
 
 /// The site the library's make sits at.
@@ -116,6 +125,32 @@ fn int_at(index: u32, value: i32) -> ConstantValue {
         data_type: DataType::Int,
         bytes: value.to_le_bytes().to_vec(),
     }
+}
+
+/// The kernels of `shader_programs/handles_by_value`.
+const BY_VALUE: &[&str] = &[
+    "handles_returned_and_passed",
+    "pointers_nested_and_passed",
+    "handles_chosen_and_passed",
+    "handles_of_a_buffer_passed",
+    "a_table_s_sampler_passed",
+    "bindings_of_program_scope",
+];
+
+/// The constants of `sfold`: both zeros, a quiet and a signalling NaN, and a NaN of `half`.
+fn deciding() -> Vec<ConstantValue> {
+    let floats = [0, 0x8000_0000, 0xffc1_2345, 0x7f81_2345];
+    let halves = [0, 0x8000, 0x7d01];
+    let of = |index: usize, data_type, bytes: &[u8]| ConstantValue {
+        at: ConstantAt::Index(index as u32),
+        data_type,
+        bytes: bytes.to_vec(),
+    };
+    let floats = floats.map(u32::to_le_bytes).into_iter().enumerate();
+    let halves = halves.map(u16::to_le_bytes).into_iter().enumerate();
+    (floats.map(|(at, bytes)| of(at, DataType::Float, &bytes)))
+        .chain(halves.map(|(at, bytes)| of(4 + at, DataType::Half, &bytes)))
+        .collect()
 }
 
 /// The kernels `entries`, each a pipeline of its own name.
@@ -420,6 +455,45 @@ const PIXEL_TYPES: &[&str] = &[
     "reflection_pixel_threadgroup",
 ];
 
+/// The kernels that take structures of pointers.
+const HOLDER_KERNELS: &[&str] = &[
+    "ah_open",
+    "ah_open_device",
+    "ah_pointer",
+    "ah_reference",
+    "ah_rows",
+    "ah_shown",
+    "ah_alike",
+    "ah_alike_pointer",
+    "ah_objects",
+    "ah_rowed",
+];
+
+/// The kernels that take arrays of pointers.
+const POINTER_KERNELS: &[&str] = &[
+    "follows_wide",
+    "follows_wide_in_device",
+    "follows_holders",
+    "follows_twice",
+    "follows_numbers",
+];
+
+/// The kernels that take arrays by reference.
+const ARRAY_KERNELS: &[&str] = &[
+    "reads_records",
+    "writes_records",
+    "reads_nested",
+    "reads_rows",
+    "reads_numbers",
+    "shares_arrays",
+    "follows_pointers",
+    "reads_members",
+    "takes_many",
+];
+
+/// The kernels that take structures of objects and arrays.
+const OBJECT_KERNELS: &[&str] = &["ho_traced", "ho_states", "ho_rows", "ho_plain", "ho_packed"];
+
 /// Every case of the family.
 pub fn all() -> Vec<ReflectionAnswersCase> {
     vec![
@@ -470,6 +544,65 @@ pub fn all() -> Vec<ReflectionAnswersCase> {
             "reflection/old_bindings",
             11,
             old_tables,
+        ),
+        ReflectionAnswersCase {
+            pipelines: || kernels(HOLDER_KERNELS),
+            ..of_functions(
+                "reflection-arrays-of-holders",
+                "reflection/arrays_of_holders",
+                HOLDER_KERNELS,
+            )
+        },
+        ReflectionAnswersCase {
+            pipelines: || kernels(POINTER_KERNELS),
+            ..of_functions(
+                "reflection-arrays-of-pointers",
+                "forms/arrays_of_pointers",
+                POINTER_KERNELS,
+            )
+        },
+        ReflectionAnswersCase {
+            pipelines: || {
+                let mut held = kernels(ARRAY_KERNELS);
+                // Both fragment functions return a `uint4`.
+                let into = |vertex, fragment| ReflectedProgram::Into {
+                    vertex,
+                    fragment,
+                    format: PixelFormat::RGBA32Uint,
+                };
+                held.push(("drawn", into("places_corners", "shows_cells")));
+                held.push(("drawn-of-many", into("places_many", "shows_many")));
+                held
+            },
+            ..of_functions(
+                "reflection-references-to-arrays",
+                "forms/references_to_arrays",
+                ARRAY_KERNELS,
+            )
+        },
+        ReflectionAnswersCase {
+            pipelines: || kernels(OBJECT_KERNELS),
+            ..of_functions(
+                "reflection-holders-of-objects",
+                "reflection/holders_of_objects",
+                OBJECT_KERNELS,
+            )
+        },
+        // A pipeline answers as the library does, so these ask the library alone.
+        of_functions(
+            "reflection-buffers-of-handles",
+            "reflection/buffers_of_handles",
+            &["bh_images", "bh_objects", "bh_rate_map", "bh_unseen"],
+        ),
+        of_functions(
+            "reflection-arrays-in-argument-buffers",
+            "reflection/arrays_in_argument_buffers",
+            &["ai_counted", "ai_little", "ai_counted_open"],
+        ),
+        of_functions(
+            "reflection-tensors-in-plain-data",
+            "reflection/tensors_in_plain_data",
+            &["tp_open"],
         ),
         ReflectionAnswersCase {
             pipelines: || kernels(&["reflection_annotated", "reflection_unannotated"]),
@@ -834,6 +967,25 @@ pub fn all() -> Vec<ReflectionAnswersCase> {
                 "reflection-stage-in",
                 "reflection/stage_in",
                 &["reflection_stage_in"],
+            )
+        },
+        ReflectionAnswersCase {
+            pipelines: || {
+                let program = ReflectedProgram::specialized("sfold", deciding());
+                vec![("decided", program)]
+            },
+            ..of_functions(
+                "reflection-folded-operations",
+                "engine/sfold_fast",
+                &["sfold"],
+            )
+        },
+        ReflectionAnswersCase {
+            pipelines: || kernels(BY_VALUE),
+            ..of_functions(
+                "reflection-without-optimization",
+                "shader_programs/handles_by_value",
+                BY_VALUE,
             )
         },
         ReflectionAnswersCase {

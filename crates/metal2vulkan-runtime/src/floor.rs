@@ -88,7 +88,9 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
 /// `extendedDynamicState` feature where the device reports it, which adds no form and no state of
 /// the runtime's, and `VK_EXT_sample_locations`, which has no feature, through which a render pass
 /// rasterizes at the sample positions its descriptor sets, where its properties hold them
-/// ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)).
+/// ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)),
+/// and `VK_EXT_shader_image_atomic_int64`, with its `shaderImageInt64Atomics` feature where the
+/// device reports it, through which a texture atomic updates a `ulong` texel.
 pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     // Presenting, for a consumer that presents on the runtime's device; Mesa's Dozen built
     // without a window system (WSL 2) lists none.
@@ -116,6 +118,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     MAINTENANCE8,
     ash::ext::extended_dynamic_state::NAME,
     ash::ext::sample_locations::NAME,
+    ash::ext::shader_image_atomic_int64::NAME,
 ];
 
 /// No Metal counterpart: `VK_KHR_maintenance8`, which ash 0.38 does not bind: one of
@@ -203,6 +206,14 @@ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[
 /// `shaderTileImageReadFromHelperInvocation` is false (`PrecisionNote::UndefinedFetchInHelpers`,
 /// on every such read).
 pub const TILE_IMAGE_EXTENSIONS: &[&CStr] = &[ash::ext::shader_tile_image::NAME];
+
+/// No Metal counterpart: the device extension that turns a colour attachment's writes off beside
+/// its write mask (`VK_EXT_color_write_enable`). Device creation enables it, with its feature
+/// `colorWriteEnable`, on a driver of the row [`DriverBug::SecondOutputBesideColors`] alone, where
+/// the device lists it and reports that feature, and not otherwise. There a render pipeline that
+/// blends colour attachment 0 by a second output beside an attachment 1 its function does not write
+/// keeps that attachment's writes off by it, in the pipeline.
+pub const COLOR_WRITE_EXTENSIONS: &[&CStr] = &[ash::ext::color_write_enable::NAME];
 
 /// No Metal counterpart: the device extension of unified image layouts
 /// (`VK_KHR_unified_image_layouts`, which ash 0.38 does not bind), through which the general
@@ -450,6 +461,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::KhrVertexAttributeDivisor)
     } else if name == ash::ext::vertex_attribute_divisor::NAME {
         Some(VkExtension::ExtVertexAttributeDivisor)
+    } else if name == ash::ext::shader_image_atomic_int64::NAME {
+        Some(VkExtension::ExtShaderImageAtomicInt64)
     } else if name == MAINTENANCE8 {
         Some(VkExtension::KhrMaintenance8)
     } else if name == ash::ext::line_rasterization::NAME {
@@ -544,8 +557,9 @@ pub(crate) const SAMPLER_VARIANTS: u32 = 4000;
 /// The elements of each sampler array: the indices resource IDs reach, then the variants'.
 pub(crate) const SAMPLER_ELEMENTS: u32 = SAMPLERS + SAMPLER_VARIANTS;
 
-/// Sampler arrays: one per use of a sampler (plain, depth comparison, integer texture).
-pub(crate) const SAMPLER_ARRAYS: u32 = 3;
+/// Sampler arrays: one per use of a sampler (plain, depth comparison, integer texture, plain with
+/// another border colour).
+pub(crate) const SAMPLER_ARRAYS: u32 = 4;
 
 /// The sampler descriptors of set 1: each array's [`SAMPLER_ELEMENTS`] (`crate::arrays`).
 pub(crate) const SAMPLER_DESCRIPTORS: u32 = SAMPLER_ARRAYS * SAMPLER_ELEMENTS;
@@ -728,6 +742,9 @@ pub struct Features {
     /// `VkPhysicalDeviceMaintenance8FeaturesKHR`, of `VK_KHR_maintenance8` ([`MAINTENANCE8`]):
     /// read and enabled only where the device lists it, and then only `maintenance8`.
     pub maintenance8: Maintenance8Features,
+    /// `VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT`, of `VK_EXT_shader_image_atomic_int64`:
+    /// read where the device lists it, and `shaderImageInt64Atomics` alone enabled there.
+    pub image_atomic_int64: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
     /// `VkPhysicalDevicePipelineRobustnessFeaturesEXT`, of `VK_EXT_pipeline_robustness`: read and
     /// enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
     pub pipeline_robustness: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
@@ -777,6 +794,10 @@ pub struct Features {
     /// `provokingVertexLast` enabled where [`Capabilities::provoking_vertex_last`] holds; never its
     /// transform feedback feature.
     pub provoking_vertex: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceColorWriteEnableFeaturesEXT`, of `VK_EXT_color_write_enable`
+    /// ([`COLOR_WRITE_EXTENSIONS`]): read where the device lists it, and `colorWriteEnable` enabled
+    /// on a driver of the row [`DriverBug::SecondOutputBesideColors`] alone.
+    pub color_writes: vk::PhysicalDeviceColorWriteEnableFeaturesEXT<'static>,
 }
 
 impl Features {
@@ -809,6 +830,7 @@ impl Features {
             generated_commands,
             maintenance5,
             maintenance8,
+            image_atomic_int64,
             pipeline_robustness,
             extended_dynamic_state,
             extended_dynamic_state2,
@@ -821,6 +843,7 @@ impl Features {
             unified_layouts,
             graphics_pipeline_library,
             provoking_vertex,
+            color_writes,
         } = self;
         let mut chain = vk::PhysicalDeviceFeatures2::default()
             .features(*core)
@@ -889,6 +912,7 @@ impl Features {
             generated_commands: crate::dgc::NAME;
             maintenance5: ash::khr::maintenance5::NAME;
             maintenance8: MAINTENANCE8;
+            image_atomic_int64: ash::ext::shader_image_atomic_int64::NAME;
             pipeline_robustness: ash::ext::pipeline_robustness::NAME;
             extended_dynamic_state: ash::ext::extended_dynamic_state::NAME;
             extended_dynamic_state2: ash::ext::extended_dynamic_state2::NAME;
@@ -900,6 +924,7 @@ impl Features {
             unified_layouts: UNIFIED_LAYOUT_EXTENSIONS[0];
             graphics_pipeline_library: ash::ext::graphics_pipeline_library::NAME;
             provoking_vertex: ash::ext::provoking_vertex::NAME;
+            color_writes: ash::ext::color_write_enable::NAME;
         }
         chain
     }
@@ -999,6 +1024,9 @@ macro_rules! feature {
     (@structure maintenance8) => {
         "VkPhysicalDeviceMaintenance8FeaturesKHR"
     };
+    (@structure image_atomic_int64) => {
+        "VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT"
+    };
     (@structure generated_commands) => {
         "VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT"
     };
@@ -1037,6 +1065,9 @@ macro_rules! feature {
     };
     (@structure provoking_vertex) => {
         "VkPhysicalDeviceProvokingVertexFeaturesEXT"
+    };
+    (@structure color_writes) => {
+        "VkPhysicalDeviceColorWriteEnableFeaturesEXT"
     };
     (@translator) => {
         None
@@ -1273,6 +1304,10 @@ pub(crate) const REPORTED: &[Feature] = &[
     // framebuffer fetch, a stencil output and a blend the function computes take the forms they
     // take without it, and no other feature of the extension is enabled.
     feature!(interlock.fragment_shader_pixel_interlock => FragmentShaderPixelInterlock),
+    // `VK_EXT_shader_image_atomic_int64`: a texture atomic updates a `ulong` texel, one 64-bit word
+    // of a view of its texture (`ImageAtomics`). The feature that asks it of sparse images stays off:
+    // the runtime makes none.
+    feature!(image_atomic_int64.shader_image_int64_atomics => ShaderImageInt64Atomics),
     // `VK_NV_linear_color_attachment`, which Vulkan requires of a device that lists it: an exported
     // surface's plane whose `LINEAR` format renders through
     // `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` alone lies in place, marked. The format
@@ -1462,6 +1497,11 @@ pub(crate) const PIPELINE_LIBRARIES: &[Feature] = &[feature!(
 /// it.
 pub(crate) const PROVOKING_VERTEX: &[Feature] = &[feature!(provoking_vertex.provoking_vertex_last)];
 
+/// The feature of `VK_EXT_color_write_enable` ([`COLOR_WRITE_EXTENSIONS`]): enabled with the
+/// extension on a driver of the row [`DriverBug::SecondOutputBesideColors`], where the device lists
+/// it and reports the feature. The translator does not name it.
+pub(crate) const COLOR_WRITES: &[Feature] = &[feature!(color_writes.color_write_enable)];
+
 /// The feature of [`INDIRECT_COMMANDS`]: enabled where the device offers indirect command buffers
 /// ([`IndirectCommandLimits`]).
 pub(crate) const INDIRECT_COMMAND_FEATURES: &[Feature] =
@@ -1529,6 +1569,9 @@ pub(crate) const GROUPS: &[Group] = &[
     }),
     Group(PROVOKING_VERTEX_EXTENSIONS, PROVOKING_VERTEX, |device| {
         (device.provoking_vertex).provoking_vertex_mode_per_pipeline == vk::TRUE
+    }),
+    Group(COLOR_WRITE_EXTENSIONS, COLOR_WRITES, |device| {
+        (device.driver_bugs).contains(&DriverBug::SecondOutputBesideColors)
     }),
     Group(&[], INDIRECT_DRAWS, |device| {
         !device.offers(INDIRECT_COMMANDS, &[]) || !device.lists(ash::khr::maintenance5::NAME)
@@ -1821,12 +1864,53 @@ pub enum DriverBug {
     /// the first kind. The translator's modules add the halves of such a sum apart there
     /// (`DeviceDescription::counter_sums_unusable`).
     CounterSums,
+    /// RADV (`VK_DRIVER_ID_MESA_RADV`), every version: a blend of colour attachment 0 by a second
+    /// output of the fragment function loses that output at two texels of each 2x2 where the pass
+    /// has a colour attachment 1 that the function does not write, its write mask empty. Measured
+    /// at Mesa 26.3.2 on a Radeon 780M and an RX 7900 XTX; a Radeon RX 550 is right. There such a
+    /// pipeline gives attachment 1 a full write mask and turns its writes off by
+    /// `VK_EXT_color_write_enable` ([`COLOR_WRITE_EXTENSIONS`]), which the driver holds apart from
+    /// the mask, and is refused where the device does not offer the extension
+    /// ([`RenderPipelineKind::SecondOutput`](crate::RenderPipelineKind::SecondOutput)).
+    SecondOutputBesideColors,
+    /// RADV (`VK_DRIVER_ID_MESA_RADV`), every version: a blended draw can blend over what its
+    /// target held before an unblended draw ahead of it, at a few texels, where an earlier blended
+    /// draw over the same pixels, into that target or another, still runs. The driver clears a
+    /// small target of one sample by an unblended draw of its own, so the clear a pass begins with
+    /// is lost there. Measured at Mesa 26.3.2 on a Radeon 780M; a Radeon RX 550 is right. There a
+    /// pass that clears a colour of one sample and would begin with no barrier begins behind one,
+    /// an execution barrier alone, where a blended draw stands before it with no barrier since
+    /// ([`Metrics::pass_start_barriers`](crate::Metrics::pass_start_barriers)).
+    UnblendedBetweenBlends,
     /// Mesa's Intel and Radeon drivers (`VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA`,
     /// `VK_DRIVER_ID_MESA_RADV`), from 26.2.0 to 26.2.6 and at 26.3.0: the compiler takes the largest
     /// number a product by a constant that wraps can be too low, and drops a mask or a comparison by
     /// it. Measured on an Iris Xe at 26.2.6; the range is read in the source. The translator's modules
     /// compute such products there in a form without a bound (`DeviceDescription::integer_bounds_misread`).
     IntegerBounds,
+    /// RADV (`VK_DRIVER_ID_MESA_RADV`), every version: a draw that reads bytes as words of a buffer,
+    /// and another that reads them as texels of a linear image over it, can each get 8-byte parts of
+    /// a cache line in the other's order where no barrier stands between the two, though nothing
+    /// wrote them, for which Vulkan asks for none. Measured at Mesa 26.3.2 on a Radeon RX 550, a
+    /// Radeon 780M and an RX 7900 XTX. There a draw that reads such bytes the other way than an
+    /// earlier draw of its command buffer takes a barrier, for which its rendering ends
+    /// ([`Metrics::rendering_interrupts`](crate::Metrics::rendering_interrupts)).
+    WordsBesideTexels,
+    /// Mesa's Intel driver (`VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA`), every version: a 64-bit image
+    /// atomic through a view of a level other than the image's first updates the texel of the first
+    /// level at the same place. The driver computes the texel's address in the shader and leaves the
+    /// view's level out, on every chip before Xe2. Measured on an Iris Xe at 26.2.6, and read in the
+    /// source of 26.2.6 and 26.3.3; the row holds every other version and Xe2 too, where the fault is
+    /// not measured. A texture view that starts at a later level is refused there where a function
+    /// updates its `ulong` texels by a texture atomic
+    /// ([`StorageElementCase::LowerLevelWords`](crate::StorageElementCase::LowerLevelWords)).
+    WordAtomicLevels,
+    /// Mesa's Intel driver (`VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA`), from 19.1: the compiler reads a
+    /// `bool` that a loop carries wrong in some shaders, its old value where the loop has set a new one
+    /// or the new one where the old is meant. The range is read in the driver's source; measured on
+    /// an Iris Xe at 26.2.6. The translator's modules keep each `bool` that a loop carries as a
+    /// 32-bit number there.
+    LoopBools,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.
@@ -1957,6 +2041,10 @@ pub struct Capabilities {
     pub buffer_int64_atomics: bool,
     /// `shaderSharedInt64Atomics`: 64-bit integer atomics on threadgroup memory.
     pub shared_int64_atomics: bool,
+    /// `shaderImageInt64Atomics` (`VK_EXT_shader_image_atomic_int64`): a texture atomic's `min` and
+    /// `max` of a `ulong` texel, which Metal gives the Mac GPUs of the family `Apple8` and later.
+    /// Where it is false, a function that holds one is refused, the translator's `ImageAtomics`.
+    pub image_int64_atomics: bool,
     /// `shaderFloat64`: 64-bit floats.
     pub float64: bool,
     /// `shaderMaximalReconvergence`: SIMD groups reconverge maximally, as Metal's do.
@@ -2091,8 +2179,10 @@ pub struct Capabilities {
     /// control's where [`depth_clip_control`](Self::depth_clip_control) holds,
     /// the tile image's colour read where [`tile_image_color_read`](Self::tile_image_color_read)
     /// holds, unified image layouts where [`unified_layouts`](Self::unified_layouts) holds,
-    /// the pipeline-library one where [`pipeline_libraries`](Self::pipeline_libraries) holds, and
-    /// `provokingVertexLast` where [`provoking_vertex_last`](Self::provoking_vertex_last) holds.
+    /// the pipeline-library one where [`pipeline_libraries`](Self::pipeline_libraries) holds,
+    /// `provokingVertexLast` where [`provoking_vertex_last`](Self::provoking_vertex_last) holds,
+    /// and `colorWriteEnable` where the device reports it on a driver of the row
+    /// [`DriverBug::SecondOutputBesideColors`].
     pub features: Features,
     /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then
     /// [`LINE_EXTENSIONS`] where the device lists it and reports `BRESENHAM_LINES`, then each of
@@ -2115,7 +2205,9 @@ pub struct Capabilities {
     /// [`UNIFIED_LAYOUT_EXTENSIONS`] where [`unified_layouts`](Self::unified_layouts) holds, then
     /// [`PIPELINE_LIBRARY_EXTENSIONS`] where [`pipeline_libraries`](Self::pipeline_libraries)
     /// holds, then [`PROVOKING_VERTEX_EXTENSIONS`] where
-    /// [`provoking_vertex_last`](Self::provoking_vertex_last) holds.
+    /// [`provoking_vertex_last`](Self::provoking_vertex_last) holds, then
+    /// [`COLOR_WRITE_EXTENSIONS`] where the device lists it and reports its feature on a driver of
+    /// the row [`DriverBug::SecondOutputBesideColors`].
     pub extensions: Vec<&'static CStr>,
     /// The first queue family with graphics and compute, whose timestamps the floor checked.
     pub queue_family: u32,
@@ -2139,6 +2231,7 @@ impl std::fmt::Debug for Capabilities {
             storage_read_without_format,
             buffer_int64_atomics,
             shared_int64_atomics,
+            image_int64_atomics,
             float64,
             maximal_reconvergence,
             subgroup_uniform_control_flow,
@@ -2171,6 +2264,7 @@ impl std::fmt::Debug for Capabilities {
             .field("storage_read_without_format", storage_read_without_format)
             .field("buffer_int64_atomics", buffer_int64_atomics)
             .field("shared_int64_atomics", shared_int64_atomics)
+            .field("image_int64_atomics", image_int64_atomics)
             .field("float64", float64)
             .field("maximal_reconvergence", maximal_reconvergence)
             .field(
@@ -2596,6 +2690,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             == vk::TRUE,
         buffer_int64_atomics: features.vulkan12.shader_buffer_int64_atomics == vk::TRUE,
         shared_int64_atomics: features.vulkan12.shader_shared_int64_atomics == vk::TRUE,
+        image_int64_atomics: features.image_atomic_int64.shader_image_int64_atomics == vk::TRUE,
         float64: features.core.shader_float64 == vk::TRUE,
         maximal_reconvergence: features.maximal_reconvergence.shader_maximal_reconvergence
             == vk::TRUE,
@@ -2834,7 +2929,7 @@ pub(crate) fn flag_names(flags: vk::MemoryPropertyFlags) -> String {
         .join(" | ")
 }
 
-/// Set 1's descriptors of occupancy bits (binding 7) on a device of `features`: one where it has
+/// Set 1's descriptors of occupancy bits (binding 8) on a device of `features`: one where it has
 /// no `nullDescriptor`.
 pub(crate) fn occupancy_descriptors(features: &Features) -> u32 {
     u32::from(features.robustness2.null_descriptor != vk::TRUE)

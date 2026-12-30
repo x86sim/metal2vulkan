@@ -50,6 +50,7 @@ use crate::device::Core;
 use crate::error::{Error, Gap, Refusal, RenderPassKind, YCbCrPlanesGap};
 use crate::floor::DriverBug;
 use crate::ring::Reserved;
+use crate::stencil_values::Values;
 use crate::texture::{
     barrier_layers, Attachment, AttachmentView, OverCopy, ResolveCopy, ResolvedDepth, Texture,
     TextureObject,
@@ -508,7 +509,8 @@ impl RenderPassDescriptor {
     /// transfer in `f64`. An Apple M3 Max's codes stand in docs/API.md (section 9). Also where a color attachment's texture
     /// is `RGB8_444_2P` or `RGB8_420_2P` and its store action is not `DontCare`, whatever its
     /// load: the pass holds the texture's values in its image of floats as `half`s, as Metal's
-    /// tile holds them, each the nearest-even `half` of the `float` written there (the clear
+    /// tile holds them, each the nearest-even `half` of the `float` written there (a converted
+    /// 10-bit format's drawn `float` the `half` toward zero; the clear
     /// colour's, the function's output and a loaded texel), but a blend's result, which the
     /// device's fixed-function blending rounds into the `half` by its own rounding, which Vulkan
     /// leaves to the device, where Metal rounds to nearest even; and its end
@@ -517,8 +519,9 @@ impl RenderPassDescriptor {
     /// Metal rounds to nearest (`metal::format::ycbcr_renders`), 0.5, its one tie, to 128; an
     /// `RGB8_420_2P` chroma code the store's draw works out as Metal does, from the codes of its
     /// 2 x 2 group's clamped channels, their sum rounded half up. Also where it is a converted
-    /// texture (`YCBCR8_420_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`) and its store action is not
-    /// `DontCare`: the store's kernel works Metal's codes in integers
+    /// texture (`YCBCR8_420_2P`, `YCBCR8_422_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`,
+    /// `YCBCR10_422_2P`, `YCBCR10_444_2P`) and its store
+    /// action is not `DontCare`: the store's kernel works Metal's codes in integers
     /// (`metal2vulkan::pipeline::OwnKernel::YCbCrStore`) and writes each to its plane's normalized
     /// storage view as the `float` of the code over `2^8 - 1` (a 10-bit code's word over
     /// `2^16 - 1`), which the device rounds to the plane's code, either code nearest the value
@@ -708,7 +711,7 @@ impl Resolve {
             texture: self.texture.held_with(device),
             attachment: self.attachment.clone(),
             copy: self.copy.clone(),
-            stand_in: None,
+            stand_in: self.stand_in.as_ref().map(StandIn::continued),
             at_home: false,
             behind: self.behind.clone(),
             ..*self
@@ -771,7 +774,9 @@ pub(crate) fn range(a: &Attachment) -> vk::ImageSubresourceRange {
 /// ([`mixes_linear`]): the optimal image the pass renders or resolves into in the plane's place
 /// (`TextureObject::stand_in`), in the attachment layout through the rendering (`layout`), and the
 /// copies of the pass's render area that its begin and its end make between it and the plane,
-/// which stays in its home layout, general (`crate::render_encoder`).
+/// which stays in its home layout, general (`crate::render_encoder`). Between the pieces of a pass
+/// parted in its command buffer it stays in the layout the pass renders it in.
+#[derive(Clone)]
 pub(crate) struct StandIn {
     /// The stand-in's attachment view and its image.
     pub(crate) view: Arc<AttachmentView>,
@@ -795,6 +800,15 @@ pub(crate) struct StandIn {
 }
 
 impl StandIn {
+    /// The stand-in of a pass that goes on ([`Pass::continued`]), which holds what the piece ahead
+    /// rendered into it.
+    fn continued(&self) -> StandIn {
+        StandIn {
+            copy_in: false,
+            ..self.clone()
+        }
+    }
+
     /// The stand-in of `texture`'s marked plane for its attachment `a`, its copies as `copy_in`
     /// and `copy_out` say.
     ///
@@ -898,7 +912,8 @@ pub(crate) struct YCbCrTarget {
     pub(crate) planes: [Attachment; 2],
     /// The store's reach, clipped to this attachment alone, set in [`Pass::floats`].
     pub(crate) reach: [u32; 2],
-    /// Whether the store writes a half-size chroma plane in a separate draw.
+    /// Whether the store writes a half-size chroma plane in a separate draw: of the two-plane RGB
+    /// formats, the 4:2:0 one's.
     pub(crate) halved: bool,
     /// The load's pipeline, made as the pass begins (null where the pass loads nothing).
     pub(crate) loaded: vk::Pipeline,
@@ -907,8 +922,11 @@ pub(crate) struct YCbCrTarget {
     /// ([`stored`](Self::stored)). `None` for `RGB8_444_2P`, whose one store draw writes both
     /// planes, and where the pass stores nothing.
     pub(crate) chroma_store: Option<vk::Pipeline>,
-    /// Whether the pass loads the planes, for a `Load` action.
+    /// Whether the pass's begin loads the planes: for a `Load` action, in the first piece of a
+    /// parted pass ([`Pass::ahead`]).
     pub(crate) load: bool,
+    /// Whether the planes keep the texels no draw covers, for a `Load` action.
+    pub(crate) keeps: bool,
     /// Whether the pass stores into the planes: its store action is not `DontCare`.
     pub(crate) store: bool,
     /// The device addresses of the load's and the store's parameter blocks, each the element its
@@ -933,10 +951,28 @@ pub(crate) struct YCbCrTarget {
 }
 
 impl YCbCrTarget {
+    /// The parts of a pass that goes on ([`Pass::continued`]): the image of floats holds what the
+    /// piece ahead rendered, so the planes are not loaded again, and the box is the one that piece's
+    /// draws came to.
+    fn continued(&self, device: &Device) -> YCbCrTarget {
+        YCbCrTarget {
+            floats: (self.floats.as_ref()).map(|floats| floats.held_with(device)),
+            chroma: self.chroma.held_with(device),
+            planes: self.planes.clone(),
+            loaded: vk::Pipeline::null(),
+            chroma_store: None,
+            load: false,
+            blocks: [0; 2],
+            stored: vk::Pipeline::null(),
+            store_at: None,
+            ..*self
+        }
+    }
+
     /// Grows the box of a converted attachment's loaded pass ([`drawn`](Self::drawn)) by the
     /// pixels `[x, y]` a draw covers, each axis `[first, end)`; an empty one adds nothing.
     pub(crate) fn drew(&mut self, [x, y]: [[u32; 2]; 2]) {
-        if self.converted.is_none() || !self.load || x[0] >= x[1] || y[0] >= y[1] {
+        if self.converted.is_none() || !self.keeps || x[0] >= x[1] || y[0] >= y[1] {
             return;
         }
         let [bx, by] = &mut self.drawn;
@@ -953,7 +989,7 @@ impl YCbCrTarget {
     /// draws' box ([`drawn`](Self::drawn)), and the store's reach for a pass that clears or does
     /// not care, as it stores every texel it reaches.
     pub(crate) fn store_box(&self) -> [[u32; 2]; 2] {
-        match self.load {
+        match self.keeps {
             true => self.drawn,
             false => [[0, self.reach[0]], [0, self.reach[1]]],
         }
@@ -1012,8 +1048,8 @@ impl Target {
             attachment: self.attachment.clone(),
             load: vk::AttachmentLoadOp::LOAD,
             resolve: (self.resolve.as_deref()).map(|resolve| Box::new(resolve.continued(device))),
-            stand_in: None,
-            ycbcr: None,
+            stand_in: self.stand_in.as_ref().map(StandIn::continued),
+            ycbcr: (self.ycbcr.as_deref()).map(|y| Box::new(y.continued(device))),
             at_home: false,
             ..*self
         }
@@ -1218,10 +1254,21 @@ pub(crate) struct Pass {
     /// Whether an attachment or a resolve of the pass renders through a stand-in
     /// ([`mixes_linear`]): a pass with none walks none ([`Pass::stand_ins`]).
     pub(crate) stands_in: bool,
+    /// A piece of the pass comes ahead of this one, or behind it, in its command buffer
+    /// (`RenderCommandEncoder::execute_chosen`): the images the pass renders in an attachment's
+    /// place (`YCbCrTarget`, [`StandIn`]) go from one to the next as they are, which the first
+    /// loads and the last stores.
+    pub(crate) ahead: bool,
+    pub(crate) behind: bool,
     /// The pass clears its depth, and its stencil where it clears that, in a rendering of its own
     /// ahead of the one that draws, which loads them (`TextureInner::clears_depth_apart`): a clear
     /// of the whole level. A pass begun through render pass objects never does.
     pub(crate) clears_apart: bool,
+    /// The colour attachment its rendering takes the draws' stencil outputs in, on a device without
+    /// stencil export (`crate::stencil_values`): from before the first draw that writes one until
+    /// the rendering ends, whose end stores them. None of its [`colors`](Self::colors), nor of
+    /// its [`formats`](Self::formats).
+    pub(crate) values: Option<Box<Values>>,
 }
 
 /// What [`crate::kept::KEPT_BOUND`] counts of a pass and its lists' room, of every attachment and
@@ -1253,7 +1300,10 @@ impl Default for Pass {
             still: 0,
             objects: None,
             stands_in: false,
+            ahead: false,
+            behind: false,
             clears_apart: false,
+            values: None,
         }
     }
 }
@@ -1322,6 +1372,7 @@ impl Pass {
         self.set_positions.clear();
         self.still = 0;
         self.objects = None;
+        self.values = None;
     }
 
     /// Whether a later render encoder may go on in a rendering of it (`crate::joined`): it has an
@@ -1581,11 +1632,13 @@ impl Pass {
         }
     }
 
-    /// The pass of a render encoder that goes on in another command buffer
-    /// (`RenderCommandEncoder::continue_in`): the same attachments, areas and resolves, every
-    /// attachment loaded and none cleared, each held with `device`, of the command buffer it goes on
-    /// in. The pass has no attachment rendered through another image (`YCbCrTarget`, [`StandIn`]),
-    /// and moved none to the feedback layout itself.
+    /// The pass of a render encoder that goes on in another command buffer, or in a later rendering
+    /// of its own (`RenderCommandEncoder::continue_in`, `RenderCommandEncoder::execute_chosen`):
+    /// the same attachments, areas and resolves, every attachment loaded and none cleared, each held
+    /// with `device`, of the command buffer it goes on in. The pass moved none to the feedback
+    /// layout itself. One with an attachment rendered through another image (`YCbCrTarget`,
+    /// [`StandIn`]) goes on in its own command buffer alone, where nothing comes between that reads
+    /// the attachment ([`behind`](Self::behind)).
     pub(crate) fn continued(&self, device: &Device) -> Pass {
         let colors: Vec<_> = (self.colors.iter())
             .map(|t| t.as_ref().map(|t| t.continued(device)))
@@ -1601,6 +1654,9 @@ impl Pass {
             positions: self.positions.clone(),
             set_positions: self.set_positions.clone(),
             objects: None,
+            ahead: true,
+            behind: false,
+            values: None,
             ..*self
         };
         // Its depth and stencil image is at home between the two, whatever a draw read of it.
@@ -1625,19 +1681,24 @@ impl Pass {
         command: vk::CommandBuffer,
         resumed: bool,
     ) {
-        if let Some(objects) = &self.objects {
+        if let Some(objects) = self.rendered_objects() {
             // SAFETY: as the caller states.
             unsafe { objects.begin(device, command, self, resumed) };
             return;
         }
         // `check` refuses a pass of more.
         let mut colors = [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
-        let count = self.colors.len() + self.planes.len();
+        let mut count = self.colors.len() + self.planes.len();
         let targets = (self.colors.iter().map(Option::as_ref)).chain(self.planes.iter().map(Some));
         for (info, target) in colors.iter_mut().zip(targets) {
             if let Some(target) = target {
                 *info = target.info(resumed);
             }
+        }
+        if let Some(values) = &self.values {
+            let color = values.color as usize;
+            colors[color] = values.info();
+            count = count.max(color + 1);
         }
         let apart = self.clears_apart && !resumed;
         if apart {
@@ -1663,6 +1724,13 @@ impl Pass {
         // `maxFramebufferLayers` (`Pass::check`), and a depth and a stencil attachment both set are
         // one view.
         unsafe { device.cmd_begin_rendering(command, &info) };
+    }
+
+    /// The render pass objects its rendering names: those with the stencil values' attachment
+    /// while it takes them ([`Values::objects`]), else the pass's own.
+    fn rendered_objects(&self) -> Option<&crate::render_pass::Begun> {
+        let values = self.values.as_ref().and_then(|v| v.objects.as_ref());
+        values.or(self.objects.as_ref())
     }
 
     /// Records the load actions of the pass's depth and stencil attachments into `command` as a
@@ -1720,7 +1788,7 @@ impl Pass {
     ///
     /// `command` is inside the pass's rendering, which [`begin`](Self::begin) began.
     pub(crate) unsafe fn end(&self, device: &ash::Device, command: vk::CommandBuffer) {
-        match &self.objects {
+        match self.rendered_objects() {
             // SAFETY: as the caller states.
             Some(objects) => unsafe { objects.end(device, command) },
             // SAFETY: as the caller states.
@@ -1915,13 +1983,11 @@ impl Pass {
                         chroma,
                         planes,
                         reach: [0; 2],
-                        halved: match converted {
-                            Some(planes) => planes.layout.halved(),
-                            None => pf == PixelFormat::RGB84202P,
-                        },
+                        halved: pf == PixelFormat::RGB84202P,
                         loaded: vk::Pipeline::null(),
                         chroma_store: None,
                         load: c.load_action == LoadAction::Load,
+                        keeps: c.load_action == LoadAction::Load,
                         store: c.store_action != StoreAction::DontCare,
                         blocks: [0; 2],
                         stored: vk::Pipeline::null(),
@@ -2242,7 +2308,7 @@ impl Pass {
         self.formats = Formats::of(&self.colors, &self.planes);
         self.boxes_draws = (self.colors.iter().flatten())
             .filter_map(|t| t.ycbcr.as_deref())
-            .any(|y| y.converted.is_some() && y.load);
+            .any(|y| y.converted.is_some() && y.keeps);
         self.layers = layers;
         self.size = [d.render_target_width, d.render_target_height];
         self.resolving = any_resolve;

@@ -32,9 +32,9 @@
 //! - A plain or an indexed draw writes the word of its primitive type, and 0 at every other
 //!   type's ([`Records::draws`]), so that a consumer that draws a buffer of several types runs each
 //!   command under its own. Each type the function names, or that it finds one as it runs, is a
-//!   fact ([`RuntimeFact::EncodedDraw`]). An indexed draw of a strip, or of a type the function
-//!   finds as it runs, is refused: the index that restarts a strip is one the consumer states with
-//!   the index buffer it binds, and only the function knows the buffer.
+//!   fact ([`RuntimeFact::EncodedDraw`]), with whether the draw is indexed: the index that restarts
+//!   a strip is one the consumer states with the index buffer it binds, which only the record of an
+//!   indexed strip names.
 //! - `draw_indexed_primitives` writes the index token's data (the
 //!   indices' address, `count` indices' bytes and the index type of the overload),
 //!   `VkDrawIndexedIndirectCommand` (`count`, the instances, first index 0, the base vertex and the
@@ -52,11 +52,11 @@
 //!   draw's, and, in the index token's place, the
 //!   tessellation factors' Metal address and the patch indices' (0 for the null pointer), which an
 //!   execution pushes where the pipeline's control stage reads them, each patch one control point
-//!   of a patch list as a direct patch draw's. The control-point count is not read: the function's
-//!   own `[[patch(_, N)]]` count is what Metal draws, and a function that states none is made for no
-//!   indirect command buffer (`TessellationCause::UncountedPatch`). Neither is the factors' instance stride, read
-//!   only under a per-instance factor step function, which the runtime refuses at the pipeline
-//!   state. The factor scale, which Metal multiplies the factors by whatever the pipeline state's
+//!   of a patch list as a direct patch draw's. The control-point count lies in the word of the factor
+//!   scale (`Records::patch_word`), where the control stage of a function that states none reads it;
+//!   any other's own `[[patch(_, N)]]` count is what Metal draws. The factors' instance stride is
+//!   not read: it counts only under a per-instance factor step function, which the runtime refuses
+//!   at the pipeline state. The factor scale, which Metal multiplies the factors by whatever the pipeline state's
 //!   `tessellationFactorScaleEnabled`, is written as the control stage takes it
 //!   (`bind::tessellation_factor_scale`): folded where it is a constant, else rounded to `half` by
 //!   integer operations. Under a scale Metal draws no patch by (0, one that rounds to it, a negative
@@ -74,8 +74,8 @@
 //!
 //! A kernel's encoding of a buffer of dispatches ([`dispatch`]) writes the same way: a kernel
 //! buffer's address at its slot's word, and the dispatch past the slots. Its copy of a command
-//! writes the dispatch over the command's, and the words of the slots both buffers' commands hold:
-//! a command that inherits its buffers holds none.
+//! writes the dispatch over the command's, and the words of the slots and the threadgroup memory
+//! lengths both buffers' commands hold: a command that inherits its buffers holds no slot.
 //!
 //! A function's encoding of a buffer of mesh draws ([`mesh`]) writes an object or a mesh buffer's
 //! address and the draw, where the header says that the buffer is one. Its fragment buffer's word,
@@ -90,9 +90,12 @@
 //! (`RuntimeFact::EncodedDispatchState`). A `set_render_pipeline_state` does the same in the bytes of
 //! the command past the last one ([`Records::state`], `RuntimeFact::EncodedDrawState`).
 //!
+//! A `set_barrier` of a render command writes nothing: the function states it
+//! (`RuntimeFact::EncodedDrawBarrier`), and a `clear_barrier` is nothing, as a consumer that orders a
+//! command no program ordered draws it right.
+//!
 //! Every other indirect-command operation (a render command's render state setters, a
-//! dispatch's imageblock size, a render command's barrier, and a compute command of a vertex or
-//! fragment function) is
+//! dispatch's imageblock size, and a compute command of a vertex or fragment function) is
 //! `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`. A vertex or fragment function on a
 //! device without its stage's store feature, and a device without device addresses, refuse every
 //! operation, naming what they lack.
@@ -103,7 +106,7 @@ use crate::air::intrinsics::{AirIntrinsic, CommandStage, IndirectCommand};
 use crate::air::ir::{Callee, Inst, InstKind, Value, ValueId};
 use crate::bind::graphics::{tessellation_factor_scale, LARGEST_FACTOR_SCALE};
 use crate::budget::Meter;
-use crate::error::{AccessCause, Capability, DiagName, Error, Feature, Unsupported};
+use crate::error::{AccessCause, Capability, Error, Feature, Unsupported};
 use crate::lower::arith::legal::{FloatFmt, Form, Held};
 use crate::lower::arith::texel_round::{self, HalfRounding};
 use crate::lower::arith::LoweredConst;
@@ -146,7 +149,7 @@ pub enum Write {
         /// The attribute stride (`i64`) a vertex buffer is bound with, of its own.
         stride: Option<ValueId>,
     },
-    /// An indexed draw of `primitive`, no strip: `count` indices of 16 or 32 bits (`wide`) at
+    /// An indexed draw of `primitive`: `count` indices of 16 or 32 bits (`wide`) at
     /// `indices`.
     Indexed {
         primitive: Primitive,
@@ -165,12 +168,13 @@ pub enum Write {
         instances: ValueId,
         base_instance: ValueId,
     },
-    /// A patch draw: `count` patches from `start`, their factors at `factors`, their patch
+    /// A patch draw: `count` patches from `start` of `points` control points each, their factors at `factors`, their patch
     /// indices at `patch_indices` and, for an indexed patch draw, their control-point indices at
     /// `control_points`.
     Patches {
         start: ValueId,
         count: ValueId,
+        points: ValueId,
         patch_indices: Addr,
         control_points: Option<Addr>,
         instances: ValueId,
@@ -195,13 +199,15 @@ pub enum Write {
     Dispatch { grid: [ValueId; 2], threads: bool },
     /// A dispatch's stage-in region: its origin and its size, each a `uint3`.
     StageIn { region: [ValueId; 2] },
+    /// A dispatch's threadgroup memory `length` at `index` (each an `i32`, read as unsigned).
+    Length { length: ValueId, index: ValueId },
     /// A dispatch's reset.
     ResetDispatch,
     /// A dispatch's pipeline state, by its word.
     DispatchState { state: Addr },
     /// A draw's pipeline state, by its word.
     DrawState { state: Addr },
-    /// Nothing: the kernel's facts state it ([`dispatch`]).
+    /// Nothing: the function's facts state it.
     Stated,
     /// A copy of command `index` (`i32`, read as unsigned) of the buffer of word `records`: a
     /// dispatch where `dispatch`, else a draw.
@@ -293,6 +299,7 @@ impl Command {
             Write::Reset | Write::ResetDispatch => "access.commands.reset".into(),
             Write::Dispatch { .. } => "access.commands.dispatch".into(),
             Write::StageIn { .. } => "access.commands.stage_in_region".into(),
+            Write::Length { .. } => "access.commands.threadgroup_memory_length".into(),
             Write::DispatchState { .. } => "access.commands.dispatch_state".into(),
             Write::DrawState { .. } => "access.commands.draw_state".into(),
             Write::Stated => "access.commands.stated".into(),
@@ -348,8 +355,6 @@ fn factor_scale(cx: &SelectCx<'_>, v: Value) -> Result<FactorScale, Error> {
 /// The primitive type `v` of a draw, `indexed` or not, stated of the function
 /// ([`RuntimeFact::EncodedDraw`]): each constant that reaches it, or that it is found as the
 /// function runs.
-///
-/// Err: the refusal of an indexed draw that may be a strip.
 fn primitive(cx: &mut SelectCx<'_>, v: Value, indexed: bool) -> Result<Primitive, Error> {
     let mut types: Vec<Option<PrimitiveType>> = Vec::new();
     for raw in dispatch::integers(cx, v) {
@@ -357,19 +362,6 @@ fn primitive(cx: &mut SelectCx<'_>, v: Value, indexed: bool) -> Result<Primitive
         if !types.contains(&of) {
             types.push(of);
         }
-    }
-    let list = |of: &Option<PrimitiveType>| {
-        matches!(
-            of,
-            Some(PrimitiveType::Point | PrimitiveType::Line | PrimitiveType::Triangle)
-        )
-    };
-    if indexed && !types.iter().all(list) {
-        return Err(
-            Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands)
-                .naming(DiagName::new("an indexed draw of a strip"))
-                .into(),
-        );
     }
     for &primitive_type in &types {
         cx.facts.insert(RuntimeFact::EncodedDraw {
@@ -521,13 +513,13 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
                 base_instance: value(cx, arg(6)?)?,
             }
         }
-        // The control points (operand 2) and the factors' instance stride (9) are not read (the
-        // module's doc).
+        // The factors' instance stride (operand 9) is not read (the module's doc).
         IndirectCommand::DrawPatches { .. } => {
             needs(cx)?;
             Write::Patches {
                 start: value(cx, arg(3)?)?,
                 count: value(cx, arg(4)?)?,
+                points: value(cx, arg(2)?)?,
                 patch_indices: metal_address(cx, arg(5)?, m)?,
                 control_points: None,
                 instances: value(cx, arg(6)?)?,
@@ -542,6 +534,7 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
             Write::Patches {
                 start: value(cx, arg(3)?)?,
                 count: value(cx, arg(4)?)?,
+                points: value(cx, arg(2)?)?,
                 patch_indices: metal_address(cx, arg(5)?, m)?,
                 control_points: Some(metal_address(cx, arg(6)?, m)?),
                 instances: value(cx, arg(7)?)?,
@@ -580,7 +573,10 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
         }
         IndirectCommand::SetThreadgroupMemoryLength if kernel => {
             dispatch::state_lengths(cx, arg(2)?, arg(3)?);
-            Write::Stated
+            Write::Length {
+                length: value(cx, arg(2)?)?,
+                index: value(cx, arg(3)?)?,
+            }
         }
         IndirectCommand::SetStageInRegion if kernel => Write::StageIn {
             region: dispatch::pair(cx, arg(2)?, arg(3)?)?,
@@ -588,6 +584,12 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
         IndirectCommand::ComputeBarrier { enabled } if kernel => {
             if enabled {
                 cx.facts.insert(RuntimeFact::EncodedBarrier);
+            }
+            Write::Stated
+        }
+        IndirectCommand::RenderBarrier { enabled } => {
+            if enabled {
+                cx.facts.insert(RuntimeFact::EncodedDrawBarrier);
             }
             Write::Stated
         }
@@ -796,14 +798,18 @@ fn state_word(fb: &mut FunctionBuilder<'_>, state: SValue) -> BResult<SValue> {
     fb.convert(ConvOp::UConvert, state, u32_)
 }
 
-/// Emit the copy of `bytes` (a `u32`, a multiple of 8) bytes, eight at a time, from the address
-/// `from` to the address `to` (each a `u64`, a multiple of 8).
-fn copy_bytes(
-    fb: &mut FunctionBuilder<'_>,
-    from: SValue,
-    to: SValue,
-    bytes: SValue,
-) -> BResult<()> {
+/// What [`copy_bytes`] writes.
+#[derive(Clone, Copy)]
+enum Bytes {
+    /// The bytes at an address (a `u64`, a multiple of 8).
+    At(SValue),
+    /// Zeros.
+    Zeros,
+}
+
+/// Emit the copy of `bytes` (a `u32`, a multiple of 8) bytes, eight at a time, of `from` to the
+/// address `to` (a `u64`, a multiple of 8).
+fn copy_bytes(fb: &mut FunctionBuilder<'_>, from: Bytes, to: SValue, bytes: SValue) -> BResult<()> {
     let u32_ = fb.uint_ty(32)?;
     let u64_ = fb.uint_ty(64)?;
     let at = fb.local_var(u32_, None)?;
@@ -823,9 +829,14 @@ fn copy_bytes(
         });
         fb.if_(cx, done, exit, None)?;
         let offset = wide(fb, byte)?;
-        let read = fb.binary(BinOp::IAdd, from, offset)?;
-        let read = fb.device_place(read, u64_)?;
-        let held = fb.load(read, word)?;
+        let held = match from {
+            Bytes::At(from) => {
+                let read = fb.binary(BinOp::IAdd, from, offset)?;
+                let read = fb.device_place(read, u64_)?;
+                fb.load(read, word)?
+            }
+            Bytes::Zeros => fb.u64_value(0)?,
+        };
         let write = fb.binary(BinOp::IAdd, to, offset)?;
         let write = fb.device_place(write, u64_)?;
         fb.store(write, held, word)?;
@@ -864,7 +875,7 @@ fn emit_copy(
         let u64_ = fb.uint_ty(64)?;
         let to = command_at(fb, target.0, target.1, stride)?;
         let from = command_at(fb, source.0, source.1, stride)?;
-        copy_bytes(fb, from, to, stride)?;
+        copy_bytes(fb, Bytes::At(from), to, stride)?;
         let word = MemAccess {
             aligned: Some(8),
             ..MemAccess::default()
@@ -960,6 +971,7 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
         Write::MeshBuffer { .. } => &[Records::NIL_AT, Records::RESET_INDEX_AT],
         Write::Dispatch { .. }
         | Write::StageIn { .. }
+        | Write::Length { .. }
         | Write::ResetDispatch
         | Write::DispatchState { .. }
         | Write::DrawState { .. } => &[],
@@ -989,11 +1001,9 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
     let index_at = match &c.write {
         Write::Dispatch { .. }
         | Write::StageIn { .. }
+        | Write::Length { .. }
         | Write::ResetDispatch
-        | Write::DispatchState { .. } => {
-            let slots = fb.binary(BinOp::IAdd, vertex_slots, fragment_slots)?;
-            fb.binary(BinOp::IMul, slots, eight)?
-        }
+        | Write::DispatchState { .. } => fb.binary(BinOp::IMul, vertex_slots, eight)?,
         _ => {
             let tail = fb.u32_value(Records::TAIL_BYTES)?;
             fb.binary(BinOp::ISub, stride, tail)?
@@ -1005,6 +1015,10 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
     let mut stores: Vec<(SValue, SValue, u8)> = Vec::new();
     // A `u32` store made where its condition holds too.
     let mut held: Option<(SValue, SValue, SValue)> = None;
+    // The threadgroup memory lengths of a dispatch reset, past `token`: the header's fragment slots,
+    // which a buffer of dispatches has none of.
+    let lengths = fragment_slots;
+    let zeroed = (c.write == Write::ResetDispatch).then_some(lengths);
     // Store `x`, of `bytes` bytes, `at` bytes past the token.
     let put = |fb: &mut FunctionBuilder<'_>,
                stores: &mut Vec<(SValue, SValue, u8)>,
@@ -1022,6 +1036,13 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
         }
         Write::StageIn { region } => {
             dispatch::put_stage_in(cx, fb, token, *region, &mut stores)?;
+        }
+        Write::Length { length, index } => {
+            let index = cx.operand(fb, *index)?;
+            let holds = fb.binary(BinOp::ULessThan, index, lengths)?;
+            valid = fb.binary(BinOp::LogicalAnd, valid, holds)?;
+            let length = cx.operand(fb, *length)?;
+            stores.push((dispatch::length_at(fb, token, index)?, length, 4));
         }
         Write::ResetDispatch => dispatch::put_reset(fb, token, &mut stores)?,
         Write::DispatchState { state } => {
@@ -1177,6 +1198,7 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
         Write::Patches {
             start,
             count,
+            points,
             patch_indices,
             control_points,
             instances,
@@ -1204,12 +1226,12 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                     scaled_instances(fb, scale, instances)?
                 }
             };
-            put(
-                fb,
-                &mut stores,
-                Records::FACTOR_SCALE_PAST_SLOTS,
-                (scale, 4),
-            )?;
+            // `Records::patch_word`.
+            let mask = fb.u32_value(Records::PATCH_POINTS)?;
+            let points = cx.operand(fb, *points)?;
+            let points = fb.binary(BinOp::BitwiseAnd, points, mask)?;
+            let word = fb.binary(BinOp::BitwiseOr, scale, points)?;
+            put(fb, &mut stores, Records::FACTOR_SCALE_PAST_SLOTS, (word, 4))?;
             let draw = [
                 cx.operand(fb, *count)?,
                 instances,
@@ -1251,6 +1273,9 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                     ..MemAccess::default()
                 },
             )?;
+        }
+        if let Some(lengths) = zeroed {
+            dispatch::reset_lengths(fb, token, lengths)?;
         }
         if let Some((holds, to, x)) = held {
             let write: ArmFn<'_, ()> = Box::new(move |fb, _| {

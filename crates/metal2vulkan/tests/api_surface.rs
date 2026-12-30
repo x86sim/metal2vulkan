@@ -331,6 +331,8 @@ surface! {
         fn own_draw;
         fn own_ycbcr_draw;
         fn own_level_draw;
+        fn own_stencil_draw;
+        struct StencilBlock E;
         struct LevelBlock E;
         enum LevelSource E;
         enum LevelTexels E;
@@ -384,6 +386,7 @@ surface! {
         struct VertexAttributeDescriptor N;
         struct VertexBufferLayoutDescriptor N;
         struct VertexDescriptor N;
+        enum BlendColorOrder N;
         struct BlendState N;
         struct ColorAttachmentState N;
         struct GraphicsState N;
@@ -419,6 +422,7 @@ surface! {
         struct HeldColor N;
         enum KernelVariant N;
         struct LoweringInputs N;
+        enum PlaneStore N;
         struct StorageImageChoice N;
         enum StorageImageClass N;
         enum VertexFetch N;
@@ -596,6 +600,7 @@ surface! {
         enum YCbCrRange N;
         enum YCbCrMatrix N;
         fn plane_formats;
+        fn plane_store_choice;
         fn rotated_channels;
         fn to_rotated_image;
         fn alpha_in_red;

@@ -143,10 +143,14 @@ pub enum HandleClass {
         compare: bool,
         integer: bool,
     },
+    /// The samplers of another border colour
+    /// ([`SamplerUse::with_other_border`](crate::metal::sampler::SamplerUse::with_other_border)),
+    /// each at its plain sampler's index.
+    BorderSampler,
     /// The visible-function tables an argument buffer names, whose resource IDs are their words'
     /// device addresses: the class of a pointer to one, which no array holds.
     FunctionTable,
-    /// Set 1's resource-occupancy bitset on devices without `nullDescriptor` (binding 7): a
+    /// Set 1's resource-occupancy bitset on devices without `nullDescriptor` (binding 8): a
     /// read-only storage buffer of `u32` words marking each owned image and texel-buffer slot.
     Occupancy,
 }
@@ -154,9 +158,12 @@ pub enum HandleClass {
 impl HandleClass {
     /// The sampler heap class of use `use_`.
     pub fn sampler(use_: crate::metal::sampler::SamplerUse) -> HandleClass {
-        HandleClass::Sampler {
-            compare: use_.compare,
-            integer: use_.integer_texture,
+        match use_.other_border {
+            true => HandleClass::BorderSampler,
+            false => HandleClass::Sampler {
+                compare: use_.compare,
+                integer: use_.integer_texture,
+            },
         }
     }
 
@@ -165,6 +172,9 @@ impl HandleClass {
         match self {
             HandleClass::Sampler { compare, integer } => {
                 Some(crate::metal::sampler::SamplerUse::new(compare, integer))
+            }
+            HandleClass::BorderSampler => {
+                Some(crate::metal::sampler::SamplerUse::with_other_border())
             }
             HandleClass::Image(_)
             | HandleClass::SecondPlane(_)
@@ -261,6 +271,23 @@ impl CombinedSampler {
                 crate::lower::sampler::constexpr_desc(words, self.sampler_use(), profile).map(Some)
             }
             SamplerRef::Slot(_) => Ok(None),
+        }
+    }
+
+    /// The device's sampler of another border colour a constexpr sampler in this use has beside
+    /// its own, at the same index (`HandleClass::BorderSampler`): of a plain use alone, `None` for
+    /// any other and for a runtime sampler's slot. Refusals are
+    /// [`constexpr_sampler`](Self::constexpr_sampler)'s.
+    pub fn constexpr_border_sampler(
+        &self,
+        profile: &crate::device::DeviceProfile,
+    ) -> Result<Option<vk::SamplerDesc>, crate::error::Error> {
+        match self.sampler {
+            SamplerRef::Constexpr(words) if !self.compare && !self.integer => {
+                let use_ = crate::metal::sampler::SamplerUse::with_other_border();
+                crate::lower::sampler::constexpr_desc(words, use_, profile).map(Some)
+            }
+            SamplerRef::Constexpr(_) | SamplerRef::Slot(_) => Ok(None),
         }
     }
 }
@@ -492,6 +519,13 @@ pub enum PushField {
     /// `u32`, `k`. Below 8 the function discards a fragment whose output's bit `k` is 0; at 8 or
     /// more it keeps every fragment. Ordered before the slot addresses, as `FetchedColor` is.
     StencilBit,
+    /// What a fragment function that writes `[[stencil]]` on a device without
+    /// `VK_EXT_shader_stencil_export` leaves at its color location
+    /// (`RuntimeFact::StencilValues`): one `u32`, the low 16 bits a front-facing fragment's word,
+    /// the high 16 a back-facing one's. A word's low 8 bits are those of the output it writes, the
+    /// others written 0, and its bit 8 says that it writes: a fragment whose word lacks it leaves
+    /// what the location holds. Ordered before the slot addresses, as `FetchedColor` is.
+    StencilFaces,
     /// Under the identity domains, the element of the set-1 sampled-texture array through which a
     /// fragment function reads color attachment `color` (`[[color(n)]]`): one `u32`, the index of
     /// an element holding a 2D view of the attachment's level and slice (multisampled in a
@@ -537,11 +571,13 @@ pub enum PushField {
     /// `bind::tessellation_factor_scale`), a control-stage field: the encoder's under
     /// `tessellationFactorScaleEnabled`, and in a pipeline made for indirect command buffers the
     /// command's ([`IndirectDrawLayout::factor_scale`](crate::pipeline::IndirectDrawLayout::factor_scale)),
-    /// 1 for a direct draw.
+    /// 1 for a direct draw, its low bits the draw's count of control points
+    /// ([`IndirectDrawLayout::patch_word`](crate::pipeline::IndirectDrawLayout::patch_word)).
     TessellationFactorScale,
     /// The draw's `numberOfPatchControlPoints` (`u32`), at least 1 and at most 32: a control-stage
     /// field of a function that states no count of control points (`[[patch(quad)]]`), whose patches
-    /// are the draw's.
+    /// are the draw's, but in a pipeline made for indirect command buffers, where the scale's word
+    /// holds it.
     PatchControlPoints,
     /// The mipmap level count (`u32`) of the storage texture bound to the slot, 0 where the slot's
     /// resource ID is nil.
@@ -554,6 +590,13 @@ pub enum PushField {
     /// where `l < n`. A texture of one level pushes its resource ID's index, whose storage element
     /// is that level, and nil pushes 0.
     TextureLevelBase(SlotRef),
+    /// Under the identity domains, the first element (`u32`) of the run of set 1's storage-image
+    /// array that holds the levels of the texture bound to a slot whose texels are `ulong` and which
+    /// a texture atomic updates, each its own single-level storage view of `R64_UINT`, in order from
+    /// the texture's first level: every access of the slot's texels is made there, at level `l` as
+    /// at the run of [`PushField::TextureLevelBase`], in whose place the slot has this field. Nil
+    /// pushes 0.
+    TextureWordBase(SlotRef),
     /// The instance count (`u32`) of the instance acceleration structure bound at the buffer slot,
     /// 0 where none is bound (`RuntimeFact::AccelerationStructureInstanceCount`).
     InstanceCount(SlotRef),
@@ -611,6 +654,11 @@ pub enum PushField {
     /// unorm code as Metal's alpha test compares it (`bind::alpha_test_code` of the reference),
     /// which the function compares its color 0's alpha's code with.
     AlphaTestReference,
+    /// The render encoder's blend color (`setBlendColorRed:green:blue:alpha:`) for a fragment
+    /// function that computes a color attachment's blend itself by a factor of it: a `uvec4`, the
+    /// bits of its four `f32`s, red first, as the encoder was given them. The function clamps them
+    /// as Metal's blend at the attachment does.
+    BlendColor,
     /// Where the render pass's samples lie in a pixel, for a fragment function that calls
     /// `get_sample_position()`: a `uvec4` of 16 bits a sample, sample 0 in the low half of the
     /// first word, each `x` in its low byte and `y` in its high one, in sixteenths of a pixel from
@@ -668,6 +716,19 @@ pub enum PushField {
     /// in set 1's storage array, or 0. Pushed to a function that reads or writes a storage texture
     /// through a handle at a level other than the constant 0, and to no other.
     HandleLevels,
+    /// The device address (`u64`, a multiple of 4) of the textures' table of 64-bit views: 65,536
+    /// `u32`s, entry `i` the [`HandleLevels`](crate::metal::resource_word::HandleLevels) of the
+    /// texture whose resource ID holds index `i` over the run of set 1's storage array that holds a
+    /// single-level storage view of `R64_UINT` of each of its levels, its first one too
+    /// ([`PushField::TextureWordBase`]), or 0 for a texture without one. Pushed to a function that
+    /// updates a `ulong` texel by a texture atomic through a handle, and to no other.
+    HandleWords,
+    /// Under the identity domains, the memory of the texture buffer bound to a slot whose texels are
+    /// `ulong` and which a texture atomic updates (`uvec4`): the device address of its first texel, a
+    /// multiple of 8, low word first, then its width in texels and a word nothing reads; zeros for
+    /// nil. Every access of the slot's texels is made in that memory, texel `i` the 8 bytes at
+    /// `8 * i`, and none at or past the width.
+    TexelBufferMemory(SlotRef),
     /// The size of the first level of the texture bound to the slot (`u32`): its width in bits
     /// 0-15 and its height in bits 16-31, 0 where the slot's resource ID is nil. A view's is its own
     /// first level's, a cube's a face's, a 1D texture's height 1. Sixteen bits hold any width or
@@ -726,6 +787,15 @@ pub enum PushField {
     /// it zero with the stage's other fields, so the test never holds. No placement lists it
     /// among its fields: it is the push-block member at `PushPlacement::tail_word`.
     TailWord,
+    /// What a vertex function that writes `[[viewport_array_index]]` folds into its position under
+    /// `LoweringInputs::depth_range_fold` or `LoweringInputs::viewport_fold`, in place of
+    /// [`PushField::DepthRangeFold`] and [`PushField::ViewportFold`]: 32 `uvec4`s, element `2 v`
+    /// what the first holds and element `2 v + 1` what the second holds for the draw's viewport
+    /// `v`, of the 16 Metal takes. The function reads those of the viewport its vertex's index
+    /// selects, its index below [`PushField::ViewportCount`] and 0 at or past it, and of the folds
+    /// it is compiled under alone: the consumer need write no other. No push window holds the field,
+    /// so it is always one of the parameter block's (`PushLoc::ArgumentTable`).
+    ViewportFolds,
 }
 
 /// The offset past `PushField::ZeroAddress` of the device's fence word: one `u32`, at a multiple of

@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::metal;
+use crate::metal::format::{YCbCrMatrix, YCbCrRange};
 use crate::metal::resource_word::TextureWord;
 use crate::metal::sampler::SamplerWord;
 use crate::metal::VertexStepFunction;
@@ -394,6 +395,16 @@ pub struct LoweringInputs {
     /// (`NeedsInput(ColorWrites)`). Any other function compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub unattached_colors: BTreeSet<u32>,
+    /// The color location a fragment function that writes `[[stencil]]` beside a color or memory on
+    /// a device without `VK_EXT_shader_stencil_export` writes the value to
+    /// (`RuntimeFact::StencilValues`), one its render pipeline has no attachment at. `None` takes
+    /// the first past 0 that the function writes no color at. `Device::compile_render_pipeline`
+    /// takes the first past the pipeline's attachments and their second planes, 1 at the least, or,
+    /// where those reach the eighth, the first gap between them past 0, and names it here where
+    /// that is another: location 0 is where alpha to coverage and a second source are read. Link
+    /// refuses a pipeline with an attachment there. Any other function compiles as without it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stencil_color: Option<u32>,
     /// The render pipeline's private sample mask, its bits below the pipeline's sample count,
     /// ANDed with its private sample coverage's, by the window pixel's place in its 2x2 quad
     /// (index `(x & 1) | (y & 1) << 1`), which the fragment function applies itself: each return
@@ -562,9 +573,9 @@ pub struct LoweringInputs {
     /// `maxClipDistances` and `maxCombinedClipAndCullDistances` with the function's own
     /// (`Unsupported` with `Feature::ClipDistance` past them), and need the device's
     /// `shaderClipDistance` as the function's own do (`Unsupported` with `Feature::ClipDistance`
-    /// without it). It reads one range: a consumer runs a function that writes
-    /// `[[viewport_array_index]]` under it only where every viewport set has that range. A function
-    /// that stores no position compiles as without it; so does any other stage.
+    /// without it). A function that writes `[[viewport_array_index]]` reads the range of the
+    /// viewport it selects, from `PushField::ViewportFolds`. A function that stores no position
+    /// compiles as without it; so does any other stage.
     #[cfg_attr(feature = "serde", serde(default))]
     pub depth_range_fold: bool,
     /// The vertex function folds the map of the draw's viewport into its position
@@ -573,10 +584,9 @@ pub struct LoweringInputs {
     /// stores its position's x and y as `sx * x + tx * w` and `sy * y + ty * w`, `[sx, tx, sy, ty]`
     /// read from `PushField::ViewportFold`, and its z and w as it returned them: the consumer draws
     /// it through a viewport Vulkan takes, with the scale and offset that carry clip space from the
-    /// one to the other. It reads one map, as [`depth_range_fold`](Self::depth_range_fold) reads
-    /// one range: a consumer runs a function that writes `[[viewport_array_index]]` under it only
-    /// where every viewport set has that map. A function that stores no position compiles as
-    /// without it; so does any other stage.
+    /// one to the other. A function that writes `[[viewport_array_index]]` reads the map of the
+    /// viewport it selects, from `PushField::ViewportFolds`. A function that stores no position
+    /// compiles as without it; so does any other stage.
     #[cfg_attr(feature = "serde", serde(default))]
     pub viewport_fold: bool,
     /// Where a fragment function's push fields start on `Device::from_queries`' profile, whose
@@ -696,11 +706,11 @@ pub struct LoweringInputs {
     pub two_plane_handles: bool,
     /// A texture of [`two_plane_slots`](Self::two_plane_slots), or one the function may reach
     /// under [`two_plane_handles`](Self::two_plane_handles), may be of an `_sRGB` two-plane format
-    /// (`YCBCR8_420_2P_sRGB`, `YCBCR8_444_2P_sRGB`, `YCBCR10_420_2P_sRGB`), whose texels are the
-    /// converted colours through the sRGB curve: each access that reads a two-plane texture's
-    /// texels tells such a format too and decodes it, and a sample that may filter linearly filters
-    /// four of its decoded texels. Without it such a texture reads as one held in one plane, and
-    /// without either of the two it changes nothing.
+    /// (the twins `metal::format::plane_formats` holds as their planes: 4:2:0, 4:2:2 and 4:4:4, of
+    /// 8 and of 10 bits, unpacked), whose texels are the converted colours through the sRGB curve:
+    /// each access that reads a two-plane texture's texels tells such a format too and decodes it,
+    /// and a sample that may filter linearly filters four of its decoded texels. Without it such a
+    /// texture reads as one held in one plane, and without either of the two it changes nothing.
     #[cfg_attr(feature = "serde", serde(default))]
     pub two_plane_srgb: bool,
     /// Texture slots bound to a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, whose image holds
@@ -773,6 +783,18 @@ pub struct LoweringInputs {
     /// it changes nothing: such a function maps every one.
     #[cfg_attr(feature = "serde", serde(default))]
     pub no_extended_handles: bool,
+    /// Whether the function's samples and gathers map the border a sampler reads past the edge of a
+    /// texture whose fields it maps ([`no_extended_slots`](Self::no_extended_slots),
+    /// [`xr_srgb_slots`](Self::xr_srgb_slots), [`no_extended_handles`](Self::no_extended_handles)
+    /// and [`xr_srgb_handles`](Self::xr_srgb_handles) say which): the device blends its border
+    /// colour's 0 or 1 in as a code, where Metal blends the colour's value. Under it such a sample
+    /// takes a second value through the sampler of another border colour
+    /// (`SamplerUse::with_other_border`), whose difference is the border's weight
+    /// (`lower::sampler::border`). A consumer sets it for a function whose texture of such a format
+    /// a sampler that reads its border may sample; without it that border reads as the device's
+    /// code.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extended_borders: bool,
     /// The colour attachments a fragment function's render pass object takes as input attachments
     /// of their own index (`VariantKey::input_attachments`), each with the numeric class its image
     /// reads as: those below [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS) whose image is
@@ -835,7 +857,8 @@ pub struct LoweringInputs {
 pub struct HeldColor {
     /// The rule of each channel of a float output (red, green, blue, alpha) the function rounds or
     /// blends itself: a half-float channel's under `TextureWriteRoundingMode::NearestEven`
-    /// ([`ChannelWrite::FloatNearestEven`]), and a 32-bit float shader-blended channel's
+    /// ([`ChannelWrite::FloatNearestEven`]), a two-plane YCbCr attachment's red, green and blue
+    /// (the same, or [`ChannelWrite::HalfTowardZero`]), and a 32-bit float shader-blended channel's
     /// ([`ChannelWrite::FloatBlend`]), which reads the destination through its ordered input
     /// attachment. `None` for every other channel, which the function writes as computed. The notes
     /// of a pipeline's own conversions (`PrecisionNote::DeviceColorConversion`,
@@ -909,9 +932,8 @@ pub enum ColorForm {
         /// or not blended.
         inexact: bool,
     },
-    /// An RGBX attachment takes a three- or four-component floating-point output. The primary
-    /// output copies green to X. A blend that needs source alpha gets it separately through
-    /// `HeldColor::factors`.
+    /// An RGBX attachment takes a four-component floating-point output. The primary output copies
+    /// green to X. A blend that needs source alpha gets it separately through `HeldColor::factors`.
     XChannel,
 }
 
@@ -1038,21 +1060,37 @@ pub struct ExtendedUnormBlend {
     pub destination_alpha: metal::BlendFactor,
     /// `alphaBlendOperation`.
     pub alpha_operation: metal::BlendOperation,
+    /// Vulkan's blend of the codes takes the equations that fade by the pipeline's blend constants:
+    /// the source times the blend color, or its alpha, and the destination times one minus it,
+    /// added, or the two the other way round, of a `BGR10_XR` or `BGRA10_XR` attachment. False
+    /// where the blend has none, and where another attachment of the pipeline needs the constants
+    /// in another order ([`GraphicsState::blend_color_order`](crate::pipeline::GraphicsState)): the
+    /// function then computes them.
+    pub by_constants: bool,
+    /// Vulkan's blend of the codes would read a factor from a second output of the function's,
+    /// which the pipeline has no room for: the attachment is not color 0, or the function writes
+    /// another one beside it. The function then computes the blend. False where the blend reads
+    /// none.
+    pub without_second_output: bool,
 }
 
 impl ExtendedUnormBlend {
     /// The blend of color attachment `c`, its placeholders resolved
-    /// (`ColorAttachmentDescriptor::specialized`).
+    /// (`ColorAttachmentDescriptor::specialized`), as the only attachment of its pipeline.
     pub fn of(c: &crate::pipeline::ColorAttachmentDescriptor) -> ExtendedUnormBlend {
         let c = c.specialized();
-        ExtendedUnormBlend {
+        let mut blend = ExtendedUnormBlend {
             source_rgb: c.source_rgb_blend_factor,
             destination_rgb: c.destination_rgb_blend_factor,
             rgb_operation: c.rgb_blend_operation,
             source_alpha: c.source_alpha_blend_factor,
             destination_alpha: c.destination_alpha_blend_factor,
             alpha_operation: c.alpha_blend_operation,
-        }
+            by_constants: false,
+            without_second_output: false,
+        };
+        blend.by_constants = crate::pipeline::extended_blend::fades(c.pixel_format, &blend);
+        blend
     }
 
     /// Whether this blend stores its source as it is at an attachment of `pf`: one and zero,
@@ -1063,6 +1101,16 @@ impl ExtendedUnormBlend {
         let identity = |src, dst, op| (src, dst, op) == (F::One, F::Zero, O::Add);
         identity(self.source_rgb, self.destination_rgb, self.rgb_operation)
             && (!metal::format::ExtendedRange::alpha_codes(pf) || self.stores_alpha())
+    }
+
+    /// This blend with a color that stores its source as it is, its alpha's equation kept.
+    pub(crate) fn of_alpha(self) -> ExtendedUnormBlend {
+        ExtendedUnormBlend {
+            source_rgb: metal::BlendFactor::One,
+            destination_rgb: metal::BlendFactor::Zero,
+            rgb_operation: metal::BlendOperation::Add,
+            ..self
+        }
     }
 
     /// Whether this blend's alpha stores its source as it is: one and zero, added.
@@ -1145,8 +1193,9 @@ impl ExtendedRangeColor {
 
 /// Metal's conversion of a fragment function's float output into one channel of a color
 /// attachment (probes on an Apple M3 Max and an M4, every code's exact value and every tie with two
-/// `f32` steps either side). [`HeldColor::rules`] holds the two the function computes itself,
-/// [`ChannelWrite::FloatNearestEven`] and [`ChannelWrite::FloatBlend`]. A channel of any other
+/// `f32` steps either side). [`HeldColor::rules`] holds the three the function computes itself,
+/// [`ChannelWrite::FloatNearestEven`], [`ChannelWrite::HalfTowardZero`] and
+/// [`ChannelWrite::FloatBlend`]. A channel of any other
 /// rule is the device's to convert, and has none there.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1189,8 +1238,8 @@ pub enum ChannelWrite {
     /// a finite value from the midpoint past the largest up to infinity, an infinity kept, a NaN
     /// to the quiet NaN; where unsigned, a negative value to 0. A render pipeline's half-float
     /// channel under `TextureWriteRoundingMode::NearestEven`, and the red, green and blue of a
-    /// two-plane YCbCr attachment a pass renders through its image of `half`s at either mode
-    /// (`metal::format::ycbcr_renders`).
+    /// two-plane YCbCr attachment of 8-bit codes, or of an `_sRGB` twin, a pass renders through its
+    /// image of `half`s at either mode (`metal::format::ycbcr_renders`).
     FloatNearestEven {
         /// The channel's fraction bits.
         mantissa: u8,
@@ -1230,6 +1279,11 @@ pub enum ChannelWrite {
         /// The channel's bits.
         bits: u8,
     },
+    /// A half-float channel the function rounds toward zero itself, as
+    /// [`ChannelWrite::FloatTowardZero`] states: the red, green and blue of a two-plane YCbCr
+    /// attachment of 10-bit codes under Metal's default rounding mode, whose image of `half`s
+    /// Metal's tile rounds so (`metal::format::ycbcr_renders`).
+    HalfTowardZero,
 }
 
 impl ChannelWrite {
@@ -1400,6 +1454,30 @@ pub enum StorageImageClass {
     /// `m` (0 where all are 0), and each mantissa the clamped channel times `2^(24 - e)` truncated.
     /// The slot is declared `R32ui`; it takes no atomic.
     SharedExponentBits,
+    /// A texture of a 4:4:4 two-plane format held as its planes (`metal::format::plane_formats`),
+    /// at a 2D slot a function writes and never reads: the run of level elements the slot's
+    /// `PushField::TextureLevelBase` names holds the luma plane's storage view and then the chroma
+    /// plane's, and the shader writes each texel's luma code through the first and its Cb and Cr
+    /// codes through the second, the codes [`PlaneStore`] names.
+    Planes(PlaneStore),
+}
+
+/// The codes a write of a texture held as its two planes stores ([`StorageImageClass::Planes`]),
+/// each written as its value over 255, which the device converts into the plane's code
+/// (`PrecisionNote::DeviceColorConversion`). No Metal counterpart: the texture's pixel format and
+/// its IOSurface say them.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PlaneStore {
+    /// `RGB8_444_2P`: the texel's green is its luma code, its blue its Cb code and its red its Cr
+    /// code.
+    Codes,
+    /// `YCBCR8_444_2P`: the texel's colour converted by the surface's range and matrix as Metal
+    /// stores a pass's texel, in integers (`OwnKernel::YCbCrStore`).
+    Converted(YCbCrRange, YCbCrMatrix),
+    /// `YCBCR8_444_2P_sRGB`: the same of the colour encoded by Metal's sRGB curve.
+    Encoded(YCbCrRange, YCbCrMatrix),
 }
 
 /// The alias view of a storage image created with `MUTABLE_FORMAT`.

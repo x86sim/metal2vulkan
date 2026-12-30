@@ -2076,7 +2076,15 @@ fn every_color_attachment_format_states_its_output_components() {
             );
         }
     }
-    assert_eq!(color_output_components(PixelFormat::A8Unorm), Some(4));
+    for four in [
+        PixelFormat::A8Unorm,
+        PixelFormat::ARGB8Unorm,
+        PixelFormat::RGBX8Unorm,
+        PixelFormat::RGBX16Float,
+        PixelFormat::RGBX32Float,
+    ] {
+        assert_eq!(color_output_components(four), Some(4), "{four:?}");
+    }
     assert_eq!(color_output_components(PixelFormat::RG11B10Float), Some(3));
     assert_eq!(color_output_components(PixelFormat::Depth32Float), None);
 }
@@ -2418,16 +2426,25 @@ fn a_pass_renders_only_the_ycbcr_formats_whose_store_is_matched() {
             assert_eq!(m.format, format, "{stem} {pf:?}");
             assert_eq!(m.emulation, emulation, "{stem} {pf:?}");
             assert_eq!(color_output_components(pf), Some(3), "{pf:?}");
-            // A pass's image holds red, green and blue as their nearest-even `half`s, which the
-            // function rounds; a packed format's pass is refused.
-            let nearest = Some(ChannelWrite::FloatNearestEven {
-                mantissa: 10,
-                signed: true,
+            // A pass's image holds red, green and blue as `half`s, which the function rounds: to
+            // nearest even, and into 10-bit codes toward zero; a packed format's pass is refused.
+            let half = Some(match pf {
+                P::YCBCR104202P
+                | P::YCBCR104222P
+                | P::YCBCR104442P
+                | P::YCBCR104202PSRGB
+                | P::YCBCR104222PSRGB
+                | P::YCBCR104442PSRGB
+                | P::RGB104202P
+                | P::RGB104222P
+                | P::RGB104442P => ChannelWrite::HalfTowardZero,
+                _ => ChannelWrite::FloatNearestEven {
+                    mantissa: 10,
+                    signed: true,
+                },
             });
             let conversion = match emulation {
-                FormatEmulation::YCbCrRendered => {
-                    WriteConversion::Rules([nearest, nearest, nearest, None])
-                }
+                FormatEmulation::YCbCrRendered => WriteConversion::Rules([half, half, half, None]),
                 _ => WriteConversion::Exact,
             };
             assert_eq!(write_conversion(pf), Some(conversion), "{pf:?}");
@@ -3037,8 +3054,9 @@ fn an_srgb_sibling_is_mutual() {
 }
 
 /// Metal's view rules: the sRGB sibling and a combined format's stencil with no usage asked; with
-/// `PixelFormatView` usage, any uncompressed color format of the same bytes a texel too, and no
-/// compressed, depth or other-sized one.
+/// `PixelFormatView` usage, any uncompressed color format of the same bytes a texel too, and the
+/// signed and the unsigned form of BC4, BC5 and BC6H as each other, and no other compressed, depth
+/// or other-sized one.
 #[test]
 fn views_follow_metals_compatibility_rules() {
     use PixelFormat as P;
@@ -3056,6 +3074,12 @@ fn views_follow_metals_compatibility_rules() {
         (P::RGBA16Float, P::RG32Uint),
         (P::R8Unorm, P::R8Sint),
         (P::RGBA32Float, P::RGBA32Uint),
+        (P::BC4RUnorm, P::BC4RSnorm),
+        (P::BC4RSnorm, P::BC4RUnorm),
+        (P::BC5RGUnorm, P::BC5RGSnorm),
+        (P::BC5RGSnorm, P::BC5RGUnorm),
+        (P::BC6HRGBFloat, P::BC6HRGBUfloat),
+        (P::BC6HRGBUfloat, P::BC6HRGBFloat),
     ] {
         assert!(!views_without_usage(pf, view), "{pf:?} as {view:?}");
         assert!(views_with_usage(pf, view), "{pf:?} as {view:?}");
@@ -3066,6 +3090,9 @@ fn views_follow_metals_compatibility_rules() {
         (P::Depth32Float, P::R32Float),
         (P::RGBA8Unorm, P::BC1RGBA),
         (P::BC1RGBA, P::BC2RGBA),
+        (P::BC4RUnorm, P::BC1RGBA),
+        (P::BC4RUnorm, P::BC5RGSnorm),
+        (P::BC5RGUnorm, P::BC6HRGBFloat),
     ] {
         assert!(!views_with_usage(pf, view), "{pf:?} as {view:?}");
     }

@@ -32,12 +32,19 @@
 //! `BGRA10_XR_sRGB`'s both to the values of its own codes 0 and 1022. The blend's result can reach
 //! code 1023 at the signed sRGB store.
 //!
-//! A linear XR blend that needs a second output on a device without `dualSrcBlend` also
-//! blends in the function. Both linear formats also blend here for equations the
-//! device cannot express on the codes. The function writes the
+//! A linear XR blend that needs a second output also blends in the function on a device without
+//! `dualSrcBlend`, and on every device where the pipeline gives it none
+//! (`ExtendedUnormBlend::without_second_output`). Both linear formats also blend here for equations
+//! the device cannot express on the codes. The function writes the
 //! result as whole codes, clamping the alpha code to `384..=894`. Where it needs a
 //! destination it reads the attachment through the feedback loop or an ordered input
 //! attachment ([`blend_read`]). It needs no extra image.
+//!
+//! The color plane of `RGB10A8_2P_XR10` blends here too under an equation Vulkan's blend of it does
+//! not cover (`pipeline::extended_blend`): its destination color is read so, and its destination
+//! alpha from the alpha plane beside it (`lower::fragment::alpha_plane`), the byte an earlier draw
+//! left. The function writes the plane's two alpha bits as zeros. The alpha plane keeps Vulkan's
+//! blend of Metal's alpha equation.
 //!
 //! Where the pipeline blends there, the output is first clamped as Metal's blend clamps its source
 //! (measured, an Apple M3 Max under macOS 27.0.1): each color channel to the values of codes 0 and
@@ -52,6 +59,10 @@
 //! but where the blend's factors read the source's alpha from this output
 //! (`pipeline::extended_blend::lane_alpha`), which holds the clamped output's alpha there, and the
 //! blend's alpha factors of zero store its two alpha bits as zeros.
+//!
+//! A fade by the blend color that Vulkan's blend constants weigh takes the plain `v r + c` too
+//! (`pipeline::extended_blend::by_constants`). A blend the function computes reads a factor of the
+//! blend color from the encoder (`PushField::BlendColor`), clamped as the source is.
 
 use crate::device::requirements::VkFeature;
 use crate::error::{
@@ -59,17 +70,18 @@ use crate::error::{
 };
 use crate::lower::arith::extended_range::{per_lane_f, write_codes};
 use crate::lower::arith::{FloatFmt, Form};
+use crate::lower::fragment::alpha_plane;
 use crate::lower::select::SelectCx;
 use crate::metal::format::{extended_unorm_field, ExtendedRange};
-use crate::metal::{BlendFactor, BlendOperation, PixelFormat};
+use crate::metal::{BlendFactor, BlendOperation};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::extended_blend::{
-    covered, lane_alpha, no_second_output, notes, plane_multiply, reads_destination_alpha,
+    by_constants, covered, lane_alpha, notes, plane_multiply, reads_alpha_plane, reads_blend_color,
     takes_shader_blend, ShaderBlend,
 };
 use crate::pipeline::lower_inputs::{ColorForm, ExtendedUnormColor};
 use crate::pipeline::stage_io::{IoNumeric, IoType};
-use crate::pipeline::sym::{SampledType, Stage};
+use crate::pipeline::sym::{PushField, SampledType, Stage};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value;
@@ -104,10 +116,9 @@ pub(super) fn plan(
     }
     // The codes the function stores are the device's arithmetic (`write_codes` in [`encode`]). It
     // stores none where Vulkan blends the image's codes, whose note is `ExtendedRangeBlend`.
-    let crowded = no_second_output(e.pixel_format, color, written_colors(cx), cx.profile);
     let shader = e
         .blend
-        .and_then(|b| takes_shader_blend(e.pixel_format, &b, cx.profile, crowded));
+        .and_then(|b| takes_shader_blend(e.pixel_format, &b, cx.profile));
     let vulkan_blends =
         shader.is_none() && e.blend.is_some_and(|b| !b.stores_source(e.pixel_format));
     if !vulkan_blends {
@@ -120,17 +131,21 @@ pub(super) fn plan(
                 if e.plane.is_some() && cx.inputs.multisampled {
                     return Err(Unsupported::format_use(FormatCause::TwoPlaneSamples).into());
                 }
-                if e.pixel_format != PixelFormat::BGR10XRSRGB {
+                if !ExtendedRange::srgb_codes(e.pixel_format) {
                     blend_read(cx, color)?;
                 }
-                let mut plane = None;
-                if e.plane.is_some() && reads_destination_alpha(&b) {
-                    let of = crate::lower::fragment::alpha_plane(cx, color, e)?;
-                    cx.families.stage_io.blend_planes.insert(color, of);
-                    plane = Some(of);
-                }
+                let plane = match reads_alpha_plane(e.pixel_format, &b) {
+                    true => Some(alpha_plane(cx, color, e)?),
+                    false => None,
+                };
                 crate::lower::fragment::plan_fetch(cx, color, f, plane)?;
+                if let Some(plane) = plane {
+                    cx.families.stage_io.blended_planes.insert(color, plane);
+                }
                 cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
+            }
+            if reads_blend_color(e.pixel_format, &b) {
+                cx.push.insert(PushField::BlendColor);
             }
             cx.precision.insert(PrecisionNote::ExtendedRangeBlend);
         } else if covered(e.pixel_format, &b) {
@@ -161,31 +176,6 @@ fn takes_input(cx: &SelectCx<'_>, color: u32) -> bool {
         && !cx.inputs.tile_image_attachments
         && !cx.inputs.arrayed_fetches.contains(&color)
         && !cx.inputs.volume_fetches.contains(&color)
-}
-
-/// The color attachments the fragment function writes, as link counts them: its outputs of index
-/// 0 to an attachment the pipeline has, and the alpha plane of each `RGB10A8_2P_XR10` one.
-fn written_colors(cx: &SelectCx<'_>) -> usize {
-    use crate::air::abi::{AbiInt, OutputRole};
-    let unattached = &cx.inputs.unattached_colors;
-    (cx.entry.ep.outputs.iter())
-        .filter_map(|o| match o.role {
-            OutputRole::RenderTarget {
-                attachment: AbiInt::Const(color),
-                index: 0,
-                ..
-            } if !unattached.contains(&color) => Some(color),
-            _ => None,
-        })
-        .map(|color| {
-            1 + usize::from(
-                cx.inputs
-                    .held(color)
-                    .unorm()
-                    .is_some_and(|e| e.plane.is_some()),
-            )
-        })
-        .sum()
 }
 
 /// Plan how a linear XR shader blend at attachment `color` reads its destination (the module
@@ -247,34 +237,43 @@ pub(super) fn encode(
         return fb.vector_shuffle(inv, black, &[0, 1, 2, 7]);
     }
     // The blend the function computes, where the plan took it (`StageIoPlan::shader_blends`).
-    let shader = cx.plan.families.stage_io.shader_blends.get(&color).copied();
+    let sp = &cx.plan.families.stage_io;
+    let shader = sp.shader_blends.get(&color).copied();
+    let plane = sp.blended_planes.get(&color).copied();
     let v = match (e.blend, shader) {
         (Some(b), Some(blend)) => {
             let dst = match blend {
                 ShaderBlend::Source => per_lane_f(fb, [0.0; 4])?,
                 ShaderBlend::Fetch => {
+                    use crate::lower::fragment::{input_texel, plane_alpha};
                     use crate::lower::texture::extended_unorm::{fetched, Fields};
                     let Some(fields) = Fields::of(e.pixel_format) else {
                         return Err(cx.fail("a shader blend of no extended UNORM fields"));
                     };
-                    let texel = crate::lower::fragment::input_texel(cx, fb, color)?;
+                    let texel = input_texel(cx, fb, color)?;
                     let texel = fetched(fb, fields, texel)?;
-                    match cx.plan.families.stage_io.blend_planes.get(&color).copied() {
-                        Some(plane) => {
-                            crate::lower::fragment::plane_alpha(cx, fb, color, plane, texel)?
-                        }
+                    match plane {
+                        Some(plane) => plane_alpha(cx, fb, color, plane, texel)?,
                         None => texel,
                     }
                 }
             };
-            // Whether the destination holds an alpha, which the format's equations read.
-            let stored = four || e.plane.is_some();
+            let constant = match reads_blend_color(e.pixel_format, &b) {
+                true => Some(blend_color(cx, fb, codes_form)?),
+                false => None,
+            };
+            let terms = Terms {
+                src: v,
+                dst,
+                constant,
+                own_alpha: four || plane.is_some(),
+            };
             // `write_codes` clamps the stored result to the full ten-bit range.
             let rgb = (b.source_rgb, b.destination_rgb, b.rgb_operation);
-            let color = linear_blend(cx, fb, rgb, v, dst, stored)?;
+            let color = linear_blend(cx, fb, rgb, &terms)?;
             let alpha = (b.source_alpha, b.destination_alpha, b.alpha_operation);
             if four && alpha != rgb {
-                let a = linear_blend(cx, fb, alpha, v, dst, stored)?;
+                let a = linear_blend(cx, fb, alpha, &terms)?;
                 fb.vector_shuffle(color, a, &[0, 1, 2, 7])?
             } else {
                 color
@@ -290,7 +289,7 @@ pub(super) fn encode(
                 b.source_rgb,
                 b.destination_rgb,
                 b.rgb_operation,
-                false,
+                (false, by_constants(&b, false)),
                 v,
                 m,
             )?;
@@ -299,7 +298,7 @@ pub(super) fn encode(
                 b.source_alpha,
                 b.destination_alpha,
                 b.alpha_operation,
-                true,
+                (true, by_constants(&b, true)),
                 v,
                 m,
             )?;
@@ -310,7 +309,8 @@ pub(super) fn encode(
     if four {
         return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
     }
-    // `RGB10A8_2P_XR10`'s color plane: its alpha bits zeros, or under Vulkan's blend the clamped
+    // `RGB10A8_2P_XR10`'s color plane: its alpha bits zeros, under the function's blend too, or
+    // under Vulkan's blend the clamped
     // source alpha, which the blend's factors read and its alpha factors of zero store as zeros.
     if e.plane.is_some() {
         let fractions = image_order(fb, e, fractions)?;
@@ -431,6 +431,31 @@ fn clamped(
     fb.glsl(GlslOp::NClamp, &[v, lo, hi])
 }
 
+/// The encoder's blend color (`PushField::BlendColor`, red first) as a `vec4` of `f32`, clamped as
+/// the source of a blend at an attachment that holds `form`'s codes ([`clamped`]).
+fn blend_color(
+    cx: &mut crate::lower::emit::EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    form: ExtendedRange,
+) -> BResult<Value> {
+    let field = cx.push_field(fb, PushField::BlendColor)?;
+    let bits = fb.composite_extract(field, &[0])?;
+    let ty = vec4(fb)?;
+    let color = fb.convert(ConvOp::Bitcast, bits, ty)?;
+    clamped(cx, fb, form, color)
+}
+
+/// What the terms of a blend the function computes ([`linear_blend`]) are made of.
+struct Terms {
+    /// The function's output, clamped, and the decoded attachment (zeros where no term reads it).
+    src: Value,
+    dst: Value,
+    /// The encoder's blend color ([`blend_color`]), where a term reads it.
+    constant: Option<Value>,
+    /// Whether the decoded attachment holds an alpha of its own, which its fourth lane is.
+    own_alpha: bool,
+}
+
 /// The `vec4` of `f32` type.
 fn vec4(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
     let f32_ = fb.f32_ty()?;
@@ -438,15 +463,19 @@ fn vec4(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
 }
 
 /// One equation of the blend of the linear output with the decoded attachment.
-/// In lane three a color factor reads alpha. Where `stored` the destination
-/// has its own alpha. On both BGR formats `factor` uses one for it.
+/// In lane three a color factor reads alpha. On a `BGRA10_XR` format the destination
+/// has its own alpha, as on `RGB10A8_2P_XR10`, whose alpha plane it is read from. On both BGR
+/// formats `factor` uses one for it.
 fn linear_blend(
     cx: &mut crate::lower::emit::EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     (source, destination, op): (BlendFactor, BlendFactor, BlendOperation),
-    src: Value,
-    dst: Value,
-    stored: bool,
+    &Terms {
+        src,
+        dst,
+        constant,
+        own_alpha,
+    }: &Terms,
 ) -> BResult<Value> {
     use BlendFactor as F;
     use BlendOperation as O;
@@ -455,9 +484,9 @@ fn linear_blend(
         O::Max => return fb.glsl(GlslOp::FMax, &[src, dst]),
         _ => {}
     }
-    let weight = |fb: &mut FunctionBuilder<'_>, f| match f {
-        F::DestinationAlpha if stored => fb.vector_shuffle(dst, dst, &[3; 4]),
-        F::OneMinusDestinationAlpha | F::SourceAlphaSaturated if stored => {
+    let mut weight = |fb: &mut FunctionBuilder<'_>, f| match f {
+        F::DestinationAlpha if own_alpha => fb.vector_shuffle(dst, dst, &[3; 4]),
+        F::OneMinusDestinationAlpha | F::SourceAlphaSaturated if own_alpha => {
             let one = per_lane_f(fb, [1.0; 4])?;
             let da = fb.vector_shuffle(dst, dst, &[3; 4])?;
             let inv = fb.binary(BinOp::FSub, one, da)?;
@@ -473,6 +502,20 @@ fn linear_blend(
         F::OneMinusDestinationColor => {
             let one = per_lane_f(fb, [1.0; 4])?;
             fb.binary(BinOp::FSub, one, dst)
+        }
+        F::BlendColor | F::OneMinusBlendColor | F::BlendAlpha | F::OneMinusBlendAlpha => {
+            let Some(color) = constant else {
+                return Err(cx.fail("a blend by an unplanned blend color"));
+            };
+            let value = match f {
+                F::BlendColor | F::OneMinusBlendColor => color,
+                _ => fb.vector_shuffle(color, color, &[3; 4])?,
+            };
+            if matches!(f, F::BlendColor | F::BlendAlpha) {
+                return Ok(value);
+            }
+            let one = per_lane_f(fb, [1.0; 4])?;
+            fb.binary(BinOp::FSub, one, value)
         }
         _ => factor(fb, f, false, src),
     };
@@ -490,14 +533,14 @@ fn linear_blend(
 
 /// `X` of the term of Metal's source factor `src`, destination factor `dst` and operation `op`
 /// for the `half` output `v` (a `vec4` of `f32`), each lane's, a term of the alpha where `alpha`
-/// (whose source color factors read the source's alpha), at codes of maximum `m` (the module
-/// docs).
+/// (whose source color factors read the source's alpha), at codes of maximum `m`, the plain one
+/// where Vulkan's blend constants fade it, `faded` (the module docs).
 fn corrected(
     fb: &mut FunctionBuilder<'_>,
     src: BlendFactor,
     dst: BlendFactor,
     op: BlendOperation,
-    alpha: bool,
+    (alpha, faded): (bool, bool),
     v: Value,
     m: f64,
 ) -> BResult<Value> {
@@ -505,6 +548,7 @@ fn corrected(
     let c = per_lane_f(fb, [(384.0 / m) as f32; 4])?;
     let one = per_lane_f(fb, [1.0; 4])?;
     let s = match op {
+        _ if faded => v,
         BlendOperation::Min | BlendOperation::Max => v,
         _ => {
             let fs = factor(fb, src, alpha, v)?;
@@ -513,6 +557,7 @@ fn corrected(
     };
     let scaled = fb.binary(BinOp::FMul, s, r)?;
     let weight = match op {
+        _ if faded => one,
         BlendOperation::Min | BlendOperation::Max => one,
         BlendOperation::Subtract => {
             let fd = factor(fb, dst, alpha, v)?;

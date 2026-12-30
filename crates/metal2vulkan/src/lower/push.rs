@@ -185,6 +185,9 @@ impl FieldShape {
     }
 }
 
+/// The most viewports a render encoder sets (Metal's `setViewports:count:`).
+pub const MAX_VIEWPORTS: u32 = 16;
+
 /// The shape of field `f`.
 pub const fn shape(f: PushField) -> FieldShape {
     match f {
@@ -197,6 +200,7 @@ pub const fn shape(f: PushField) -> FieldShape {
         | PushField::ConstantDataAddress
         | PushField::TexelSwizzles
         | PushField::HandleLevels
+        | PushField::HandleWords
         | PushField::StageInRegionAddress => FieldShape::U64,
         // A Metal address, low word first: the same eight bytes as a `u64`, readable without
         // `shaderInt64`.
@@ -207,12 +211,20 @@ pub const fn shape(f: PushField) -> FieldShape {
         PushField::DepthRangeFold => FieldShape::UVec4Array(1),
         // The map of a draw's viewport, four `f32`s' bits.
         PushField::ViewportFold => FieldShape::UVec4Array(1),
+        // A texture buffer's memory, its address and its width.
+        PushField::TexelBufferMemory(_) => FieldShape::UVec4Array(1),
+        // Both of each viewport of a draw.
+        PushField::ViewportFolds => FieldShape::UVec4Array(2 * MAX_VIEWPORTS),
         // The alpha test reference's code.
         PushField::AlphaTestReference => FieldShape::U32,
+        // The blend color, four `f32`s' bits.
+        PushField::BlendColor => FieldShape::UVec4Array(1),
         // Eight samples' positions, two bytes each.
         PushField::SamplePositions => FieldShape::UVec4Array(1),
         // The stencil bit a draw keeps.
         PushField::StencilBit => FieldShape::U32,
+        // Each face's half word.
+        PushField::StencilFaces => FieldShape::U32,
         // A constexpr sampler's index in its use's sampler array, the sampled-texture array's
         // element a fetched color attachment is read through, and the second-plane array's
         // element its alpha plane is.
@@ -242,13 +254,14 @@ pub const fn shape(f: PushField) -> FieldShape {
             FieldShape::U32
         }
         // A texture's mipmap level count, its first level's size and its levels' first storage
-        // element, an acceleration
-        // structure's instance count, the render encoder's viewport count, the render pass's array
-        // length, a kernel stage-in buffer's bound stride, a storage texture's integer channels'
-        // widths, a bicubic slot's format treatment.
+        // element, of its own words or its 64-bit ones, an acceleration structure's instance count,
+        // the render encoder's viewport count, the render pass's array length, a kernel stage-in
+        // buffer's bound stride, a storage texture's integer channels' widths, a bicubic slot's
+        // format treatment.
         PushField::TextureLevels(_)
         | PushField::TextureSize(_)
         | PushField::TextureLevelBase(_)
+        | PushField::TextureWordBase(_)
         | PushField::TextureIntegerChannels(_)
         | PushField::BicubicTexels(_)
         | PushField::InstanceCount(_)

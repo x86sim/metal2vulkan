@@ -1,9 +1,10 @@
 //! Render passes into a texture of a converted two-plane YCbCr format, `YCBCR8_420_2P`,
-//! `YCBCR8_444_2P` or `YCBCR10_420_2P`, over a surface's two planes, made with render-target usage,
-//! and every byte of both planes after the pass: what Metal stores when it converts a pass's RGB
-//! into luma and chroma codes. A surface's OSType names its range (`420v`, `444v` and `x420`
-//! video, `420f`, `444f` and `xf20` full); the matrix is the surface's `IOSurfaceYCbCrMatrix`
-//! attachment, none for BT.601.
+//! `YCBCR8_422_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`, `YCBCR10_422_2P` or `YCBCR10_444_2P` or an
+//! `_sRGB` twin of a 4:2:0 or 4:4:4 one, over a surface's two planes, made with render-target
+//! usage, and every byte of both planes after the pass: what Metal stores when it converts a pass's
+//! RGB into luma and chroma codes. A surface's OSType names its range (`420v`, `422v`, `444v`,
+//! `x420`, `x422` and `x444` video, `420f`, `444f`, `xf20`, `xf22` and `xf44` full); the matrix is
+//! the surface's `IOSurfaceYCbCrMatrix` attachment, none for BT.601.
 //!
 //! | case | what it asks |
 //! |---|---|
@@ -20,16 +21,23 @@
 //! | `ycbcr-converted-targets-x420-601-srgb-halves` | a 128 x 96 texture of the `_sRGB` twin cleared, then every texel drawn a gray of its own, each `half` from 0 up to 1/8 in turn, whose steps the sweep's grid skips |
 //! | `ycbcr-converted-targets-<surface>-<matrix>-srgb-<kind>` | the float (`444f` under BT.601), load (`420v` under BT.601), load-draw (`420f` under BT.709, `444f` under BT.601, `x420` under BT.601), clear (`420v` under BT.709) and blend (`420f` under BT.601) cases above into the `_sRGB` twin: what a load decodes, and that a blend takes linear values |
 //! | `ycbcr-converted-targets-<surface>-<matrix>-pin` | a 64 x 32 texture cleared, then every 2 x 2 group drawn whole with a colour at which the open tables of one conversion row store different codes (`pin_colours`): `420f` under BT.601 and BT.2020 (luma), `420v` under BT.2020 (Cr) and BT.709 (Cb) |
+//! | `ycbcr-converted-targets-<surface>-<matrix>-written`, and `-srgb-written` into the `_sRGB` twin | the sweep's colours written by a kernel in place of a pass, each texel's `float4` through `write()`, into a texture of shader-read and shader-write usage: `444v` under BT.709 and `444f` under BT.601, and the twin over `444v` under BT.601 |
+//! | `ycbcr-converted-targets-444f-601-written-float` | the float case's colours written so |
 //! | `ycbcr-converted-targets-<surface>-601-partial` | a 128 x 128 texture over random codes loaded, then drawn with random colours through the 4 x 4 scissor at `(40, 40)` alone, so the planes say which texels outside the draw the store rewrites: over `x420`, whose rewritten words lose their low bits, and `420v` |
+//! | `ycbcr-converted-targets-x444-601`, `-xf44-709`, `-x444-601-srgb` | the sweep into `YCBCR10_444_2P`, and into its `_sRGB` twin |
+//! | `ycbcr-converted-targets-x444-601-load-draw`, `-x444-601-blend` | the load-draw and the blend cases above into `YCBCR10_444_2P` |
+//! | `ycbcr-converted-targets-xf44-601-float`, `-xf20-601-float`, `-xf22-601-float` | the float case into the 10-bit formats, whose tile takes a `float` to its `half` toward zero where an 8-bit one's takes it to the nearest |
+//! | `ycbcr-converted-targets-x420-601-srgb-float`, `-x444-601-srgb-float` | the float case into the 10-bit `_sRGB` twins: which of the two theirs takes |
+//! | `ycbcr-converted-targets-422v-601`, `-x422-601`, `-xf22-709`, `-x422-601-load-draw` | the sweep and the load-draw case into the 4:2:2 formats, whose chroma pair is two texels' |
 //!
 //! Each draw but the blend's is `rt6_samples`' full-screen fill, which writes each texel's own
 //! value from a buffer: a `half4` (`FILL_HALF`), or a `float4` in the float cases
-//! (`FILL_FLOAT`). The blend's triangle and the read-back's pass are `psb_reads`' rectangle,
+//! (`FILL_FLOAT`); a written case's kernel is `xr_two_planes`' `xr2p_write_float`. The blend's triangle and the read-back's pass are `psb_reads`' rectangle,
 //! through its solid colour and its read of texture 0 (`(b, r, g, 1)` of the texel).
 //!
 //! The case reads every byte of the surface after the work (`Side::read_plane`), the luma plane
 //! and the chroma plane each a site of its own (`target-planes/luma`, `target-planes/chroma`), a
-//! byte a code for the 8-bit formats and a little-endian 16-bit word a code for `YCBCR10_420_2P`.
+//! byte a code for the 8-bit formats and a little-endian 16-bit word a code for the 10-bit ones.
 //! The rows are exactly as long as their codes, so no byte lies between them. A surface the work
 //! does not load holds `PAD` in every byte before it; a loaded one holds random codes
 //! (`Surface::bytes`), a 10-bit code's low six bits `100101`. A loaded case that draws part of
@@ -59,10 +67,13 @@
 //! 2048` in `[0, 1]` at which two of its row's tables store different codes, whole, so the code
 //! Metal stores there rules out every table that stores another.
 //!
-//! One pass a case (two in the read-back case), no loop: nothing here can fault a GPU.
+//! One pass a case (two in the read-back case, and one dispatch of a thread a texel in place of it
+//! in the written ones), no loop: nothing here can fault a GPU.
 
 use crate::allowance::{Allowance, Justification, Loosening};
-use crate::case::{call, made, Abort, Case, Failure, Input, MetalSource, PlaneTexture, Side};
+use crate::case::{
+    call, made, Abort, Bindings, Case, Failure, Input, MetalSource, PlaneTexture, Side,
+};
 use crate::case::{Handle, TargetUsage};
 use crate::degradation::Degradation;
 use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
@@ -73,12 +84,15 @@ use crate::render::{
 };
 use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Region, Sites, Value};
 use metal2vulkan::metal::format::{ycbcr_format, YCbCrMatrix, YCbCrRange};
-use metal2vulkan::metal::{BlendFactor, PixelFormat, PrimitiveType};
+use metal2vulkan::metal::{BlendFactor, PixelFormat, PrimitiveType, TextureUsage};
 
 use super::extended_range_targets::{
     fixture, fixture_inputs, half_bits, program, shader_refs, shape, FILLS, FILL_FLOAT, FILL_HALF,
-    VERTEX,
+    PLANES, VERTEX,
 };
+
+/// `xr_two_planes`' kernel that writes a `float4` to each texel.
+const WRITE_FLOAT: &str = "xr2p_write_float";
 
 /// The owned fixture of the rectangle, the solid colour and the read.
 const RECTS: &str = "psb_reads";
@@ -190,8 +204,8 @@ struct Surface {
     matrix: YCbCrMatrix,
 }
 
-/// The surface of OSType `ostype` (its range: full where the OSType says `f`, `420f`, `444f` and
-/// `xf20`, video elsewhere), under `format` and `matrix`.
+/// The surface of OSType `ostype` (its range: full where the OSType says `f`, `420f`, `444f`,
+/// `xf20`, `xf22` and `xf44`, video elsewhere), under `format` and `matrix`.
 const fn surface(ostype: &[u8; 4], format: PixelFormat, matrix: YCbCrMatrix) -> Surface {
     let range = match ostype[3] == b'f' || ostype[1] == b'f' {
         true => YCbCrRange::Full,
@@ -366,13 +380,16 @@ enum Kind {
     /// Cleared, then every texel drawn a gray, the texel's index the `half`'s bits
     /// ([`HALVES_SIZE`]).
     Halves,
+    /// No pass: every texel written by a kernel's `write()` of a `float4`, from [`sweep_colours`],
+    /// or from [`float_colours`] where `floats`.
+    Written { floats: bool },
 }
 
 impl Kind {
     fn size(self) -> [u32; 2] {
         match self {
-            Kind::Sweep => SWEEP_SIZE,
-            Kind::Float => FLOAT_SIZE,
+            Kind::Sweep | Kind::Written { floats: false } => SWEEP_SIZE,
+            Kind::Float | Kind::Written { floats: true } => FLOAT_SIZE,
             Kind::Load | Kind::LoadDraw => LOAD_SIZE,
             Kind::Clear => CLEAR_SIZE,
             Kind::Blend | Kind::ReadBack => PAIR_SIZE,
@@ -389,7 +406,12 @@ impl Kind {
 
     /// Whether the pass draws the fill.
     fn fills(self) -> bool {
-        !matches!(self, Kind::Load | Kind::Clear)
+        !matches!(self, Kind::Load | Kind::Clear | Kind::Written { .. })
+    }
+
+    /// Whether a kernel writes the texels in place of a pass.
+    fn written(self) -> bool {
+        matches!(self, Kind::Written { .. })
     }
 
     /// The fill's fragment function.
@@ -409,10 +431,12 @@ pub struct YCbCrConvertedTarget {
 }
 
 /// Every case of the family: its name, surface and kind.
-const CASES: [(&str, Surface, Kind); 44] = {
+const CASES: [(&str, Surface, Kind); 62] = {
     use PixelFormat::{
-        YCBCR104202P as TEN, YCBCR104202PSRGB as TEN_SRGB, YCBCR84202P as F420,
-        YCBCR84202PSRGB as F420_SRGB, YCBCR84442P as F444, YCBCR84442PSRGB as F444_SRGB,
+        YCBCR104202P as TEN, YCBCR104202PSRGB as TEN_SRGB, YCBCR104222P as TEN422,
+        YCBCR104442P as TEN444, YCBCR104442PSRGB as TEN444_SRGB, YCBCR84202P as F420,
+        YCBCR84202PSRGB as F420_SRGB, YCBCR84222P as F422, YCBCR84442P as F444,
+        YCBCR84442PSRGB as F444_SRGB,
     };
     use YCbCrMatrix::{Bt2020, Bt601, Bt709};
     const fn case(
@@ -642,6 +666,96 @@ const CASES: [(&str, Surface, Kind); 44] = {
             "ycbcr-converted-targets-420v-709-srgb-clear",
             surface(b"420v", F420_SRGB, Bt709),
             Kind::Clear,
+        ),
+        case(
+            "ycbcr-converted-targets-444v-709-written",
+            surface(b"444v", F444, Bt709),
+            Kind::Written { floats: false },
+        ),
+        case(
+            "ycbcr-converted-targets-444f-601-written",
+            surface(b"444f", F444, Bt601),
+            Kind::Written { floats: false },
+        ),
+        case(
+            "ycbcr-converted-targets-444f-601-written-float",
+            surface(b"444f", F444, Bt601),
+            Kind::Written { floats: true },
+        ),
+        case(
+            "ycbcr-converted-targets-444v-601-srgb-written",
+            surface(b"444v", F444_SRGB, Bt601),
+            Kind::Written { floats: false },
+        ),
+        case(
+            "ycbcr-converted-targets-x444-601",
+            surface(b"x444", TEN444, Bt601),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-xf44-709",
+            surface(b"xf44", TEN444, Bt709),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-x444-601-load-draw",
+            surface(b"x444", TEN444, Bt601),
+            Kind::LoadDraw,
+        ),
+        case(
+            "ycbcr-converted-targets-x444-601-blend",
+            surface(b"x444", TEN444, Bt601),
+            Kind::Blend,
+        ),
+        case(
+            "ycbcr-converted-targets-x444-601-srgb",
+            surface(b"x444", TEN444_SRGB, Bt601),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-xf44-601-float",
+            surface(b"xf44", TEN444, Bt601),
+            Kind::Float,
+        ),
+        case(
+            "ycbcr-converted-targets-xf20-601-float",
+            surface(b"xf20", TEN, Bt601),
+            Kind::Float,
+        ),
+        case(
+            "ycbcr-converted-targets-x420-601-srgb-float",
+            surface(b"x420", TEN_SRGB, Bt601),
+            Kind::Float,
+        ),
+        case(
+            "ycbcr-converted-targets-x444-601-srgb-float",
+            surface(b"x444", TEN444_SRGB, Bt601),
+            Kind::Float,
+        ),
+        case(
+            "ycbcr-converted-targets-422v-601",
+            surface(b"422v", F422, Bt601),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-x422-601",
+            surface(b"x422", TEN422, Bt601),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-xf22-709",
+            surface(b"xf22", TEN422, Bt709),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-x422-601-load-draw",
+            surface(b"x422", TEN422, Bt601),
+            Kind::LoadDraw,
+        ),
+        case(
+            "ycbcr-converted-targets-xf22-601-float",
+            surface(b"xf22", TEN422, Bt601),
+            Kind::Float,
         ),
     ]
 };
@@ -878,14 +992,15 @@ impl YCbCrConvertedTarget {
         bytes
     }
 
-    /// The colours the fill draws, texel by texel; none where the pass does not draw it.
+    /// The colours the fill draws or the kernel writes, texel by texel; none where the pass does
+    /// not draw it.
     fn colours(&self) -> Vec<[f32; 4]> {
         let size = self.size();
         let mut random = Random::of(self.name);
         let count = (size[0] * size[1]) as usize;
         match self.kind {
-            Kind::Sweep => sweep_colours(size, &mut random),
-            Kind::Float => float_colours(size),
+            Kind::Sweep | Kind::Written { floats: false } => sweep_colours(size, &mut random),
+            Kind::Float | Kind::Written { floats: true } => float_colours(size),
             Kind::Pin(open) => pin_colours(open, size, &mut random),
             Kind::LoadDraw | Kind::Blend | Kind::ReadBack | Kind::Partial => (0..count)
                 .map(|_| opaque([0; 3].map(|_| random.unit())))
@@ -897,11 +1012,12 @@ impl YCbCrConvertedTarget {
         }
     }
 
-    /// The fill's buffer: each colour as a `half4`, or as a `float4` in a float case.
+    /// The fill's buffer, or the kernel's: each colour as a `half4`, or as a `float4` in a float
+    /// case and a written one.
     fn values(&self) -> Vec<u8> {
         let colours = self.colours();
         match self.kind {
-            Kind::Float => colours
+            Kind::Float | Kind::Written { .. } => colours
                 .iter()
                 .flat_map(|c| c.iter().flat_map(|v| v.to_le_bytes()))
                 .collect(),
@@ -1032,6 +1148,47 @@ impl YCbCrConvertedTarget {
         allowances
     }
 
+    /// A written case's work: the kernel over every texel of a texture of shader-read and
+    /// shader-write usage, then the planes' bytes.
+    fn write(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
+        let buffer = made(sites, "buffer/target", side.buffer(&self.bytes()))?;
+        let usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+        let target = made(
+            sites,
+            "target",
+            side.plane_texture_of_usage(buffer, &self.texture(), usage),
+        )?;
+        let library = fixture(PLANES, WRITE_FLOAT).library(side, sites, "library/planes")?;
+        let writer = made(
+            sites,
+            "pipeline/write",
+            side.compute_pipeline(library, WRITE_FLOAT),
+        )?;
+        let values = made(sites, "buffer/values", side.buffer(&self.values()))?;
+        let [width, height] = self.size();
+        let extent = made(sites, "buffer/shape", side.buffer(&shape(width, 1)))?;
+        let grid = [width, height, 1];
+        let written = side.dispatch_threads(
+            writer,
+            &Bindings::new(&[target], &[values, extent]),
+            &[],
+            grid,
+            [8, 4, 1],
+        );
+        let command_buffer = call(sites, "write", written, |_| Value::Absent)?;
+        call(
+            sites,
+            "write/status",
+            side.wait(command_buffer),
+            Clone::clone,
+        )?;
+        let bytes = call(sites, "read/target", side.read_plane(target), |_| {
+            Value::Absent
+        })?;
+        sites.push(self.planes("target-planes", &bytes)?);
+        Ok(())
+    }
+
     /// The pipeline of the fill.
     fn fill_colors(&self) -> [Option<ColorState>; 1] {
         [Some(ColorState::new(self.surface.format))]
@@ -1160,8 +1317,9 @@ impl Case for YCbCrConvertedTarget {
 
     fn asserted_notices(&self) -> Vec<Degradation> {
         // Every case's pass stores the target, which announces the device's conversion
-        // (`RenderPassDescriptor::precision_notes`): the store writes each code as its plane's
-        // normalized value, which the device rounds to the code. The suite declares the notice
+        // (`RenderPassDescriptor::precision_notes`), as a written case's kernel does: each writes
+        // each code as its plane's normalized value, which the device rounds to the code. The
+        // suite declares the notice
         // (`replay::NATIVE_NOTES`), and the blend case's rows rest on it.
         vec![Degradation::DeviceColorConversion]
     }
@@ -1170,6 +1328,9 @@ impl Case for YCbCrConvertedTarget {
         let mut shaders = Vec::new();
         if self.kind.fills() {
             shaders.extend(shader_refs(FILLS, &[VERTEX, self.kind.fill()])?);
+        }
+        if self.kind.written() {
+            shaders.extend(shader_refs(PLANES, &[WRITE_FLOAT])?);
         }
         if self.rects() {
             let rects = Fixture::new(RECTS);
@@ -1224,6 +1385,12 @@ impl Case for YCbCrConvertedTarget {
         }
         inputs.push(Input::bytes("target", &self.words()));
         inputs.push(Input::bytes("target:surface", &self.bytes()));
+        if self.kind.written() {
+            inputs.extend(fixture_inputs("planes", PLANES)?);
+            inputs.push(Input::bytes("buffer:values", &self.values()));
+            inputs.push(Input::bytes("buffer:shape", &shape(self.size()[0], 1)));
+            return Ok(inputs);
+        }
         inputs.push(Input::bytes(
             "target:attachment",
             &self.attachment(Handle(0)).words(),
@@ -1232,6 +1399,9 @@ impl Case for YCbCrConvertedTarget {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
+        if self.kind.written() {
+            return self.write(side, sites);
+        }
         let buffer = made(sites, "buffer/target", side.buffer(&self.bytes()))?;
         let target = made(
             sites,
@@ -1442,11 +1612,14 @@ mod tests {
                 Kind::Pin(_) => "-pin",
                 Kind::Partial => "-partial",
                 Kind::Halves => "-halves",
+                Kind::Written { floats: false } => "-written",
+                Kind::Written { floats: true } => "-written-float",
             };
             let twin = match s.format {
                 PixelFormat::YCBCR84202PSRGB
                 | PixelFormat::YCBCR84442PSRGB
-                | PixelFormat::YCBCR104202PSRGB => "-srgb",
+                | PixelFormat::YCBCR104202PSRGB
+                | PixelFormat::YCBCR104442PSRGB => "-srgb",
                 _ => "",
             };
             let expected = format!("ycbcr-converted-targets-{ostype}-{matrix}{twin}{kind}");
@@ -1454,20 +1627,25 @@ mod tests {
         }
     }
 
-    /// The range is the OSType's: `420v`, `444v` and `x420` video, `420f`, `444f` and `xf20` full.
+    /// The range is the OSType's: `420v`, `422v`, `444v`, `x420`, `x422` and `x444` video, `420f`,
+    /// `444f`, `xf20`, `xf22` and `xf44` full.
     #[test]
     fn each_surface_s_range_is_its_ostype_s() {
         for case in cases() {
             let s = case.surface;
-            let video = matches!(&s.ostype, b"420v" | b"444v" | b"x420");
-            let full = matches!(&s.ostype, b"420f" | b"444f" | b"xf20");
+            let video = matches!(
+                &s.ostype,
+                b"420v" | b"422v" | b"444v" | b"x420" | b"x422" | b"x444"
+            );
+            let full = matches!(&s.ostype, b"420f" | b"444f" | b"xf20" | b"xf22" | b"xf44");
             assert!(video != full, "{}", case.name);
             assert_eq!(s.range == YCbCrRange::Video, video, "{}", case.name);
         }
     }
 
     /// Every surface's planes are its rows exactly, a whole number of 64 bytes, and the chroma
-    /// plane holds a pair for each 2 x 2 texels of a 4:2:0 format and each texel of a 4:4:4 one.
+    /// plane holds a pair for each 2 x 2 texels of a 4:2:0 format, each 2 x 1 of a 4:2:2 one and
+    /// each texel of a 4:4:4 one.
     #[test]
     fn every_surface_s_planes_are_its_rows() {
         for case in cases() {
@@ -1478,6 +1656,7 @@ mod tests {
             let f = ycbcr_format(case.surface.format).expect("a two-plane format");
             let pairs = match f.subsampling.halved() {
                 [true, true] => [width / 2, height / 2],
+                [true, false] => [width / 2, height],
                 _ => [width, height],
             };
             assert_eq!(case.pairs(), pairs, "{}", case.name);
@@ -1492,7 +1671,7 @@ mod tests {
         for case in cases() {
             let [width, height] = case.size();
             let colours = case.colours();
-            match case.kind.fills() {
+            match case.kind.fills() || case.kind.written() {
                 true => assert_eq!(colours.len(), (width * height) as usize, "{}", case.name),
                 false => assert!(colours.is_empty(), "{}", case.name),
             }
@@ -1505,7 +1684,9 @@ mod tests {
                 .filter(|c| !c.iter().all(|&v| half(v)))
                 .count();
             match case.kind {
-                Kind::Float => assert_eq!(off, 3 * colours.len() / 4, "{}", case.name),
+                Kind::Float | Kind::Written { floats: true } => {
+                    assert_eq!(off, 3 * colours.len() / 4, "{}", case.name)
+                }
                 _ => assert_eq!(off, 0, "{}", case.name),
             }
         }

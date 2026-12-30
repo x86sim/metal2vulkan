@@ -16,7 +16,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Index;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The slots of [`Gauges::threads`]: as many as a device runs threads while no handler stays, its
 /// reaper, cache, block-maker, submit, completion and host threads.
@@ -819,6 +819,9 @@ struct Atomics {
     gauges: Kinds<GAUGES>,
     /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
     threads: [AtomicU64; THREADS],
+    /// The ids of the running threads that found every slot of `threads` held as they started
+    /// ([`Counters::thread_started`]).
+    slotless: Mutex<Vec<u64>>,
     /// Each [`Stage`]'s histogram, at its index.
     stages: [[AtomicU64; STAGE_BUCKETS]; 4],
     handler_steps_nanos: [AtomicU64; HANDLER_STEPS],
@@ -879,6 +882,20 @@ struct Atomics {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     twin_runs: AtomicU64,
 }
+
+/// The gauges [`Gauge::AskingTextures`] sums: a texture one of them counted alone would be read
+/// through a handle by a content made for none of its kind.
+const ASKING: [Gauge; 9] = [
+    Gauge::ChromaTextures,
+    Gauge::TwoPlaneTextures,
+    Gauge::SrgbPlaneTextures,
+    Gauge::ExtendedPlaneTextures,
+    Gauge::XrSrgbTextures,
+    Gauge::CodedTextures,
+    Gauge::SwizzledTextureBuffers,
+    Gauge::R10X6Textures,
+    Gauge::Rg10X12Textures,
+];
 
 impl Counters {
     /// Counters at zero, for a new device.
@@ -1775,8 +1792,10 @@ impl Counters {
         self.atomics.twin_runs.load(Relaxed)
     }
 
-    /// One more live resource of `gauge`'s kind.
+    /// One more live resource of `gauge`'s kind, none of which asks
+    /// ([`rise_asking`](Self::rise_asking)).
     pub(crate) fn rise(&self, gauge: Gauge) {
+        debug_assert!(!ASKING.contains(&gauge), "`rise_asking` counts these");
         self.atomics.gauges[gauge].fetch_add(1, Relaxed);
     }
 
@@ -1806,7 +1825,24 @@ impl Counters {
 
     /// One fewer live resource of `gauge`'s kind.
     pub(crate) fn fall(&self, gauge: Gauge) {
+        debug_assert!(!ASKING.contains(&gauge), "`fall_asking` counts these");
         self.atomics.gauges[gauge].fetch_sub(1, Relaxed);
+    }
+
+    /// One more live texture that `gauge` counts, of a kind only a content made for it reads as
+    /// Metal does, where a function may reach it through a handle: [`Gauge::AskingTextures`]
+    /// counts it too.
+    pub(crate) fn rise_asking(&self, gauge: Gauge) {
+        debug_assert!(ASKING.contains(&gauge), "a kind that asks");
+        self.rise(Gauge::AskingTextures);
+        self.atomics.gauges[gauge].fetch_add(1, Relaxed);
+    }
+
+    /// One fewer that [`rise_asking`](Self::rise_asking) counted.
+    pub(crate) fn fall_asking(&self, gauge: Gauge) {
+        debug_assert!(ASKING.contains(&gauge), "a kind that asks");
+        self.atomics.gauges[gauge].fetch_sub(1, Relaxed);
+        self.fall(Gauge::AskingTextures);
     }
 
     /// `amount` more of `gauge`'s kind: bytes, for [`Gauge::SpilledBytes`] and the idle bytes.
@@ -1989,19 +2025,23 @@ impl Counters {
     }
 
     /// Holds a slot of [`Gauges::threads`] for the calling thread, a thread the runtime started,
-    /// until the guard drops as it ends.
+    /// until the guard drops as it ends. One that finds none free takes that of the next thread to
+    /// end, so the threads that stay are the ones listed.
     pub(crate) fn thread_started(&self) -> ThreadSlot {
         let id = os_thread_id();
-        self.slot_of(0, id);
+        let mut slotless = self.slotless();
+        if !self.slot_of(0, id) {
+            slotless.push(id);
+        }
+        drop(slotless);
         ThreadSlot {
             counters: self.clone(),
             id,
         }
     }
 
-    /// Whether the thread `id` holds a slot of [`Gauges::threads`].
-    pub(crate) fn has_slot(&self, id: u64) -> bool {
-        (self.atomics.threads.iter()).any(|slot| slot.load(Relaxed) == id)
+    fn slotless(&self) -> MutexGuard<'_, Vec<u64>> {
+        (self.atomics.slotless.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gives the first slot of [`Gauges::threads`] that holds `from`, 0 for a free one, to the thread
@@ -2270,7 +2310,10 @@ counted! {
     /// after, and moves nothing, where a copy or a move its first draw needs goes ahead of it and
     /// leaves nothing to move, where the pass touches nothing the passes before it touched
     /// ([`passes_apart`](Self::passes_apart)), or where the pass neither begins a rendering nor
-    /// resolves an image directly).
+    /// resolves an image directly). A pass that touches nothing an earlier one touched has one all
+    /// the same where the driver-bug row
+    /// [`DriverBug::UnblendedBetweenBlends`](crate::floor::DriverBug::UnblendedBetweenBlends)
+    /// applies and it clears a colour of one sample behind a blended draw.
     pass_start_barriers: u64 = PassStartBarriers,
     /// Of [`barriers`](Self::barriers), the barrier at a render pass's end that moves its
     /// attachments back to their home layouts. A pass that moves none home owes its barrier: the
@@ -2355,12 +2398,13 @@ counted! {
     /// ([`plane_copies_in`](Self::plane_copies_in)), the in-pass barriers of in-place reads and
     /// of reads through the feedback loop at the fragments' own pixels
     /// ([`in_pass_barriers`](Self::in_pass_barriers)), and a two-plane RGB or converted
-    /// attachment's (`RGB8_444_2P`, `RGB8_420_2P`, `YCBCR8_420_2P`, `YCBCR8_444_2P` or
-    /// `YCBCR10_420_2P` held as its planes): the one after its load's draw into its image of
-    /// floats ([`ycbcr_load_draws`](Self::ycbcr_load_draws)) or after the clear of the band past a
-    /// smaller attachment of the pass, each before the pass's rendering, the two that move a
-    /// two-plane RGB attachment's planes to the attachment layout and back around its store's
-    /// draws ([`ycbcr_store_draws`](Self::ycbcr_store_draws)), where a plane's home is
+    /// attachment's (`RGB8_444_2P`, `RGB8_420_2P`, `YCBCR8_420_2P`, `YCBCR8_422_2P`,
+    /// `YCBCR8_444_2P`, `YCBCR10_420_2P`, `YCBCR10_422_2P` or `YCBCR10_444_2P` held as its planes):
+    /// the one after its load's draw into its image of floats
+    /// ([`ycbcr_load_draws`](Self::ycbcr_load_draws)) or after the clear of the
+    /// band past a smaller attachment of the pass, each before the pass's rendering, the two that
+    /// move a two-plane RGB attachment's planes to the attachment layout and back around its
+    /// store's draws ([`ycbcr_store_draws`](Self::ycbcr_store_draws)), where a plane's home is
     /// shader-read-only. A converted attachment's planes are at home in the general layout, where
     /// its store's dispatch writes them, and take none.
     other_barriers: u64 = OtherBarriers,
@@ -3310,10 +3354,11 @@ counted! {
     /// Idle allocations freed: by the block-maker thread one at a time, each once it had been idle,
     /// holding no live block, for 250 ms and for 1,024 of the device's events (its takes of blocks,
     /// its copies' spans of the staging regions and its command buffers committed), or once the
-    /// device was quiet, nothing in flight and no event for a second, the reserve of a class that
-    /// held no block included; and, whatever their age, by an allocation whose first call failed
-    /// for want of memory, in its own pass ([`allocation_retries`](Self::allocation_retries)). By
-    /// cause in [`idle_frees_by_cause`](Self::idle_frees_by_cause).
+    /// device was quiet, nothing in flight and no event for a second, each class's reserve
+    /// included where the device held no block; and, whatever their age, by an allocation whose
+    /// first call failed for want of memory, in its own pass
+    /// ([`allocation_retries`](Self::allocation_retries)). By cause in
+    /// [`idle_frees_by_cause`](Self::idle_frees_by_cause).
     allocations_freed: u64,
     /// `vkQueueSubmit2` calls that met one of the block-maker thread's `vkFreeMemory` calls, or one
     /// of an allocation's own pass of idle memory on another thread
@@ -3520,15 +3565,14 @@ counted! {
     /// Dispatches and draws that ran a content lowered for a 4:2:2 texture
     /// ([`chroma_contents`](Self::chroma_contents)). No Metal counterpart.
     chroma_launches: u64 = ChromaLaunches,
-    /// Contents lowered for a texture of a format Metal holds in two planes (`YCBCR10_420_2P`,
-    /// `RGB10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`, `YCBCR8_444_2P`,
-    /// `RGB10A8_2P_XR10`), whose second plane is its element of set 2: a compute or render
-    /// state's content made at the first dispatch or draw that binds one at a slot its functions
-    /// read, or that may reach one through a handle while one lives on the device
-    /// (`LoweringInputs::two_plane_slots`, `LoweringInputs::two_plane_handles`), each a
-    /// translation and its pipelines' compiles at encode, counted also in
-    /// [`translations_at_encode`](Self::translations_at_encode). No Metal counterpart: Metal's
-    /// functions read the format's planes directly.
+    /// Contents lowered for a texture of a format Metal holds in two planes (the formats
+    /// `metal::format::plane_formats` holds as their planes and `RGB10A8_2P_XR10`), whose second
+    /// plane is its element of set 2: a compute or render state's content made at the first
+    /// dispatch or draw that binds one at a slot its functions read, or that may reach one through
+    /// a handle while one lives on the device (`LoweringInputs::two_plane_slots`,
+    /// `LoweringInputs::two_plane_handles`), each a translation and its pipelines' compiles at
+    /// encode, counted also in [`translations_at_encode`](Self::translations_at_encode). No Metal
+    /// counterpart: Metal's functions read the format's planes directly.
     two_plane_contents: u64 = TwoPlaneContents,
     /// Dispatches and draws that ran a content lowered for a texture held in two planes
     /// ([`two_plane_contents`](Self::two_plane_contents)). No Metal counterpart.
@@ -3753,7 +3797,11 @@ counted! {
     /// ([`visibility_queries_split`](Self::visibility_queries_split)). 0 on a device with the
     /// extension. Metal draws once. A copy of bytes into a multisample
     /// texture's stencil records them too ([`sample_copies`](Self::sample_copies)): the 8 beyond
-    /// its first, which clears the region's samples, one for each bit.
+    /// its first, which clears the region's samples, one for each bit. And for a state whose
+    /// function writes a colour or memory too, whose draw runs once, the draws that store its
+    /// outputs behind it, for each layer of the pass: one that zeroes the bits the depth-stencil
+    /// state replaces wherever a fragment wrote, and one for each of them, once for consecutive
+    /// draws that replace the same bits.
     stencil_bit_draws: u64 = StencilBitDraws,
     /// Blit copies between a buffer and the samples of a multisample texture's colour, depth or
     /// stencil
@@ -3884,11 +3932,17 @@ counted! {
     indirect_state_runs: u64 = IndirectStateRuns,
     /// The times a command buffer waits for its own part so far, for the CPU to read which pipeline
     /// states a function gave the draws it executes next
-    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)):
-    /// one for all executions with no write of their commands in between, and none for commands whose
-    /// states the CPU set. Metal counts none.
+    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)),
+    /// or where the indices of the indexed strips lie that one encoded or copied, or which states a
+    /// kernel gave the dispatches, where the program asked many for their ID, or which threadgroup
+    /// sizes and threadgroup memory lengths a kernel gave them that it found as it ran:
+    /// one for all executions with no write of their commands in between, one for each of commands of
+    /// such sizes while a texture over a buffer in an image of its own, or a heap placement whose bytes
+    /// another shares, lives on the device, and none for commands whose states the CPU set. Metal
+    /// counts none.
     indirect_state_trips: u64 = IndirectStateTrips,
-    /// Those of dispatches whose range held a command with no dispatch yet, left to be recorded as
+    /// Those of dispatches whose range held a command with no dispatch yet, or one a kernel may have
+    /// given its pipeline state, or a size it found as it ran, left to be recorded as
     /// their command buffer commits, or ahead of a copy over their commands, with what each command
     /// holds then: each in a `VkCommandBuffer` of its own. Metal counts none.
     indirect_deferred_executions: u64 = IndirectDeferredExecutions,
@@ -3996,9 +4050,10 @@ counted! {
     /// counterpart.
     copies_ahead: u64 = CopiesAhead,
     /// The runtime's draws that load an `RGB8_444_2P`, `RGB8_420_2P`, `YCBCR8_420_2P`,
-    /// `YCBCR8_444_2P` or `YCBCR10_420_2P` attachment's planes into its image of floats
-    /// ([`Gauges::ycbcr_float_images`]), a converted one's converted as a read of it gives each
-    /// texel, before its pass renders: one for
+    /// `YCBCR8_422_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`, `YCBCR10_422_2P` or `YCBCR10_444_2P`
+    /// attachment's planes into its image of
+    /// floats ([`Gauges::ycbcr_float_images`]), a converted one's converted as a read of it gives
+    /// each texel, before its pass renders: one for
     /// each such attachment of a pass whose load action is `Load`, recorded as the pass begins.
     /// The clear of the image's band past a smaller attachment of the pass is a rendering with
     /// no draw, not counted here. Metal renders the planes' texels themselves.
@@ -4011,17 +4066,19 @@ counted! {
     /// planes as its pass ends.
     ycbcr_store_draws: u64 = YCbCrStoreDraws,
     /// The runtime's dispatches that store a converted attachment's image of floats into its
-    /// planes (`YCBCR8_420_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`), each texel's codes worked by
-    /// Metal's rule and written as the device rounds each code's value to the plane's code
-    /// (`PrecisionNote::DeviceColorConversion`): one a stored attachment of a pass that began its
-    /// rendering, over its store's reach where its load action is not `Load`, and over the box
-    /// its draws cover where it is, none where they cover nothing, recorded as the pass ends.
-    /// Metal stores the texels into the planes as its pass ends.
+    /// planes (`YCBCR8_420_2P`, `YCBCR8_422_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`,
+    /// `YCBCR10_422_2P`, `YCBCR10_444_2P`), each texel's
+    /// codes worked by Metal's rule and written as the device rounds each code's value to the
+    /// plane's code (`PrecisionNote::DeviceColorConversion`): one a stored attachment of a pass
+    /// that began its rendering, over its store's reach where its load action is not `Load`, and
+    /// over the box its draws cover where it is, none where they cover nothing, recorded as the
+    /// pass ends. Metal stores the texels into the planes as its pass ends.
     ycbcr_store_dispatches: u64 = YCbCrStoreDispatches,
-    /// Converted textures (`YCBCR8_420_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`) of unknown usage
-    /// made on a device whose linear tiling of a plane's format lacks storage features that the
-    /// store needs and its optimal tiling has. Both planes are made without storage. A pass
-    /// into such a texture is refused
+    /// Converted textures (`YCBCR8_420_2P`, `YCBCR8_422_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`,
+    /// `YCBCR10_422_2P`, `YCBCR10_444_2P`) of
+    /// unknown usage made on a device whose linear tiling of a plane's format lacks storage
+    /// features that the store needs and its optimal tiling has. Both planes are made without
+    /// storage. A pass into such a texture is refused
     /// ([`YCbCrPlanesGap::LinearStorage`](crate::YCbCrPlanesGap::LinearStorage)). Counted as each
     /// is made. Metal renders into the planes of each.
     ycbcr_unstored_textures: u64 = YCbCrUnstoredTextures,
@@ -4189,8 +4246,8 @@ pub struct IdleFrees {
     /// Passed over: idle for 250 ms and for 1,024 of the device's events, both, with the
     /// device in use.
     pub passed_over: u64,
-    /// Freed once the device was quiet: nothing in flight and no event for a second. The reserve
-    /// of a class that held no block is among them; that of a class that holds one stays.
+    /// Freed once the device was quiet: nothing in flight and no event for a second. Each class's
+    /// reserve is among them where the device held no block; while it holds one they stay.
     pub quiet: u64,
     /// Freed whatever their age by an allocation whose first call failed for want of memory, in
     /// its own pass or the block-maker thread's ([`Metrics::allocation_retries`]), or by a replay
@@ -4217,7 +4274,8 @@ pub struct LenMakes {
     pub bytes: u64,
 }
 
-/// A thread's slot in [`Gauges::threads`], where it holds one, given back as it drops.
+/// A thread's slot in [`Gauges::threads`], where it holds one, which goes as it drops to a thread
+/// that runs without one.
 pub(crate) struct ThreadSlot {
     counters: Counters,
     id: u64,
@@ -4225,7 +4283,16 @@ pub(crate) struct ThreadSlot {
 
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
-        self.counters.slot_of(self.id, 0);
+        let mut slotless = self.counters.slotless();
+        match slotless.iter().position(|&other| other == self.id) {
+            Some(at) => {
+                slotless.swap_remove(at);
+            }
+            None => {
+                let next = slotless.pop().unwrap_or(0);
+                self.counters.slot_of(self.id, next);
+            }
+        }
     }
 }
 
@@ -4261,8 +4328,9 @@ counted! {
     Gauges, Gauge, GAUGES;
 
     /// The OS id of each thread the device runs (its reaper, cache, block-maker, submit, completion
-    /// and host threads, and as many of the threads started for handlers that stay as there are
-    /// slots left, one without a slot taking that of the next to end), in no order, 0 in a slot no
+    /// and host threads, and as many of the threads started for handlers that stay, or in the submit
+    /// thread's place, as there are slots left, one without a slot taking that of the next to end),
+    /// in no order, 0 in a slot no
     /// thread holds; all 0 on an OS whose thread ids the runtime does not read. The harness tells
     /// the runtime's own threads from the driver's by them.
     threads: [u64; THREADS],
@@ -4289,6 +4357,11 @@ counted! {
     /// is released and its work retired: at most 4,096 of textures of 9 to 15 levels, and 32,760 of
     /// textures of two ([`Limit::LevelElements`](crate::Limit::LevelElements)).
     level_elements: u64 = LevelElements,
+    /// The device's tables by the index of a resource ID, 256 KiB each: the texture buffers'
+    /// swizzles, the textures' levels and the `RG32Uint` textures' 64-bit views, each made at the
+    /// first launch of a function that looks one up, or with the first texture buffer read through a
+    /// swizzle, and living as long as the device. No Metal counterpart.
+    index_tables: u64 = IndexTables,
     /// `VkPipeline`s.
     pipelines: u64 = Pipelines,
     /// Compiled kernels: each the translation of one compute pipeline content (its descriptor's
@@ -4415,7 +4488,7 @@ counted! {
     /// not yet freed, which it frees once 250 ms and 1,024 of the device's events have passed
     /// since each went idle, and the reserve made ahead of need, the class's wholly free unit (one
     /// allocation of 16 MiB, at most). Once the device is quiet, the reserve alone where the
-    /// class holds a block, and none where it holds none.
+    /// device holds a block of either class, and none where it holds none.
     shared_idle_bytes: u64 = SharedIdleBytes,
     /// Bytes of idle Private allocations, as [`shared_idle_bytes`](Self::shared_idle_bytes) for
     /// Shared ones.
@@ -4431,7 +4504,8 @@ counted! {
     private_idle_age_nanos: u64,
     /// Bytes of the Shared reserve: the idle allocation made ahead of need that the idle rule does
     /// not free while the device is in use, nor once it is quiet while the class holds a block,
-    /// the class's wholly free unit, the last idle one of 16 MiB in the order made.
+    /// the class's wholly free unit, the last idle one of 16 MiB in the order made, one that held
+    /// a block before one that never did.
     /// Counted in [`shared_idle_bytes`](Self::shared_idle_bytes) too. Set by the block-maker
     /// thread in each of its passes, as
     /// [`shared_idle_age_nanos`](Self::shared_idle_age_nanos) is.
@@ -4498,8 +4572,9 @@ counted! {
     /// The bytes of the plane stand-ins' memory.
     plane_stand_in_bytes: u64 = PlaneStandInBytes,
     /// Images of floats: one `RGBA16Float` image, 8 bytes a texel, for each texture of
-    /// `RGB8_444_2P`, `RGB8_420_2P`, `YCBCR8_420_2P`, `YCBCR8_444_2P` or `YCBCR10_420_2P` over a
-    /// surface's two planes ([`Buffer::new_ycbcr_texture`](crate::Buffer::new_ycbcr_texture)) a
+    /// `RGB8_444_2P`, `RGB8_420_2P`, `YCBCR8_420_2P`, `YCBCR8_422_2P`, `YCBCR8_444_2P`,
+    /// `YCBCR10_420_2P`, `YCBCR10_422_2P` or `YCBCR10_444_2P` over a surface's two planes
+    /// ([`Buffer::new_ycbcr_texture`](crate::Buffer::new_ycbcr_texture)) a
     /// pass rendered, made at the first such pass and freed with the texture: the pass renders it
     /// in the texture's place ([`Metrics::ycbcr_load_draws`], [`Metrics::ycbcr_store_draws`],
     /// [`Metrics::ycbcr_store_dispatches`]). Metal renders into the planes and holds no such
@@ -4742,6 +4817,22 @@ counted! {
     /// crate alone: while any lives, a draw or dispatch of a stage that reaches a `float`
     /// colour texture through a handle runs such a content (`Kinds::maps`).
     () => CodedTextures,
+    /// The textures and views of `RGB10A8_2P_XR10` held in two planes that shaders may read through
+    /// an index of their own, read inside the crate alone: they, [`CodedTextures`](Self::CodedTextures)
+    /// and [`XrSrgbTextures`](Self::XrSrgbTextures) are those past whose edge the device blends a
+    /// border in as a code.
+    () => ExtendedPlaneTextures,
+    /// The textures of every kind that asks a content of its own of a function that reaches one
+    /// through a handle, once for each kind: 4:2:2 ones, those held in two planes, of an `_sRGB`
+    /// format or of extended-range codes there, `XrSrgbTextures`, `CodedTextures`, the padded 10-bit
+    /// planes and the texture buffers with a swizzle. Read inside the crate alone: while none lives,
+    /// a draw or dispatch looks at none of their gauges (`Kinds::asked`).
+    () => AskingTextures,
+    /// The sampler states with an address mode that reads the border, read inside the crate alone:
+    /// while one lives beside a texture of the three kinds above, a draw or dispatch of a stage
+    /// that may sample through a handle's sampler (`PipelineInterface::handle_samplers`) runs the
+    /// content lowered under `LoweringInputs::extended_borders`.
+    () => BorderSamplers,
     /// The textures over Managed buffers' device copies in images of their own, live or
     /// released with a copy back owed (`crate::over::ManagedOvers`'s entries), read inside the
     /// crate alone: while there are none, a draw that reaches a Managed buffer looks at no

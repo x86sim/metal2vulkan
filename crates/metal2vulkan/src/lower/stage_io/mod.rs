@@ -32,7 +32,7 @@
 //!   `LoweringInputs::primitive_id_varying`, writes at each return: the patch's position in its
 //!   draw ([`store_primitive_id`]).
 //! - A `bool` varying (a vertex output or a fragment input) is a flat `uint` variable: written as
-//!   1 or 0, read as `!= 0`.
+//!   1 or 0, read as `!= 0`. A `bool` attribute is the lowest bit of the integer its format holds.
 //! - Vertex amplification: `[[amplification_id]]` is `ViewIndex` (the consumer's view mask makes
 //!   view `a` amplification `a`; without multiview both are 0), `[[amplification_count]]` the
 //!   `SpecKey::AmplificationCount` constant (default 1), and a `[[shared]]` output (`air.shared`)
@@ -150,6 +150,7 @@ use crate::error::{Error, StageIoCause, Unsupported};
 use crate::lower::arith::{narrow, ops, FloatFmt, Form, Held};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx};
+use crate::pipeline::interface::PushLoc;
 use crate::pipeline::stage_io::{IoNumeric, StageIo};
 use crate::pipeline::sym::{PushField, SpecKey, Stage, VaryingKey};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, KillForm};
@@ -397,9 +398,10 @@ pub struct StageIoPlan {
     /// (`pipeline::extended_blend::takes_shader_blend`), which `extended_unorm_color::encode`
     /// stores as the code of the blend's result.
     pub shader_blends: BTreeMap<u32, crate::pipeline::extended_blend::ShaderBlend>,
-    /// The `RGB10A8_2P_XR10` attachments of `shader_blends` whose blend reads the destination's
-    /// alpha, each with where it reads it (`fragment::alpha_plane`).
-    pub blend_planes: BTreeMap<u32, crate::lower::fragment::AlphaPlane>,
+    /// Those of `shader_blends` whose color equation reads the destination alpha an
+    /// `RGB10A8_2P_XR10` attachment's alpha plane holds
+    /// (`pipeline::extended_blend::reads_alpha_plane`), with where it reads it.
+    pub blended_planes: BTreeMap<u32, crate::lower::fragment::AlphaPlane>,
     /// The word attachments whose `float` or `half` output each return stores as the word Metal
     /// stores (`word_color::encode`), with each word's layout.
     pub words_written: BTreeMap<u32, crate::metal::format::WordAttachment>,
@@ -429,6 +431,9 @@ pub struct StageIoPlan {
     /// (`RuntimeFact::StencilBitDraws`): the field of a returned struct (0 for a returned value
     /// itself) whose bit `PushField::StencilBit` each return tests ([`stencil_bit`]).
     pub stencil_bits: Option<u32>,
+    /// A fragment function's `[[stencil]]` output on a device without stencil export that goes to a
+    /// color location (`RuntimeFact::StencilValues`): exactly one of this and `stencil_bits`.
+    pub stencil_value: Option<StencilValue>,
     /// The second outputs a fragment function writes for attachments held with their channels
     /// rotated (`HeldColor::factors`), each beside its first output there.
     pub rotated_seconds: Vec<RotatedSecond>,
@@ -468,6 +473,29 @@ pub struct RotatedSecond {
     pub opaque: bool,
     pub link: Link,
     pub lanes: [crate::pipeline::lower_inputs::FactorLane; 4],
+}
+
+/// How a plan takes a fragment function's `[[stencil]]` output on a device without stencil export,
+/// where the function writes no color and each of its returns can kill the fragment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StencilForm {
+    /// Its draws are repeated for each stencil bit (`RuntimeFact::StencilBitDraws`).
+    ByBits,
+    /// The value goes to a color location (`RuntimeFact::StencilValues`), as any other such
+    /// function's does: this one writes memory, as its module drawn by bits showed, so a repeated
+    /// draw would write it again.
+    AtColor,
+}
+
+/// The color output a fragment function's `[[stencil]]` output goes to on a device without stencil
+/// export (`RuntimeFact::StencilValues`): the field of a returned struct (0 for a returned value
+/// itself), whose low 8 bits each return stores in the object of `link`, four `float`s, as
+/// `PushField::StencilFaces` says of the face the built-in object `front` reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StencilValue {
+    pub field: u32,
+    pub front: usize,
+    pub link: Link,
 }
 
 /// The output a fragment function writes to an `RGB10A8_2P_XR10` attachment's alpha plane, a color
@@ -527,8 +555,9 @@ pub struct Declared {
 
 /// Plan the entry's stage interface: its outputs and execution modes. A kernel has none (and a
 /// kernel with outputs is refused); a post-tessellation vertex function's outputs are a vertex
-/// function's (its inputs are `lower::tessellation`'s).
-pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+/// function's (its inputs are `lower::tessellation`'s). `stencil` is the form of a `[[stencil]]`
+/// output on a device without stencil export, where the function may take either.
+pub fn plan_entry(cx: &mut SelectCx<'_>, stencil: StencilForm) -> Result<(), Error> {
     match cx.stage {
         // An object or mesh function returns nothing; a mesh function's outputs are its mesh
         // handle's.
@@ -537,7 +566,7 @@ pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         Stage::Kernel | Stage::Object | Stage::Mesh => {
             Err(cx.invariant("an output of a kernel, object or mesh function"))
         }
-        Stage::Vertex | Stage::Fragment => plan::entry(cx),
+        Stage::Vertex | Stage::Fragment => plan::entry(cx, stencil),
     }
 }
 
@@ -555,10 +584,10 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
         (ParamRole::StageIn { .. }, _) => {
             Err(cx.invariant("a stage-in parameter outside a kernel"))
         }
-        // A mesh function's amplification is a render stage's.
+        // An object or mesh function's amplification is a render stage's.
         (
             ParamRole::Builtin(Builtin::AmplificationId | Builtin::AmplificationCount),
-            Stage::Mesh,
+            Stage::Object | Stage::Mesh,
         ) => plan::param(cx, b),
         // Their other builtins are `lower::dispatch`'s, and the AIR ABI refuses a vertex, fragment
         // or patch input in them (`AbiError::UnknownKey`).
@@ -933,9 +962,9 @@ fn pointer(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link) -> BR
     }
 }
 
-/// Whether `link` is a user variable holding a `bool` value: the interface carries it as a
-/// `uint` 0 or 1 (a `bool` has no interface type).
-fn bool_as_uint(cx: &EmitCx<'_>, link: &Link) -> bool {
+/// Whether `link` is a user variable holding a `bool` value: the interface carries it as an
+/// integer, a varying's as a `uint` 0 or 1 (a `bool` has no interface type).
+fn bool_as_integer(cx: &EmitCx<'_>, link: &Link) -> bool {
     link.form.held == Held::Bool
         && matches!(
             cx.plan.families.stage_io.objects.get(link.object),
@@ -965,9 +994,10 @@ fn uint_lanes(form: Form) -> Form {
 }
 
 /// `x`, a value loaded through `link`, as the lowered representation of its form: a narrow
-/// integer masked to its width, a narrow float rounded to its format, a `bool` carried as `uint`
-/// compared with 0, a `bool` builtin read into an integer as 1 or 0, the weights of a
-/// [`Place::Weights`] read, a variable declared `int` read as its bits by `OpBitcast`.
+/// integer masked to its width, a narrow float rounded to its format, a `bool` carried as an
+/// integer compared with 0 (an attribute's by its lowest bit), a `bool` builtin read into an integer
+/// as 1 or 0, the weights of a [`Place::Weights`] read, a variable declared `int` read
+/// as its bits by `OpBitcast`.
 fn to_lowered(
     cx: &EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -976,10 +1006,6 @@ fn to_lowered(
 ) -> BResult<SValue> {
     let form = link.form;
     let x = placed(fb, link, x)?;
-    if bool_as_uint(cx, link) {
-        let zero = ops::splat(fb, uint_lanes(form), 0)?;
-        return fb.binary(BinOp::INotEqual, x, zero);
-    }
     if bool_builtin_as_int(cx, link) {
         let one = ops::splat(fb, form, 1)?;
         let zero = ops::splat(fb, form, 0)?;
@@ -1003,10 +1029,20 @@ fn to_lowered(
                 len: components,
             })?
         };
-        fb.convert(ConvOp::Bitcast, x, ty)?
+        let x = fb.convert(ConvOp::Bitcast, x, ty)?;
+        if form.is_bool() {
+            let one = ops::splat(fb, uint_lanes(form), 1)?;
+            fb.binary(BinOp::BitwiseAnd, x, one)?
+        } else {
+            x
+        }
     } else {
         x
     };
+    if bool_as_integer(cx, link) {
+        let zero = ops::splat(fb, uint_lanes(form), 0)?;
+        return fb.binary(BinOp::INotEqual, x, zero);
+    }
     let x = ops::mask(fb, form, x)?;
     narrow::round(fb, form, x)
 }
@@ -1986,7 +2022,9 @@ pub fn emit_return(
     let depth = plan.depth;
     let depth_fold = plan.depth_fold;
     let viewport_fold = plan.viewport_fold;
-    let stencil_bits = plan.stencil_bits;
+    let selects =
+        selects_viewport(plan).filter(|_| depth_fold.is_some() || viewport_fold.is_some());
+    let (stencil_bits, stencil) = (plan.stencil_bits, plan.stencil_value);
     let primitive_id = plan.primitive_id;
     // The private masks: the pixel's ANDed into the function's own `[[sample_mask]]` output
     // where this return stores one, else stored as that output.
@@ -2002,6 +2040,13 @@ pub fn emit_return(
     if let (Some(v), Some(field)) = (v, stencil_bits) {
         let x = cx.operand(fb, v)?;
         stencil_bit(cx, fb, field, x, returned)?;
+    }
+    // Or its value, which a function may write alone.
+    if let (Some(v), Some(value)) = (v, stencil) {
+        let x = cx.operand(fb, v)?;
+        let output = returned.field(fb, x, value.field)?;
+        let stored = stencil_value(cx, fb, output, value.front)?;
+        store(cx, fb, &value.link, stored)?;
     }
     match (v, returned) {
         (None, Returned::Void) => {}
@@ -2021,6 +2066,14 @@ pub fn emit_return(
                 Some(o) => Some(output_part(cx, fb, x, returned, o)?),
                 None => None,
             };
+            // The viewport the vertex selects, whose folds its position takes.
+            let folds = match &selects {
+                Some(o) => {
+                    let index = output_part(cx, fb, x, returned, o)?;
+                    Some(viewport_folds(cx, fb, index)?)
+                }
+                None => None,
+            };
             for o in &outputs {
                 let part = output_part(cx, fb, x, returned, o)?;
                 let part =
@@ -2034,11 +2087,11 @@ pub fn emit_return(
                     }
                 }
                 let part = match depth_fold.filter(|f| f.position == o.link.object) {
-                    Some(f) => fold_depth_range(cx, fb, part, f)?,
+                    Some(f) => fold_depth_range(cx, fb, part, f, folds)?,
                     None => part,
                 };
                 let part = match viewport_fold == Some(o.link.object) {
-                    true => fold_viewport(cx, fb, part)?,
+                    true => fold_viewport(cx, fb, part, folds)?,
                     false => part,
                 };
                 let object = cx.plan.families.stage_io.objects.get(o.link.object);
@@ -2333,10 +2386,6 @@ fn rotated_second(
 ) -> BResult<SValue> {
     use crate::pipeline::lower_inputs::FactorLane;
     if s.lanes == [FactorLane::Output(3); 4] {
-        let form = s.link.form;
-        if form.lanes == 3 {
-            return ops::splat(fb, Form { lanes: 4, ..form }, one_bits(form));
-        }
         return fb.vector_shuffle(first, first, &[3; 4]);
     }
     // `(0, 1, 0, 0)`, whose first two lanes the shuffle below reads as 4 and 5.
@@ -2454,6 +2503,41 @@ fn stencil_bit(
     crate::lower::fragment::kill_if(fb, kill, form)
 }
 
+/// What a fragment whose `[[stencil]]` output is `output` stores at its color location
+/// (`RuntimeFact::StencilValues`): the output's bits that its face's half of
+/// `PushField::StencilFaces` names over 255, which an 8-bit unsigned normalized component holds as
+/// that code; 1, where a fragment wrote; 0; and, as the blend's weight, 1 where the half says the
+/// face writes, else 0.
+fn stencil_value(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    output: SValue,
+    front: usize,
+) -> BResult<SValue> {
+    let faces = cx.push_field(fb, PushField::StencilFaces)?;
+    let front = fetch::load_raw_builtin(cx, fb, front)?;
+    let (none, half) = (fb.u32_value(0)?, fb.u32_value(16)?);
+    let past = fb.select(front, none, half)?;
+    let face = fb.binary(BinOp::ShiftRightLogical, faces, past)?;
+    let kept = fb.binary(BinOp::BitwiseAnd, output, face)?;
+    let byte = fb.u32_value(0xff)?;
+    let code = fb.binary(BinOp::BitwiseAnd, kept, byte)?;
+    let float = fb.module().f32_ty()?;
+    let code = fb.convert(ConvOp::ConvertUToF, code, float)?;
+    let most = fb.f32_value(255.0)?;
+    let value = fb.binary(BinOp::FDiv, code, most)?;
+    let written = fb.u32_value(0x100)?;
+    let writes = fb.binary(BinOp::BitwiseAnd, face, written)?;
+    let writes = fb.binary(BinOp::INotEqual, writes, none)?;
+    let (zero, one) = (fb.f32_value(0.0)?, fb.f32_value(1.0)?);
+    let weight = fb.select(writes, one, zero)?;
+    let vec4 = fb.module().ty(SType::Vector {
+        elem: float,
+        len: 4,
+    })?;
+    fb.composite_construct(vec4, &[value, one, zero, weight])
+}
+
 /// How the entry's returns drop a positive NaN depth, or `None` in a function looping over its
 /// covered samples, where a kill would drop every sample's outputs.
 fn nan_drop(cx: &mut EmitCx<'_>) -> BResult<Option<NanDrop>> {
@@ -2502,6 +2586,66 @@ fn drop_nan_depth(fb: &mut FunctionBuilder<'_>, depth: SValue, drop: NanDrop) ->
     }
 }
 
+/// The output of a vertex function's plan that selects its viewport: its `ViewportIndex`, 0 at or
+/// past the draw's count.
+fn selects_viewport(plan: &StageIoPlan) -> Option<PlannedOutput> {
+    let selects = |o: &&PlannedOutput| o.below == Some(PushField::ViewportCount);
+    plan.outputs.iter().find(selects).copied()
+}
+
+/// The device address (a `u64`, a multiple of 32) of the folds of viewport `index` in
+/// `PushField::ViewportFolds`, which lies in the stage's parameter block: its depth range's `uvec4`
+/// and, 16 bytes past it, its map's. `index` is below the draw's viewport count, or 0.
+fn viewport_folds(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    index: SValue,
+) -> BResult<SValue> {
+    let placed = cx.plan.push.fields.iter().find_map(|f| match f.loc {
+        PushLoc::ArgumentTable { offset } if f.field == PushField::ViewportFolds => Some(offset),
+        _ => None,
+    });
+    let Some(offset) = placed else {
+        return Err(cx.fail("the viewports' folds outside the parameter block"));
+    };
+    let block = cx.push_field(fb, PushField::ArgumentTableAddress)?;
+    let u64_ = fb.uint_ty(64)?;
+    let index = fb.convert(ConvOp::UConvert, index, u64_)?;
+    let size = fb.u64_value(32)?;
+    let past = fb.binary(BinOp::IMul, index, size)?;
+    let first = fb.u64_value(u64::from(offset))?;
+    let first = fb.binary(BinOp::IAdd, block, first)?;
+    fb.binary(BinOp::IAdd, first, past)
+}
+
+/// The four words of a fold of the vertex's position: `pushed`'s, or, at `folds`, the address of
+/// the folds of the viewport the vertex selects ([`viewport_folds`]), the `uvec4` `at` bytes past
+/// it.
+fn fold_words(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    pushed: PushField,
+    folds: Option<(SValue, u32)>,
+) -> BResult<[SValue; 4]> {
+    let (words, path): (SValue, &[u32]) = match folds {
+        Some((folds, at)) => {
+            let u32_ = fb.uint_ty(32)?;
+            let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
+            let at = fb.u64_value(u64::from(at))?;
+            let at = fb.binary(BinOp::IAdd, folds, at)?;
+            let place = fb.device_place_read_only(at, uvec4)?;
+            let aligned = MemAccess {
+                aligned: Some(16),
+                ..MemAccess::default()
+            };
+            (fb.load(place, aligned)?, &[])
+        }
+        None => (cx.push_field(fb, pushed)?, &[0]),
+    };
+    let mut word = |i: u32| fb.composite_extract(words, &[path, &[i]].concat());
+    Ok([word(0)?, word(1)?, word(2)?, word(3)?])
+}
+
 /// The position `position` (a `float4`) of a vertex function compiled under
 /// `LoweringInputs::depth_range_fold`, its z folded through the draw's viewport depth range
 /// (`DepthFold`): `znear * w + (zfar - znear) * z`, `[znear, zfar - znear]` the bits of
@@ -2509,21 +2653,21 @@ fn drop_nan_depth(fb: &mut FunctionBuilder<'_>, depth: SValue, drop: NanDrop) ->
 /// `znear + z / w * (zfar - znear)`. It stores `z` and `w - z`, of the z the function returned,
 /// to the fold's two clip distances, which clip the draw to Metal's `0 <= z <= w` where the
 /// consumer's depth clamping leaves z unclipped, and 0 to both, which clip nothing, where the
-/// field's third word is 0. The arithmetic is the device's
+/// field's third word is 0. A function that selects its viewport reads the field's words for that
+/// one at `folds` ([`viewport_folds`]). The arithmetic is the device's
 /// (`PrecisionNote::DeviceArithmetic`).
 fn fold_depth_range(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     position: SValue,
     fold: DepthFold,
+    folds: Option<SValue>,
 ) -> BResult<SValue> {
     let f32_ = fb.f32_ty()?;
-    let range = cx.push_field(fb, PushField::DepthRangeFold)?;
-    let word = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
-        let bits = fb.composite_extract(range, &[0, i])?;
-        fb.convert(ConvOp::Bitcast, bits, f32_)
-    };
-    let (near, span) = (word(fb, 0)?, word(fb, 1)?);
+    let folds = folds.map(|folds| (folds, 0));
+    let [near, span, clips, _] = fold_words(cx, fb, PushField::DepthRangeFold, folds)?;
+    let near = fb.convert(ConvOp::Bitcast, near, f32_)?;
+    let span = fb.convert(ConvOp::Bitcast, span, f32_)?;
     let z = fb.composite_extract(position, &[2])?;
     let w = fb.composite_extract(position, &[3])?;
     let at_near = fb.binary(BinOp::FMul, near, w)?;
@@ -2532,7 +2676,6 @@ fn fold_depth_range(
     let g = global(cx, fold.clip)?;
     let base = fb.module().global_value(g)?;
     let below_w = fb.binary(BinOp::FSub, w, z)?;
-    let clips = fb.composite_extract(range, &[0, 2])?;
     let none = fb.u32_value(0)?;
     let clipped = fb.binary(BinOp::INotEqual, clips, none)?;
     let kept = fb.f32_value(0.0)?;
@@ -2548,22 +2691,23 @@ fn fold_depth_range(
 /// The position `position` (a `float4`) of a vertex function compiled under
 /// `LoweringInputs::viewport_fold`, its x and y through the map of the draw's viewport:
 /// `sx * x + tx * w` and `sy * y + ty * w`, `[sx, tx, sy, ty]` the bits of
-/// `PushField::ViewportFold`. The arithmetic is the device's (`PrecisionNote::DeviceArithmetic`).
+/// `PushField::ViewportFold`, or of the viewport it selects at `folds` ([`viewport_folds`]). The
+/// arithmetic is the device's (`PrecisionNote::DeviceArithmetic`).
 fn fold_viewport(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     position: SValue,
+    folds: Option<SValue>,
 ) -> BResult<SValue> {
     let f32_ = fb.f32_ty()?;
-    let map = cx.push_field(fb, PushField::ViewportFold)?;
+    let folds = folds.map(|folds| (folds, 16));
+    let map = fold_words(cx, fb, PushField::ViewportFold, folds)?;
     let w = fb.composite_extract(position, &[3])?;
     let mut folded = position;
-    for axis in 0..2 {
-        let mut word = |i: u32| -> BResult<SValue> {
-            let bits = fb.composite_extract(map, &[0, i])?;
-            fb.convert(ConvOp::Bitcast, bits, f32_)
-        };
-        let (scale, offset) = (word(2 * axis)?, word(2 * axis + 1)?);
+    let [sx, tx, sy, ty] = map;
+    for (axis, [scale, offset]) in (0..).zip([[sx, tx], [sy, ty]]) {
+        let scale = fb.convert(ConvOp::Bitcast, scale, f32_)?;
+        let offset = fb.convert(ConvOp::Bitcast, offset, f32_)?;
         let at = fb.composite_extract(position, &[axis])?;
         let scaled = fb.binary(BinOp::FMul, scale, at)?;
         let moved = fb.binary(BinOp::FMul, offset, w)?;
@@ -2611,7 +2755,7 @@ fn io_elem(mb: &mut ModuleBuilder, numeric: IoNumeric) -> BResult<TypeId> {
 /// `bool`, carried as `uint` 1 or 0, and an integer declared `int`, whose bits are stored by
 /// `OpBitcast`, a narrow one's sign-extended) through `link`.
 fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link, x: SValue) -> BResult<()> {
-    let x = if bool_as_uint(cx, link) {
+    let x = if bool_as_integer(cx, link) {
         let one = ops::splat(fb, uint_lanes(link.form), 1)?;
         let zero = ops::splat(fb, uint_lanes(link.form), 0)?;
         fb.select(x, one, zero)?

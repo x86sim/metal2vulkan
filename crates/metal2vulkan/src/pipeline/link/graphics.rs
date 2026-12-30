@@ -184,7 +184,9 @@ use crate::metal::state::{
 use crate::metal::PrimitiveTopologyClass;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::color_writes;
-use crate::pipeline::graphics::{ColorAttachmentState, GraphicsState, TessellationState};
+use crate::pipeline::graphics::{
+    BlendColorOrder, BlendState, ColorAttachmentState, GraphicsState, TessellationState,
+};
 use crate::pipeline::interface::StageInterface;
 use crate::pipeline::link::RenderLinkInputs;
 use crate::pipeline::rotated_blend::{
@@ -368,6 +370,8 @@ pub fn graphics_state(
             .collect()
     };
     let written = colors(false);
+    // The same colors decide as in the function's inputs (`color_writes::wanted`).
+    let attachments = color_writes::Attachments::of(&r.color_attachments, colors(true));
     let declared = colors(true);
     // A blend into a bfloat attachment is Metal's pipeline error, whatever the fragment function
     // writes there and whatever the mask: its pipeline validation asserts that the format is not
@@ -432,17 +436,17 @@ pub fn graphics_state(
                     if metal::format::extended_unorm(a.pixel_format) {
                         use vk::ColorComponentFlags as C;
                         let written_here = written.contains(&(index as u32));
-                        // The colors the function writes, as its lowering counted them.
-                        let crowded = crate::pipeline::extended_blend::no_second_output(
-                            a.pixel_format,
-                            index as u32,
-                            written.len(),
-                            p,
-                        );
                         let blend = match written_here
-                            && color_writes::extended_unorm_blended(a, crowded, p)
-                        {
-                            true => crate::pipeline::extended_blend::extended_blend(a, p, crowded)?,
+                            && color_writes::extended_unorm_blended(
+                                (index as u32, a),
+                                attachments,
+                                p,
+                            ) {
+                            true => crate::pipeline::extended_blend::extended_blend(
+                                (index as u32, a),
+                                attachments,
+                                p,
+                            )?,
                             false => None,
                         };
                         let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);
@@ -641,6 +645,9 @@ pub fn graphics_state(
         });
     }
     second_planes(r, used, &written, &mut color_attachments, p)?;
+    if let Some(color) = fs.and_then(|f| f.io.stencil_color()) {
+        stencil_values(color, &mut color_attachments, p)?;
+    }
     if let Some(fs) = fs {
         check_outputs(r, fs, &color_attachments, p)?;
     }
@@ -666,7 +673,7 @@ pub fn graphics_state(
                 .map_err(|e| e.at_attachment(Attachment::Color(index as u32)))?;
         }
     }
-    let rotated_blend_color = rotated_blend_color(r, &color_attachments, p)?;
+    let blend_color_order = blend_color_order(r, &color_attachments, p)?;
     let alpha_to_coverage = reads_alpha_to_coverage(r, fs)?;
     let ds = BTreeSet::from([FormatUsage::DepthStencilAttachment]);
     let depth_format = match r.depth_format {
@@ -766,7 +773,7 @@ pub fn graphics_state(
         rasterization_samples,
         alpha_to_coverage,
         alpha_to_one: r.alpha_to_one,
-        rotated_blend_color,
+        blend_color_order,
         rasterizer_discard: !r.rasterization_enabled,
         dynamic_states,
         max_vertex_amplification_count,
@@ -1098,17 +1105,20 @@ fn reads_alpha_to_coverage(
     Ok(reads)
 }
 
-/// Whether the blends of `states`, the attachments `r` describes, read the blend constants rotated
-/// (`rotated_blend::rotates_blend_color`), one state of all of a draw's attachments.
+/// The order the blends of `states`, the attachments `r` describes, read the blend constants in,
+/// one state of all of a draw's attachments: rotated (`rotated_blend::rotates_blend_color`), or
+/// exchanged, by an extended UNORM attachment's image, which blends by them only where no other
+/// attachment reads them otherwise (`color_writes::extended_unorm_blend_of`).
 ///
 /// Err: `NotImplemented(Format)` naming `FormatCause::RotatedBlend`, at the attachment that rotates
 /// them, where another's blend reads them unrotated.
-pub(super) fn rotated_blend_color(
+pub(super) fn blend_color_order(
     r: &RenderLinkInputs,
     states: &[Option<ColorAttachmentState>],
     p: &DeviceProfile,
-) -> Result<bool, Error> {
+) -> Result<BlendColorOrder, Error> {
     let mut read = [None; 2];
+    let mut exchanged = false;
     for (index, (state, of)) in states.iter().zip(&r.color_attachments).enumerate() {
         let (Some(state), Some(of)) = (state, of) else {
             continue;
@@ -1116,17 +1126,23 @@ pub(super) fn rotated_blend_color(
         // An attachment the draw writes nothing of takes any blend.
         let blend = state.blend.filter(|_| !state.write_mask.is_empty());
         if blend.is_some_and(|blend| blend.reads_constants()) {
+            let codes = ExtendedRange::of_codes(of.pixel_format).is_some();
+            if codes && blend.is_some_and(|blend| blend.reads_constant_color()) {
+                exchanged = true;
+                continue;
+            }
             let turned =
                 metal::format::rotated_channels(of.pixel_format) && rotates_blend_color(of, p);
             read[usize::from(turned)] = Some(index as u32);
         }
     }
     match read {
-        [None, Some(_)] => Ok(true),
+        [None, Some(_)] => Ok(BlendColorOrder::Rotated),
         [_, Some(index)] => Err(Unsupported::format_use(FormatCause::RotatedBlend)
             .at_attachment(Attachment::Color(index))
             .into()),
-        [_, None] => Ok(false),
+        [_, None] if exchanged => Ok(BlendColorOrder::Exchanged),
+        [_, None] => Ok(BlendColorOrder::Metal),
     }
 }
 
@@ -1268,6 +1284,53 @@ fn swap_red_blue(mask: vk::ColorComponentFlags) -> vk::ColorComponentFlags {
         .into_iter()
         .filter(|&(channel, _)| mask.contains(channel))
         .fold(C::empty(), |m, (_, field)| m | field)
+}
+
+/// Puts the attachment of a stencil output's values into `states` at `color`, its location
+/// (`RuntimeFact::StencilValues`): `R8G8_UNORM`, both components written, blended by the
+/// output's alpha, 1 or 0: a fragment whose face writes takes the sample, any other leaves it.
+///
+/// Err: `Unsupported{StencilExport}` where `states` holds an attachment there, where one blends two
+/// sources, whose draws write no other location, and where one takes other states than the
+/// values' on a device without `independentBlend`; `Unsupported{InterfaceComponents}` where the
+/// location passes the device's attachments.
+fn stencil_values(
+    color: u32,
+    states: &mut Vec<Option<ColorAttachmentState>>,
+    p: &DeviceProfile,
+) -> Result<(), Error> {
+    let at = color as usize;
+    p.within(
+        Feature::InterfaceComponents,
+        VkLimit::MaxColorAttachments,
+        u64::from(color) + 1,
+    )?;
+    let values = ColorAttachmentState {
+        format: vk::Format::R8G8_UNORM,
+        write_mask: vk::ColorComponentFlags::R | vk::ColorComponentFlags::G,
+        blend: Some(BlendState {
+            src_color: vk::BlendFactor::SRC_ALPHA,
+            dst_color: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            color_op: vk::BlendOp::ADD,
+            src_alpha: vk::BlendFactor::ZERO,
+            dst_alpha: vk::BlendFactor::ONE,
+            alpha_op: vk::BlendOp::ADD,
+        }),
+    };
+    let two_sources = |s: &ColorAttachmentState| s.blend.is_some_and(|b| b.reads_second_output());
+    let alike =
+        |s: &ColorAttachmentState| (s.write_mask, s.blend) == (values.write_mask, values.blend);
+    let independent = p.fields().fragment.independent_blend;
+    if states.get(at).is_some_and(Option::is_some)
+        || (states.iter().flatten()).any(|s| two_sources(s) || !(independent || alike(s)))
+    {
+        return Err(crate::lower::stage_io::stencil_export_refused());
+    }
+    if states.len() <= at {
+        states.resize(at + 1, None);
+    }
+    states[at] = Some(values);
+    Ok(())
 }
 
 /// Appends to `states`, the color attachments' states of the `used` attachments of `r`, the

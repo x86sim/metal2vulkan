@@ -19,6 +19,9 @@
 //!   the running, an execution of a state of another format than the pass's, whole, beside which the
 //!   rest of the pass draws.
 //! - A program that lets go of everything behind the commit ends the device once the execution ran.
+//! - While the pipeline of a state a kernel chose is made, what other queues committed runs, an
+//!   execution of such a state on another queue among it, and the queue's own order holds; and a
+//!   device let go of meanwhile ends once the make did.
 //! - Commands whose states the CPU set draw with them beside ones a kernel gives others, though the
 //!   records name the CPU's only from the kernel's declaration or a copy on: set before it, behind it
 //!   up to the commit, by another thread meanwhile, copied from another buffer, and reset; and set or
@@ -32,24 +35,30 @@
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{fill, finished, ran, shared_event, Arena, Busy};
-    use crate::tests::draw::on_device::{library, pass, read, stage, state, target, Buffers, SIDE};
+    use crate::tests::command::on_device::{
+        fill, finished, ran, shared_event, within, Arena, Busy,
+    };
+    use crate::tests::draw::on_device::{
+        bytes_of, library, pass, read, stage, state, target, write, Buffers, SIDE,
+    };
     use crate::tests::indirect::on_device::{commands, each_form, kernel, ok, words};
     use crate::tests::later::rounds_hold_alike;
     use crate::{
         ColorAttachmentDescriptor, CommandBuffer, CommandBufferStatus, CommandQueue,
         CompareFunction, ComputePipelineState, DepthStencilDescriptor, Device, DispatchType, Error,
         Gap, IndexClass, IndirectCommandBuffer, IndirectCommandBufferDescriptor,
-        IndirectCommandType, IndirectCommandsKind, KeptWhole, Library, LoadAction, MemoryClass,
-        PixelFormat, PrimitiveType, RefusedExecution, RenderCommandEncoder, RenderPassDescriptor,
-        RenderPipelineDescriptor, RenderPipelineState, Resource, ResourceUsage, StorageMode,
-        StoreAction, TextureDescriptor, TextureType, TextureUsage, VisibilityResultMode,
-        VisibilityResultType, YCbCrMatrix, YCbCrRange,
+        IndirectCommandType, Library, LoadAction, MemoryClass, PixelFormat, PrimitiveType,
+        RefusedExecution, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineDescriptor,
+        RenderPipelineState, Resource, ResourceUsage, ScissorRect, StorageMode, StoreAction,
+        Texture, TextureDescriptor, TextureType, TextureUsage, TriangleFillMode,
+        VisibilityResultMode, VisibilityResultType, YCbCrMatrix, YCbCrRange,
     };
-    use metal2vulkan::metal::{BlendFactor, BlendOperation, ColorWriteMask};
+    use metal2vulkan::metal::{
+        BlendFactor, BlendOperation, ColorWriteMask, PrimitiveTopologyClass,
+    };
     use metal2vulkan_devtools::fixtures_dir;
-    use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     /// A plan's words that name no state: the command reset, and left as it is.
     const RESET: u32 = u32::MAX;
@@ -736,30 +745,100 @@ mod on_device {
                 scene.direct(name, e, &[0, 0]);
             });
             assert_eq!(read(&color, 4), want, "{name}: none of the execution");
+        });
+    }
 
-            // A target of two planes: at the call, which records nothing.
+    /// A pass whose first or second attachment is a texture of two planes or, of a linear surface
+    /// plane beside another attachment, a stand-in: the planes hold what the draws of the states
+    /// leave there, whether the pass loads them or clears them, draws ahead of the execution,
+    /// behind it, or both, and in a part of the target alone, whose other texels keep their bytes
+    /// where the pass loads them.
+    #[test]
+    fn every_device_parts_a_pass_that_renders_in_two_planes() {
+        each_form(|name, _, device| {
+            let Some(mut scene) = Scene::new(name, &device, 3) else {
+                return;
+            };
+            ok(name, device.grant_indices(IndexClass::Texture, 4096, 64));
+            let mut index = 4096..;
             let length = 256 * u64::from(SIDE);
-            let block = ok(name, device.take_block(MemoryClass::Shared, 2 * length));
-            let surface = ok(name, device.new_buffer(block.id, 0, 2 * length, Some(0)));
-            let mut d =
-                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB84202P, SIDE, SIDE);
-            d.usage = TextureUsage::RENDER_TARGET;
             let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt709);
-            let planes = [(0, 256), (length, 256)];
-            let grant = device.grant_indices(IndexClass::Texture, 4096, 1);
-            ok(name, grant);
-            let planes = surface.new_ycbcr_texture(&d, Some(4096), planes, conversion);
-            let command_buffer = scene.begun();
-            scene.choose(name, &command_buffer, &states, &[0, 1, 1]);
-            pass_of(name, &command_buffer, &pass(&ok(name, planes), None), |e| {
-                let refused = e.execute_commands_in_buffer(&scene.commands, 0..3);
-                let Err(Error::Unsupported(Gap::IndirectCommandBuffers { kind })) = refused else {
-                    panic!("{name}: {refused:?}");
-                };
-                let want = IndirectCommandsKind::ChosenStates(KeptWhole::Planes);
-                assert_eq!(kind, want, "{name}");
-            });
-            ran(name, &command_buffer);
+            for format in [PixelFormat::RGB84202P, PixelFormat::YCBCR84202P] {
+                let states: Vec<_> = (descriptors(&scene.library, 1, None).iter())
+                    .map(|d| {
+                        let mut d = d.clone();
+                        let color = d.color_attachments[0].as_mut().expect("a colour");
+                        color.pixel_format = format;
+                        state(name, &device, &d)
+                    })
+                    .collect();
+                for (load, scissored) in [
+                    (LoadAction::Clear, false),
+                    (LoadAction::Load, false),
+                    (LoadAction::Load, true),
+                ] {
+                    for (ahead, behind) in
+                        [(true, true), (false, true), (true, false), (false, false)]
+                    {
+                        let what =
+                            format!("{name}: {format:?} {load:?} {scissored} {ahead} {behind}");
+                        let mut leaves = |scene: &mut Scene, direct: bool| {
+                            let bytes = vec![0x5a; 2 * length as usize];
+                            let block = device.take_block(MemoryClass::Shared, 2 * length);
+                            let block = ok(&what, block);
+                            let surface = device.new_buffer(block.id, 0, 2 * length, Some(0));
+                            let surface = ok(&what, surface);
+                            write(&surface, &bytes);
+                            let kind = TextureType::Type2D;
+                            let mut d = TextureDescriptor::new(kind, format, SIDE, SIDE);
+                            d.usage = TextureUsage::RENDER_TARGET;
+                            let planes = [(0, 256), (length, 256)];
+                            let made =
+                                surface.new_ycbcr_texture(&d, index.next(), planes, conversion);
+                            let planes = ok(&what, made);
+                            let command_buffer = scene.begun();
+                            scene.choose(&what, &command_buffer, &states, &[0, 1, 2]);
+                            let mut pass = pass(&planes, None);
+                            pass.color_attachments[0].load_action = load;
+                            pass_of(&what, &command_buffer, &pass, |e| {
+                                if scissored {
+                                    e.set_scissor_rect(ScissorRect {
+                                        x: 2,
+                                        y: 2,
+                                        width: u64::from(SIDE - 4),
+                                        height: u64::from(SIDE - 4),
+                                    });
+                                }
+                                let own = std::mem::replace(&mut scene.states, states.clone());
+                                if ahead {
+                                    scene.direct(&what, e, &[0, 0]);
+                                }
+                                match direct {
+                                    true => scene.direct(&what, e, &[0, 1, 2]),
+                                    false => execute(&what, e, &scene.commands),
+                                }
+                                if behind {
+                                    scene.direct(&what, e, &[1, 3]);
+                                }
+                                scene.states = own;
+                            });
+                            ran(&what, &command_buffer);
+                            assert!(
+                                command_buffer.take_refused_executions().is_empty(),
+                                "{what}"
+                            );
+                            bytes_of(&surface)
+                        };
+                        let before = trips(&device);
+                        let drew = leaves(&mut scene, false);
+                        assert_eq!(trips(&device) - before, 1, "{what}");
+                        let want = leaves(&mut scene, true);
+                        assert_eq!(trips(&device) - before, 1, "{what}");
+                        assert!(drew == want, "{what}: other bytes than the direct draws'");
+                        assert!(want.iter().any(|&byte| byte != 0x5a), "{what}: drawn");
+                    }
+                }
+            }
         });
     }
 
@@ -1050,6 +1129,117 @@ mod on_device {
                 Some((CommandBufferStatus::Completed, None, 0)),
                 "{name}"
             );
+        });
+    }
+
+    /// The states of [`descriptors`], of a content of their own no pipeline is made of yet.
+    fn fresh(name: &str, scene: &Scene) -> [RenderPipelineState; 4] {
+        descriptors(&scene.library, 1, None).map(|mut d| {
+            d.input_primitive_topology = PrimitiveTopologyClass::Triangle;
+            crate::tests::draw::on_device::unfinished(name, &scene.device, &d)
+        })
+    }
+
+    /// Commits to `scene`'s queue an execution of commands of [`fresh`] states in the fill mode
+    /// `fill`, whose pipelines are not made yet, and answers the command buffer once the thread that records it gave up its place as the submit
+    /// thread (`GateAt::HandedOver`), its target, and what lets that thread go on.
+    fn out(
+        name: &str,
+        scene: &mut Scene,
+        plan: &[u32],
+        fill: TriangleFillMode,
+    ) -> (CommandBuffer, Texture, mpsc::Sender<()>) {
+        let device = scene.device.clone();
+        let states = fresh(name, scene);
+        let ((arrived, arrives), (go, goes)) = (mpsc::channel(), mpsc::channel());
+        (device.core().pool).gate(crate::memory::GateAt::HandedOver, (arrived, goes));
+        let color = target(
+            &device,
+            PixelFormat::RGBA8Unorm,
+            TextureUsage::RENDER_TARGET,
+        );
+        let command_buffer = scene.begun();
+        scene.choose(name, &command_buffer, &states, plan);
+        pass_of(name, &command_buffer, &pass(&color, None), |e| {
+            ok(name, e.set_triangle_fill_mode(fill));
+            execute(name, e, &scene.commands);
+        });
+        ok(name, command_buffer.commit());
+        (arrives.recv_timeout(Duration::from_secs(30))).expect("the thread at its gate");
+        (command_buffer, color, go)
+    }
+
+    #[test]
+    fn every_device_goes_on_with_other_queues_while_a_chosen_state_s_pipeline_is_made() {
+        const PLAN: [u32; 4] = [0, 1, 0, 2];
+        each_form(|name, _, device| {
+            let Some(mut scene) = Scene::new(name, &device, 4) else {
+                return;
+            };
+            let Some(mut other) = Scene::new(name, &device, 4) else {
+                return;
+            };
+            let want = scene.drawn(name, |e| scene.direct(name, e, &PLAN));
+            let listed = || device.counters().gauges().threads;
+            let before = listed();
+            let (command_buffer, color, go) = out(name, &mut scene, &PLAN, TriangleFillMode::Fill);
+            let behind = scene.begun();
+            ok(name, behind.commit());
+            // Another queue's draws, and its own execution of states no pipeline is made of either,
+            // which makes them itself.
+            assert_eq!(other.drawn(name, |e| other.direct(name, e, &PLAN)), want);
+            let states = fresh(name, &other);
+            let chosen = other.begun();
+            other.choose(name, &chosen, &states, &PLAN);
+            let beside = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            pass_of(name, &chosen, &pass(&beside, None), |e| {
+                execute(name, e, &other.commands);
+            });
+            ran(name, &chosen);
+            assert_eq!(read(&beside, 4), want, "{name}: the other queue's");
+            for waiting in [&command_buffer, &behind] {
+                assert_ne!(waiting.status(), CommandBufferStatus::Completed, "{name}");
+            }
+            drop(go);
+            finished(name, &behind);
+            finished(name, &command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+            assert_eq!(read(&color, 4), want, "{name}");
+            // The thread that took the place goes on alone, and gives it up again.
+            let want = scene.drawn(name, |e| {
+                ok(name, e.set_triangle_fill_mode(TriangleFillMode::Lines));
+                scene.direct(name, e, &PLAN);
+            });
+            let (again, color, go) = out(name, &mut scene, &PLAN, TriangleFillMode::Lines);
+            drop(go);
+            finished(name, &again);
+            assert_eq!(read(&color, 4), want, "{name}: once more");
+            // The device lists the thread that has the place by then, and none that gave it up.
+            within("the slot of a thread that gave its place up", || {
+                !listed().contains(&0) && listed() != before
+            });
+        });
+    }
+
+    #[test]
+    fn every_device_closes_once_the_pipeline_of_a_chosen_state_is_made() {
+        each_form(|name, _, device| {
+            let Some(mut scene) = Scene::new(name, &device, 4) else {
+                return;
+            };
+            let (command_buffer, color, go) =
+                out(name, &mut scene, &[0, 1, 0, 1], TriangleFillMode::Fill);
+            let lets_go = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(go);
+            });
+            drop((command_buffer, color, scene, device));
+            assert!(lets_go.is_finished(), "{name}: the device waited");
+            lets_go.join().expect("the thread that lets go");
         });
     }
 

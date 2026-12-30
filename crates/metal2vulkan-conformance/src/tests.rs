@@ -2569,6 +2569,94 @@ fn no_recording_holds_a_failure_its_case_did_not_ask_for() {
     assert!(held.is_empty(), "{held:#?}");
 }
 
+/// A row drawn by lot that parts from the answer worked out beside the device is drawn no more on a
+/// Mac, whose one GPU also draws its screen: it says where the two part, once, and the rows behind
+/// it run. `shrunk` takes the word this gives, so no case draws a row again without it.
+#[test]
+fn a_row_that_parts_is_drawn_no_more_on_a_mac() {
+    let right = || Some(vec![vec![1_u32, 2], vec![3, 40]]);
+    for (os, again) in [("macos", false), ("linux", true), ("windows", true)] {
+        let (mut side, mut sites) = (StubSide::new(Vec::new()), Sites::new());
+        crate::scene::on_side(&mut side, &mut sites, |b| {
+            b.row("alike", |b| {
+                let alike = right().expect("an answer");
+                assert!(b.parted_on(os, &alike, right).is_none());
+                assert!(b.parted_on(os, &alike, || None).is_none());
+                Ok(())
+            });
+            for row in ["parts", "behind"] {
+                b.row(row, |b| {
+                    for _ in 0..2 {
+                        let parted = b.parted_on(os, &vec![vec![1, 2], vec![3, 41]], right);
+                        assert_eq!(parted.is_some(), again, "{os}");
+                    }
+                    Ok(())
+                });
+            }
+        });
+        let rows = sites.finish().root.children;
+        let shown: Vec<_> = (rows.iter())
+            .map(|row| (row.name.as_str(), row.children.as_slice()))
+            .collect();
+        let [("alike", []), ("parts", parts), ("behind", behind)] = shown[..] else {
+            panic!("{os}: {rows:?}");
+        };
+        if again {
+            assert!(parts.is_empty() && behind.is_empty(), "{os}: {rows:?}");
+            continue;
+        }
+        for shown in [parts, behind] {
+            let [node] = shown else {
+                panic!("{os}: {rows:?}");
+            };
+            let lines = ["behind 3 values", "29]]", "worked out: 28]]"].map(str::to_owned);
+            assert_eq!(node.name.as_str(), crate::scene::PARTED);
+            assert_eq!(node.observed, Observed::value(Value::Lines(lines.into())));
+        }
+    }
+}
+
+/// The Metal side lets go of a lone row's objects as the row ends. Their handles name the first object of
+/// the pool, so a handle is never a later object's and none names nothing.
+#[test]
+fn a_lone_row_leaves_one_object_of_a_pool() {
+    let mut pool: Vec<_> = (0..6).map(std::rc::Rc::new).collect();
+    let [before, first, last] = [1, 2, 5].map(|at| std::rc::Rc::downgrade(&pool[at]));
+    assert_eq!(crate::scene::leaves_one(&mut pool, 2), 4);
+    let held: Vec<i32> = pool.iter().map(|held| **held).collect();
+    assert_eq!(held, [0, 1, 0, 0, 0, 0]);
+    assert!(before.upgrade().is_some());
+    for past in [first, last] {
+        assert!(past.upgrade().is_none(), "the pool holds it yet");
+    }
+    for from in [6, 7] {
+        assert_eq!(crate::scene::leaves_one(&mut pool, from), 0);
+    }
+    // The first row of a case leaves its own first object.
+    let mut pool: Vec<_> = (0..3).map(std::rc::Rc::new).collect();
+    assert_eq!(crate::scene::leaves_one(&mut pool, 0), 2);
+    assert!(pool.iter().all(|held| **held == 0));
+    assert_eq!(crate::scene::leaves_one::<i32>(&mut [], 0), 0);
+}
+
+/// Metal answers every row drawn by lot as the case works it out: a recording that holds a row's
+/// `parted` says that one of the two is wrong, which nobody has looked at.
+#[test]
+fn no_recording_holds_a_row_that_parts_from_its_worked_out_answer() {
+    fn parted(node: &Node) -> bool {
+        node.name.as_str() == crate::scene::PARTED || node.children.iter().any(parted)
+    }
+    let held: Vec<_> = (crate::cases::all().iter())
+        .filter_map(|case| crate::recording::read(case.name()).ok())
+        .filter(|recording| {
+            (recording.answers.iter().flat_map(|answer| &answer.outcomes))
+                .any(|outcome| parted(&outcome.transcript.root))
+        })
+        .map(|recording| recording.case)
+        .collect();
+    assert!(held.is_empty(), "{held:?}");
+}
+
 /// What record mode asks of each run's transcript before it writes one: a failure below another
 /// site is found and named, and a case that asks for errors keeps it.
 #[test]
@@ -4138,10 +4226,9 @@ const RDNA3: [&str; 2] = ["780M", "RX 7900 XTX"];
 /// (`program-*`) 144445 and 144395, and for the cases of `RGB9E5Float` targets, which an RX 550 does
 /// not offer, 146728 and 146727, for the buffer of mesh draw commands, for which it has no mesh
 /// shaders, 160142 and 159858, for the pyramid of depths beside a stencil, whose small levels the
-/// RX 550's driver reads from the wrong place, 192164 and 192538, for the attachments drawn by lot,
-/// which sample such a level, 196680 and 196675, and for the words read behind texels of the same
-/// bytes, which it reads in the wrong order, 196235 and 196092.
-const RX_550_ALONE: [&str; 32] = [
+/// RX 550's driver reads from the wrong place, 192164 and 192538, and for the attachments drawn by
+/// lot, which sample such a level, 196680 and 196675.
+const RX_550_ALONE: [&str; 31] = [
     "attachments-drawn-by-lot",
     "border-swizzles-a8unorm",
     "border-swizzles-bgra8unorm",
@@ -4173,7 +4260,6 @@ const RX_550_ALONE: [&str; 32] = [
     "program-tns-mm-float",
     "program-tns-mm-v2",
     "shader-packed-words",
-    "words-read-behind-their-texels",
 ];
 
 /// Each case that one card of a family of [`ALIKE`] answers as Metal and another of it does not,
@@ -4500,6 +4586,85 @@ fn a_lost_colour_write_is_counted_and_nothing_else_passes_for_one() {
     // One venue, and no site of its own.
     assert!(parse("a-case\t*\tloses\tcase/*\tMesa 26.3.2\tthe driver's own").is_err());
     assert!(parse("a-case\tRADV\tloses\tcase/out\tMesa 26.3.2\tthe driver's own").is_err());
+}
+
+/// The bug class: the replays of a part of the cases with their work cut held a lost colour write
+/// against the ledger's `divergent` rows alone, so a card whose `loses` row names the case turned them
+/// red. They judge it as a whole replay does: a word or two of a case that is listed for the card are
+/// known and counted where the replays after show them no more; three words, a card no row names, a
+/// word that differs again and a third such case are not.
+#[test]
+fn a_part_of_the_cases_judges_a_lost_colour_write_as_a_whole_replay_does() {
+    use crate::known_gaps::parse;
+    use crate::part::Part;
+    use crate::replay::ReplayError;
+    const DEVICE: &str = "a card (RADV NAVI31)";
+    const RIGHT: [u32; 4] = [0; 4];
+    let names = ["lost-one", "lost-two", "lost-three"];
+    let row =
+        |case: &str| format!("{case}\tRADV NAVI31\tloses\tcase/*\tMesa 26.3.2\tthe driver's own");
+    let ledger = parse(&names.map(row).join("\n")).unwrap();
+    // What a case of four words answers where Metal has zeros.
+    let replayed = |name: &'static str, ours: [u32; 4], device: &'static str| {
+        let case = WordsCase::new(name, 4);
+        let metal = case.transcript(words(&RIGHT), "Completed", &[]);
+        replay_against(
+            &case,
+            &mut StubSide::new(words(&ours)).on(device),
+            &recording_of(&case, metal, 3),
+        )
+    };
+    // The part of one case that answers `first`, then `later` each time, and how often it was replayed
+    // again.
+    let part = |name, first: [u32; 4], later: [u32; 4], device| {
+        let (mut part, mut again) = (Part::default(), 0);
+        part.takes(replayed(name, first, device), &ledger, || {
+            again += 1;
+            replayed(name, later, device)
+        });
+        (part, again)
+    };
+
+    for few in [[7, 0, 0, 0], [7, 0, 0, 9]] {
+        let (held, again) = part("lost-one", few, RIGHT, DEVICE);
+        assert_eq!(again, crate::lost_writes::AGAIN);
+        let (wrong, lost) = held.came_to(&ledger);
+        assert!(wrong.is_empty(), "{few:?}: {wrong:?}");
+        assert!(lost.contains("\nlost colour write: lost-one on "), "{lost}");
+        assert!(lost.ends_with("\n1 lost colour write\n"), "{lost}");
+    }
+    for (first, device) in [([7, 8, 9, 0], DEVICE), ([7, 0, 0, 0], "another card")] {
+        let (held, again) = part("lost-one", first, RIGHT, device);
+        let (wrong, lost) = held.came_to(&ledger);
+        assert_eq!((again, wrong.len()), (0, 1), "{device}: {wrong:?}");
+        assert_eq!(lost, "");
+    }
+    // A fault of ours repeats.
+    let (wrong, lost) = (part("lost-one", [7, 0, 0, 0], [7, 0, 0, 0], DEVICE).0).came_to(&ledger);
+    assert_eq!(wrong.len(), 1, "{wrong:?}");
+    assert!(lost.contains("not a lost colour write: lost-one"), "{lost}");
+    assert!(lost.ends_with("\n0 lost colour writes\n"), "{lost}");
+
+    // Two cases of a part may lose one, and no third; what else is wrong stays wrong beside them.
+    let of = |names: &[&'static str]| {
+        let mut all = Part::default();
+        for name in names {
+            all.extend(part(name, [7, 0, 0, 0], RIGHT, DEVICE).0);
+        }
+        all
+    };
+    of(&names[..2]).holds(&ledger);
+    assert_eq!(of(&names).came_to(&ledger).0.len(), 3);
+    let mut all = of(&names[..2]);
+    all.fails("a case hung".to_owned());
+    let (case, why) = ("lost-one".to_owned(), "none".to_owned());
+    all.takes(Err(ReplayError::NoRecording { case, why }), &ledger, || {
+        unreachable!("a case that could not be replayed is not replayed again")
+    });
+    assert_eq!(
+        all.came_to(&ledger).0,
+        ["a case hung", "lost-one: no recording (none)"]
+    );
 }
 
 /// The committed ledger parses, every row names a gap, and each row's case is a real case.

@@ -77,6 +77,7 @@ pub mod gpu_fault;
 pub mod handler_probes;
 pub mod handler_waits;
 pub mod heap_query;
+pub mod held_memory;
 pub mod host_detach;
 pub mod host_pages;
 pub mod host_writes;
@@ -84,6 +85,7 @@ pub mod indirect_commands;
 pub mod known_gaps;
 pub mod lacked_features;
 pub mod late;
+pub mod layer_says;
 pub mod library_facts;
 pub mod linked_runs;
 pub mod lost_writes;
@@ -154,6 +156,8 @@ pub mod metal_work;
 mod cut_work;
 #[cfg(all(test, target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
 mod moved_blocks;
+#[cfg(test)]
+mod part;
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 mod second_process;
 #[cfg(test)]

@@ -225,7 +225,10 @@ impl Default for RenderLinkInputs {
 impl From<&RenderPipelineDescriptor> for RenderLinkInputs {
     fn from(d: &RenderPipelineDescriptor) -> RenderLinkInputs {
         RenderLinkInputs {
-            vertex_descriptor: d.vertex_descriptor.clone(),
+            // One that sets no attribute is as none, to link and to the pipeline's key.
+            vertex_descriptor: (d.vertex_descriptor.as_ref())
+                .filter(|v| v.sets_an_attribute())
+                .cloned(),
             color_attachments: d.color_attachments,
             depth_format: d.depth_format,
             stencil_format: d.stencil_format,
@@ -825,9 +828,9 @@ pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES + 256;
 /// the storage texel buffers, which count as storage images, [`IDENTITY_TEXTURES`] each.
 pub(crate) const IDENTITY_STORAGE_IMAGES: u32 = 3 * IDENTITY_TEXTURES;
 
-/// Set 1's sampler descriptors: each of the three sampler arrays' indices
+/// Set 1's sampler descriptors: each of the four sampler arrays' indices
 /// ([`IDENTITY_SAMPLERS`]) and the variants past them, as many.
-pub(crate) const IDENTITY_SAMPLER_DESCRIPTORS: u32 = 3 * 2 * IDENTITY_SAMPLERS;
+pub(crate) const IDENTITY_SAMPLER_DESCRIPTORS: u32 = 4 * 2 * IDENTITY_SAMPLERS;
 
 /// The set of the second-plane array, its binding 0, where the device holds it
 /// ([`DeviceProfile::second_planes`](crate::device::DeviceProfile::second_planes)): element `i`
@@ -900,7 +903,7 @@ fn input_attachment_set(
     })
 }
 
-/// Each sampler array of the identity domains' set 1: bindings 2, 3 and 4, one element per index a
+/// Each sampler array of the identity domains' set 1: bindings 2, 3, 4 and 7, one element per index a
 /// sampler's resource ID may hold (`docs/RESOURCE-ID.md`). An argument buffer's sampler index not
 /// below it reads element 0 (`lower::access::handle`).
 pub(crate) const IDENTITY_SAMPLERS: u32 = 4_000;
@@ -911,10 +914,16 @@ pub(crate) const IDENTITY_SAMPLERS: u32 = 4_000;
 /// uniform and storage texel-buffer arrays, each element the texture buffer whose resource ID
 /// holds its index. Every heap class the pipeline's stages declare is a variable of its descriptor
 /// type's binding, as the variables of one set and binding may be (Vulkan's "DescriptorSet and
-/// Binding Assignment"). Bindings 2, 3 and 4 are the sampler arrays of the three uses, each element
-/// the device's sampler of that use made of the sampler whose resource ID holds its index: plain
+/// Binding Assignment"). Bindings 2, 3, 4 and 7 are the sampler arrays of the four uses, each
+/// element the device's sampler of that use made of the sampler whose resource ID holds its index:
+/// plain (2), with depth comparison (3), for an integer texture (4), every filter nearest, and
+/// plain with another border colour (7, `SamplerUse::with_other_border`). Every
+/// stage sees every array, partially bound, updated after binding and while unused elements are
+/// pending: the floor's features. On a device without `nullDescriptor`, binding 8 carries the
+/// live-slot occupancy bitset. A second-plane class is set 2's ([`second_plane_set`]).
+///
 /// Set 1's binding of the live-slot occupancy bitset on devices without `nullDescriptor`.
-pub const OCCUPANCY_BINDING: u32 = 7;
+pub const OCCUPANCY_BINDING: u32 = 8;
 /// Base `u32` word offset in the occupancy buffer for set 1 binding 0 (`SAMPLED_IMAGE`, 131,072 bits).
 pub const OCCUPANCY_SAMPLED_WORD_BASE: u32 = 0;
 /// Base `u32` word offset in the occupancy buffer for set 1 binding 1 (`STORAGE_IMAGE`, 131,072 bits).
@@ -927,11 +936,6 @@ pub const OCCUPANCY_STORAGE_TEXEL_WORD_BASE: u32 = 10240;
 pub const OCCUPANCY_SECOND_PLANE_WORD_BASE: u32 = 12288;
 /// Total `u32` words in the occupancy bitset buffer (64 KiB).
 pub const OCCUPANCY_WORDS: u32 = 16384;
-
-/// Set 1's bindings under the identity domains: the sampled- and storage-texture arrays (bindings
-/// 0 and 1), the uniform and storage texel-buffer arrays (bindings 5 and 6) and the three sampler
-/// arrays: plain (2), with depth comparison (3), and for an integer texture (4), every filter
-/// nearest. On a device without `nullDescriptor`, binding 7 carries the live-slot occupancy bitset.
 fn identity_set(
     heap: &BTreeMap<HandleClass, HeapDecl>,
     table: &mut LinkTable,
@@ -966,6 +970,7 @@ fn identity_set(
                     integer: true,
                 },
             ) => 4,
+            (vk::DescriptorType::SAMPLER, HandleClass::BorderSampler) => 7,
             _ => return Err(Unsupported::identity(IdentityCause::HeapResource).into()),
         };
         for slot in &h.slots {
@@ -999,6 +1004,7 @@ fn identity_set(
             vk::DescriptorType::STORAGE_TEXEL_BUFFER,
             IDENTITY_TEXTURES,
         ),
+        array(7, vk::DescriptorType::SAMPLER, IDENTITY_SAMPLERS),
     ];
     if !p.fields().descriptors.null_descriptor {
         bindings.push(DescriptorBinding {
@@ -1202,6 +1208,7 @@ fn pipeline_interface(ifaces: &[&StageInterface]) -> PipelineInterface {
         out.handle_float_images |= i.handle_float_images;
         out.handle_float_writes |= i.handle_float_writes;
         out.handle_texel_reads |= i.handle_texel_reads;
+        out.handle_samplers |= i.handle_samplers;
     }
     out
 }
