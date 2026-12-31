@@ -451,12 +451,11 @@ pub(crate) unsafe fn recorded(instance: &ash::Instance, device: ash::Device) -> 
     let below = crate::tests::layouts::ours;
     #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
     let below = |_: &CStr| None;
+    // As the runtime loads them: a Vulkan 1.2 device answers its Vulkan 1.3 commands only by their
+    // extensions' names (`crate::vk12`).
     // SAFETY: the caller's contract: `handle` is a device of `instance`.
     let driver_fn = |name: &CStr| unsafe {
-        below(name).unwrap_or_else(|| {
-            (instance.get_device_proc_addr(handle, name.as_ptr()))
-                .map_or(std::ptr::null(), |function| function as *const c_void)
-        })
+        below(name).unwrap_or_else(|| crate::vk12::command_of(instance, handle, name))
     };
     let load = |name: &CStr| {
         let function = driver_fn(name);
