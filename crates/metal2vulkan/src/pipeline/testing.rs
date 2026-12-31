@@ -403,6 +403,16 @@ pub fn fetched_colors(pipe: &crate::pipeline::artifact::RenderPipeline) -> Vec<u
         .collect()
 }
 
+/// Whether the fragment function of `pipe` leaves a blend of its own over color 0 to the device
+/// (`LoweringInputs::own_blend`), which blends there by the function's second output and orders the
+/// draw's primitives as Metal orders the reads.
+pub fn blends_for_the_function(pipe: &crate::pipeline::artifact::RenderPipeline) -> bool {
+    let first = pipe.graphics.color_attachments.first().copied().flatten();
+    first
+        .and_then(|c| c.blend)
+        .is_some_and(|b| b.dst_color == crate::vk::BlendFactor::SRC1_COLOR)
+}
+
 /// A fresh per-attempt meter with the standard caps and no deadline.
 pub fn meter() -> Meter {
     Meter::new(&Budget::default())

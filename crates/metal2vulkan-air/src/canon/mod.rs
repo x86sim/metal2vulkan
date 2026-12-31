@@ -196,6 +196,7 @@ pub mod opencl;
 mod opencl_1d;
 mod opencl_math;
 mod out;
+pub mod own_blend;
 mod packed_numbers;
 mod pieces;
 pub mod plain;

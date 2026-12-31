@@ -197,6 +197,28 @@ impl RenderLinkInputs {
         }
     }
 
+    /// These inputs as link reads them behind a fragment function that leaves its own blend over
+    /// color 0 to the device (`StageIo::own_blend`); `None` behind any other, and
+    /// `NeedsInput(ColorWrites)` where the device does not blend so into these attachments.
+    fn own_blend(
+        &self,
+        fragment: Option<&FunctionArtifact>,
+        p: &DeviceProfile,
+    ) -> Result<Option<RenderLinkInputs>, Error> {
+        let Some(own) = fragment.and_then(|f| f.interface.io.own_blend) else {
+            return Ok(None);
+        };
+        let colors = &self.color_attachments;
+        let modes = (self.alpha_to_coverage, self.alpha_to_one);
+        if crate::pipeline::color_writes::own_blend(colors, modes, p) != Some(own) {
+            return Err(Error::NeedsInput(crate::error::RuntimeInput::ColorWrites));
+        }
+        Ok(Some(RenderLinkInputs {
+            color_attachments: crate::pipeline::color_writes::blended(colors),
+            ..self.clone()
+        }))
+    }
+
     /// These inputs as link reads them where the fragment function writes color 0's alpha as one
     /// itself (`color_writes::opaque_color`): Vulkan's alpha to one off, and color 0's blend
     /// factors those of a source alpha of one. `None` where Vulkan's alpha to one is Metal's, or
@@ -416,6 +438,8 @@ pub fn link(
             };
             let ts = control.as_ref().map(Control::state);
             let fragment = stages.get(1).copied();
+            let blended = r.own_blend(fragment, p)?;
+            let r = blended.as_ref().unwrap_or(r);
             let opaque = r.opaque(p);
             let (r, opaque) = (opaque.as_ref().unwrap_or(r), opaque.is_some());
             let gs = render_state((r, opaque), vs, fragment, &vi, ts, p)?;
@@ -430,6 +454,8 @@ pub fn link(
                 .ok_or_else(|| missing_stage(Stage::Mesh))?;
             let vi = VertexInputState::default();
             let fragment = stages.get(at + 1).copied();
+            let blended = r.own_blend(fragment, p)?;
+            let r = blended.as_ref().unwrap_or(r);
             let opaque = r.opaque(p);
             let (r, opaque) = (opaque.as_ref().unwrap_or(r), opaque.is_some());
             let mut gs = render_state((r, opaque), ifaces[at], fragment, &vi, None, p)?;
@@ -507,7 +533,12 @@ fn conversion_notes(
         r.alpha_to_one,
         r.texture_write_rounding_mode,
     );
-    crate::pipeline::color_writes::conversion_notes(fragment, &r.color_attachments, modes, p)
+    let mut notes =
+        crate::pipeline::color_writes::conversion_notes(fragment, &r.color_attachments, modes, p);
+    if fragment.is_some_and(|f| f.interface.io.own_blend == Some(true)) {
+        notes.push(PrecisionNote::OwnBlendWindow);
+    }
+    notes
 }
 
 /// The color attachments fragment stage `fs` writes (`GraphicsState::color_outputs`), bit `n`

@@ -1075,7 +1075,7 @@ codec_struct! {
         early_fragment_tests, unattached_colors, sample_mask, decoded_fetches,
         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
         half_blend_colors, half_fast_colors, float_blend_colors, zero_indices, fetches_layer,
-        opaque_color, alpha_test, depth_compares,
+        opaque_color, own_blend, alpha_test, depth_compares,
         mismatched_component_counts, float_colors,
     }
     FloatColor { lanes, half, nan_free }
@@ -1342,6 +1342,7 @@ codec_enum! {
         RoundedSampleDepthCopy,
         ExtendedRangeBlend,
         ExtendedRangeBlendWindow,
+        OwnBlendWindow,
         PlaneSampleConversion,
         ExtendedRangeFetch,
         UndefinedFetchInHelpers,

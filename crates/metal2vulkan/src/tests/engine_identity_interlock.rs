@@ -2,7 +2,7 @@
 //! function reads and writes, and chooses no other form.
 //!
 //! On lavapipe's profile under the identity domains without rasterization-order color attachment
-//! access (which the runtime does not enable), with `fragmentShaderPixelInterlock` and without it,
+//! access (which the runtime does not enable) and `dualSrcBlend`, with `fragmentShaderPixelInterlock` and without it,
 //! each behind `colored_vertex` (`examples/runtime_examples`):
 //!
 //! - `rog_buffer` (engine `fragment_rog`), whose group holds a device buffer it reads and writes,
@@ -53,6 +53,8 @@ fn device_taking(interlock: bool, unordered: bool) -> Device {
     desc.unordered_raster_order_groups = unordered;
     desc.features
         .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
+    // With it the device blends what `fetch_ordered` returns, which then reads no color.
+    desc.features.remove(&VkFeature::DualSrcBlend);
     if !interlock {
         desc.features
             .remove(&VkFeature::FragmentShaderPixelInterlock);

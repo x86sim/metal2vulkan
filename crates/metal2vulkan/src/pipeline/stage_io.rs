@@ -206,6 +206,11 @@ pub struct StageIo {
     /// (`NeedsInput(ColorWrites)`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub opaque_color: bool,
+    /// The function leaves its own blend over color 0 to the device
+    /// (`LoweringInputs::own_blend`): link blends there by one and the second output's color, added,
+    /// and refuses a pipeline whose color 0 it was not compiled for (`NeedsInput(ColorWrites)`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub own_blend: Option<bool>,
     /// The inputs the fragment function reads per primitive (`PerPrimitiveEXT`), sorted: those
     /// of the keys its mesh render pipeline's mesh function writes per primitive
     /// (`LoweringInputs::primitive_varyings`). Link refuses a fragment function whose list is not

@@ -452,6 +452,14 @@ pub struct LoweringInputs {
     /// a fragment compiled otherwise as `NeedsInput(ColorWrites)`. False for any other function.
     #[cfg_attr(feature = "serde", serde(default))]
     pub opaque_color: bool,
+    /// The fragment function reads color 0 only to blend its own over it and return the sum, and
+    /// the device's blend makes that sum (`color_writes::own_blend`): the function returns what it
+    /// adds and, as color 0's second output, what the color is multiplied by, and reads no color
+    /// (`canon::own_blend`). `Device::compile_render_pipeline` sets it for a `Function` fragment
+    /// stage, to whether the attachment holds normalized codes, into which the device clamps both
+    /// before it blends. `None` for any other function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub own_blend: Option<bool>,
     /// A tile function's pipeline sets `threadgroupSizeMatchesTileSize`
     /// (`MTLTileRenderPipelineDescriptor`). Metal then answers the pass's tile as the function's
     /// threadgroup, whatever threads per tile the dispatch runs: its threads per threadgroup,

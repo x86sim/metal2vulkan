@@ -768,6 +768,66 @@ pub(crate) fn check(
     }
 }
 
+/// Whether the device can blend over color 0 what a fragment function that reads it blends itself
+/// (`LoweringInputs::own_blend`), in a pipeline whose color attachments are `colors`, on a device
+/// that would order the function's reads only primitive by primitive.
+///
+/// The attachment is the pipeline's one, so that it may take a second output, and blends nothing
+/// yet. The answer is whether it holds normalized codes, which take fewer blends than floats
+/// (`canon::own_blend`); `None` where the device cannot.
+pub(crate) fn own_blend(
+    colors: &[Option<ColorAttachmentDescriptor>; 8],
+    (alpha_to_coverage, alpha_to_one): (bool, bool),
+    p: &DeviceProfile,
+) -> Option<bool> {
+    use crate::vk::Format as V;
+    use metal::PixelFormat as P;
+    let [Some(c), rest @ ..] = colors else {
+        return None;
+    };
+    let (format, normalized) = match c.pixel_format {
+        P::R16Float => (V::R16_SFLOAT, false),
+        P::RG16Float => (V::R16G16_SFLOAT, false),
+        P::RGBA16Float => (V::R16G16B16A16_SFLOAT, false),
+        P::R32Float => (V::R32_SFLOAT, false),
+        P::RG32Float => (V::R32G32_SFLOAT, false),
+        P::RGBA32Float => (V::R32G32B32A32_SFLOAT, false),
+        P::RGBA8Unorm => (V::R8G8B8A8_UNORM, true),
+        P::BGRA8Unorm => (V::B8G8R8A8_UNORM, true),
+        P::RGBA8UnormSRGB => (V::R8G8B8A8_SRGB, true),
+        P::BGRA8UnormSRGB => (V::B8G8R8A8_SRGB, true),
+        _ => return None,
+    };
+    let features = &p.fields().enabled.features;
+    let ordered = features.contains(&VkFeature::ShaderTileImageColorReadAccess)
+        || features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess);
+    let blends = !ordered
+        && !c.blending_enabled
+        && !alpha_to_coverage
+        && !alpha_to_one
+        && rest.iter().all(Option::is_none)
+        && p.fields().fragment.dual_src_blend
+        && p.supports_format(format, FormatUsage::ColorAttachmentBlend);
+    blends.then_some(normalized)
+}
+
+/// `colors` with the blend over color 0 of a function that leaves its own to the device: what the
+/// function returns first, and the attachment times what it returns second.
+pub(crate) fn blended(
+    colors: &[Option<ColorAttachmentDescriptor>; 8],
+) -> [Option<ColorAttachmentDescriptor>; 8] {
+    use metal::{BlendFactor as F, BlendOperation as O};
+    let mut out = *colors;
+    if let [Some(c), ..] = &mut out {
+        c.blending_enabled = true;
+        (c.source_rgb_blend_factor, c.source_alpha_blend_factor) = (F::One, F::One);
+        c.destination_rgb_blend_factor = F::Source1Color;
+        c.destination_alpha_blend_factor = F::Source1Alpha;
+        (c.rgb_blend_operation, c.alpha_blend_operation) = (O::Add, O::Add);
+    }
+    out
+}
+
 /// The color attachments the function and link go by where a render pipeline of `alphaToOneEnabled`
 /// whose color attachments are `colors` (covering by alpha where `alpha_to_coverage`) has the
 /// fragment function write color 0's alpha as one itself (`LoweringInputs::opaque_color`); `None`

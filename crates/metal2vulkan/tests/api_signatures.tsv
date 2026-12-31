@@ -2463,8 +2463,10 @@ field	metal2vulkan::pipeline::LoweringInputs.no_extended_slots	pub no_extended_s
 field	metal2vulkan::pipeline::LoweringInputs.object_payload	pub object_payload: Option<u32>
 field	metal2vulkan::pipeline::LoweringInputs.opaque_color	pub opaque_color: bool
 field	metal2vulkan::pipeline::LoweringInputs.open_cl_mode	pub open_cl_mode: bool
+field	metal2vulkan::pipeline::LoweringInputs.own_blend	pub own_blend: Option<bool>
 field	metal2vulkan::pipeline::LoweringInputs.padded_handles	pub padded_handles: bool
 field	metal2vulkan::pipeline::LoweringInputs.partial_threadgroups	pub partial_threadgroups: bool
+field	metal2vulkan::pipeline::LoweringInputs.pinned_simdgroups	pub pinned_simdgroups: bool
 field	metal2vulkan::pipeline::LoweringInputs.placed_samples	pub placed_samples: bool
 field	metal2vulkan::pipeline::LoweringInputs.primitive_id_varying	pub primitive_id_varying: bool
 field	metal2vulkan::pipeline::LoweringInputs.primitive_varyings	pub primitive_varyings: BTreeSet<VaryingKey>
@@ -9582,6 +9584,7 @@ variant	metal2vulkan-runtime::PrecisionNote::NativeMinMax	NativeMinMax
 variant	metal2vulkan-runtime::PrecisionNote::NativeMix	NativeMix
 variant	metal2vulkan-runtime::PrecisionNote::NativeNanEncoding	NativeNanEncoding
 variant	metal2vulkan-runtime::PrecisionNote::NativeTranscendentals	NativeTranscendentals
+variant	metal2vulkan-runtime::PrecisionNote::OwnBlendWindow	OwnBlendWindow
 variant	metal2vulkan-runtime::PrecisionNote::PixelSamplerScaling	PixelSamplerScaling
 variant	metal2vulkan-runtime::PrecisionNote::PlaneSampleConversion	PlaneSampleConversion
 variant	metal2vulkan-runtime::PrecisionNote::QuadsCountedBeforeDiscard	QuadsCountedBeforeDiscard
@@ -11013,6 +11016,7 @@ variant	metal2vulkan::pipeline::PrecisionNote::NativeMinMax	NativeMinMax
 variant	metal2vulkan::pipeline::PrecisionNote::NativeMix	NativeMix
 variant	metal2vulkan::pipeline::PrecisionNote::NativeNanEncoding	NativeNanEncoding
 variant	metal2vulkan::pipeline::PrecisionNote::NativeTranscendentals	NativeTranscendentals
+variant	metal2vulkan::pipeline::PrecisionNote::OwnBlendWindow	OwnBlendWindow
 variant	metal2vulkan::pipeline::PrecisionNote::PixelSamplerScaling	PixelSamplerScaling
 variant	metal2vulkan::pipeline::PrecisionNote::PlaneSampleConversion	PlaneSampleConversion
 variant	metal2vulkan::pipeline::PrecisionNote::QuadsCountedBeforeDiscard	QuadsCountedBeforeDiscard

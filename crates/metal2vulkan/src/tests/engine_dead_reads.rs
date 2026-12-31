@@ -36,7 +36,7 @@ use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 };
 use crate::pipeline::testing::{
-    check_stages, description, engine_fixture, fetched_colors, spirv_insts,
+    blends_for_the_function, check_stages, description, engine_fixture, fetched_colors, spirv_insts,
 };
 use crate::pipeline::PrecisionNote;
 use crate::vk;
@@ -123,7 +123,8 @@ fn fragment(p: &RenderPipeline) -> &[u32] {
 /// `dfr_output` on `runtime-floor` (no interlock). Live, `dfr_buffer` interlocks where the device
 /// has the pixel interlock and is refused on `moltenvk-m3` without either interlock; `dfr_color`
 /// and `dfr_output` fetch their color (`PushField::FetchedColor`) without an interlock on every
-/// device, the fragment stage noting `UnorderedFetchWithinDraw`.
+/// device, the fragment stage noting `UnorderedFetchWithinDraw`, or, where the device blends what
+/// the function adds to its one color, read none.
 #[test]
 fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock() {
     let (vs, fs) = (
@@ -178,13 +179,17 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
             // which is ordered between draws.
             (_, Ok(p)) if *entry != "dfr_buffer" => {
                 assert!(!interlocks(fragment(&p)), "{what}: interlocked");
+                check_stages(&p, dev, &what);
+                if *entry == "dfr_output" && blends_for_the_function(&p) {
+                    assert!(fetched_colors(&p).is_empty(), "{what}");
+                    continue;
+                }
                 assert_eq!(fetched_colors(&p), [0], "{what}");
                 let noted = (p.stages.iter()).any(|m| {
                     m.precision_notes
                         .contains(&PrecisionNote::UnorderedFetchWithinDraw)
                 });
                 assert!(noted, "{what}: not noted");
-                check_stages(&p, dev, &what);
             }
             (true, Ok(p)) => {
                 assert!(interlocks(fragment(&p)), "{what}: no interlock");

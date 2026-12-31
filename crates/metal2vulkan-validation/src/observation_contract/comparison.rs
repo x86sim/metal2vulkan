@@ -279,6 +279,9 @@ impl UlpTable {
 ///   `BGR10_XR` or `BGRA10_XR` channel rounds to the field at each draw, a code from Metal's value
 ///   where its source term lies in the code range and up to 384 codes outside it: a difference is
 ///   a mismatch for review.
+/// - `OwnBlendWindow`: [`Allowance::Recorded`]. A color laid over an 8-bit attachment from outside
+///   `[0, 1]`, or by a coverage outside it, is clamped before the blend and not after it: a
+///   difference is a mismatch for review.
 /// - `ExtendedRangeDocumentedPadding`: [`Allowance::Recorded`]. A blended `BGR10_XR` word's two
 ///   top bits, which no read sees, hold zeros, the padding Apple's documentation gives, where
 ///   Metal's measured store writes ones: a difference is a mismatch for review.
@@ -371,6 +374,7 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
         | N::RotatedBlendRounding
         | N::ExtendedRangeBlend
         | N::ExtendedRangeBlendWindow
+        | N::OwnBlendWindow
         | N::ExtendedRangeDocumentedPadding
         | N::ThreadPointerBits
         | N::ExtendedRangeFetch

@@ -56,6 +56,16 @@ pub(crate) mod on_device {
         d
     }
 
+    /// `d` with its colour 0 blended by one and zero, added, which stores what the function returns
+    /// and leaves the device no room to make the function's own blend (`LoweringInputs::own_blend`):
+    /// the function reads the colour under it.
+    fn reading(mut d: RenderPipelineDescriptor) -> RenderPipelineDescriptor {
+        if let Some(color) = &mut d.color_attachments[0] {
+            color.blending_enabled = true;
+        }
+        d
+    }
+
     /// What a pass of draws changed: barriers, draws through the loop, copies into shadows and
     /// their bytes, barriers inside the rendering, and renderings ended and begun again.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3045,7 +3055,11 @@ done:
     /// texture of its own image.
     #[test]
     fn every_device_fetches_a_surface_plane_through_the_loop_or_its_shadow() {
-        let d = fetching("fragment_fetch", "fetch_ordered", PixelFormat::RGBA16Float);
+        let d = reading(fetching(
+            "fragment_fetch",
+            "fetch_ordered",
+            PixelFormat::RGBA16Float,
+        ));
         each_device(|name, _, device| {
             let first = IndexClass::Texture.range().start;
             let _grant = (device.grant_indices(IndexClass::Texture, first, 1))
@@ -3188,7 +3202,11 @@ done:
     #[test]
     fn every_device_fetches_a_modifier_plane_through_the_loop_or_its_shadow() {
         use crate::tests::surface_modifiers::on_device::{asked, listed, offers};
-        let d = fetching("fragment_fetch", "fetch_ordered", PixelFormat::RGBA16Float);
+        let d = reading(fetching(
+            "fragment_fetch",
+            "fetch_ordered",
+            PixelFormat::RGBA16Float,
+        ));
         each_device(|name, _, device| {
             if !offers(&device) {
                 skipped(name, "no dma-buf of a modifier");

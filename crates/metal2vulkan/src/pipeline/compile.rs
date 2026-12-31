@@ -161,6 +161,8 @@ pub struct FragmentPass<'a> {
     pub(crate) sample_mask: Option<[u32; 4]>,
     /// The pipeline's private alpha test (`LoweringInputs::alpha_test`).
     pub(crate) alpha_test: Option<crate::metal::CompareFunction>,
+    /// The pipeline sets a private logic operation, which its attachments' blends give way to.
+    pub(crate) logic_operation: bool,
     /// The pipeline's private `fragmentDepthCompareClampMask`
     /// (`LoweringInputs::depth_compare_clamp_mask`).
     pub(crate) depth_compare_clamp_mask: u32,
@@ -188,6 +190,7 @@ impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
             alpha_test: crate::pipeline::private_state::alpha_test(&d.private)
                 .ok()
                 .flatten(),
+            logic_operation: d.private.logic_operation_enabled,
             depth_compare_clamp_mask: d.private.fragment_depth_compare_clamp_mask,
             push_base: 0,
             mesh_records: false,
@@ -207,6 +210,7 @@ impl<'a> From<&'a MeshPipelineDescriptor> for FragmentPass<'a> {
             texture_write_rounding_mode: d.texture_write_rounding_mode,
             sample_mask: None,
             alpha_test: None,
+            logic_operation: false,
             depth_compare_clamp_mask: 0,
             push_base: crate::lower::push::MESH_END,
             mesh_records: d.support_indirect_command_buffers,
@@ -2813,8 +2817,19 @@ fn lower_inputs_with(
                     p,
                 )
             };
+            let own_blend = blends_itself(spec, d, p, m)?;
+            let blended =
+                own_blend.map(|_| crate::pipeline::color_writes::blended(d.color_attachments));
+            let d = FragmentPass {
+                color_attachments: blended.as_ref().unwrap_or(d.color_attachments),
+                ..d
+            };
             let stored = colors_written(spec).filter(|a| !nowhere(a));
             let mut out = fragment_inputs(d, variant, stored, p);
+            out.own_blend = own_blend;
+            if own_blend.is_some() {
+                out.input_attachments.remove(&0);
+            }
             let color = |a: u32| d.color_attachments.get(a as usize).copied().flatten();
             // The colors of a signed-integer pixel format, written or read: an integer read
             // fetches the attachment's own view through an `int` image (`lower::fragment::color`'s
@@ -2883,6 +2898,41 @@ fn lower_inputs_with(
             Ok(key::canonical_inputs(&out))
         }
     }
+}
+
+/// What `LoweringInputs::own_blend` is for the fragment function `spec` of pass `d`: `Some` where it
+/// blends over color 0 itself and the device can in its place.
+///
+/// Not where something else reads what the function returns there or takes the blend's place: the
+/// private alpha test, whose alpha is the sum's; a logic operation; or a stencil output, which
+/// takes a color location of its own on a device without stencil export.
+fn blends_itself(
+    spec: &air::Entry,
+    d: FragmentPass<'_>,
+    p: &DeviceProfile,
+    m: &mut Meter,
+) -> Result<Option<bool>, Error> {
+    let modes = (d.alpha_to_coverage, d.alpha_to_one);
+    let stencil = |o: &air::abi::OutputBinding| matches!(o.role, OutputRole::Stencil);
+    if colors_fetched(spec).next().is_none()
+        || d.alpha_test.is_some()
+        || d.logic_operation
+        || !p.fields().fragment.stencil_export && spec.ep.outputs.iter().any(stencil)
+    {
+        return Ok(None);
+    }
+    let device = crate::pipeline::color_writes::own_blend(d.color_attachments, modes, p);
+    match device {
+        Some(n) if air::canon::own_blend::splits(spec, 0, n, m)? => Ok(device),
+        _ => Ok(None),
+    }
+}
+
+/// `ordered` as a function compiles under `LoweringInputs::own_blend`.
+fn blended_entry(ordered: &Specialized, m: &mut Meter) -> Result<Arc<Specialized>, Error> {
+    let mut own = ordered.clone();
+    own.spec = air::canon::own_blend::split(own.spec, 0, m)?;
+    Ok(Arc::new(own))
 }
 
 /// What planning produced: the key, the ordered entry with what its code read before
@@ -3199,14 +3249,19 @@ impl Analyzed {
 
 /// [`plan_one`]'s reads before it selects ([`Analyzed`]).
 fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Analyzed, Error> {
-    let ordered = ordered_entry(r, m)?;
-    let spec = &ordered.spec;
-    color_inputs_attached(spec, r.inputs)?;
+    let mut ordered = ordered_entry(r, m)?;
+    color_inputs_attached(&ordered.spec, r.inputs)?;
     let cache = match r.shared {
         Shared::Entry(entries, ask) => Some((entries, ask)),
         _ => None,
     };
-    let inputs = lower_inputs_with(spec, r.inputs, p, cache, m)?;
+    let inputs = lower_inputs_with(&ordered.spec, r.inputs, p, cache, m)?;
+    // What the creation keeps is the function's as it stands.
+    let cache = cache.filter(|_| inputs.own_blend.is_none());
+    if inputs.own_blend.is_some() {
+        ordered = blended_entry(&ordered, m)?;
+    }
+    let spec = &ordered.spec;
     let uniform = match cache {
         Some((entries, ask)) => entries.uniform_varyings(ask, spec, &inputs, m)?,
         None => uniform_varyings(spec, &inputs, m)?,
