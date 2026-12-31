@@ -122,7 +122,11 @@ impl BlitCommandEncoder {
     ) -> Result<(), Error> {
         let core = Arc::clone(&self.core);
         let building = self.building();
-        let touched = sides((texture, Reached::Texture(texture.object())), buffer, false);
+        let touched = sides(
+            (texture, Reached::Texture(texture.object())),
+            (buffer, None),
+            false,
+        );
         let command = building.touch(&touched)?;
         let placed = building.write_ring_placed(block)?;
         let push = placed.address.to_le_bytes();

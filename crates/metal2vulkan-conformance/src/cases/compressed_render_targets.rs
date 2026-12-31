@@ -11,10 +11,9 @@
 //! RenderTarget`, and for `Unknown` usage, which Metal answers as every usage, `RenderTarget` among
 //! them. Each round records the usage the texture answers, a kernel's `read()` of every texel
 //! (`format_scout`'s `scout_read_f`), and a nearest `sample()` at every texel's centre
-//! (`fpv_swizzled_reads`' `fpv_swz_sample`). A venue whose device holds no ASTC block makes no
-//! texture of it, and the case reads as that venue lacking it. Metal's answer (Apple M3 Max,
-//! macOS 27.0.1, record job 99681): every texture is made, the usages answer 0x1, 0x5 and
-//! 0x17, and the three rounds read and sample the same bytes, the control's.
+//! (`fpv_swizzled_reads`' `fpv_swz_sample`). Metal's answer (Apple M3 Max, macOS 27.0.1, record job
+//! 99681): every texture is made, the usages answer 0x1, 0x5 and 0x17, and the three rounds read and
+//! sample the same bytes, the control's.
 //!
 //! # What no case here compares: the texture as a colour attachment
 //!
@@ -31,6 +30,7 @@
 //!
 //! Six dispatches of at most 256 threads over a 16 x 16 texture, with no loop.
 
+use super::astc_textures::LINEAR_BOUND;
 use crate::allowance::{Allowance, Justification, Loosening};
 use crate::case::{
     call, made, Abort, Bindings, Case, Failure, Input, MetalSource, SamplerSpec, Side,
@@ -79,6 +79,7 @@ const ROUNDS: [(&str, TextureUsage); 3] = [
     ),
     ("unknown", TextureUsage::UNKNOWN),
 ];
+
 /// Every case of the family.
 pub fn all() -> Vec<Box<dyn Case>> {
     vec![Box::new(RenderTargetTexels)]
@@ -193,9 +194,9 @@ impl Case for RenderTargetTexels {
     }
 
     fn allowances(&self) -> Vec<Allowance> {
-        // The device's own decode of the blocks (`compressed-texel-decode`, the texture's static
-        // note) moves a linear ASTC channel by up to the catalogue's 1/510: each round's reads and
-        // samples are loosened by that and no further. A sample through the sampling fixture's
+        // The decode of the blocks (`compressed-texel-decode`, the texture's static note) moves a
+        // linear ASTC channel by up to the catalogue's 1/510: each round's reads and samples are
+        // loosened by that and no further. A sample through the sampling fixture's
         // runtime sampler slot announces `pixel-sampler-scaling` (`crate::replay` holds why).
         let mut all = vec![
             crate::replay::notice_allowance(Degradation::CompressedTexelDecode.code()),
@@ -205,7 +206,7 @@ impl Case for RenderTargetTexels {
             for read in ["read", "sample"] {
                 all.push(Allowance::new(
                     format!("case/{round}/{read}"),
-                    Loosening::Absolute(super::astc_textures::DECODE_BOUND),
+                    Loosening::Absolute(LINEAR_BOUND),
                     Justification::notice(Degradation::CompressedTexelDecode),
                 ));
             }

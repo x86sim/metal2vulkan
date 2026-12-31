@@ -1219,12 +1219,15 @@ impl BlitCommandEncoder {
         if !apart || !run.takes(*sides) {
             return false;
         }
-        building.keep(source);
-        building.keep(destination);
+        let src_offset = chunks.from - source.device_range().1;
+        let dst_offset = chunks.to - destination.device_range().1;
+        building.keep_ranged(source);
+        building.read_buffer_span(source, src_offset, chunks.size);
+        building.keep_ranged(destination);
         if destination.is_shared() {
             building.wrote_host();
         }
-        building.wrote_buffer(destination);
+        building.wrote_buffer_span(destination, dst_offset, chunks.size);
         for region in chunks.regions() {
             // SAFETY: the run's command buffer records outside any render pass and keeps both
             // buffers until it retires; the rest is the caller's.
@@ -1260,9 +1263,16 @@ impl BlitCommandEncoder {
         chunks: BufferChunks,
     ) -> Result<(), Error> {
         let (core, building) = self.parts();
-        let into = (Touched::Buffer(destination), Access::Write);
+        let dst_span = (chunks.to - destination.device_range().1, chunks.size);
+        let into = (Touched::Buffer(destination, Some(dst_span)), Access::Write);
         let command = building.listing(sides, |building| match source {
-            Some(source) => building.touch(&[(Touched::Buffer(source), Access::Read), into]),
+            Some(source) => {
+                let src_span = (chunks.from - source.device_range().1, chunks.size);
+                building.touch(&[
+                    (Touched::Buffer(source, Some(src_span)), Access::Read),
+                    into,
+                ])
+            }
             None => building.touch(&[into]),
         })?;
         let device = &core.device;
@@ -1495,7 +1505,8 @@ impl BlitCommandEncoder {
             true => texture.copied_into(&copy.placed, copy.unit.aspect),
             false => Reached::Texture(texture.object()),
         };
-        let command = building.touch(&sides((texture, reached), buffer, into_image))?;
+        let span = Some((copy.buffer_offset, copy.buffer_span));
+        let command = building.touch(&sides((texture, reached), (buffer, span), into_image))?;
         let (layout, access) = match into_image {
             true => (
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1628,11 +1639,12 @@ impl BlitCommandEncoder {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
         let (vk_buffer, base) = buffer.device_range();
+        let (span_offset, span_len) = (range.start, range.end.saturating_sub(range.start));
         let (offset, end) = fill_range(base, buffer.length(), range)?;
         let source = crate::fill::zeros_for(&self.core, offset, end)?;
-        // Keeping the buffer, marking its writes (for the textures over its bytes in images of
-        // their own too) and recording its coherence range apply to the entire buffer. Recheck
-        // for textures made over its device copy since the previous call.
+        // Keeping the buffer and marking its writes (for the textures over its bytes in images of
+        // their own too) already ran on the first fill of the run; record this fill's coherence
+        // span and recheck for textures made over its device copy since the previous call.
         if let Some(Run::Fills(run)) = &mut self.run {
             if run.id == buffer.id() && offset >= run.end && buffer.managed_overs().is_none() {
                 if offset != run.end
@@ -1646,11 +1658,17 @@ impl BlitCommandEncoder {
                     run.source = source;
                 }
                 run.end = end;
+                // The run stays open, which `parts` would close.
+                let building = self.building.as_deref_mut().expect("an open encoder");
+                building.wrote_more(buffer, span_offset, span_len);
                 return Ok(());
             }
         }
         let (_, building) = self.parts();
-        let command = building.touch(&[(Touched::Buffer(buffer), Access::Write)])?;
+        let command = building.touch(&[(
+            Touched::Buffer(buffer, Some((span_offset, span_len))),
+            Access::Write,
+        )])?;
         building.order(command, &[], Metric::BlitBarriers);
         // Until the run of fills closes.
         building.wrote_memory();
@@ -2345,7 +2363,9 @@ fn blocks_of(
 /// A resource a copy command touches ([`Building::touch`]).
 #[derive(Clone, Copy)]
 enum Touched<'a> {
-    Buffer(&'a Buffer),
+    /// A buffer, and the `(offset, len)` byte span in it that the command reaches, or `None` for
+    /// the whole buffer.
+    Buffer(&'a Buffer, Option<(u64, u64)>),
     /// A texture, and how the copy reaches it, as the copies over buffers read it.
     Texture(&'a Texture, Reached<'a>),
 }
@@ -2353,7 +2373,7 @@ enum Touched<'a> {
 impl<'a> Touched<'a> {
     fn through(self) -> Through<'a> {
         match self {
-            Touched::Buffer(buffer) => Through::Buffer(buffer.object()),
+            Touched::Buffer(buffer, _) => Through::Buffer(buffer.object()),
             Touched::Texture(texture, Reached::Whole(_)) => Through::Whole(texture.object()),
             Touched::Texture(texture, _) => Through::Texture(texture.object()),
         }
@@ -2361,24 +2381,25 @@ impl<'a> Touched<'a> {
 
     fn placement(self) -> Option<&'a Arc<Placement>> {
         match self {
-            Touched::Buffer(buffer) => buffer.object().placement(),
+            Touched::Buffer(buffer, _) => buffer.object().placement(),
             Touched::Texture(texture, _) => texture.object().placement(),
         }
     }
 
     fn reached(self) -> Reached<'a> {
         match self {
-            Touched::Buffer(buffer) => Reached::Buffer(buffer.span()),
+            Touched::Buffer(buffer, _) => Reached::Buffer(buffer.span()),
             Touched::Texture(_, reached) => reached,
         }
     }
 }
 
-/// What a copy between `texture`, reached as named beside it, and `buffer` touches: the one it goes
-/// into (`into_image`: the texture) written, the other read.
+/// What a copy between `texture`, reached as named beside it, and `buffer` (with its optional
+/// `(offset, len)` byte span) touches: the one it goes into (`into_image`: the texture) written,
+/// the other read.
 fn sides<'a>(
     (texture, reached): (&'a Texture, Reached<'a>),
-    buffer: &'a Buffer,
+    (buffer, span): (&'a Buffer, Option<(u64, u64)>),
     into_image: bool,
 ) -> [(Touched<'a>, Access); 2] {
     let (into, out) = match into_image {
@@ -2387,7 +2408,7 @@ fn sides<'a>(
     };
     [
         (Touched::Texture(texture, reached), into),
-        (Touched::Buffer(buffer), out),
+        (Touched::Buffer(buffer, span), out),
     ]
 }
 
@@ -2411,9 +2432,15 @@ impl Building {
                 (touched.iter()).map(|&(resource, access)| (resource.placement(), access))
             })?;
         }
-        for &(resource, _) in touched {
+        for &(resource, access) in touched {
             match resource {
-                Touched::Buffer(buffer) => self.keep(buffer),
+                Touched::Buffer(buffer, Some((offset, len))) => {
+                    self.keep_ranged(buffer);
+                    if !access.writes() {
+                        self.read_buffer_span(buffer, offset, len);
+                    }
+                }
+                Touched::Buffer(buffer, None) => self.keep(buffer),
                 Touched::Texture(texture, reached) => {
                     if matches!(reached, Reached::Whole(_)) {
                         self.cleared_managed(texture);
@@ -2427,18 +2454,28 @@ impl Building {
         // buffer, or into a texture in place over it, owes them their copies in, and one into such
         // a texture in an image of its own its copy back (`crate::over::ManagedOvers`).
         let through = (touched.iter()).map(|&(resource, access)| (resource.through(), access));
-        let sides = self.managed_before(through.clone());
+        let sides = self.managed_before(through);
         self.managed_sides(sides)?;
         let overs = || (touched.iter()).map(|&(resource, access)| (resource.reached(), access));
         self.overs_before(overs(), false)?;
         let command = self.paying_command()?;
         self.overs_after(overs(), false);
-        self.wrote_through(through);
+        for &(resource, access) in touched {
+            if access.writes() {
+                match resource {
+                    Touched::Buffer(buffer, Some((offset, len))) => {
+                        self.wrote_buffer_span(buffer, offset, len);
+                    }
+                    Touched::Buffer(buffer, None) => self.wrote_buffer(buffer),
+                    Touched::Texture(texture, _) => self.wrote_texture(texture),
+                }
+            }
+        }
         // The host reads a texture over a Shared buffer's bytes in the buffer.
         if (touched.iter()).any(|&(resource, access)| {
             access.writes()
                 && match resource {
-                    Touched::Buffer(buffer) => buffer.is_shared(),
+                    Touched::Buffer(buffer, _) => buffer.is_shared(),
                     Touched::Texture(texture, _) => texture.host_reads(),
                 }
         }) {
@@ -3076,6 +3113,9 @@ pub(crate) struct Lies {
 pub(crate) struct BufferCopy {
     pub(crate) placed: Placed,
     pub(crate) unit: CopyUnit,
+    /// The first image's first byte in the buffer, and the byte span reached from there.
+    pub(crate) buffer_offset: u64,
+    pub(crate) buffer_span: u64,
     /// The first image's first byte in the block.
     pub(crate) offset: u64,
     /// A row's stride in texels; 0 for a region one row high.
@@ -3487,6 +3527,8 @@ pub(crate) fn buffer_copy(
     Ok(Some(BufferCopy {
         placed,
         unit,
+        buffer_offset: offset,
+        buffer_span: span,
         offset: start,
         row_length,
         close: close.then_some(bytes_per_row),

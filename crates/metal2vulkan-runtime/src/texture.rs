@@ -2071,8 +2071,9 @@ enum Under {
 /// texel of every subresource.
 #[derive(Clone, Copy)]
 pub(crate) enum Zero {
-    /// A colour clear (`vkCmdClearColorImage`) of every level and layer, to zero.
-    Color,
+    /// A colour clear (`vkCmdClearColorImage`) of every level and layer: to zero, or, of the image
+    /// of an ASTC texture's decode, to what blocks of zeros decode to ([`astc::Blocks::unwritten`]).
+    Color(vk::ClearColorValue),
     /// A depth-stencil clear (`vkCmdClearDepthStencilImage`) of every aspect, level and layer,
     /// to depth 0 and stencil 0.
     DepthStencil,
@@ -2116,7 +2117,7 @@ impl Zero {
         }
         match plan.unit {
             Some(unit) if unit.block != [1, 1] => copy([Some(unit), None]),
-            _ => Zero::Color,
+            _ => Zero::Color(vk::ClearColorValue::default()),
         }
     }
 
@@ -2281,13 +2282,9 @@ impl Zeroing {
         // usage, which its format query checked.
         unsafe {
             match self.zero {
-                Zero::Color => device.cmd_clear_color_image(
-                    command,
-                    self.image,
-                    layout,
-                    &vk::ClearColorValue::default(),
-                    &range,
-                ),
+                Zero::Color(value) => {
+                    device.cmd_clear_color_image(command, self.image, layout, &value, &range)
+                }
                 Zero::DepthStencil => device.cmd_clear_depth_stencil_image(
                     command,
                     self.image,
@@ -4152,7 +4149,10 @@ impl Device {
         core.counters.rise(Gauge::Textures);
         // A clear zeroes it in its move home; transient `Memoryless` attachments take no
         // `TRANSFER_DST` usage and owe no home clear.
-        let zero = (placed && !is_transient).then(|| Zero::of(&plan, d.mipmap_level_count, &shape));
+        let zero = (placed && !is_transient).then(|| match &blocks {
+            Some(blocks) => Zero::Color(blocks.unwritten()),
+            None => Zero::of(&plan, d.mipmap_level_count, &shape),
+        });
         // An image in place over a buffer is the buffer's linear image, which keeps its home,
         // general, as any other keeps its own, shader-read-only or general: a pass moves it from
         // there to the feedback layout and back where it took the feedback usage
@@ -5961,6 +5961,24 @@ fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
         _ => usage,
     };
     Ok((shape, taken))
+}
+
+/// The texture whose image holds the stencil outputs of a pass's draws (`crate::stencil_values`):
+/// an array of `layers` slices, of `samples` samples.
+pub(crate) fn stencil_values(
+    [width, height]: [u32; 2],
+    [layers, samples]: [u32; 2],
+) -> TextureDescriptor {
+    let ty = match samples {
+        1 => TextureType::Type2DArray,
+        _ => TextureType::Type2DMultisampleArray,
+    };
+    let mut d = TextureDescriptor::new(ty, PixelFormat::R8Unorm, width, height);
+    d.array_length = layers;
+    d.sample_count = samples;
+    d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+    d.storage_mode = StorageMode::Private;
+    d
 }
 
 /// The image passes resolve a level of `texture`, a depth or stencil one whose image takes no
@@ -10328,26 +10346,18 @@ impl Texture {
 
     /// The image a pass takes its draws' stencil outputs in (`crate::stencil_values`), made on
     /// `device` at the first such draw into this texture, its stencil attachment, and kept with it:
-    /// an array of `layers` slices of `RG8Unorm` texels, `width` by `height`, of `samples` samples.
-    /// A pass over another level or of other layers makes it anew, and the command buffers that
-    /// used the one before keep that.
+    /// that of [`stencil_values`] for `extent` and `layers`, its slices and samples. A pass over
+    /// another level or of other layers makes it anew, and the command buffers that used the one
+    /// before keep that.
     ///
     /// Err: what [`Device::new_texture_for_views`] answers of the image.
     pub(crate) fn stencil_values(
         &self,
         device: &Device,
-        [width, height]: [u32; 2],
-        [layers, samples]: [u32; 2],
+        extent: [u32; 2],
+        layers: [u32; 2],
     ) -> Result<Texture, Error> {
-        let ty = match samples {
-            1 => TextureType::Type2DArray,
-            _ => TextureType::Type2DMultisampleArray,
-        };
-        let mut d = TextureDescriptor::new(ty, PixelFormat::RG8Unorm, width, height);
-        d.array_length = layers;
-        d.sample_count = samples;
-        d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
-        d.storage_mode = StorageMode::Private;
+        let d = stencil_values(extent, layers);
         let mut held = lock(&self.inner.stencil_values);
         let of = |d: &TextureDescriptor| (d.width, d.height, d.array_length, d.sample_count);
         if let Some(held) = (held.as_ref()).filter(|held| of(&held.descriptor) == of(&d)) {

@@ -26,9 +26,21 @@
 //! - `draws, ONE and ZERO`: the triangle blends by those factors, which stores the same.
 //!
 //! It prints how many of 200 steps left a wrong texel in either target, and exits 1 where any did.
-//! Read at Mesa 26.3.2 (RADV): on a Radeon 780M `clears` loses texels in every step at 8, 16 and
-//! 42x30 a side, in the second target, and `draws` in every step, in the first; the others none. On
-//! a Radeon RX 550, and on lavapipe, none does.
+//! Read at Mesa 26.3.2 (RADV) on a Radeon 780M, 100 steps each: `clears` loses texels of the second
+//! target in every step at 8 and 16 texels a side and in 99 at 42x30, `draws` of the first target
+//! in every step at each size; the others none. On lavapipe none does. In a C program of the same
+//! draws the barrier left 2 of 32,000 steps wrong at 8 texels a side.
+//!
+//! The driver shades a draw whose fragment shader takes nothing that varies between fragments, as
+//! the clear and the triangle here, 2x2 pixels at a time. With that turned off
+//! (`RADV_DEBUG=novrsflatshading`) the C program lost none in either form, nor the triangle where
+//! its fragment shader declares the coverage mask as an input it does not read, for which the
+//! driver leaves the rate alone.
+//!
+//! The diagonal the rectangle's two triangles share matters in this program. The texels lost lie by
+//! it, and it runs from the target's top left to its bottom right, as the viewport puts clip
+//! space's up at the top; from the bottom left to the top right nothing is lost here. That is no
+//! rule: another program lost texels with that other diagonal.
 
 #[cfg(target_os = "linux")]
 mod shaders;
@@ -270,9 +282,11 @@ mod repro {
             let input = vk::PipelineVertexInputStateCreateInfo::default();
             let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
                 .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            // Clip space's up at the top, for the rectangle's diagonal (the head says why).
             let viewports = [vk::Viewport {
+                y: height as f32,
                 width: width as f32,
-                height: height as f32,
+                height: -(height as f32),
                 max_depth: 1.0,
                 ..Default::default()
             }];

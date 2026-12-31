@@ -1643,22 +1643,20 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   its channels rotated. A raster order group on a color input, or on a color output of an
   attachment the function reads, orders that read alone and takes no interlock; a group on
   anything else needs the pixel interlock (`Unsupported{RasterOrderGroups}`). A `[[stencil]]` output uses
-  `VK_EXT_shader_stencil_export`; on a device without it the function discards a fragment whose
-  output lacks the bit its push field names (`PushField::StencilBit`, every fragment kept at 8 or
-  more) and states `RuntimeFact::StencilBitDraws`: the runtime draws each draw once and then once
-  for each bit its depth-stencil state can replace (`metal2vulkan-degrade-stencil-output-overlap`).
-  There a function that also writes a color or memory, and one whose returns cannot discard (an
-  interlocked body, a loop over its covered samples), writes the value to a color location that is
-  none of Metal's instead (`LoweringInputs::stencil_color`: the first past the pipeline's
-  attachments, 1 at the least, or the first gap between them past 0), where the pipeline has an
-  `R8G8_UNORM` attachment that blends by the value's alpha, and states
-  `RuntimeFact::StencilValues`: the runtime draws once with an image of its own there, says for each
-  face which of the output's bits its fragments write or whether they leave the sample
-  (`PushField::StencilFaces`), and stores what the image holds into the stencil behind the draw.
+  `VK_EXT_shader_stencil_export`; on a device without it the function writes the value to a color
+  location that is none of Metal's (`LoweringInputs::stencil_color`: the first past the pipeline's
+  attachments, 1 at the least, or the first gap between them past 0; or, for a function that writes
+  no color beside eight attachments, the place of the last it does not read, which its draws leave
+  as it is), where the pipeline has an `R8_UNORM` attachment that blends by the value's alpha, and
+  states `RuntimeFact::StencilValues`: the runtime draws with an image of its own there, says for
+  each face which of the output's bits its fragments write or whether they leave the sample
+  (`PushField::StencilFaces`), and stores what the image holds into the stencil behind the draw. A
+  function that writes no color and no memory may run again for a state that leaves a sample more
+  than one value (`metal2vulkan-degrade-stencil-output-overlap`).
   Refused (`Unsupported{StencilExport}` naming the extension): a pipeline made for indirect command
-  buffers; by bits, a mesh pipeline; and of a value at a color location, a pipeline with eight color
-  attachments, one that blends two sources, one under a logic operation and, without
-  `independentBlend`, one with a blend or a write mask.
+  buffers; and, of a function that writes a color, one with eight color attachments, one that blends
+  two sources, one under a logic operation and, without `independentBlend`, one with a blend or a
+  write mask.
 - `[[barycentric_coord]]` reads `BaryCoordKHR` or `BaryCoordNoPerspKHR`, whose vertex order is
   Vulkan's first-vertex order and Metal's for every primitive type. A `float3` read takes the
   first two weights and computes the third as `1 - (x + y)` in `float`, as Metal does, not the
@@ -1978,8 +1976,8 @@ for dependency in &pipeline.dependencies {
   takes two pipelines. Other bound values (a slot's presence, a sampler's word) are
   specialization constants. A buffer slot's storage view reads at its residual, its range from
   the buffer's start, so the bytes before a bind offset stay reachable.
-- `interface.reaches_command_buffers` and `interface.texture_writing_stages` say, provably, which
-  pipelines may touch an indirect command buffer and which stages may write a texture.
+- `interface.reaches_command_buffers` says, provably, which pipelines may touch an indirect command
+  buffer.
 - `interface.writes_memory` says, provably, whether a pipeline's functions write memory another
   invocation or a later command can read: a store to a buffer or through a device address, a
   texture write, or an atomic update. A compute pipeline without it has no effect a program can
@@ -1993,13 +1991,20 @@ for dependency in &pipeline.dependencies {
   declared with `useResource` or `useHeap`. With each slot's `access`, they are what a compute
   encoder needs to place a barrier only on a hazard. A post-tessellation vertex function's fetch
   of a control point reads its stage-in buffers, which are bound slots: it counts toward none of
-  these facts, nor the two below.
+  these facts, nor the three below.
 - `interface.unbound_storage_textures` says, provably, whether a pipeline's functions may reach
   a texture through its storage image through anything but their bound slots: a texture write or
   atomic, or a read the operation does not declare `access::sample` or `access::read`, through a
   texture they load from memory or make from an integer (an argument buffer's texture,
   a resource ID), or an intersection or a call the function cannot see into. A runtime that
   gives some textures no storage image needs it to find such an access to one.
+- `interface.writes_unbound_textures` says, provably, whether one of those accesses writes a
+  texture: a texture write, an atomic other than a load, or an intersection or a call the function cannot see into. A
+  read through a texture declared `access::read_write` is none, whatever else the function writes,
+  and an interface that does not state the fact (one deserialized without it) writes them.
+  `useResource` declares what a function may reach, so a runtime that keeps some textures' texels
+  apart from the bytes they lie over needs it to know that a dispatch left a texture declared
+  written as it was.
 - `interface.reaches_unbound_handles` says, provably, whether a pipeline's functions may reach a
   resource through anything but their bound slots for any use, not only a read or a write: an
   operation of any kind that takes a resource's handle (a texture, a sampler, an acceleration
@@ -2484,7 +2489,9 @@ category, and says what makes an operation carry the note and what may differ. E
   named is unmeasured. Validation derives no tolerance from them; the conformance suite's BC1 to
   BC5 decode cases hold each texel to its family's largest bound on any driver (an sRGB form's to
   the sRGB decode's largest step over 4/255), and its ASTC cases each linear (`_LDR`) texel to
-  1/2048, plus both values' rounding to `float`, justified by the note alone.
+  1/510, plus both values' rounding to `float`, each sRGB colour to Metal's own code, and an sRGB
+  form's alpha to 255/65535, justified by the note alone: Metal keeps the top eight of the sixteen
+  bits a channel decodes to, and a device may keep them all (an Iris Xe does).
   Cost: a read, sample or gather of its texels answers the device's decode of its blocks (an sRGB
   form's code through the device's sRGB decode), where Metal interpolates with 6-bit weights: a BC1
   to BC3 channel up to 4/255 off Metal's on NVIDIA (615.71.09, the RTX 3090 and RTX 5080 Laptop
@@ -2929,23 +2936,19 @@ category, and says what makes an operation carry the note and what may differ. E
 - `metal2vulkan-degrade-stencil-output-overlap` (precision).
   `PrecisionNote::StencilOutputOverlap`: A fragment function that writes `[[stencil]]` and neither a
   color nor memory, on a device without `VK_EXT_shader_stencil_export`, recorded on its fragment
-  stage on every such device (`RuntimeFact::StencilBitDraws`). `metal2vulkan-runtime` draws each
-  draw of its pipeline once with a stencil reference of 0, which clears the stencil bits its
-  depth-stencil state can replace and runs its other stencil operations, then once for each of those
-  bits (the low 8 of the write masks of the faces that replace), keeping the fragments whose output
-  holds that bit, under the reference 255, that bit's write mask, `Replace` kept and every other
-  operation `Keep`, and no depth write; and, where the draw writes depth under a depth compare other
-  than always or never, once more for the depth, with stencil write masks of 0, the first draw then
-  writing none. Cost: fragments of one draw that overlap leave the OR of their values. Where two
-  fragments of one draw reach one sample under `Replace`, the sample stores the bitwise OR of their
-  outputs' low 8 bits within the write mask, where Metal stores the later fragment's value. Measured
-  on an RTX 3090 (NVIDIA 620.70.06) under the validation layer: two triangles of one draw whose
-  outputs are `0x35` and then `0x4a` store `0x7f` on the 32 texels both reach, where Metal stores
-  the later fragment's `0x4a`, and `0x35` on the 32 that one reaches. Under a depth test that
-  writes, each fragment's stencil operation is also chosen against the depth from before the draw,
-  where Metal tests a later fragment against the depth an earlier one wrote. A draw whose fragments
-  reach each sample at most once (a quad of two triangles, one fullscreen triangle) stores Metal's
-  values.
+  stage on every such device. `metal2vulkan-runtime` takes the outputs of a draw of its pipeline in
+  an image of its own, which holds one value a sample, that of the last fragment that passed and
+  whose face replaces, and stores them behind the draw (`RuntimeFact::StencilValues`). Under a
+  depth-stencil state that leaves a sample more than one value it draws again for the others, each
+  time into an image of their own, under the depth from before the draw. Cost: under three kinds
+  of state, where fragments of one draw meet at a sample, the stencil may hold the bits of two of
+  them, or lack a change between them, where Metal's is the later one's: `Replace` as the stencil or
+  the depth test fails; any change of the bits a `Replace` writes but `Replace` and `Zero` as a
+  fragment passes; and faces that replace other bits, or one that zeroes some of those the other
+  replaces, under a depth test that writes. Under every other state, and where a draw's fragments
+  reach each sample at most once (a quad of two triangles, one fullscreen triangle), the stencil is
+  Metal's: a model of 8,100 states over every three fragments of two faces and three depths holds
+  it (`tests::stencil_values`).
 - `metal2vulkan-degrade-rounded-sample-depth-copy` (precision).
   `PrecisionNote::RoundedSampleDepthCopy`: A copy of bytes into the 16-bit depth
   (`Depth16Unorm`) of a multisample texture by a blit's copy from a buffer, on every device. On
@@ -4377,6 +4380,14 @@ named states the rule in full.
   `alphaToCoverageEnabled` nor the shading language's text says which it should be. Held by the
   conformance case `tests-of-samples-left-out`.
 
+- **A fragment function's `threadgroup_barrier` waits for the fragments of the caller's SIMD-group
+  alone.** A counter in device memory read behind the barrier may not hold the adds of fragments
+  outside the caller's SIMD-group. The Metal Shading Language specification has every thread of a
+  threadgroup that executes a fragment function reach the barrier before one goes on (table 6.12), and
+  names nowhere which fragments a threadgroup holds. Vulkan has no wait between fragments of different
+  subgroups. The memory it names is ordered among all fragments. On a device whose
+  `subgroupSupportedStages` does not list the fragment stage there is no wait at all, and the function
+  is refused (`SubgroupOperations`), as one with a `simdgroup_barrier` is.
 - **A fragment that fails its stencil test changes no color attachment.** Apple's page for
   `MTLStencilDescriptor.stencilFailureOperation` says it: "When the stencil test fails for a pixel,
   its incoming color, depth, or stencil values are discarded." An Apple M3 Max does otherwise in one

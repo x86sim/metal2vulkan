@@ -2914,6 +2914,11 @@ attributes #1 = { convergent nounwind willreturn }
                 ];
                 let metrics = counters.metrics();
                 let counted = (metrics.translations, metrics.translations_loaded);
+                if round == 1 {
+                    let store = device.core().caches.store_for_test().expect("a store");
+                    let opens = store.file_opens.load(std::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(opens, 3, "{name}: each of the three files is opened once");
+                }
                 // The tiling kernel's lowering and the observing kernel's plain one.
                 let want = [(2, 0), (0, 2)][round];
                 assert_eq!(counted, want, "{name}: device {round} on the directory");
@@ -3368,7 +3373,8 @@ attributes #1 = { convergent nounwind willreturn }
                 for variant in KernelVariant::ALL {
                     let inputs = plain.kernel_variant(variant);
                     let key = translator.function_compile_key(function, &inputs);
-                    let Some(kept) = crate::pipeline::loaded(second.core(), key.digest()) else {
+                    let loaded = crate::pipeline::loaded(second.core(), &key);
+                    let Some(crate::cache::Kept::Lowered(kept)) = loaded else {
                         continue;
                     };
                     let public = translator
@@ -3649,7 +3655,18 @@ attributes #1 = { convergent nounwind willreturn }
                 [false, false, true, true],
                 "{name}: the parts of the third kernel and the fourth"
             );
-            let states = [third, own, first].map(|kernel| state_and_look(name, &device, kernel));
+            let waited = || device.counters().metrics().pipeline_cache_part_read_nanos;
+            let states = [third, own].map(|kernel| state_and_look(name, &device, kernel));
+            assert_eq!(
+                waited(),
+                0,
+                "{name}: no creation read a part the start read"
+            );
+            let states = (states, state_and_look(name, &device, first));
+            assert!(
+                waited() > 0,
+                "{name}: a creation read the first kernel's part"
+            );
             assert_eq!(answered(&device), [3, 0], "{name}: each in its part");
             assert_eq!(read(&device), [false, true, true, true], "{name}");
             drop((states, device));

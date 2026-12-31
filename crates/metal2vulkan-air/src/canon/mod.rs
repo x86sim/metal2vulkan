@@ -403,26 +403,6 @@ impl Entry {
     pub fn may_encode_indirect_commands(&self) -> bool {
         self.ep.reaches_command_buffers(&self.structs) || calls_commands(&self.module, &self.ep)
     }
-
-    /// Whether the entry may write a texture: `false` only where its metadata names no texture
-    /// it takes with write access and its body proves it writes none.
-    ///
-    /// It is `true` where the metadata names a texture it takes declared `access::write` or
-    /// `access::read_write`, as a parameter or as a member of a buffer it takes at any depth
-    /// (`EntryPoint::takes_writable_textures`, whatever the body does with it), and where the
-    /// body calls a texture operation that stores a texel (a `write`, an imageblock slice
-    /// written to a texture, or an atomic other than a load) on any handle: a parameter, an
-    /// argument buffer's or a heap's handle, a resource ID, or one the body selects or loads,
-    /// since the operation is the only way to a texture's texels whatever the handle's origin. A call the walk cannot see into counts too, as for
-    /// [`Entry::may_encode_indirect_commands`]: an indirect call, an intrinsic outside the closed
-    /// set, or a call to a declaration other than the entry's control-point functions. Writes to
-    /// the bytes of a buffer a texture views, color attachment outputs, and imageblock or tile
-    /// stores are no texture operation and are not counted. Linear in the module's
-    /// instructions, each visited once.
-    pub fn may_write_textures(&self) -> bool {
-        self.ep.takes_writable_textures(&self.structs)
-            || calls(&self.module, &self.ep, writes_texture)
-    }
 }
 
 /// Whether a function body of `module` makes a call that may reach an indirect command buffer
@@ -432,30 +412,6 @@ fn calls_commands(module: &Module, ep: &EntryPoint) -> bool {
     calls(module, ep, |op| {
         matches!(op, AirIntrinsic::IndirectCommand(_))
     })
-}
-
-/// Whether `op` stores a texel into a texture ([`Entry::may_write_textures`]): a `write`, an
-/// imageblock slice written to a texture, or a texture atomic other than a load (an atomic load
-/// only reads). Every texture operation is named, so a new one takes a decision here.
-fn writes_texture(op: &AirIntrinsic) -> bool {
-    use intrinsics::{AtomicOp, TexOp};
-    let AirIntrinsic::Texture(t) = op else {
-        return false;
-    };
-    match t.op {
-        TexOp::Write | TexOp::WriteImageblockSlice => true,
-        TexOp::Atomic(a) => a != AtomicOp::Load,
-        TexOp::Sample { .. }
-        | TexOp::SampleGrad { .. }
-        | TexOp::Gather { .. }
-        | TexOp::Read
-        | TexOp::BlockRead
-        | TexOp::Fence
-        | TexOp::Query(_)
-        | TexOp::IsNull
-        | TexOp::GetNull
-        | TexOp::CalculateLod { .. } => false,
-    }
 }
 
 /// Whether a function body of `module` calls an `air.*` intrinsic `wanted` accepts, or makes a
@@ -830,7 +786,7 @@ pub fn specialize_dynamic(
     let mut grown = 0;
     for _ in 0..unroll::ROUNDS {
         let offsets = (&mut grown, unroll::Decides::Offset);
-        let Some(unrolled) = unroll::round(&body, &mut parts, offsets, m)? else {
+        let Some(unrolled) = unroll::round(&body, &mut parts, offsets, None, m)? else {
             break;
         };
         let folded = solve(unrolled, &mut parts, (&fcs, &name), &mut undefined_reads, m)?;
@@ -838,30 +794,11 @@ pub fn specialize_dynamic(
         body = folded;
     }
     // Loops whose trip count the constants decided, unrolled where their counters decide a branch
-    // of their body; SCCP after each round folds what the copies decide. The unrolled body is
-    // kept only where it comes out no larger than the loops it replaces (`unroll::live_size`).
-    let mut trial: Option<(Body, BTreeSet<u32>)> = None;
-    for _ in 0..unroll::ROUNDS {
-        let current = trial.as_ref().map_or(&body, |(b, _)| b);
-        let branches = (&mut grown, unroll::Decides::Branch);
-        let Some(unrolled) = unroll::round(current, &mut parts, branches, m)? else {
-            break;
-        };
-        let (old, mut reads) = trial.map_or_else(Default::default, |(b, reads)| (Some(b), reads));
-        let folded = solve(unrolled, &mut parts, (&fcs, &name), &mut reads, m)?;
-        if let Some(old) = old {
-            old.release(m);
-        }
-        trial = Some((folded, reads));
-    }
-    if let Some((unrolled, reads)) = trial {
-        if unroll::live_size(&unrolled, m)? <= unroll::live_size(&body, m)? {
-            body.release(m);
-            body = unrolled;
-            undefined_reads.extend(reads);
-        } else {
-            unrolled.release(m);
-        }
+    // of their body, and kept only where the entry comes out no larger.
+    if let Some((unrolled, reads)) = unroll::smaller(&body, &mut parts, known, grown, m)? {
+        body.release(m);
+        body = unrolled;
+        undefined_reads.extend(reads);
     }
     // Each private array of nested arrays allocated as far as its accesses reach, where the
     // constants bound every index of it.

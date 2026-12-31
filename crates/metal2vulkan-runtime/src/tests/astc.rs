@@ -417,6 +417,7 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
                 // Blits into a Private texture: each level from the first, then a part of one from
                 // a buffer, its rows apart, and a part of one level into another's.
                 let (private, mut copied) = make(StorageMode::Private);
+                run.check("nothing written", &private, &copied, |_, _| ());
                 let place = |slice, level, origin| TexturePlace {
                     slice,
                     level,

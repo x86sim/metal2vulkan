@@ -136,6 +136,25 @@ fn a_barrier_names_the_images_written_or_every_write() {
     assert!(unordered.is_memory(), "more images than it holds");
 }
 
+/// What may be written in turn through two textures over the same bytes waits for a barrier of every
+/// write of memory: none of images or of the fragment stages alone takes its place.
+#[test]
+fn a_turn_stands_until_every_write_of_memory_is_ordered() {
+    let mut unordered = Unordered::default();
+    unordered.memory();
+    assert!(!unordered.turned(), "a write that is no turn's");
+    unordered.turn();
+    let mut named = InlineBarriers::new();
+    assert!(!unordered.barriers(&[], &mut named), "images named alone");
+    assert!(!unordered.fragment_barriers(&[], &mut named));
+    assert!(unordered.turned() && unordered.is_memory(), "none recorded");
+    unordered.clear();
+    assert!(!unordered.turned() && !unordered.is_memory(), "all ordered");
+    unordered.turn();
+    unordered.begin();
+    assert!(!unordered.turned(), "behind the end of a command buffer");
+}
+
 /// Of a depth or stencil image the level after the last one written is named with it, by a barrier
 /// that moves nothing, and a write of the last of several levels is ordered as one of memory
 /// (`crate::unordered`). What was written is kept to the level: a load of the next one waits for
@@ -509,6 +528,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
     ("render_encoder.rs", "resolve_behind", Ordered::Marked),
     ("render_encoder.rs", "shadow_copies", Ordered::Closed),
     ("render_encoder.rs", "store_converted", Ordered::Marked),
+    ("visibility.rs", "copy", Ordered::Marked),
     ("visibility.rs", "write", Ordered::Marked),
     ("stencil_values.rs", "store", Ordered::Marked),
     // The pass's own rendering: each function that ends one is a row of `ENDS`.
