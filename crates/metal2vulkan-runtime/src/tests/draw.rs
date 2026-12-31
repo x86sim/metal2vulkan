@@ -3140,6 +3140,138 @@ pub(crate) mod on_device {
         });
     }
 
+    /// White blended over a clear by each factor of the encoder's blend colour, in colour and in
+    /// alpha, as source and as destination factor. Of three draws side by side in one encoder, the
+    /// first is ahead of any `setBlendColor`, by Metal's zeros, and the others behind one each.
+    #[test]
+    fn every_device_blends_by_the_blend_color() {
+        use metal2vulkan::metal::BlendFactor as F;
+        // The factors of colour, source and destination, then of alpha.
+        let factors = [
+            [F::BlendColor, F::Zero, F::BlendAlpha, F::Zero],
+            [F::Zero, F::BlendColor, F::Zero, F::BlendAlpha],
+            [
+                F::OneMinusBlendColor,
+                F::Zero,
+                F::OneMinusBlendAlpha,
+                F::Zero,
+            ],
+            [F::BlendAlpha, F::Zero, F::One, F::Zero],
+            [
+                F::Zero,
+                F::OneMinusBlendAlpha,
+                F::Zero,
+                F::OneMinusBlendColor,
+            ],
+            [
+                F::BlendColor,
+                F::OneMinusBlendColor,
+                F::BlendAlpha,
+                F::OneMinusBlendAlpha,
+            ],
+        ];
+        const CLEAR: [f32; 4] = [0.5, 0.25, 1.0, 0.75];
+        // The columns each draw covers, and the colour set ahead of it.
+        let draws = [
+            (0..2, None),
+            (2..5, Some([0.2, 0.4, 0.6, 0.8])),
+            (5..SIDE, Some([0.9, 0.1, 0.3, 0.5])),
+        ];
+        // The texel's word, red first, each channel's place in it and its greatest code.
+        let formats = [
+            (
+                PixelFormat::RGBA8Unorm,
+                [(0, 255), (8, 255), (16, 255), (24, 255)],
+            ),
+            (
+                PixelFormat::BGR10A2Unorm,
+                [(20, 1023), (10, 1023), (0, 1023), (30, 3)],
+            ),
+        ];
+        let examples = examples();
+        each_device(|name, _, device| {
+            for ((format, channels), by) in formats
+                .iter()
+                .flat_map(|f| factors.iter().map(move |by| (f, by)))
+            {
+                let mut d = descriptor(&examples, "colored_fragment", *format);
+                if let Some(color) = &mut d.color_attachments[0] {
+                    color.blending_enabled = true;
+                    [
+                        color.source_rgb_blend_factor,
+                        color.destination_rgb_blend_factor,
+                        color.source_alpha_blend_factor,
+                        color.destination_alpha_blend_factor,
+                    ] = *by;
+                }
+                let state = state(name, &device, &d);
+                let mut buffers = Buffers::new(&device);
+                let (positions, colors) = vertices(&device, &mut buffers);
+                let color = target(&device, *format, TextureUsage::RENDER_TARGET);
+                let queue = device.new_command_queue(4).expect("a queue");
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut into = pass(&color, None);
+                let [r, g, b, a] = CLEAR.map(f64::from);
+                into.color_attachments[0].clear_color = crate::ClearColor::new(r, g, b, a);
+                let mut encoder = (command_buffer.render_command_encoder(&into))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let ok =
+                    |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+                ok(encoder.set_render_pipeline_state(&state));
+                ok(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                ok(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                for (columns, blend) in &draws {
+                    if let Some([r, g, b, a]) = *blend {
+                        encoder.set_blend_color(r, g, b, a);
+                    }
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: u64::from(columns.start),
+                        y: 0,
+                        width: u64::from(columns.end - columns.start),
+                        height: u64::from(SIDE),
+                    });
+                    // The third triangle is white and covers the target.
+                    ok(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+                }
+                encoder.end_encoding();
+                ran(name, &command_buffer);
+                let got = read(&color, 4);
+                for (at, word) in got.as_chunks::<4>().0.iter().enumerate() {
+                    let word = u32::from_le_bytes(*word);
+                    let x = at as u32 % SIDE;
+                    let (_, blend) = (draws.iter())
+                        .find(|(c, _)| c.contains(&x))
+                        .expect("a draw");
+                    let blend = blend.unwrap_or([0.0; 4]);
+                    for (c, (shift, most)) in channels.iter().enumerate() {
+                        let factor = |factor: F| match factor {
+                            F::Zero => 0.0,
+                            F::One => 1.0,
+                            F::BlendColor => blend[c],
+                            F::OneMinusBlendColor => 1.0 - blend[c],
+                            F::BlendAlpha => blend[3],
+                            F::OneMinusBlendAlpha => 1.0 - blend[3],
+                            other => unreachable!("{other:?}"),
+                        };
+                        let [source, destination] = match c {
+                            3 => [by[2], by[3]],
+                            _ => [by[0], by[1]],
+                        };
+                        let want = factor(source) + CLEAR[c] * factor(destination);
+                        let want = (want.min(1.0) * *most as f32).round() as u32;
+                        let got = (word >> shift) & most;
+                        // A unit of the last place either way: the blend's sum is the device's.
+                        assert!(
+                            got.abs_diff(want) <= 1,
+                            "{name}: {format:?}: {by:?} of {blend:?}: channel {c}: {got}, not {want}"
+                        );
+                    }
+                }
+            }
+            println!("{name}: blended by the blend colour");
+        });
+    }
+
     /// A vertex function stores to device memory (the owned fixture `engine/rvc_draw_bases.ll`'s
     /// `draw_bases_in_a_vertex_function`, its state's rasterization disabled): vertex `vid` of
     /// instance `iid` writes `vid`, `iid` and the draw's base vertex and base instance to the
