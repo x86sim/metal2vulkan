@@ -105,6 +105,7 @@ use crate::loops::{Loop, Loops};
 use crate::memory::BlockId;
 use crate::mesh_draw::{self, Launch, MeshCall, MeshGrid};
 use crate::over::{self, Outside, Reached, Span, Through};
+use crate::overlap::{self, Room, Shape, Spot};
 use crate::pass::{
     layout_barrier, ops, resolving, Behind, LoadAction, Pass, RenderPassDescriptor, Resolve,
     StandIn, StoreAction, Target, VisibilityResultType, YCbCrTarget,
@@ -309,6 +310,17 @@ unsafe fn record_pixel_barrier(
 /// and the 4.0 µs on a Ryzen 7 9800X3D's Radeon (RADV), each overlapping the target's every pixel
 /// many times, 65,536 are about 49 ms and 262 ms (expected, not measured at the bound).
 pub(crate) const SPLIT_MOST: u64 = 65_536;
+
+/// What of a draw [`RenderCommandEncoder::draw_part`] draws.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Part {
+    /// All of it.
+    Whole,
+    /// One primitive or one instance.
+    Piece,
+    /// Primitives proven apart (`crate::overlap`), whose colour reads need no order among them.
+    Apart,
+}
 
 /// How a draw whose fragment function reads a colour attachment (`[[color(n)]]`) orders its own
 /// overlapping fragments' reads ([`RenderCommandEncoder::fetch_order`]).
@@ -5340,15 +5352,176 @@ impl RenderCommandEncoder {
         }
     }
 
+    /// The runs of primitives proven apart (`crate::overlap`) that a draw whose fragment function
+    /// reads a colour in place may be drawn in, instead of one primitive at a time, and the vertices
+    /// of a primitive. `None` where the look proves nothing: where the consumer doesn't answer for
+    /// the bytes of the draw's vertices, their matrix or their indices
+    /// ([`CommandBuffer::set_settled_bytes`](crate::CommandBuffer::set_settled_bytes)), where a
+    /// command of this command buffer may have written them, where it isn't known how the vertex
+    /// function places them, for any draw but a list of one instance with no restart, filled,
+    /// through one viewport Vulkan takes as it is, and where no two primitives are apart.
+    ///
+    /// The fragments of primitives that are apart read and write pixels of their own. A fragment's
+    /// helper invocations read the pixels beside it, which another primitive of the draw may write:
+    /// Metal orders no such read either, as it orders the fragments of one pixel alone.
+    fn looked(
+        &self,
+        primitives: (vk::PrimitiveTopology, bool),
+        call: Call<'_>,
+        instances: Option<[u32; 2]>,
+    ) -> Option<(Room, u32)> {
+        self.building.as_ref()?.settled.as_ref()?;
+        let mut room = ROOM.take();
+        match self.look(&mut room, primitives, call, instances) {
+            Some(corners) => Some((room, corners)),
+            None => {
+                ROOM.set(room);
+                None
+            }
+        }
+    }
+
+    /// [`looked`](Self::looked), its runs left in `room`: the vertices of a primitive.
+    fn look(
+        &self,
+        room: &mut Room,
+        (topology, restart): (vk::PrimitiveTopology, bool),
+        call: Call<'_>,
+        instances: Option<[u32; 2]>,
+    ) -> Option<u32> {
+        let building = self.building.as_ref()?;
+        let settled = building.settled.as_ref()?;
+        let state = &self.pipeline.as_ref()?.inner;
+        let line_reach = self.core.capabilities.line_reach?;
+        let shape = match topology {
+            vk::PrimitiveTopology::POINT_LIST => {
+                let side = f32::from_bits(state.compiled.draws.placed?.point_size?);
+                Shape::Points((side > 0.0 && side <= 1024.0).then_some(side)?)
+            }
+            vk::PrimitiveTopology::LINE_LIST => Shape::Lines(line_reach),
+            vk::PrimitiveTopology::TRIANGLE_LIST => Shape::Triangles,
+            _ => return None,
+        };
+        let split = &state.compiled.draws.split_reads;
+        let (count, first, indices) = match call {
+            Call::Direct {
+                vertex_start,
+                vertex_count,
+            } if !split.base_vertex => (vertex_count, i64::from(vertex_start), None),
+            Call::Indexed {
+                index_count,
+                indices,
+                base_vertex,
+            } => (index_count, i64::from(base_vertex), Some(indices)),
+            _ => return None,
+        };
+        let k = shape.corners();
+        let count = count as usize / k * k;
+        let plain = instances.is_some_and(|[count, _]| count == 1)
+            && !restart
+            && self.raster.polygon == Polygon::Fill
+            && self.pass.positions.is_none()
+            && !self.pass.open_gl
+            && !self.wrote
+            && self.mapped == 0
+            && self.line_width == 1.0;
+        let &Several::One(viewport) = &self.viewports else {
+            return None;
+        };
+        if !plain || count <= k || count > overlap::MOST * k {
+            return None;
+        }
+        let placed = state.placed()?;
+        let Room {
+            bytes,
+            spots,
+            corners,
+            ..
+        } = &mut *room;
+        // `len` bytes at `at` in `buffer`, as the draw will read them.
+        let read = |buffer: &Arc<BufferInner>, at: u64, len: usize, bytes: &mut Vec<u8>| {
+            let (block, start, length) = buffer.shared_place()?;
+            let known = len <= overlap::BYTES
+                && at.checked_add(len as u64)? <= length
+                && !building.may_have_written(block);
+            if !known {
+                return None;
+            }
+            bytes.resize(len, 0);
+            settled.read(block, start + at, bytes).then_some(())
+        };
+        let bound = |slot: u32| match self.tables[VERTEX].buffers.get(slot as usize)? {
+            Bound::Buffer {
+                buffer,
+                offset,
+                stride,
+            } => Some((&**buffer, *offset, *stride)),
+            _ => None,
+        };
+        let float = |bytes: &[u8], at: usize| {
+            f32::from_le_bytes(std::array::from_fn(|i| bytes[4 * at + i]))
+        };
+        corners.clear();
+        match indices {
+            None => corners.extend(0..count as u32),
+            Some(IndexBuffer {
+                buffer,
+                offset,
+                index_type,
+            }) => {
+                let size = match index_type {
+                    IndexType::UInt16 => 2,
+                    IndexType::UInt32 => 4,
+                };
+                read(BufferObject::object(buffer), offset, count * size, bytes)?;
+                corners.extend((bytes.chunks_exact(size)).map(|index| {
+                    (index.iter().rev()).fold(0, |word, &byte| word << 8 | u32::from(byte))
+                }));
+            }
+        }
+        let (low, high) = (*corners.iter().min()?, *corners.iter().max()?);
+        corners.iter_mut().for_each(|corner| *corner -= low);
+        let vertices = (high - low) as usize + 1;
+        let (matrix, at, _) = bound(placed.matrix.0)?;
+        read(matrix, at + placed.matrix.1, 64, bytes)?;
+        let matrix: [[f32; 4]; 4] =
+            std::array::from_fn(|column| std::array::from_fn(|row| float(bytes, 4 * column + row)));
+        let (buffer, at, stride) = bound(placed.vertices.0)?;
+        let stride = placed.stride.map_or(stride, u64::from);
+        let start = (first.checked_add(i64::from(low))).and_then(|v| u64::try_from(v).ok())?;
+        let at = (start.checked_mul(stride)?).checked_add(at + placed.vertices.1)?;
+        // Vulkan's vertex input fetches at no address off a component's.
+        if vertices > overlap::MOST * k || !(at | stride).is_multiple_of(4) {
+            return None;
+        }
+        let stride = stride as usize;
+        let lanes = placed.lanes;
+        read(buffer, at, (vertices - 1) * stride + 4 * lanes, bytes)?;
+        // Metal's clip space has y up, a target's pixels down.
+        let target = overlap::Target {
+            origin: [viewport.origin_x, viewport.origin_y + viewport.height],
+            size: [viewport.width, -viewport.height],
+        };
+        spots.clear();
+        for vertex in 0..vertices {
+            let mut v = [0.0, 0.0, 0.0, 1.0];
+            for (lane, v) in v.iter_mut().enumerate().take(lanes) {
+                *v = float(bytes, vertex * stride / 4 + lane);
+            }
+            spots.push(Spot::of(&matrix, v, target)?);
+        }
+        room.part(shape).then_some(k as u32)
+    }
+
     /// How a draw of the bound state, of `topology` and `call` over `instances`
     /// (`[count, base]`), orders the colour reads (`[[color(n)]]`)
     /// of its overlapping fragments, once its attachment reads are known (`self.in_place`):
     ///
     /// - [`FetchOrder::Whole`] for a draw that reads none, draws one primitive or none over its
-    ///   instances, rasterizes nothing (its points hidden, or rasterization disabled), or reads
-    ///   each in place where the reads order themselves: through a coherent tile image, or
-    ///   through an input attachment of a subpass in rasterization order
-    ///   (`Core::raster_order`);
+    ///   instances, or several proven apart ([`looked`](Self::looked)), rasterizes nothing (its
+    ///   points hidden, or rasterization disabled), or reads each in place where the reads order
+    ///   themselves: through a coherent tile image, or through an input attachment of a subpass in
+    ///   rasterization order (`Core::raster_order`);
     /// - [`FetchOrder::Split`] for a point, line or triangle list, direct or indexed, of at most
     ///   [`SPLIT_MOST`] primitives over its instances, outside a
     ///   visibility query that counts its draws, each of whose reads a by-region barrier inside
@@ -5365,6 +5538,7 @@ impl RenderCommandEncoder {
         topology: vk::PrimitiveTopology,
         call: Call<'_>,
         [instances, _]: [u32; 2],
+        part: Part,
     ) -> FetchOrder {
         let Some(state) = &self.pipeline else {
             return FetchOrder::Whole;
@@ -5372,7 +5546,7 @@ impl RenderCommandEncoder {
         let compiled = &state.inner.compiled;
         let draws = &compiled.draws;
         let hidden = topology == vk::PrimitiveTopology::POINT_LIST && !compiled.rasterizes_points();
-        if draws.fetched.is_empty() || hidden || compiled.discards() {
+        if draws.fetched.is_empty() || hidden || compiled.discards() || part == Part::Apart {
             return FetchOrder::Whole;
         }
         let in_place = (draws.fetched.iter()).all(|&color| self.in_place.reads_color(color));
@@ -7109,19 +7283,19 @@ impl RenderCommandEncoder {
         call: Call<'_>,
         instances: Option<[u32; 2]>,
     ) -> Result<(), Error> {
-        self.draw_part::<PLAIN>(primitives, call, instances, false)
+        self.draw_part::<PLAIN>(primitives, call, instances, Part::Whole)
     }
 
-    /// [`draw`](Self::draw), or, where `split_piece`, one piece of a draw it splits: the pieces share
-    /// the outer draw's restart decision, and only a whole fetch looks for earlier ordinary writes
-    /// of its own.
+    /// [`draw`](Self::draw), or one part of a draw it splits: the parts share the outer draw's
+    /// restart decision, and only a whole fetch looks for earlier ordinary writes of its own.
     fn draw_part<const PLAIN: bool>(
         &mut self,
         (topology, restart): (vk::PrimitiveTopology, bool),
         call: Call<'_>,
         instances: Option<[u32; 2]>,
-        split_piece: bool,
+        part_of_draw: Part,
     ) -> Result<(), Error> {
+        let split_piece = part_of_draw != Part::Whole;
         self.unsettle(Unsettles::Draw);
         // Any unsupported, failed or interrupted draw conservatively ends the split run.
         let fetch_hazards = std::mem::replace(&mut self.fetch_hazards, FETCH_RESTART);
@@ -7234,6 +7408,11 @@ impl RenderCommandEncoder {
         let fetch_colors = (draws.in_place_colors.iter())
             .fold(0u8, |mask, &c| mask | 1u8.checked_shl(c).unwrap_or(0));
         let adds_color = fetch_colors & !self.fetch_colors != 0;
+        // Primitives that don't overlap need no order: where the draw's bytes are known, it is
+        // drawn in runs of those.
+        let looked = (separate_fetches && !split_piece)
+            .then(|| self.looked((topology, restart), call, instances))
+            .flatten();
         // The instances of one draw overlap as its triangles do (Core Animation clears, fills and
         // blits a path's coverage with instanced strips that read it in place): one instance a
         // draw, in Metal's order. Each keeps its own `[[instance_id]]`, which counts from the base
@@ -7264,6 +7443,8 @@ impl RenderCommandEncoder {
         let strip = topology == vk::PrimitiveTopology::TRIANGLE_STRIP;
         let pieces = match call {
             _ if !separate_fetches
+                || looked.is_some()
+                || part_of_draw == Part::Apart
                 || !(split_instances || instances.is_some_and(|[count, _]| count == 1)) =>
             {
                 None
@@ -7291,7 +7472,8 @@ impl RenderCommandEncoder {
             vk::PrimitiveTopology::TRIANGLE_STRIP if vertices > 3 => Some((vertices - 2, 1, 3)),
             _ => None,
         });
-        if let Some([count, base]) = instances.filter(|_| split_instances || pieces.is_some()) {
+        let cut = pieces.is_some() || looked.is_some();
+        if let Some([count, base]) = instances.filter(|_| split_instances || cut) {
             let kept = self.order_fetch_split(if adds_color {
                 FETCH_RESTART
             } else {
@@ -7299,11 +7481,21 @@ impl RenderCommandEncoder {
             })?;
             let saved = self.winding;
             let (n, step, width) = pieces.unwrap_or((1, 0, 0));
+            let (n, part) = match &looked {
+                Some((room, _)) => (room.runs.len() as u32, Part::Apart),
+                None => (n, Part::Piece),
+            };
             for instance in 0..count {
                 for i in 0..n {
-                    let offset = i * step;
+                    let (offset, width) = match &looked {
+                        Some((room, k)) => {
+                            let [first, end] = room.runs[i as usize];
+                            (first * k, (end - first) * k)
+                        }
+                        None => (i * step, width),
+                    };
                     let piece = match call {
-                        Call::Direct { vertex_start, .. } if pieces.is_some() => Call::Direct {
+                        Call::Direct { vertex_start, .. } if cut => Call::Direct {
                             vertex_start: vertex_start + offset,
                             vertex_count: width,
                         },
@@ -7311,7 +7503,7 @@ impl RenderCommandEncoder {
                             indices,
                             base_vertex,
                             ..
-                        } if pieces.is_some() => {
+                        } if cut => {
                             let size = match indices.index_type {
                                 IndexType::UInt16 => 2,
                                 IndexType::UInt32 => 4,
@@ -7337,7 +7529,7 @@ impl RenderCommandEncoder {
                         (topology, restart),
                         piece,
                         Some([1, base + instance]),
-                        true,
+                        part,
                     );
                     if self.winding != saved {
                         self.set_front_facing_winding(saved);
@@ -7350,6 +7542,12 @@ impl RenderCommandEncoder {
             if pieces.is_some() {
                 let drawn = u64::from(count) * u64::from(n);
                 (self.building()).count_by(Metric::SplitDrawPrimitives, drawn);
+            }
+            if let Some((room, _)) = looked {
+                let building = self.building();
+                building.count(Metric::ApartFetchDraws);
+                building.count_by(Metric::ApartFetchRuns, u64::from(n));
+                ROOM.set(room);
             }
             return Ok(());
         }
@@ -7824,7 +8022,8 @@ impl RenderCommandEncoder {
         }
         // How the draw's overlapping fragments' colour reads are ordered, now that its reads are
         // known; nothing past here refuses the draw.
-        let order = self.fetch_order(topology, call, [instance_count, base_instance]);
+        let instances = [instance_count, base_instance];
+        let order = self.fetch_order(topology, call, instances, part_of_draw);
         let split_read = self.split_read();
         // Any interruption before the draw starts a new rendering. Its first split
         // always has to order the load, even if no earlier scissor overlaps it.
@@ -13386,6 +13585,11 @@ fn mapped(v: &Viewport, area: [u32; 2], sides: [f64; 2]) -> (Viewport, [f32; 4])
     };
     // Clip space's y points up and the target's down.
     (recorded, [sx, tx, sy, -ty].map(|word| word as f32))
+}
+
+thread_local! {
+    /// The memory a look at a draw takes ([`RenderCommandEncoder::looked`]), kept for the next.
+    static ROOM: std::cell::RefCell<Room> = std::cell::RefCell::default();
 }
 
 /// The run has not started, or a draw for which the mask does not suffice ended it.

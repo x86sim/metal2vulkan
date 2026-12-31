@@ -78,6 +78,10 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
         Fact("a draw read so is not split one primitive at a time over several instances"),
     ),
     (
+        "placed",
+        Fact("a draw placed so whose primitives lie apart is not split (`crate::overlap`)"),
+    ),
+    (
         "fragment_writes_memory",
         Fact("the runtime stands for no depth or stencil test by a state every fragment passes"),
     ),

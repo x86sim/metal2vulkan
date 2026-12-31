@@ -2167,6 +2167,15 @@ pub struct Capabilities {
     /// The driver bugs the runtime works around on this device's driver, each a row of its
     /// driver-bug table that applies to the driver's ID and version; empty on most devices.
     pub driver_bugs: Vec<DriverBug>,
+    /// How far from a line one pixel wide, along x and y, a pixel's centre it covers may lie, in
+    /// pixels: what a draw's primitives are proven apart by (`crate::overlap`). Vulkan lets a
+    /// fragment lie a pixel off the one Bresenham's rule gives, itself half a pixel from the line.
+    /// Dozen covers no more than Direct3D does, whichever of its rules it asks for: an aliased line
+    /// covers the pixels whose diamond it exits, each centre less than half a pixel from it along x
+    /// and y together, and a quadrilateral reaches half its width to each side, 1.4 at most. `None`
+    /// on a device that places vertices in steps coarser than 1/256 of a pixel
+    /// (`subPixelPrecisionBits` below 8), where nothing is proven.
+    pub line_reach: Option<f64>,
     /// The features device creation enables: every one the floor requires, each of the optional,
     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
     /// and fault-report ones the device reports, `bufferDeviceAddressCaptureReplay` where
@@ -2255,6 +2264,7 @@ impl std::fmt::Debug for Capabilities {
             raster_order,
             in_place_colors,
             driver_bugs,
+            line_reach,
             extensions,
             queue_family,
             indirect_commands,
@@ -2294,6 +2304,7 @@ impl std::fmt::Debug for Capabilities {
             .field("raster_order", raster_order)
             .field("in_place_colors", in_place_colors)
             .field("driver_bugs", driver_bugs)
+            .field("line_reach", line_reach)
             .field("extensions", extensions)
             .field("queue_family", queue_family)
             .field("indirect_commands", indirect_commands)
@@ -2740,6 +2751,12 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         },
         indirect_commands: indirect_commands(device, &features),
         driver_bugs: device.driver_bugs.clone(),
+        line_reach: (device.properties.limits.sub_pixel_precision_bits >= 8).then_some(
+            match device.vulkan12.driver_id {
+                vk::DriverId::MESA_DOZEN => 0.7,
+                _ => 1.5,
+            },
+        ),
         features,
         extensions: (DEVICE_EXTENSIONS.iter())
             .chain(PROMOTED.iter().filter(|&&name| below && device.lists(name)))

@@ -799,6 +799,7 @@ pub fn graphics_state(
             && vs.io.builtins.contains(&StageBuiltin::BaseVertex),
         reads_base_instance: tessellation.is_none()
             && vs.io.builtins.contains(&StageBuiltin::BaseInstance),
+        placed: vs.io.placed.filter(|_| tessellation.is_none()),
         // Read from the fragment module's words once it is made (`link::render_state`).
         interpolates_at_sample: false,
         fragment_writes_memory: fs.is_some_and(|fs| fs.writes_memory),

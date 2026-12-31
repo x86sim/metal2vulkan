@@ -199,6 +199,7 @@ mod out;
 pub mod own_blend;
 mod packed_numbers;
 mod pieces;
+pub mod placed;
 pub mod plain;
 mod pointer_unions;
 mod pointer_words;

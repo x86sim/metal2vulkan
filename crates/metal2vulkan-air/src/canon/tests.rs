@@ -44,6 +44,7 @@ mod merged_calls;
 mod opencl;
 mod own_blend;
 mod payloads;
+mod placed;
 mod pointer_unions;
 mod private_memory;
 mod private_reach;

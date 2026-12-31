@@ -211,6 +211,11 @@ pub struct StageIo {
     /// and refuses a pipeline whose color 0 it was not compiled for (`NeedsInput(ColorWrites)`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub own_blend: Option<bool>,
+    /// What the position a vertex function returns is a product of, where it is a matrix of a
+    /// buffer times an attribute (`canon::placed`): a consumer can compute where a draw's vertices
+    /// lie from the bytes the draw reads. `None` for every other function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub placed: Option<crate::pipeline::Product>,
     /// The inputs the fragment function reads per primitive (`PerPrimitiveEXT`), sorted: those
     /// of the keys its mesh render pipeline's mesh function writes per primitive
     /// (`LoweringInputs::primitive_varyings`). Link refuses a fragment function whose list is not
