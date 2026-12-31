@@ -68,6 +68,7 @@ use crate::pipeline::sym::{
 use crate::pipeline::vertex::{
     PulledAttribute, VertexAttribute, VertexBinding, VertexInputState, VertexStride,
 };
+use crate::pipeline::Product;
 use crate::reflection::{
     ArrayBody, Binding as ReflectionBinding, BindingKind, BufferBinding, MemberBody,
     ObjectPayloadBinding, PointerBody, StageReflection, StructBody, TextureBinding,
@@ -1074,10 +1075,11 @@ codec_struct! {
         early_fragment_tests, unattached_colors, sample_mask, decoded_fetches,
         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
         half_blend_colors, half_fast_colors, float_blend_colors, zero_indices, fetches_layer,
-        opaque_color, own_blend, alpha_test, depth_compares,
+        opaque_color, own_blend, placed, alpha_test, depth_compares,
         mismatched_component_counts, float_colors,
     }
     FloatColor { lanes, half, nan_free }
+    Product { buffer, offset, attribute, point_size }
     DepthCompares { samplers, clamped }
     WordField { shift, bits }
     HeldColor { rules, form, factors }
@@ -1252,7 +1254,7 @@ codec_struct! {
         max_vertex_amplification_count, declares_layer,
         tessellation, vertex_writes_memory, writes_viewport_index, writes_point_size,
         reads_barycentric_coord, reads_flat_input, reads_primitive_id, reads_base_vertex,
-        reads_base_instance, interpolates_at_sample,
+        reads_base_instance, placed, interpolates_at_sample,
         fragment_writes_memory, color_outputs,
         sample_mask, logic_op,
         max_total_threads_per_object_threadgroup, max_total_threads_per_mesh_threadgroup,

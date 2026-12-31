@@ -214,6 +214,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         selects_viewport: false,
         reads_front_facing: false,
         split_reads: Default::default(),
+        placed: None,
         stencil_values: None,
         lasts: true,
         plain: false,

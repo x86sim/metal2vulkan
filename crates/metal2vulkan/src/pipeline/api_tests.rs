@@ -8,6 +8,14 @@ use super::*;
 use crate::cache::{PipelineKey, VariantKey};
 use crate::{metal, vk};
 
+/// A vertex function's position as a product.
+const PLACED: crate::pipeline::Product = crate::pipeline::Product {
+    buffer: 2,
+    offset: 64,
+    attribute: 1,
+    point_size: Some(0x3f80_0000),
+};
+
 #[test]
 fn keys_and_inputs_start_empty() {
     assert!(VariantKey::new().is_empty());
@@ -412,6 +420,7 @@ mod serde_round_trips {
             reads_primitive_id: true,
             reads_base_vertex: true,
             reads_base_instance: true,
+            placed: Some(PLACED),
             interpolates_at_sample: true,
             fragment_writes_memory: true,
             color_outputs: 0b101,

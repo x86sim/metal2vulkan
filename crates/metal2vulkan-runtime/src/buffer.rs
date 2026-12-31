@@ -1119,6 +1119,13 @@ pub(crate) trait BufferObject {
         self.shared_span(0, u64::MAX, atom)
     }
 
+    /// Where its bytes lie, where shaders reach them in Shared memory
+    /// ([`is_shared`](Self::is_shared)): the block, the offset there and the length.
+    fn shared_place(&self) -> Option<(crate::memory::BlockId, u64, u64)> {
+        let block = self.shared_block()?;
+        Some((block, self.object().offset, self.object().length))
+    }
+
     /// Its block, where shaders reach its bytes in Shared memory ([`is_shared`](Self::is_shared)):
     /// what a command that writes it writes (`crate::CommandBuffer::wrote_block`).
     fn shared_block(&self) -> Option<crate::memory::BlockId> {

@@ -797,6 +797,8 @@ pub(crate) struct Draws {
     /// What the content's functions read that a draw drawn one primitive at a time would change
     /// (`crate::render_encoder`'s split).
     pub(crate) split_reads: SplitReads,
+    /// What its vertices' positions are a product of (`GraphicsState::placed`).
+    pub(crate) placed: Option<metal2vulkan::pipeline::Product>,
 }
 
 /// What a content's functions read that drawing a draw one primitive at a time, each primitive
@@ -898,6 +900,7 @@ impl Draws {
             // What it reads of its pass's attachments, which the pass answers for.
             fetched: _,
             split_reads: _,
+            placed: _,
             planes_fetched: _,
             in_place_colors: _,
             in_place_textures: _,
@@ -2949,6 +2952,7 @@ fn draws(
             base_vertex: pipeline.graphics.reads_base_vertex,
             base_instance: pipeline.graphics.reads_base_instance || divided,
         },
+        placed: pipeline.graphics.placed,
     };
     draws.asks_textures = draws.unbound_storage
         || !draws.stored.is_empty()
@@ -6131,7 +6135,41 @@ impl RenderPipelineState {
     }
 }
 
+/// Where a draw's vertices lie in its bound buffers: position `m * v` of each
+/// (`metal2vulkan::air::canon::placed`), `m` at `matrix` and `v` at `vertices`, each a buffer index
+/// and the bytes past its bind.
+#[derive(Clone, Copy)]
+pub(crate) struct Placed {
+    pub(crate) matrix: (u32, u64),
+    pub(crate) vertices: (u32, u64),
+    /// The `float`s of `v` that are fetched: of the rest z is 0 and w is 1.
+    pub(crate) lanes: usize,
+    /// From one vertex's to the next one's; `None` for the bind's.
+    pub(crate) stride: Option<u32>,
+}
+
 impl RenderInner {
+    /// Where the vertices of its draws lie, where that is known of its vertex function and each
+    /// vertex fetches its own `float`s.
+    pub(crate) fn placed(&self) -> Option<Placed> {
+        use metal2vulkan::metal::{VertexFormat, VertexStepFunction};
+        let product = self.compiled.draws.placed?;
+        let descriptor = self.descriptor.as_ref()?.vertex_descriptor.as_ref()?;
+        let attribute = descriptor.attributes.get(&product.attribute)?;
+        let layout = descriptor.layouts.get(&attribute.buffer_index)?;
+        let lanes = match attribute.format {
+            VertexFormat::Float2 => 2,
+            VertexFormat::Float3 => 3,
+            VertexFormat::Float4 => 4,
+            _ => return None,
+        };
+        (layout.step_function == VertexStepFunction::PerVertex).then_some(Placed {
+            matrix: (product.buffer, product.offset.into()),
+            vertices: (attribute.buffer_index, attribute.offset.into()),
+            lanes,
+            stride: layout.stride,
+        })
+    }
     /// The device core the state was made on.
     pub(crate) fn core(&self) -> &Arc<Core> {
         &self.compiled.core

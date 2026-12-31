@@ -1190,6 +1190,7 @@ pub fn select(
     // a fragment function of its pipeline reads flat where it interpolates them.
     let mut families = FamilyPlans::default();
     families.stage_io.interface.uniform_outputs = uniform.iter().cloned().collect();
+    families.stage_io.interface.placed = crate::air::canon::placed::product(e, m)?;
     let cx = SelectCx {
         entry: e,
         body,

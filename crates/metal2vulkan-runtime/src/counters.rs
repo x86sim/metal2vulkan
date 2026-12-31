@@ -3292,6 +3292,15 @@ counted! {
     /// ([`RenderCommandEncoder::draw_primitives`](crate::RenderCommandEncoder::draw_primitives)).
     /// Metal records one draw.
     split_draw_primitives: u64 = SplitDrawPrimitives,
+    /// Draws whose fragment function reads a colour attachment that were not drawn one primitive at
+    /// a time, as their primitives were proven apart, all of them or in runs, by the bytes the
+    /// consumer answered for ([`CommandBuffer::set_settled_bytes`](crate::CommandBuffer::set_settled_bytes)).
+    /// Metal records one draw.
+    apart_fetch_draws: u64 = ApartFetchDraws,
+    /// The Vulkan draws recorded for them ([`apart_fetch_draws`](Self::apart_fetch_draws)), one a
+    /// run of primitives that are apart, an in-pass barrier
+    /// ([`in_pass_barriers`](Self::in_pass_barriers)) between each two.
+    apart_fetch_runs: u64 = ApartFetchRuns,
     /// Draws whose fragment function reads a colour attachment (`[[color(n)]]`) of more than one
     /// primitive, drawn whole with nothing to order their overlapping fragments: a fragment of
     /// one may read the texel from before the draw (`PrecisionNote::UnorderedFetchWithinDraw`).

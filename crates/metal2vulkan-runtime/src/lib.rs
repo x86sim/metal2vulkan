@@ -75,6 +75,7 @@ mod made;
 mod memory;
 mod mesh_draw;
 mod over;
+mod overlap;
 mod own;
 mod own_buffer;
 mod pass;
@@ -127,6 +128,7 @@ pub use block::Block;
 pub use buffer::{Buffer, ModifiedRange, MAX_BUFFER_LENGTH, WHOLE_COPY_IN};
 pub use command::{
     CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss, RefusedExecution,
+    SettledBytes,
 };
 pub use command_records::{
     CommandRecord, CommandRecords, DispatchRecord, RecordedDispatch, RecordedDraw,

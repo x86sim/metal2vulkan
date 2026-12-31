@@ -158,6 +158,12 @@ pub struct GraphicsState {
     /// (`VertexBinding::divisor`) is other than 1.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reads_base_instance: bool,
+    /// What the vertex function's position is a product of, where it is a matrix of a buffer times
+    /// an attribute (`StageIo::placed`). `None` for a post-tessellation or mesh pipeline's. A
+    /// consumer that knows the bytes a draw reads can compute where its primitives lie, and so
+    /// whether they overlap.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub placed: Option<crate::pipeline::Product>,
     /// Whether the fragment stage's module statically uses `GLSL.std.450`'s
     /// `InterpolateAtSample`: the function reads a varying at a sample
     /// (`interpolate_at_sample`), or a sample-qualified varying in the loop over its covered
@@ -317,6 +323,7 @@ impl GraphicsState {
             reads_primitive_id: false,
             reads_base_vertex: false,
             reads_base_instance: false,
+            placed: None,
             interpolates_at_sample: false,
             fragment_writes_memory: false,
             color_outputs: 0,

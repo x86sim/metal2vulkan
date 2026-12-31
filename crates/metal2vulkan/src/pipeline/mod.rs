@@ -98,6 +98,7 @@ pub(crate) mod table;
 pub(crate) mod testing;
 pub(crate) mod vertex;
 
+pub use crate::air::canon::placed::Product;
 pub use artifact::{
     ComputePipeline, ComputePipelineMetalInfo, ConstantData, KernelBuffers, ModuleStats,
     PrecisionNote, RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout,

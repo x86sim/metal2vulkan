@@ -92,14 +92,18 @@ mod on_device {
         examples, floats, library, marked, read, readable, state, Buffers, SIDE,
     };
     use crate::{
-        ClearColor, ColorAttachmentDescriptor, CommandQueue, Device, DeviceOptions, Error,
-        FunctionDescriptor, IndexBuffer, IndexClass, IndexType, Library, LoadAction, Metrics,
-        PixelFormat, PrimitiveType, RenderCommandEncoder, RenderPassDescriptor,
-        RenderPipelineDescriptor, RenderPipelineState, StageSource, StorageMode, Texture,
-        TextureDescriptor, TextureType, TextureUsage,
+        BlockId, ClearColor, ColorAttachmentDescriptor, CommandBuffer, CommandQueue, Device,
+        DeviceOptions, Error, FunctionDescriptor, IndexBuffer, IndexClass, IndexType, Library,
+        LoadAction, Metrics, PixelFormat, PrimitiveType, RenderCommandEncoder,
+        RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState, SettledBytes,
+        StageSource, StorageMode, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan::metal::{PrimitiveTopologyClass, VertexStepFunction};
-    use metal2vulkan_devtools::engine_dir;
+    use metal2vulkan::metal::{PrimitiveTopologyClass, VertexFormat, VertexStepFunction};
+    use metal2vulkan::pipeline::{
+        VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+    };
+    use metal2vulkan_devtools::{engine_dir, fixtures_dir};
+    use std::sync::Arc;
 
     /// The fullscreen triangles of the order cases' draws, each instance's.
     const TRIANGLES: u32 = 6;
@@ -247,6 +251,19 @@ mod on_device {
         vertex: [Option<&crate::Buffer>; 2],
         draw: impl FnOnce(&mut RenderCommandEncoder) -> Result<(), Error>,
     ) -> Counted {
+        let (before, after) = pass((name, device, queue), state, color, vertex, |_| (), draw);
+        Counted::between(&before, &after)
+    }
+
+    /// [`counted_pass`], after `ahead` had its command buffer: the metrics before it and after.
+    fn pass(
+        (name, device, queue): (&str, &Device, &CommandQueue),
+        state: &RenderPipelineState,
+        color: &Texture,
+        vertex: [Option<&crate::Buffer>; 2],
+        ahead: impl FnOnce(&CommandBuffer),
+        draw: impl FnOnce(&mut RenderCommandEncoder) -> Result<(), Error>,
+    ) -> (Metrics, Metrics) {
         let upload = queue.command_buffer().expect("a command buffer");
         (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
         ran(name, &upload);
@@ -264,6 +281,7 @@ mod on_device {
             alpha: 0.0,
         };
         let command_buffer = queue.command_buffer().expect("a command buffer");
+        ahead(&command_buffer);
         let mut encoder = (command_buffer.render_command_encoder(&d))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let set = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -276,7 +294,7 @@ mod on_device {
         set(draw(&mut encoder));
         encoder.end_encoding();
         ran(name, &command_buffer);
-        Counted::between(&before, &counters.metrics())
+        (before, counters.metrics())
     }
 
     /// `ipo_mix`'s map of primitive `k` (`engine/ipo_primitive_order.metal`): `3c + 1` where the
@@ -523,6 +541,209 @@ mod on_device {
                     "fetch-split-lists: {name} {case}: {reads:?}, {counted:?}, {covered} texels \
                      covered, exact {exact}"
                 );
+            }
+        });
+    }
+
+    /// The bytes a test answers for: buffers of one block, each where it lies there.
+    struct Known {
+        block: BlockId,
+        buffers: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl SettledBytes for Known {
+        fn read(&self, block: BlockId, at: u64, out: &mut [u8]) -> bool {
+            let held = self.buffers.iter().find_map(|(first, bytes)| {
+                let at = usize::try_from(at.checked_sub(*first)?).ok()?;
+                bytes.get(at..at + out.len())
+            });
+            held.filter(|_| block == self.block).is_some_and(|held| {
+                out.copy_from_slice(held);
+                true
+            })
+        }
+    }
+
+    /// A draw that fetches a colour is drawn in as few parts as its primitives lie apart in, where
+    /// the bytes of its vertices are answered for (`CommandBuffer::set_settled_bytes`), and leaves
+    /// every texel as it does one primitive at a time: triangles, points and lines, direct and
+    /// indexed, that lie apart, over one another, and folded over a shared edge
+    /// (`Metrics::apart_fetch_runs`). Where nothing is answered, or an earlier command of the
+    /// command buffer writes the block the vertices lie in, it is split as before; and on a device
+    /// form that doesn't read through the input attachments of a render pass object, nothing is
+    /// looked at. Each fragment of `exf_fetch_count` counts itself in its texel, and
+    /// `placed_vertex` puts each vertex at a matrix of buffer 3 times its first attribute.
+    #[test]
+    fn every_device_draws_together_what_lies_apart() {
+        let small = library(&fixtures_dir().join("examples/small_draws.ll"));
+        let mut triangles = pipeline(
+            (&small, "placed_vertex"),
+            ("exf_fetch_count", "exf_fetch_count"),
+            PixelFormat::RGBA32Uint,
+        );
+        const STRIDE: usize = 36;
+        let mut fetched = VertexDescriptor::new();
+        for (at, format, offset) in [
+            (0, VertexFormat::Float4, 0),
+            (1, VertexFormat::Float3, 16),
+            (2, VertexFormat::Float2, 28),
+        ] {
+            let attribute = VertexAttributeDescriptor::new(format, offset, 0);
+            fetched.attributes.insert(at, attribute);
+        }
+        let layout = VertexBufferLayoutDescriptor::new(Some(STRIDE as u32));
+        fetched.layouts.insert(0, layout);
+        triangles.vertex_descriptor = Some(fetched);
+        let mut points = triangles.clone();
+        points.input_primitive_topology = PrimitiveTopologyClass::Point;
+
+        let quad = |x: f32, y: f32| {
+            let [a, b, c, d] = [[x, y], [x + 3.0, y], [x, y + 3.0], [x + 3.0, y + 3.0]];
+            [a, b, c, c, b, d]
+        };
+        let mesh = [quad(1.0, 1.0), quad(4.0, 1.0), quad(1.0, 4.0)].concat();
+        let folded = vec![
+            [1.0, 1.0],
+            [7.0, 1.0],
+            [1.0, 7.0],
+            [1.0, 7.0],
+            [7.0, 1.0],
+            [2.0, 2.0],
+        ];
+        let dots = vec![
+            [1.5, 1.5],
+            [2.5, 1.5],
+            [1.5, 2.5],
+            [1.5, 1.5],
+            [2.5, 1.5],
+            [6.5, 6.5],
+        ];
+        let row = |y: f32| [[0.0, y], [8.0, y]];
+        let rows = [row(1.5), row(5.5), row(1.5), row(5.5)].concat();
+        let over = [mesh.clone(), mesh.clone()].concat();
+        let (list, line, point) = (
+            PrimitiveType::Triangle,
+            PrimitiveType::Line,
+            PrimitiveType::Point,
+        );
+        let beside = [folded.clone(), quad(5.0, 5.0).to_vec()].concat();
+        // What each draws, the runs it lies apart in, and the most fragments a texel sees.
+        let cases = [
+            ("a mesh", list, mesh, 1, 1),
+            ("a mesh over itself", list, over, 2, 2),
+            ("a folded quad", list, folded.clone(), 2, 2),
+            ("a folded quad and one beside it", list, beside, 2, 2),
+            ("points", point, dots, 2, 2),
+            ("lines", line, rows, 2, 2),
+        ];
+        in_each_form(|name, reads, device| {
+            let queue = device.new_command_queue(4).expect("a queue");
+            (device.grant_indices(IndexClass::Texture, 4096, 64))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let states = [&triangles, &points].map(|d| state(name, &device, d));
+            let mut targets =
+                (4096..).map(|index| readable(&device, PixelFormat::RGBA32Uint, 1, index));
+            for (case, primitive, corners, runs, most) in &cases {
+                let k = match primitive {
+                    PrimitiveType::Point => 1,
+                    PrimitiveType::Line => 2,
+                    _ => 3,
+                };
+                let vertices = corners.len() as u32;
+                let state = &states[usize::from(k == 1)];
+                let mut buffers = Buffers::new(&device);
+                let mut known = Vec::new();
+                let mut buffer = |bytes: Vec<u8>| {
+                    let buffer = buffers.of(&device, &bytes);
+                    known.push((buffer.offset(), bytes));
+                    buffer
+                };
+                // From pixels, down from the target's top left, to clip space.
+                let scale = 2.0 / SIDE as f32;
+                let clip = [
+                    [scale, 0.0, 0.0, 0.0],
+                    [0.0, -scale, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [-1.0, 1.0, 0.0, 1.0],
+                ];
+                let placement = buffer(floats(&[clip, clip].concat().concat()));
+                // Two vertices no index names lie ahead of the others.
+                let places: Vec<f32> = ([[90.0, 90.0]; 2].iter().chain(corners))
+                    .flat_map(|&[x, y]| [x, y, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                    .collect();
+                let places = buffer(floats(&places));
+                let shorts: Vec<u8> = (0..vertices as u16).flat_map(u16::to_le_bytes).collect();
+                let shorts = buffer(shorts);
+                let spare = buffer(vec![0; 256]);
+                let block = buffers.block().id;
+                let answers = |buffers| -> Option<Arc<dyn SettledBytes>> {
+                    Some(Arc::new(Known { block, buffers }))
+                };
+                let direct = |e: &mut RenderCommandEncoder| {
+                    e.set_vertex_buffer(Some(&placement), 0, 3)?;
+                    e.draw_primitives(*primitive, 2, vertices, 1, 0)
+                };
+                let indexed = |e: &mut RenderCommandEncoder| {
+                    e.set_vertex_buffer(Some(&placement), 0, 3)?;
+                    let indices = IndexBuffer {
+                        buffer: &shorts,
+                        offset: 0,
+                        index_type: IndexType::UInt16,
+                    };
+                    e.draw_indexed_primitives(*primitive, vertices, indices, 1, 2, 0)
+                };
+                type Drawn<'a> = &'a dyn Fn(&mut RenderCommandEncoder) -> Result<(), Error>;
+                let mut run = |settled: Option<Arc<dyn SettledBytes>>,
+                               fills: bool,
+                               draw: Drawn<'_>| {
+                    let color = targets.next().expect("a target");
+                    let ahead = |command_buffer: &CommandBuffer| {
+                        command_buffer
+                            .set_settled_bytes(settled)
+                            .expect("no encoder is open");
+                        if fills {
+                            let mut blit = command_buffer.blit_command_encoder().expect("a blit");
+                            blit.fill_buffer(&spare, 0..256, 1).expect("a fill");
+                            blit.end_encoding();
+                        }
+                    };
+                    let vertex = [Some(&places), None];
+                    let at = (name, &device, &queue);
+                    let (before, after) = pass(at, state, &color, vertex, ahead, draw);
+                    let counts = [
+                        after.split_draw_primitives - before.split_draw_primitives,
+                        after.apart_fetch_draws - before.apart_fetch_draws,
+                        after.apart_fetch_runs - before.apart_fetch_runs,
+                    ];
+                    (texels(&color), counts)
+                };
+                let primitives = u64::from(vertices / k);
+                let split = match reads.splits() {
+                    true => [primitives, 0, 0],
+                    false => [0; 3],
+                };
+                let (want, counts) = run(None, false, &direct);
+                assert_eq!(counts, split, "{name} {case}: with nothing answered");
+                let seen = (want.iter()).map(|t| (0..).find(|&n| counted_texel(n) == *t));
+                assert_eq!(seen.max(), Some(Some(*most)), "{name} {case}: {want:x?}");
+                // As many runs as primitives gain nothing: the draw is split as before.
+                let apart = match reads {
+                    Reads::Objects if *runs < primitives => [0, 1, *runs],
+                    _ => split,
+                };
+                for (how, draw) in [("direct", &direct as Drawn<'_>), ("indexed", &indexed)] {
+                    let (got, counts) = run(answers(known.clone()), false, draw);
+                    assert_eq!(counts, apart, "{name} {case}, {how}: {reads:?}");
+                    assert_eq!(got, want, "{name} {case}, {how}: {reads:?}");
+                }
+                for (how, buffers, fills) in [
+                    ("unknown", Vec::new(), false),
+                    ("written", known.clone(), true),
+                ] {
+                    let (got, counts) = run(answers(buffers), fills, &direct);
+                    assert_eq!(counts, split, "{name} {case}, {how}: {reads:?}");
+                    assert_eq!(got, want, "{name} {case}, {how}: {reads:?}");
+                }
             }
         });
     }

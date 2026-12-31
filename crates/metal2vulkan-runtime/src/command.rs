@@ -380,6 +380,27 @@ impl Owed {
 /// drawable's acquisition generation.
 type Presented = (Texture, vk::Semaphore, u64);
 
+/// What a consumer that records a command buffer after its program committed it knows of the bytes
+/// its commands will read ([`CommandBuffer::set_settled_bytes`]).
+///
+/// Metal lets a program write a Shared buffer until it commits the command buffer that reads it, so
+/// a runtime that records as the program encodes can't tell from the bytes it sees what the GPU
+/// will. A consumer that replays command buffers already committed can.
+pub trait SettledBytes: Send + Sync {
+    /// Fills `out` with the bytes at `at` in block `block` as a command recorded now will read
+    /// them, and answers true; or answers false where it doesn't know, whatever `out` then holds.
+    ///
+    /// True promises that until the command buffer completes, neither the program nor the consumer
+    /// writes other bytes there, and that no GPU work but this command buffer's own does: none
+    /// recorded or still to be recorded that runs before it completes. The runtime answers for the
+    /// command buffer's own writes to `block` itself, and for those alone: where the consumer
+    /// imported the memory as another block too, or holds a heap or an address of it that the
+    /// runtime doesn't know, what is written through that is the consumer's to answer for. A
+    /// promise that doesn't hold may leave a draw's overlapping fragments unordered, and does no
+    /// more.
+    fn read(&self, block: BlockId, at: u64, out: &mut [u8]) -> bool;
+}
+
 /// What a command buffer records until its commit; an open encoder holds it.
 pub(crate) struct Building {
     pub(crate) device: Device,
@@ -398,6 +419,9 @@ pub(crate) struct Building {
     /// A command recorded may read through something other than its bound slots
     /// ([`CommandBuffer::reads_unbound`]).
     reads_unbound: bool,
+    /// The bytes its commands will read, where the consumer knows them
+    /// ([`CommandBuffer::set_settled_bytes`]).
+    pub(crate) settled: Option<Arc<dyn SettledBytes>>,
     /// The rendering the last render encoder's end left open, which the next command ends
     /// ([`settle_pass`](Self::settle_pass)).
     pub(crate) open_pass: Option<OpenPass>,
@@ -1196,6 +1220,7 @@ impl CommandBuffer {
                         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                         draws_again: 0,
                         reads_unbound: false,
+                        settled: None,
                         open_pass: None,
                         unsettled: false,
                         ahead: None,
@@ -1739,13 +1764,7 @@ impl CommandBuffer {
         let Some(building) = state.building.as_ref() else {
             return true;
         };
-        if building.gpu.writes_unbound {
-            return true;
-        }
-        if (building.gpu.kept.blocks.iter()).any(|b| b.memory.id == id) {
-            return true;
-        }
-        building.gpu.kept.wrote_blocks.contains(id.0)
+        building.may_have_written(id)
     }
 
     /// No Metal counterpart: declares that the command buffer's commands may read block `heap`
@@ -2121,6 +2140,25 @@ impl CommandBuffer {
     /// Its queue.
     pub(crate) fn queue(&self) -> &Arc<QueueInner> {
         &self.inner.queue
+    }
+
+    /// No Metal counterpart: the consumer knows what the commands it records from here on will find
+    /// in Shared memory, and answers for it through `bytes` ([`SettledBytes`]); `None` takes that
+    /// back. An encoder made before the call goes by what stood as it was made.
+    ///
+    /// A draw whose fragment function reads a colour it draws into is recorded one primitive at a
+    /// time on a device that doesn't order such reads
+    /// ([`Metrics::split_draw_primitives`](crate::Metrics::split_draw_primitives)). With the bytes of
+    /// its vertices, the runtime can prove that primitives don't overlap and record those together
+    /// ([`Metrics::apart_fetch_draws`](crate::Metrics::apart_fetch_draws)). Without this call, or
+    /// where `bytes` doesn't know, nothing changes.
+    ///
+    /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`].
+    pub fn set_settled_bytes(&self, bytes: Option<Arc<dyn SettledBytes>>) -> Result<(), Error> {
+        self.building(|building| {
+            building.settled = bytes;
+            Ok(())
+        })
     }
 
     /// No Metal counterpart: the consumer's tag for the command buffer, which a lost device's fault
@@ -4802,6 +4840,14 @@ impl Building {
             let range = buffer.shared_span(offset, len, held.atom);
             held.read_span(<Buffer as Handle>::address_of(buffer.object()), range);
         }
+    }
+
+    /// Whether a command recorded so far may write block `id` ([`CommandBuffer::wrote_block`]).
+    pub(crate) fn may_have_written(&self, id: BlockId) -> bool {
+        let kept = &self.gpu.kept;
+        self.gpu.writes_unbound
+            || kept.blocks.iter().any(|block| block.memory.id == id)
+            || kept.wrote_blocks.contains(id.0)
     }
 
     /// A command recorded may write `buffer`: a Managed buffer's device copy notes it
