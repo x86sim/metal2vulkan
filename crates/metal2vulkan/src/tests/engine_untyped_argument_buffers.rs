@@ -5,7 +5,7 @@
 //!   at the offsets a frontend's linked `[[visible]]` function reads them at (the function was
 //!   linked into the entry, so the entry loads them itself). Each is a heap lookup; loads of one
 //!   offset are one heap class, whose access its texture operations' access qualifiers state.
-//!   Operations of one offset stating a sampled and a storage access are refused typed.
+//!   Operations of one offset stating a sampled and a storage access are a lookup of each.
 //! - A frontend folds the members of a buffer a function constant removed into literal addresses
 //!   (`inttoptr`) and keeps their loads behind a guard the program never takes. A handle loaded
 //!   through such an address, or through a null one, is a heap lookup of the access its operations
@@ -14,7 +14,7 @@
 //! `llvm-as` assembles the fixtures; without it the tests skip visibly.
 
 use super::engine_handles::has_sampled_heap;
-use crate::error::{Error, Feature, Needs, Unsupported};
+use crate::error::{Error, Needs, Unsupported};
 use crate::library::FunctionArtifact;
 use crate::pipeline::testing::{compile, link_and_validate, llvm_assemble_text, uses};
 use crate::spirv::testing::committed_profiles;
@@ -113,21 +113,18 @@ fn untyped_argument_buffer_handles_are_heap_lookups() {
     }
 }
 
-/// Loads of one offset whose operations state a sampled (`sample`) and a storage (`write`) access
-/// are refused typed: the offset holds one texture of one access.
+/// One offset whose texture is sampled and written is a texture of each access: each operation goes
+/// through the heap array of its own.
 #[test]
-fn an_untyped_offset_of_two_accesses_is_refused() {
+fn an_untyped_offset_of_two_accesses_is_a_handle_of_each() {
     let text = UNTYPED.replace(
         "@@SECOND@@",
         "  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t2, <2 x i32> zeroinitializer, <4 x float> zeroinitializer, i32 0, i32 2)",
     );
-    let bc = assemble(&text);
     let p = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
-    let u = unsupported(compile(&bc, "untyped", &p).expect_err("refused"));
-    assert_eq!(
-        (u.feature, u.needs),
-        (Feature::ArgumentBufferTextures, Needs::NotImplemented)
-    );
+    let a = compile(&assemble(&text), "untyped", &p).expect("both accesses");
+    link_and_validate(&a, &p).expect("L3");
+    assert_eq!(lookups(&a, "access.handle.lookup"), 2);
 }
 
 /// A kernel whose guarded branch reads a light buffer a function constant removed: the frontend
@@ -176,10 +173,9 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 !10 = !{!"Metal", i32 4, i32 0, i32 0}
 "#;
 
-/// The guarded reads through no object compile wherever the profile has a sampled heap: the
-/// literal addresses are the null pointer displaced (`memory::provenance`), so the texture through
-/// the literal light buffer and the one through the null argument buffer are the null handle, read
-/// from no memory, and the word through its literal address is zero (`access::absent`).
+/// The guarded reads through no object compile wherever the profile has a sampled heap: a literal
+/// address is one the run makes of its number (`canon::addresses`), read behind the guard alone, and
+/// the texture through the null argument buffer is the null handle, read from no memory.
 #[test]
 fn reads_through_no_object_compile() {
     let bc = assemble(NOWHERE);
@@ -189,9 +185,7 @@ fn reads_through_no_object_compile() {
             Ok(a) => {
                 assert!(has_sampled_heap(&p), "{stem}");
                 link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem} nowhere: L3: {e}"));
-                assert_eq!(lookups(&a, "access.handle.lookup"), 0, "{stem}");
-                assert_eq!(uses(&a, "access.handle.null_load"), 2, "{stem}");
-                assert_eq!(uses(&a, "access.absent_read"), 1, "{stem}");
+                assert_eq!(uses(&a, "access.handle.null_load"), 1, "{stem}");
                 compiled.push(stem);
             }
             Err(e) => {
