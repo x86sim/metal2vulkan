@@ -2646,9 +2646,16 @@ pub(crate) fn fragment_inputs(
     out
 }
 
-/// The color location a stencil output's value takes in a render pipeline of the attachments
-/// `colors` (`LoweringInputs::stencil_color`); `None` where they leave none.
-fn stencil_color(colors: &[Option<ColorAttachmentDescriptor>; 8]) -> Option<u32> {
+/// The color location the stencil output of the fragment function `spec` takes in a render pipeline
+/// of the attachments `colors` (`LoweringInputs::stencil_color`): one they leave, or, where they
+/// leave none and the function writes no color, the last it does not read. `None` where there is
+/// none.
+fn stencil_color(
+    colors: &[Option<ColorAttachmentDescriptor>; 8],
+    spec: &air::Entry,
+) -> Option<u32> {
+    let alone = colors_written(spec).next().is_none();
+    let unread = |i: &usize| colors_fetched(spec).all(|color| color as usize != *i);
     let formats = colors.map(|color| color.map(|c| c.pixel_format));
     let used = formats
         .iter()
@@ -2657,7 +2664,10 @@ fn stencil_color(colors: &[Option<ColorAttachmentDescriptor>; 8]) -> Option<u32>
     let past = used + crate::metal::format::second_plane_attachments(&formats).len();
     match past.max(1) {
         past if past < formats.len() => Some(past as u32),
-        _ => (1..used).find(|&i| formats[i].is_none()).map(|i| i as u32),
+        _ => (1..used)
+            .find(|&i| formats[i].is_none())
+            .or_else(|| (0..used).rev().filter(|_| alone).find(unread))
+            .map(|i| i as u32),
     }
 }
 
@@ -2844,12 +2854,12 @@ fn lower_inputs_with(
                 .collect();
             out.unattached_colors = colors_written(spec).filter(nowhere).collect();
             // Where a stencil output goes on a device without stencil export, where that is not
-            // the place it takes unasked: a function drawn by bits compiles as one for either.
+            // the place it takes unasked.
             let stencil = |o: &air::abi::OutputBinding| matches!(o.role, OutputRole::Stencil);
             if !p.fields().fragment.stencil_export && spec.ep.outputs.iter().any(stencil) {
                 let unasked = (1..8).find(|&at| colors_written(spec).all(|color| color != at));
                 out.stencil_color =
-                    stencil_color(d.color_attachments).filter(|&color| Some(color) != unasked);
+                    stencil_color(d.color_attachments, spec).filter(|&at| Some(at) != unasked);
             }
             let read = raw_indices_read(spec);
             out.viewport_index_varying = written.viewport && read.viewport;
@@ -3203,13 +3213,13 @@ impl Analyzed {
     fn select(
         &self,
         p: &DeviceProfile,
-        forms: impl Into<crate::lower::select::Forms>,
+        widest: crate::lower::simd::WidestPin,
         m: &mut Meter,
     ) -> Result<(Plan, KernelFacts), Error> {
         let (spec, analysis) = (self.spec(), &*self.analysis);
         let memory = &analysis.memory;
         let plan = m.weighted(weights::SELECT, |m| {
-            crate::lower::select::select(spec, memory, p, (&self.inputs, &self.uniform, forms), m)
+            crate::lower::select::select(spec, memory, p, (&self.inputs, &self.uniform, widest), m)
         })?;
         let kernel = KernelFacts {
             max_total_threads: spec.ep.stage.max_total_threads(),
@@ -3377,7 +3387,6 @@ fn lower_bounded<K>(
     let spec = &ordered.spec;
     let function_tables = spec.function_tables.clone();
     let reaches_command_buffers = spec.may_encode_indirect_commands();
-    let writes_textures = spec.may_write_textures();
     let opencl_math = spec.opencl_math;
     // A binary function's and a function-pointer group's numbering is not measured.
     let unmeasured = r.linked.iter().any(|s| {
@@ -3401,6 +3410,14 @@ fn lower_bounded<K>(
     // native note on every profile, a result below the smallest normal half the device's. One
     // rounded by integer arithmetic (`QuantizeForm::Integer`) is Metal's, but for a NaN's bits.
     let mut precision = plan.precision.clone();
+    // A draw whose fragment function leaves its stencil output at a color location and does nothing
+    // else may be drawn again, under the states that take it so.
+    let stage_io = &plan.families.stage_io;
+    let colors = (stage_io.interface.outputs.iter())
+        .any(|o| matches!(o.role, crate::pipeline::stage_io::IoRole::Color { .. }));
+    if stage_io.stencil_value.is_some() && !colors && !writes_memory {
+        insert_sorted(&mut precision, PrecisionNote::StencilOutputOverlap);
+    }
     let quantize = plan.families.arith.quantize;
     // Whether the device's 16-bit float controls make its conversions Metal's
     // (`lower::arith::narrow::half_controls`).
@@ -3521,7 +3538,7 @@ fn lower_bounded<K>(
         &merged,
         &function_tables,
         reaches_command_buffers,
-        (writes_textures, numbered_samplers),
+        numbered_samplers,
         own_pixel_textures,
         unbound,
     );
@@ -3665,7 +3682,7 @@ fn census(plan: &Plan, integer_halves: (u32, u64)) -> StrategyCensus {
 /// and a read where emission merged a store's partial word into the slot (`merged`): the sub-word
 /// store's atomics read the word they modify. A buffer slot at an index of `function_tables` holds
 /// a visible-function table read as its words. `reaches_command_buffers` is the canonical entry's
-/// `Entry::may_encode_indirect_commands`, `writes_textures` its `Entry::may_write_textures`,
+/// `Entry::may_encode_indirect_commands`,
 /// `numbered_samplers` the samplers a pipeline state numbers for it (`numbered::samplers`), and
 /// `unbound` what it reads and writes through anything but its bound slots (`unbound`).
 fn stage_interface(
@@ -3675,7 +3692,7 @@ fn stage_interface(
     merged: &std::collections::BTreeSet<crate::pipeline::sym::SlotRef>,
     function_tables: &std::collections::BTreeSet<u32>,
     reaches_command_buffers: bool,
-    (writes_textures, numbered_samplers): (bool, Vec<crate::pipeline::interface::NumberedSampler>),
+    numbered_samplers: Vec<crate::pipeline::interface::NumberedSampler>,
     own_pixel_textures: Vec<u32>,
     unbound: unbound::Unbound,
 ) -> StageInterface {
@@ -3726,10 +3743,10 @@ fn stage_interface(
         payload: plan.families.mesh.payload,
         mesh_outputs: plan.families.mesh.output_shape(),
         reaches_command_buffers,
-        writes_textures,
         reads_unbound_resources: unbound.reads,
         writes_unbound_resources: unbound.writes,
         unbound_storage_textures: unbound.storage_textures,
+        writes_unbound_textures: unbound.texture_writes,
         reaches_unbound_handles: unbound.handles,
         numbered_samplers,
         own_pixel_textures,

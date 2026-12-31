@@ -1117,7 +1117,7 @@ fn terminate(p: &Prog<'_>, l: &mut Lane, term: &Terminator) -> IResult<()> {
     }
 }
 
-/// Synthesizes set 1's binding-7 occupancy bitset from `images` when a test does not bind an
+/// Synthesizes set 1's binding-8 occupancy bitset from `images` when a test does not bind an
 /// explicit occupancy buffer. The interpreter binds arrays consecutively starting at zero,
 /// including tests with a real texture at element zero. A test of nil or unowned elements
 /// supplies its own bitset, as the runtime does.

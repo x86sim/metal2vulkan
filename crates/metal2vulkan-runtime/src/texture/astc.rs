@@ -108,6 +108,16 @@ impl Blocks {
         let store = device.new_texture_for_views(&s)?.inner;
         Ok(Blocks { decode, store })
     }
+
+    /// What the texture's own image is cleared to as it is made, as its blocks are zero then: the
+    /// texel of an error block, opaque magenta, and of an `_HDR` format a NaN in every channel.
+    pub(super) fn unwritten(&self) -> vk::ClearColorValue {
+        let float32 = match self.decode.hdr {
+            true => [f32::NAN; 4],
+            false => [1.0, 0.0, 1.0, 1.0],
+        };
+        vk::ClearColorValue { float32 }
+    }
 }
 
 impl Texture {

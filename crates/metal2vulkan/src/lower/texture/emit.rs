@@ -918,7 +918,7 @@ pub(crate) fn zero_of_demote(
     fb.module().const_value(z)
 }
 
-/// Base `u32` word offset in the set-1 binding-7 occupancy bitset for an array declared as `decl`.
+/// Base `u32` word offset in the set-1 binding-8 occupancy bitset for an array declared as `decl`.
 pub(crate) fn occupancy_base_for(decl: &ImageDecl) -> u32 {
     use crate::pipeline::{
         OCCUPANCY_SAMPLED_WORD_BASE, OCCUPANCY_STORAGE_TEXEL_WORD_BASE,
@@ -933,7 +933,7 @@ pub(crate) fn occupancy_base_for(decl: &ImageDecl) -> u32 {
 }
 
 /// Tests whether `element` in the array starting at `base_word` is currently live according to set
-/// 1's binding-7 occupancy bitset; `None` on devices with native `nullDescriptor`.
+/// 1's binding-8 occupancy bitset; `None` on devices with native `nullDescriptor`.
 pub(crate) fn occupancy_live(
     cx: &EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,

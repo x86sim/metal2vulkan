@@ -46,6 +46,7 @@ pub mod argument_turns;
 pub mod asked_again;
 pub mod asked_more;
 pub mod asked_once;
+pub mod astc_pictures;
 pub mod astc_textures;
 pub mod attached_depth_reads;
 pub mod attachments_by_lot;
@@ -424,10 +425,12 @@ pub mod split_passes;
 pub mod srgb_fetch;
 pub mod srgb_storage_fragment_writes;
 pub mod srgb_storage_writes;
+pub mod stage_fences;
 pub mod stage_frames;
 pub mod stage_in_regions;
 pub mod stage_in_unread;
 pub mod stage_words;
+pub mod stages_by_lot;
 pub mod stencil_beside_depth_samples;
 pub mod stencil_resolve_pairs;
 pub mod stencil_resolved_sample;
@@ -521,6 +524,7 @@ pub mod wide_int_attributes;
 pub mod wide_points;
 pub mod word_texels;
 pub mod words_and_slots;
+pub mod words_beside_texels;
 pub mod worked_words;
 pub mod write_after_read;
 pub mod written_arguments;
@@ -597,6 +601,8 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(pipeline_option_reflection::all()),
         boxed(binary_archives::all()),
         boxed(bindings_by_lot::all()),
+        boxed(stages_by_lot::all()),
+        boxed(stage_fences::all()),
         boxed(command_edits_by_lot::all()),
         boxed(payloads_by_lot::all()),
         boxed(command_state_orders::all()),
@@ -856,6 +862,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(mesh_frames::all()),
         boxed(patch_frames::all()),
         boxed(streamed_textures::all()),
+        boxed(astc_pictures::all()),
         boxed(translated_frames::all()),
         boxed(drawn_shapes::all()),
         boxed(frame_queues::all()),
@@ -998,6 +1005,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([bicubic_texel_classes::BicubicTexelClasses]),
         boxed(written_buffers::all()),
         boxed(argument_turns::all()),
+        boxed(words_beside_texels::all()),
         boxed(reading_passes::all()),
         boxed(pipelines_made_or_not::all()),
         boxed(color_hand_overs::all()),

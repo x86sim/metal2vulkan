@@ -2,7 +2,7 @@
 //! states from creation to retirement.
 
 use crate::agreed::Late;
-use crate::alias::{Aliased, Marks, Placement, Use};
+use crate::alias::{Aliased, Marks, Placement, Touch, Use};
 use crate::beside::Beside;
 use crate::blit::CopyRun;
 use crate::bound::{Likeness, Size};
@@ -25,7 +25,7 @@ use crate::handed::{Handed, Noted};
 use crate::hazard::{Access, Hazards, Marked};
 use crate::indirect::{IndirectCommandBuffer, IndirectCommandType};
 use crate::joined::{OpenPass, Uses};
-use crate::kept::{empty, ByKind, Handle, Lent, Uncounted, KEPT_BOUND};
+use crate::kept::{empty, Before, ByKind, Handle, Lent, Uncounted, KEPT_BOUND};
 use crate::later::Later;
 use crate::loops::Loops;
 use crate::memory::{Block, BlockId};
@@ -430,6 +430,10 @@ pub(crate) struct Building {
     /// it too. With it, whether it reaches every later command ([`Reach::Commands`]), whatever the
     /// command that pays it names ([`owe_all`](Self::owe_all)).
     owed: Option<(Owed, bool)>,
+    /// The next dispatch may write either of two textures over the same bytes
+    /// (`crate::alias::turns`): its own barrier names every write of memory. Taken as it places
+    /// that barrier, or none ([`takes_turn`](Self::takes_turn)).
+    turns: bool,
     /// What the current segment's commands wrote since the last barrier that ordered every
     /// earlier command before every later one ([`order`](Self::order)).
     unordered: Unordered,
@@ -1202,6 +1206,7 @@ impl CommandBuffer {
                         timed,
                         stamps: None,
                         owed: None,
+                        turns: false,
                         unordered: Unordered::default(),
                         loops: Loops::default(),
                         beside: Beside::default(),
@@ -2581,7 +2586,7 @@ impl Building {
     fn reach(&mut self) {
         let gpu = &mut self.gpu;
         if let Some(held) = &mut gpu.coherence {
-            let reach = Ranges::of(&gpu.kept, &held.writes, gpu.writes_unbound, held.atom);
+            let reach = Ranges::of(&gpu.kept, held, gpu.writes_unbound);
             held.reach = reach.map(Arc::new);
         }
     }
@@ -3402,9 +3407,11 @@ impl Building {
         cause: Metric,
     ) -> bool {
         // One owed after a render pass or a release reaches every later command, whatever the
-        // caller names.
+        // caller names, and so does the first behind a turn between two textures over the same
+        // bytes ([`Unordered::turn`]).
         let reach = match self.owed {
             Some((_, true)) => Reach::Commands,
+            _ if self.unordered.turned() => Reach::Commands,
             _ => reach,
         };
         match reach {
@@ -3424,6 +3431,15 @@ impl Building {
         arguments
     }
 
+    /// Whether the dispatch that places its barrier next may write either of two textures over the
+    /// same bytes (`crate::alias::turns`), asked once.
+    #[inline(always)]
+    pub(crate) fn takes_turn(&mut self) -> bool {
+        let turns = self.turns;
+        self.turns = false;
+        turns
+    }
+
     /// Orders every earlier command before every later one, their writes visible to them, and
     /// makes `moves`, layout changes of images, in one barrier into `command`, the current
     /// segment's, outside any rendering, counted in `cause`, one of the barrier causes. The
@@ -3441,6 +3457,10 @@ impl Building {
         }
         let mut images = InlineBarriers::new();
         let named = self.unordered.barriers(moves, &mut images);
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if self.unordered.turned() {
+            self.device.core().counters.turned();
+        }
         self.unordered.clear();
         self.record_order(command, moves, named.then_some(&images), cause)
     }
@@ -3615,9 +3635,9 @@ impl Building {
         if self.shadow_levels.is_some_and(|(_, _, pk)| {
             pk.is_some_and(|k| {
                 !moves.is_empty()
-                    || uses
-                        .iter()
-                        .any(|(place, how)| *how == Use::Write && place.key() != k)
+                    || uses.iter().any(|(place, how)| {
+                        matches!(how, Use::Beside | Use::Write) && place.key() != k
+                    })
             })
         }) {
             self.shadow_levels = None;
@@ -3682,9 +3702,9 @@ impl Building {
     /// Of the next command's uses `uses` of resources, the ones of heap placements with links
     /// (`crate::alias::uses`), each heap placement among them keeping the command's number.
     #[inline(always)]
-    pub(crate) fn heap_uses<'a>(
+    pub(crate) fn heap_uses<'a, T: Into<Touch>>(
         &mut self,
-        uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
+        uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, T)>,
     ) -> Vec<(&'a Arc<Placement>, Use)> {
         let number = self.number();
         crate::alias::uses(uses, number, &mut self.texture_written)
@@ -3693,15 +3713,15 @@ impl Building {
     /// The heap placements among a command's uses `uses` keep the number it takes past a barrier
     /// or a segment's end found owed after [`heap_uses`](Self::heap_uses). True where one is a
     /// texture the command writes.
-    pub(crate) fn heap_uses_moved<'a>(
+    pub(crate) fn heap_uses_moved<'a, T: Into<Touch>>(
         &mut self,
-        uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
+        uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, T)>,
     ) -> bool {
         let number = self.number();
         let mut texture = false;
-        for (place, access) in uses {
+        for (place, touch) in uses {
             if let Some(place) = place {
-                texture |= place.used_by(number, access.writes());
+                texture |= place.used_by(number, touch.into().writes());
             }
         }
         self.texture_written |= texture;
@@ -3743,9 +3763,10 @@ impl Building {
     /// [`aliases`](Self::aliases) and [`record_moves`](Self::record_moves) for a command outside a
     /// rendering, of the resources it touches, `uses`: nothing where none is a heap placement
     /// with links.
-    pub(crate) fn places<'a, I>(&mut self, uses: impl Fn() -> I) -> Result<(), Error>
+    pub(crate) fn places<'a, I, T>(&mut self, uses: impl Fn() -> I) -> Result<(), Error>
     where
-        I: Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
+        I: Iterator<Item = (Option<&'a Arc<Placement>>, T)>,
+        T: Into<Touch>,
     {
         self.places_past(&mut Apart::default(), &[], |_| uses())
     }
@@ -3753,14 +3774,15 @@ impl Building {
     /// [`places`](Self::places) for a command that touches the encoder's declarations `declared`
     /// too, which `uses` gives beside its own resources where it takes them: it looks at them
     /// only where `apart` answers so ([`Apart::looks`]).
-    pub(crate) fn places_past<'a, I>(
+    pub(crate) fn places_past<'a, I, T>(
         &mut self,
         apart: &mut Apart,
         declared: &'a [Declared],
         uses: impl Fn(&'a [Declared]) -> I,
     ) -> Result<(), Error>
     where
-        I: Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
+        I: Iterator<Item = (Option<&'a Arc<Placement>>, T)>,
+        T: Into<Touch>,
     {
         if matches!(self.owed, Some((_, true))) && self.unordered.is_memory() {
             self.reached_looking();
@@ -3774,6 +3796,7 @@ impl Building {
         if linked.is_empty() {
             return Ok(());
         }
+        self.turns = crate::alias::turns(&linked);
         let moves = self.aliases(&linked)?;
         // A buffer's write over a texture's: the barrier before it, which the two writes owe,
         // reaches every command (`crate::alias::takes_over`).
@@ -3954,6 +3977,21 @@ impl Building {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn wrote_block_for_test(&self, id: BlockId) -> bool {
         self.gpu.kept.wrote_blocks.contains(id.0)
+    }
+
+    /// For the device tests: records what its commands reach of Shared memory into `held` from here
+    /// on, as on a device whose Shared type is not host-coherent. It is not to be committed.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn hold_coherence_for_test(&mut self, held: Box<coherence::Recorded>) {
+        self.gpu.coherence = Some(held);
+    }
+
+    /// For the device tests: what the commands recorded so far reach of Shared memory, as a commit
+    /// now would find it ([`reach`](Self::reach)).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn reach_for_test(&mut self) -> Option<Arc<Ranges>> {
+        self.reach();
+        self.coherence()?.reach.take()
     }
 
     /// What it holds of Shared memory, where the device's Shared type is not host-coherent: a
@@ -4547,12 +4585,53 @@ impl Building {
     /// [`keep`](Self::keep) of a buffer itself, which another recording keeps.
     #[inline(always)]
     pub(crate) fn keep_object(&mut self, buffer: &Arc<BufferInner>) {
-        if self.gpu.kept.buffers.hold_object(buffer) {
-            self.name_managed(buffer);
-        }
+        let before = self.gpu.kept.buffers.hold_asked(buffer);
+        self.kept_before(buffer, before);
         // SAFETY: hold, then note: the list keeps `buffer` now, which holds its block, until the
         // command buffer retires or drops.
         unsafe { self.hand_block(buffer.held().0) };
+    }
+
+    /// `buffer` is kept whole, as `before` says it was: named where this is its first use, and
+    /// nothing looked at where it notes the recording, as every buffer kept whole does.
+    #[inline(always)]
+    fn kept_before(&mut self, buffer: &Arc<BufferInner>, before: Before) {
+        match before {
+            Before::Noted => {}
+            Before::Kept => self.kept_whole(buffer),
+            Before::Not => self.name_managed(buffer),
+        }
+    }
+
+    /// `buffer`, which the command buffer keeps and which does not note it, is reached whole from
+    /// here on, where ranged accesses alone kept it so far ([`keep_ranged`](Self::keep_ranged)).
+    #[inline(never)]
+    fn kept_whole(&mut self, buffer: &Arc<BufferInner>) {
+        let whole = (self.coherence())
+            .is_some_and(|held| held.whole_buffer(<Buffer as Handle>::address_of(buffer)));
+        if whole {
+            self.gpu.kept.buffers.note(buffer);
+        }
+    }
+
+    /// Keeps `buffer` as [`keep`](Self::keep) does, where the command reaches only an explicit
+    /// byte span of it (`read_buffer_span` or `wrote_buffer_span`): a later non-ranged keep
+    /// promotes it back to whole-buffer coherence (`crate::coherence`), which finds that the buffer
+    /// does not note the recording ([`Kept::hold_apart`](crate::kept::Kept::hold_apart)). Where the
+    /// device's Shared type is host-coherent it is [`keep`](Self::keep).
+    pub(crate) fn keep_ranged(&mut self, buffer: &Buffer) {
+        let object = BufferObject::object(buffer);
+        if self.gpu.coherence.is_none() || !object.is_shared() {
+            return self.keep(buffer);
+        }
+        if self.gpu.kept.buffers.hold_apart(object) {
+            if let Some(held) = self.coherence() {
+                held.ranged_buffer(<Buffer as Handle>::address_of(object));
+            }
+        }
+        // SAFETY: hold, then note: the list keeps `buffer` now, which holds its block, until the
+        // command buffer retires or drops.
+        unsafe { self.hand_block(object.held().0) };
     }
 
     /// Keeps `buffer`, a draw's index buffer, as [`keep`](Self::keep) does: once for the draws of a
@@ -4611,10 +4690,8 @@ impl Building {
         }
         // SAFETY: the caller uses the borrow only before the commit, and the lists are cleared
         // only once the command buffer retired.
-        let (lent, first) = unsafe { self.gpu.kept.buffers.keep_first(buffer) };
-        if first {
-            self.name_managed(buffer);
-        }
+        let (lent, before) = unsafe { self.gpu.kept.buffers.keep_asked(buffer) };
+        self.kept_before(buffer, before);
         // SAFETY: hold, then note: the list keeps `buffer` now, which holds its block, until the
         // command buffer retires or drops.
         unsafe { self.hand_block(buffer.held().0) };
@@ -4717,22 +4794,61 @@ impl Building {
         }
     }
 
+    /// A command recorded may read `len` bytes at `offset` of `buffer`, recording that span
+    /// for submission coherence where the device's Shared type is not host-coherent
+    /// (`crate::coherence`).
+    pub(crate) fn read_buffer_span(&mut self, buffer: &impl BufferObject, offset: u64, len: u64) {
+        if let Some(held) = self.coherence() {
+            let range = buffer.shared_span(offset, len, held.atom);
+            held.read_span(<Buffer as Handle>::address_of(buffer.object()), range);
+        }
+    }
+
     /// A command recorded may write `buffer`: a Managed buffer's device copy notes it
     /// ([`DeviceCopy::note_written`](crate::buffer::DeviceCopy::note_written)); where it is Shared,
     /// its block ([`CommandBuffer::wrote_block`]) does, and its range where the device's Shared type
     /// is not host-coherent (`crate::coherence`). A buffer with neither takes nothing: it has no
     /// such range either.
     pub(crate) fn wrote_buffer(&mut self, buffer: &impl BufferObject) {
+        if self.notes_written(buffer) {
+            if let Some(held) = self.coherence() {
+                held.wrote(buffer.shared_range(held.atom));
+            }
+        }
+    }
+
+    /// As [`wrote_buffer`](Self::wrote_buffer), narrowed to `len` bytes at `offset` of `buffer`.
+    pub(crate) fn wrote_buffer_span(&mut self, buffer: &impl BufferObject, offset: u64, len: u64) {
+        if self.notes_written(buffer) {
+            self.wrote_more(buffer, offset, len);
+        }
+    }
+
+    /// `len` more bytes at `offset` of `buffer` may be written, by a command that joins the one
+    /// [`wrote_buffer_span`](Self::wrote_buffer_span) named: their range alone is new.
+    pub(crate) fn wrote_more(&mut self, buffer: &impl BufferObject, offset: u64, len: u64) {
+        if let Some(held) = self.coherence() {
+            let atom = held.atom;
+            let range = buffer.shared_span(offset, len, atom);
+            held.wrote_span(
+                <Buffer as Handle>::address_of(buffer.object()),
+                range,
+                || buffer.shared_range(atom),
+            );
+        }
+    }
+
+    /// The device copy of `buffer`, or its block where it is Shared, notes that a command may write
+    /// it: whether it is Shared.
+    fn notes_written(&mut self, buffer: &impl BufferObject) -> bool {
         if let Some(copy) = buffer.held().1 {
             copy.note_written();
         }
-        let Some(id) = buffer.shared_block() else {
-            return;
-        };
-        self.gpu.kept.wrote_blocks.insert(id.0);
-        if let Some(held) = self.coherence() {
-            held.wrote(buffer.shared_range(held.atom));
+        let block = buffer.shared_block();
+        if let Some(id) = block {
+            self.gpu.kept.wrote_blocks.insert(id.0);
         }
+        block.is_some()
     }
 
     /// A command recorded may write `texture`: where it lies over a Managed buffer, the buffer's
@@ -4834,8 +4950,8 @@ impl Building {
     unsafe fn hold_texture(&mut self, texture: &Arc<TextureInner>) -> Lent<Texture> {
         // SAFETY: the caller uses the borrow only before the commit, and the lists are cleared
         // only once the command buffer retired.
-        let (lent, first) = unsafe { self.gpu.kept.textures.keep_first(texture) };
-        if first {
+        let (lent, before) = unsafe { self.gpu.kept.textures.keep_asked(texture) };
+        if before == Before::Not {
             // A tiled texture takes a fill it owes ahead of every command since the last event wait,
             // as the submit thread stages the segment that wait opened, where no submission took it
             // first (`crate::tiled`).

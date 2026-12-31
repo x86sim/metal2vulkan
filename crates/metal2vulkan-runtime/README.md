@@ -1071,12 +1071,13 @@ call, which Vulkan calls "unnecessary" there. Where the type lacks it, the devic
 at these points:
 
 - Before each submission, it flushes the Shared memory the submission's command buffers reach, as
-  each commit found it: every buffer the command buffer keeps (bound, declared with
-  `use_resource`, a blit's or a pass's), the buffer under every texture over a Shared buffer it
-  keeps, the image's bytes of every texture placed in a Shared heap's block it keeps, every heap
-  it uses, every block declared with `CommandBuffer::declare_read_block`, and the bytes each
-  Managed copy-in it carries reads. A Managed buffer with a device copy is not among them: its
-  commands reach the copy, and only its copy-ins (which flush the bytes they read) and its
+  each commit found it: every buffer the command buffer keeps (bound, declared with `use_resource`,
+  a blit's or a pass's; a buffer reached only through ranged blits counts as the byte spans those
+  blits touch, or whole where more than 64 of them lie apart), the buffer under every texture over a
+  Shared buffer it keeps, the image's bytes of every texture placed in a Shared heap's block it
+  keeps, every heap it uses, every block declared with `CommandBuffer::declare_read_block`, and the
+  bytes each Managed copy-in it carries reads. A Managed buffer with a device copy is not among
+  them: its commands reach the copy, and only its copy-ins (which flush the bytes they read) and its
   synchronize (a write, below) touch the block of its bytes.
 - Before the host can see the GPU's progress, it flushes the Shared memory a command buffer may
   write, then invalidates it. That happens as the command buffer completes, before its status reads
@@ -1085,18 +1086,19 @@ at these points:
   `SharedEvent::wait_until_signaled_value`, and then it covers every command buffer committed and
   not yet completed. And it happens before `CommandBuffer::reached_end` first answers true ahead of
   the status, over that command buffer alone, whose completion then does it once more. A command
-  buffer may write: a blit's destination, a binding its function's
-  interface writes, a resource it declares with `use_resource` for writing, a render pass's
-  attachments and resolve targets, a visibility result buffer, a synchronize's buffer, and the
-  whole Shared memory of every heap it uses; where a command may write through something other
-  than its bound slots (`CommandBuffer::writes_unbound`), also every texture over a Shared buffer
-  in an image of its own that it keeps. A texture over a Shared buffer among these counts as the
-  whole buffer it lies over, not only its own bytes in it, and one placed in a Shared heap's block
-  as its image's bytes there. A texture over a Shared buffer in an image of its own goes back to
-  its buffer by a copy that the command buffer which wrote it records, so that command buffer is
-  the one that may write the buffer. A block declared with `CommandBuffer::declare_read_block` is
-  not written. The flush comes first because Vulkan leaves a range undefined when the host wrote
-  it and it is invalidated without a flush.
+  buffer may write: a blit's destination (the written byte span for ranged buffer blits and fills,
+  or the whole buffer where more than 64 of them lie apart), a binding its function's interface
+  writes, a resource it declares with `use_resource` for writing, a render pass's attachments and
+  resolve targets, a visibility result buffer, a synchronize's buffer, and the whole Shared memory
+  of every heap it uses; where a command may write through something other than its bound slots
+  (`CommandBuffer::writes_unbound`), also every texture over a Shared buffer in an image of its own
+  that it keeps. A texture over a Shared buffer among these counts as the whole buffer it lies over,
+  not only its own bytes in it, and one placed in a Shared heap's block as its image's bytes there.
+  A texture over a Shared buffer in an image of its own goes back to its buffer by a copy that the
+  command buffer which wrote it records, so that command buffer is the one that may write the
+  buffer. A block declared with `CommandBuffer::declare_read_block` is not written. The flush comes
+  first because Vulkan leaves a range undefined when the host wrote it and it is invalidated without
+  a flush.
 - Around its own host accesses: the bytes `Texture::replace_region` stages are flushed before
   their copy; the bytes a copy stages for `Texture::get_bytes` are flushed and
   invalidated before it reads them.
@@ -3525,13 +3527,17 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
     reaches the host. A draw that reads through an address outside its slots and declared
     resources may reach any buffer, so it takes back every such texture, but for the attachments
     of its own pass: Metal orders its read after what earlier draws rendered only by a memory
-    barrier, so it takes those back only after one. Where one command writes the texture and, by
-    an address, other texels' bytes of the same rows, the texture's image stands and what it wrote
-    by the address is lost: a command's writes past its slots name no bytes. Metal reads Shared
-    memory when the command buffer executes; every member of a group was committed before the group was submitted and none
-    has been seen complete, so a CPU write between two members' commits races an uncompleted command
-    buffer, and Metal does not define which bytes it sees; the bytes at the group's execution are
-    one of the allowed outcomes.
+    barrier, so it takes those back only after one. Where one command may write the texture and
+    writes, by an address, bytes of the same rows, the texture's image stands and what it wrote by
+    the address is lost: a command's writes past its slots name no bytes. It may write the texture
+    where one of its functions writes it at a slot, or where the encoder declares the texture
+    written (`use_resource`) and one of them can write a texture through a handle, whether or not it
+    did. A function that writes no texture leaves the texture as it was, whatever is declared, and
+    so does each command of an indirect command buffer whose own state's functions write none. Metal
+    reads Shared memory when the command buffer executes; every member of a group was committed
+    before the group was submitted and none has been seen complete, so a CPU write between two
+    members' commits races an uncompleted command buffer, and Metal does not define which bytes it
+    sees; the bytes at the group's execution are one of the allowed outcomes.
     A guest that waits for a completion before writing has, by that fact, a command buffer not in
     a held group. A Managed buffer without a device copy is copied in as often, though Metal's
     contract asks the program to name each host write (`didModifyRange:`): a Mac with one copy of
@@ -4648,9 +4654,9 @@ same colour with the larger mantissas.
   Radeon 780M 3.7% more (835.5 us, 834.6 to 836.7, against 805.7 us, 805.0 to 807.5), 58 ns each,
   and 0.1% less (240.2 us, 239.9 to 240.6, against 240.5 us, 240.3 to 241.2). No other card was
   measured.
-- One whose counts lie in a buffer (an indirect draw or dispatch), a mesh draw, a draw that writes
-  its stencil by bits and an execution of an indirect command buffer has no count for its submission
-  to take away, so in an encoder that declared a heap it runs the words twin alone, each access
+- One whose counts lie in a buffer (an indirect draw or dispatch), a mesh draw and an execution of
+  an indirect command buffer has no count for its submission to take away, so in an encoder that
+  declared a heap it runs the words twin alone, each access
   testing whether its texture buffer is held as words (`Metrics::tested_word_runs` counts these
   too). So does a draw of patches in more than one instance, which KosmicKrisp draws wrong from
   indirect arguments (an Apple M3 Max, Mesa 26.3.1) and right as the direct draw it stays. The
@@ -4887,7 +4893,15 @@ same colour with the larger mantissas.
   RX 7900 XTX under RADV; to note each such write took a plain dispatch 17 CPU instructions more on
   868); a first use rt cannot name (no slot, `use_resource` or `use_heap` reaches the
   texture) does not move a texture placed over another's bytes; a declared write (`use_resource`
-  with a usage that writes) counts as a write of the whole resource; a move is of the whole image,
+  with a usage that writes) counts as a write of the whole resource where a function of the command
+  can write such a resource so, a texture through a handle or a buffer through an address, and where
+  nothing else the encoder declares written, or the command writes by name, lies over its bytes.
+  Where two resources over the same bytes are declared written, the declarations do not say which of
+  them holds what the program wrote, and neither counts as written, so that neither loses its texels
+  to a move; a program that turns from one of the two to the other through handles or addresses alone
+  gets a barrier of every write of memory between the two, and not the move from the undefined layout
+  that Vulkan asks for, as nothing tells the turn, so Vulkan promises nothing of what the second then
+  holds (without that barrier an Iris Xe under ANV lost texels of it); a move is of the whole image,
   so where an alias's write met only part of it, the move takes the rest too. Where a draw is the
   first use of a texture placed over another's bytes, or writes a texture that nothing earlier in
   its command buffer wrote, nor an alias of it, and an earlier command there used those bytes, the
@@ -5029,17 +5043,18 @@ same colour with the larger mantissas.
   - a read over a Shared buffer in host memory on a device without unified memory, where the
     texel-buffer read of host memory measured slower than the copy and the image read;
   - on a device that gives a Managed buffer a device copy (one without unified memory), a slot
-    that writes a texture over it keeps the copy. The texture's image takes its copies in only at
-    Metal's Managed events (below), so after a write as rows, a later command of the same command
-    buffer that uses the image would read its older texels; a copy in inside the command buffer
-    is not built. A slot that reads it takes the rows and reads the device copy, so its command
-    buffer takes no copy in of the image for it;
+    that writes a texture over it keeps the copy: it writes the texture's image, which goes back
+    to the device copy before the next command that reaches the buffer. A slot that reads it takes
+    the rows and reads the device copy, so its command buffer takes no copy in of the image for it;
   - on such a device, each `did_modify_range` capture copies in every texture over the ranges it
     names, those kernels reach as rows included (`Metrics::over_copies_captured`), as the capture
     cannot tell whether a later command buffer uses the image. A capture that leaves the copy in to the first command buffer
     after it that uses the image is not built;
   - a texture a function reaches through a handle (an argument buffer, declared through
-    `use_resource`): a handle reads its image, with its copies, whatever the kernel's slots take.
+    `use_resource`): a handle reads and writes its image, with its copies, whatever the kernel's
+    slots take. So a command that may write such a texture and writes its rows' bytes by an
+    address loses the second (above), though a program that writes the one or the other, by what
+    it finds as it runs, loses nothing on Metal, where the two are the same bytes.
 - A command buffer that wrote such a texture over a Managed buffer's device copy and is
   never committed leaves the texture's entry with the buffer until the buffer is released.
 - A `replace_region` on a Managed texture made after a commit and before the GPU reaches that
@@ -6870,23 +6885,23 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   depth as `FragDepth` too, under the note of every upload into one
   (`Texture::FLOAT_DEPTH_UPLOAD_NOTE`; the known gaps of textures), a stencil as
   `FragStencilRefEXT`, and on a device without `VK_EXT_shader_stencil_export` by bits (the known
-  gaps of render encoders). Out of it: one dispatch of the runtime's own kernel, an invocation a
-  sample, which reads it through the texture's element of set 1's sampled-image array, its image
-  at home, and stores its unit at the buffer's device address, a 16-bit depth as the code nearest
-  its value, a 32-bit float depth as the bits of the `float` a fetch reads. The stencil beside a
-  depth is read through the index's second element, which names a view of it from the first such
-  copy on. The samples of a depth or stencil made without the usage of the way the copy goes pass
-  through a texture between (the known gaps). A colour of any format whose texel is 1, 2, 4, 8 or 16 bytes is written and read as the
-  unsigned integers of those bytes (`R8_UINT`, `R16_UINT`, `R32_UINT`, `R32G32_UINT` or
-  `R32G32B32A32_UINT`), so that no conversion touches a NaN, a signed zero or an sRGB code: through
-  a view of its image where that is of the format or lists it, as one made with `PixelFormatView`
-  usage does, and has the usage of the way the copy goes (`RenderTarget` in, `ShaderRead` out); read
-  through its own element, or one of the fetch tail for a view of another format or a swizzled
-  texture, made at the first such copy. Any other colour's samples pass through a texture between
-  (the known gaps); no image or buffer of the runtime's lies between any other copy's. Each copy counts in
-  `Metrics::sample_copies`, and its pipelines, each made once a device at its first use, in
-  `Metrics::pipelines_created`. What of a multisample texture's bytes is not copied is in the
-  known gaps of blit encoders.
+  gaps of render pipeline states). Out of it: one dispatch of the runtime's own kernel, an
+  invocation a sample, which reads it through the texture's element of set 1's sampled-image array,
+  its image at home, and stores its unit at the buffer's device address, a 16-bit depth as the code
+  nearest its value, a 32-bit float depth as the bits of the `float` a fetch reads. The stencil
+  beside a depth is read through the index's second element, which names a view of it from the first
+  such copy on. The samples of a depth or stencil made without the usage of the way the copy goes
+  pass through a texture between (the known gaps). A colour of any format whose texel is 1, 2, 4, 8
+  or 16 bytes is written and read as the unsigned integers of those bytes (`R8_UINT`, `R16_UINT`,
+  `R32_UINT`, `R32G32_UINT` or `R32G32B32A32_UINT`), so that no conversion touches a NaN, a signed
+  zero or an sRGB code: through a view of its image where that is of the format or lists it, as one
+  made with `PixelFormatView` usage does, and has the usage of the way the copy goes (`RenderTarget`
+  in, `ShaderRead` out); read through its own element, or one of the fetch tail for a view of
+  another format or a swizzled texture, made at the first such copy. Any other colour's samples pass
+  through a texture between (the known gaps); no image or buffer of the runtime's lies between any
+  other copy's. Each copy counts in `Metrics::sample_copies`, and its pipelines, each made once a
+  device at its first use, in `Metrics::pipelines_created`. What of a multisample texture's bytes is
+  not copied is in the known gaps of blit encoders.
   `MTLBlitOptionRowLinearPVRTC` is not offered, as no PVRTC texture is made. Each records
   `vkCmdCopyBufferToImage` or `vkCmdCopyImageToBuffer` against the bytes shaders reach (a Managed
   buffer's device copy, where the device keeps one), one region an image of the region, each at its
@@ -7598,7 +7613,8 @@ last device to end made pipelines through. A creation meanwhile goes through the
 or, until the open part is taken up, through the empty one (`Metrics::creations_before_seed` counts
 those), and what those compiled is in no part: a later run compiles those pipelines again, and so
 does each run that makes them before the part is taken up. A creation whose full part is not read
-yet reads it, and waits for that part alone. A part that does not check, whose data does not begin
+yet reads it, and waits for that part alone (`Metrics::pipeline_cache_part_read_nanos`, the longest
+in `pipeline_cache_part_read_max_nanos`). A part that does not check, whose data does not begin
 with the device's pipeline cache header (whole, the `pipelineCacheUUID` a new driver version changes
 included), or that the driver refuses, is removed. A pipeline the driver does not find in the part
 that lists it is listed in the open part from then on, so one that a part lost costs a compile in at
@@ -7718,12 +7734,28 @@ entries of `stages/`. A device that uses fewer files than the one before leaves 
 and one that uses a new one lists its own alone; devices that run at once on one directory each
 write theirs, the last one's staying.
 
+A known gap: a disk that stands holds the thread that asks it. A state's make whose lowering is not
+in the system's page cache waits for its read for as long as the disk takes, with no bound, and so
+does a creation that reads a full part of the pipeline cache: no read of a file can be taken back
+once the thread waits in it. `Metrics::cache_lookup_max_nanos` and
+`pipeline_cache_part_read_max_nanos` show the longest of each. On the local disks measured that was
+the 569 ms above, beside a process that wrote and synced; a directory on a network volume can hold a
+make for as long as its server or the network does not answer, so a consumer keeps it on a local
+disk.
+
 The costs a guest thread meets do not grow with the number of files. Measured with 100,000 and 1,000,000 files of 100
 bytes (release build, btrfs on Linux / NTFS on Windows): opening the directory 10-11 µs / 106-129
 µs, with no resident growth on Linux; a hit in young 1.8-2.0 µs / 49-50 µs; a miss 3.6-4.4 µs /
 30-35 µs; a hit in old and its move into young, 15-21 µs / 244-249 µs; a write 15-17
 µs / 253-330 µs. Removing a dead generation of 49,800 / 499,800 files in one pass took
 0.42 / 4.6 s on btrfs and 4.0 / 43 s on NTFS.
+
+On Linux the runtime opens each file of the directory it reads with `O_NOATIME`: the system would
+else write a file's access time at the first read behind each write or move of it, and again once a
+day, and the thread that reads would wait for the file system's journal. Another user's file, for
+which Linux refuses that, is opened as any other. What is removed never goes by an access time: the
+lowerings go by the generation their last use moved them to, the entries of `stages/` by the
+modification time the cache thread sets at a use, and the pipeline cache's parts by `recent`.
 
 Each write is a temporary file renamed over its name, a lowering's made in a directory of its own
 under its generation (`g<N>/new/`), so a state's lookup never waits for one to be made; the rename
@@ -9199,56 +9231,66 @@ cache is answered compile-required on both.
 - A fragment function with imageblock data, an input or an output declared `[[imageblock_data]]`, is
   refused at creation on every device, an `Error::Translation` naming `Imageblocks`
   (`NotImplemented`): the translator has no form for it.
-- On a device that does not list `VK_EXT_shader_stencil_export`, a fragment function's `[[stencil]]`
-  output is drawn by bits (`RuntimeFact::StencilBitDraws`). Each draw through its state is drawn
-  once under the stencil reference 0, then once for each bit of the low 8 of the write masks of the
-  faces whose operations replace, each keeping only the fragments whose output holds that bit
-  (`PushField::StencilBit`), under the reference 255, that bit's write mask, `Replace` kept and
-  every other operation `Keep`, and no depth write; where the state writes the depth under a compare
-  other than `Always` and `Never`, the first draw writes none and a last draw writes it. That is up
-  to 10 draws where Metal draws once (`Metrics::stencil_bit_draws`), and a draw whose state replaces
-  no bit, or tests no stencil, is drawn once. A blit's copy of bytes into a multisample texture's
-  stencil takes the same form there: its draw is drawn 9 times, once under the reference 0 and the
-  whole write mask, which clears the region's samples, then once for each of the 8 bits, keeping
-  the samples whose unit holds it (`Metrics::stencil_bit_draws` counts the 8 beyond the first);
-  each sample is one fragment, so the copy stores Metal's values. Two fragments of one draw on one
-  sample store the OR of their outputs where Metal stores the later one, and under a depth test that writes, each
-  fragment's stencil operation is chosen against the depth from before the draw: the static note
-  `PrecisionNote::StencilOutputOverlap` on the fragment stage of every such function. Refused at
-  creation there, an `Error::Translation` naming `StencilExport`: a mesh pipeline, and a state made
-  for indirect command buffers. Refused at a draw, `Gap::Draw` of `DrawKind::StencilOutput`: a stencil compare
-  other than `Always` and `Never` on a face, whose answer the output decides. A `Boolean` or
-  `Counting` visibility result counts one of the draws alone, which passes the samples Metal's one
-  draw passes: the last, which writes the depth, where there is one, else the first. Its query ends
-  after the first draw, or, where the last is counted while a query counts, before the first, the
-  last beginning a new one, inside the one rendering; each such end and begin is counted in
-  `Metrics::visibility_queries_split`, and costs a query, 8 bytes of the ring and, for its mode, a
-  summed result (a record, and its pass's sum dispatch and barrier after the rendering), where
-  Metal counts in one draw. A draw whose counted last draw is its mode's first ends nothing. A
-  function that also writes a colour or memory, and one whose returns cannot discard (a loop over its
-  covered samples, a body in a raster order group), runs once instead, as Metal's does. It writes the
-  output's low 8 bits, and a mark that says a fragment wrote, to one more colour location
-  (`RuntimeFact::StencilValues`), the first past the state's colours, or the first gap among them
-  where they reach the eighth: an `R8G8_UNORM` attachment of the runtime's own that the rendering
-  clears, whose blend takes a fragment or leaves the sample as the fragment's face replaces the
-  stencil or not (`PushField::StencilFaces`). The draw has its own blends, depth and stencil tests,
-  depth writes, writes of memory and visibility counts, its `Replace` operations alone recorded as
-  `Keep`, and the device's order of fragments leaves at each sample the value of the last fragment
-  that passed and whose face replaces, or 0 where its face zeroes the bits the other replaces. Behind
-  it the runtime's own draws store the values into the stencil attachment, a triangle each: one that
-  zeroes the bits `Replace` writes wherever a fragment wrote, then one for each such bit, at most 9
-  for each layer of the pass (`Metrics::stencil_bit_draws`). So the pass's rendering ends before such
-  a draw, where one came before it, and behind it (`Metrics::rendering_interrupts`), which consecutive
-  draws that replace the same bits share; behind the last of the pass it begins again only to resolve
-  the stencil; and the stencil attachment's texture keeps an image of its level's size, two bytes a
-  sample, from the first such draw on. Such a function is refused at creation, naming
-  `StencilExport`, in a state with eight colours, one with a blend of two sources or a logic
-  operation, one whose colours blend or are masked on a device without `independentBlend`, and one
-  made for indirect command buffers, mesh ones included. It is refused at a draw
-  (`DrawKind::StencilOutput`) under a compare the output decides, and under a state that leaves a
-  sample more than the image's one value: whose faces replace other bits, or one zeroes some of those
-  the other replaces, or that replaces as the stencil or the depth test fails, or changes the stencil
-  otherwise beside a `Replace`. Metal's feature set tables give
+- On a device that does not list `VK_EXT_shader_stencil_export`, the runtime stores a fragment
+  function's `[[stencil]]` output into the stencil attachment behind the draw. The function writes
+  the output's low 8 bits to one more colour location (`RuntimeFact::StencilValues`), the first past
+  the state's colours, or the first gap among them where they reach the eighth: an `R8_UNORM`
+  attachment of the runtime's own that the rendering clears, whose blend takes a fragment or leaves
+  the sample as the fragment's face replaces the stencil or not (`PushField::StencilFaces`). The
+  draw has its own blends, depth and stencil tests, depth writes, writes of memory and visibility
+  counts, its `Replace` operations alone recorded as `Zero`, and the device's order of fragments
+  leaves at each sample the value of the last fragment that passed and whose face replaces, or 0
+  where its face zeroes the bits the other replaces. Behind it the runtime's own draws set the
+  values' bits in the stencil attachment, a triangle for each bit `Replace` writes, at most 8 for
+  each layer of the pass (`Metrics::stencil_bit_draws`). So the pass's rendering ends before such a
+  draw, where one came before it, and behind it (`Metrics::rendering_interrupts`), which consecutive
+  draws that replace the same bits share; behind the last of the pass it begins again only to
+  resolve the stencil; and the stencil attachment's texture keeps an image of its level's size, a
+  byte a sample, from the first such draw on. A `Boolean` or `Counting` visibility result counts
+  none of the draws that store; its query ends with a rendering, and the draw behind begins the next
+  (`Metrics::visibility_queries_split`).
+  The image holds one value a sample. A function that writes the stencil, or the stencil and the
+  depth, and no colour and no memory runs again where the state leaves a sample more: once for each
+  other set of bits, where the faces replace other ones or one zeroes some of those the other
+  replaces; once for the fragments the depth test fails, under its compare inverted, where a face
+  replaces then; and once for those a stencil compare of `Never` fails, or for all where a face
+  replaces both as the depth test passes and as it fails, under no test. The run is of the same
+  functions through the same pipeline, so its discards, sample masks and depth outputs are the
+  draw's; it has a rendering and a store of its own, changes neither depth nor stencil, and no
+  visibility result counts it. Where such runs test against a depth the draw writes, one more goes
+  first: it changes the stencil and takes the values of the fragments that pass against the depth
+  from before the draw. The draw's own then goes last, for the depth, and for the values of those
+  that pass against the depths the draw writes. The vertex function runs again with each, and what
+  it writes to memory it writes again; an object or mesh function that writes memory takes no second
+  run. The common state, both faces `Replace` on a pass alone under one write mask, takes the one
+  run. The price is one of the pass, not of the draw: its rendering ends twice more, and one more
+  image is cleared, written and read. Against a run of the draw for each replaced bit and one before
+  them, a pass of one draw of two triangles takes 13 us more at 512x512 (17.9 us against 4.7 us) and
+  29 to 57 us more at 1920x1080 (62.5 us against 33.4 us) on an RTX 2080 at a held clock, for one
+  bit and for two, and one of 101,250 triangles from 11 us more to 156 us less (55.8 us against
+  211.8 us, eight bits at 512x512). Such runs would leave the OR of the values where two fragments
+  of one draw reach a sample, and nothing at the draw tells whether any two do.
+  Three kinds of state do not keep the order of fragments of one draw that meet at a sample: a face
+  that replaces as the stencil or the depth test fails; a change of the bits a `Replace` writes
+  other than `Replace` and `Zero` as a fragment passes; and faces that replace other bits, or one
+  that zeroes some of those the other replaces, under a depth test that writes. There the stencil
+  may hold the bits of two fragments, or lack a change between them, where Metal's is the later
+  one's, the static note `PrecisionNote::StencilOutputOverlap` on the fragment stage of every such
+  function. Beside eight colours such a function writes its output in the place of the last of them
+  it does not read, which the runtime's renderings of its draws leave out, and which no draw of the
+  state changes. A function that writes a colour or memory runs once, as Metal's does.
+  Refused at creation, an `Error::Translation` naming `StencilExport`: a state made for indirect
+  command buffers, mesh ones included; one with eight colours whose function writes a colour, or
+  reads all eight; and one whose function writes a colour with a blend of two sources or a logic
+  operation. Refused at a draw, `Gap::Draw` of `DrawKind::StencilOutput`: a stencil compare other
+  than `Always` and `Never` on a face, whose answer the output decides; and of a function that
+  writes a colour or memory, or behind an object or mesh function that writes memory, a state that
+  leaves a sample more than one value, or that changes the stencil otherwise beside a `Replace`.
+  A blit's copy of bytes into a multisample texture's stencil goes there by bits: its draw is drawn
+  9 times, once under the reference 0 and the whole write mask, which clears the region's samples,
+  then once for each of the 8 bits, keeping the samples whose unit holds it
+  (`Metrics::stencil_bit_draws` counts the 8 beyond the first); each sample is one fragment, so the
+  copy stores Metal's values. Metal's feature set tables give
   stencil feedback to the Apple5 family and later and to Metal 3 and Metal 4. NVIDIA's 615 and 620
   drivers on the RTX 2080, RTX 3090 and RTX 5080 Laptop list none (`vulkaninfo`); RADV on the RX
   7900 XTX, the 780Ms and the RX 550, ANV on the Iris Xe, lavapipe, KosmicKrisp and the UHD 630's
@@ -9258,6 +9300,9 @@ cache is answered compile-required on both.
 - On a device without `shaderQuadControl` (Quad control, under Floor), a fragment function with
   group operations over other lanes is refused at creation (`SubgroupOperations`). Of the venues
   run, KosmicKrisp on the M3 Max and the UHD 630's Windows driver lack the feature.
+- On a device whose `subgroupSupportedStages` does not list the fragment stage, a fragment function
+  that calls `simdgroup_barrier` or `threadgroup_barrier` is refused at creation
+  (`SubgroupOperations`): Vulkan has no other wait between fragments.
 - On a device without `shaderResourceMinLod` (Min-LOD clamps, under Floor), a function that samples
   with a `min_lod_clamp` other than 0 is refused at creation (`MinLodClamp`). Of the venues run,
   the UHD 630's Windows driver alone lacks it.
@@ -9813,10 +9858,19 @@ cache is answered compile-required on both.
   under an unblended draw ahead of it, where an earlier blended draw over the same pixels, into any
   target, still runs; and the driver clears a small target by an unblended draw of its own. A plain
   Vulkan program (`crates/metal2vulkan-devtools/examples/lost_clear_repro`) shows it on a Radeon
-  780M at Mesa 26.3.2 in every step, and in none behind the barrier; an RX 550 is right. On that
-  780M at 800 MHz the barrier adds 6.4% to 55 passes of 8 to 512 texels a side, each a clear and
-  three blended draws over the whole target: 1.2 µs a pass, and nothing at its full clock. The same
-  three draws inside one pass are a known gap (Known gaps of render encoders).
+  780M at Mesa 26.3.2 in 197 to 200 of 200 steps, and behind the barrier in 2 of 32,000 (Known gaps
+  of render encoders); an RX 550 is right. On that 780M at 800 MHz the barrier adds 6.4% to 55
+  passes of 8 to 512 texels a side, each a clear and three blended draws over the whole target: 1.2
+  µs a pass, and nothing at its full clock. An RX 7900 XTX loses the clear in 2 to 6 of 200 steps,
+  and in none of 200 behind the barrier.
+- On such a driver every fragment function's module declares the coverage mask as an input that it
+  does not read (`src/each_pixel.rs`), so that the three draws are right inside one pass. The
+  unblended draw that is lost is one whose fragment function takes nothing that varies between
+  fragments (no position, no interpolated value), as the driver's clear is: the driver shades such a
+  draw 2x2 pixels at a time. It leaves the rate alone for a module that declares the mask, by its
+  source and by the register it sets (Mesa 26.3.2). The declaration adds no instruction. Such a
+  function then runs once a pixel and not once for four, as Metal's does: 20 full-screen fills of
+  one colour at 2560x1440 take 1.35 ms of GPU time in place of 0.62 on that 780M at 2.2 GHz.
 - The first mesh draw of a `VkCommandBuffer` has a barrier before it there, of every earlier command
   against the task stage and the indirect read, where none of all memory was recorded there yet;
   ahead of the rendering, and behind draws of vertex functions in one encoder the rendering ends
@@ -10522,12 +10576,12 @@ cache is answered compile-required on both.
   rendering ends for it, and overlapping triangles of one draw read what the attachment held before
   the draw. Intel's Windows driver reports 7. A colour of a format the device does not blend, or an
   `RGB10A8_2P_XR10` alpha plane, past them is refused as it is on a device with neither read.
-- On RADV (measured on a Radeon 780M at Mesa 26.3.2), a blended draw can blend at a few texels over
-  what its target held before an unblended draw of the same pass, where an earlier blended draw over
-  the same pixels still runs: the row `floor::DriverBug::UnblendedBetweenBlends` orders passes, not
-  the draws of one. In a plain Vulkan program it takes an unblended draw whose fragments read no
-  texture and no memory, over a few hundred texels at most. An unblended draw that samples lost
-  nothing.
+- On RADV (measured on a Radeon 780M at Mesa 26.3.2), a blended draw can still blend at a few texels
+  over what its target held before the clear its pass began with, though the pass begins behind the
+  barrier of the row `floor::DriverBug::UnblendedBetweenBlends` (Render encoders): in a plain Vulkan
+  program 2 of 32,000 steps lost the clear behind it, where 197 to 200 of 200 did without it. The
+  driver clears a small target by a draw of its own that it shades 2x2 pixels at a time, and Vulkan
+  has no way to ask it for another.
 - The bound of 128 ranges of bytes a segment's commands are told apart by is fixed, the same on every
   device, as each copy between two such encoders is compared with every range held (a copy with no
   rendering open before it is compared with none). That comparing does not show in the time to
@@ -10992,7 +11046,12 @@ cache is answered compile-required on both.
   mode's count is the sum of its queries' counts, as Metal's one count is. After the rendering ends, the pass copies the count of each mode of one query in
   a `Reset` pass, 64 bits, into the visibility result buffer (`visibility_result_buffer`, Metal's
   `visibilityResultBuffer`) at its offset, one `vkCmdCopyQueryPoolResults` for each run of
-  offsets 8 bytes apart. Every other mode, one of several queries and each mode of a pass whose
+  offsets 8 bytes apart whose queries lie in one pool of 256. Where two copies' results meet in one
+  line of 256 bytes and one of the two takes several, a barrier stands between them, on every
+  device, counted in `Metrics::other_barriers`: Vulkan asks none for bytes apart, but on an Iris Xe
+  (Mesa 26.2.6) the second copy's word was lost where the first, made by a shader, had written its
+  line. 256 is the most Vulkan lets `nonCoherentAtomSize` be; a pass of one copy, or of copies of
+  one result each, has no such barrier. Every other mode, one of several queries and each mode of a pass whose
   `visibility_result_type` is `Accumulate`, is summed: its queries' counts are copied into pages
   of the parameter ring (64 KiB each, taken as the queries are, each counted in `ring_writes`),
   and the runtime's own kernel (`OwnKernel::VisibilityResults`), one dispatch a page, adds them
@@ -12383,7 +12442,7 @@ Presenting runs on the runtime's own device.
 | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
 | `VK_KHR_shader_quad_control` | device, where listed | a fragment function's group operations over other lanes, through the quad-control feature below |
 | `VK_EXT_fragment_shader_interlock` | device, where listed | a fragment function's raster order groups on memory it reads and writes, through the pixel-interlock feature below |
-| `VK_EXT_shader_stencil_export` | device, where listed | a fragment function's `[[stencil]]` output as the fragment's stencil reference (`FragStencilRefEXT`); a device without it draws the output, and a blit's copy into a multisample texture's stencil, by bits, or takes the output through a colour (the known gaps); RADV, ANV, lavapipe, KosmicKrisp and the UHD 630's Windows driver list it, NVIDIA's 615 and 620 drivers do not |
+| `VK_EXT_shader_stencil_export` | device, where listed | a fragment function's `[[stencil]]` output as the fragment's stencil reference (`FragStencilRefEXT`); a device without it takes the output through a colour, and draws a blit's copy into a multisample texture's stencil by bits (the known gaps); RADV, ANV, lavapipe, KosmicKrisp and the UHD 630's Windows driver list it, NVIDIA's 615 and 620 drivers do not |
 | `VK_EXT_post_depth_coverage` | device, where listed | a fragment function's `[[sample_mask, post_depth_coverage]]`, the coverage after the early depth and stencil tests; a device without it refuses the function (Known gaps of render pipeline states) |
 | `VK_KHR_portability_enumeration` | instance, where offered | listing portability devices, each checked against the floor as any other |
 | `VK_KHR_portability_subset` | device, where listed | Vulkan requires it enabled where a device lists it; the device is asked for the portability features below |
