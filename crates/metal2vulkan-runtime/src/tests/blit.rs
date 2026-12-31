@@ -1524,6 +1524,7 @@ pub(crate) mod on_device {
         each_device, each_device_in_both_forms, finished, private_heap_of, ran, stocked, within,
     };
     use crate::tests::draw::on_device::bytes_of;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::{
         BlitCommandEncoder, Buffer, BufferLayout, CommandBuffer, CommandBufferStatus, Device,
         DispatchType, Error, Gap, HeapRange, IndexClass, MemoryClass, PixelFormat, Refusal, Region,
@@ -2268,7 +2269,10 @@ pub(crate) mod on_device {
             d.usage = TextureUsage::SHADER_READ;
             // A place in the buffer's bytes that a linear image takes: a memory alignment on, a
             // texel at least.
-            let memory = (device.linear_memory_alignment(&d)).expect("a linear image");
+            let Some(memory) = device.linear_memory_alignment(&d) else {
+                skipped(name, NO_LINEAR);
+                return;
+            };
             let step = memory.max(4);
             let align = (device.minimum_linear_texture_alignment(format))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2450,7 +2454,10 @@ pub(crate) mod on_device {
             let format = PixelFormat::RGBA8Unorm;
             let mut d = TextureDescriptor::new(TextureType::Type2D, format, 64, HEIGHT);
             d.usage = TextureUsage::SHADER_READ;
-            let memory = (device.linear_memory_alignment(&d)).expect("a linear image");
+            let Some(memory) = device.linear_memory_alignment(&d) else {
+                skipped(name, NO_LINEAR);
+                return;
+            };
             let step = memory.max(4);
             let align = (device.minimum_linear_texture_alignment(format))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));

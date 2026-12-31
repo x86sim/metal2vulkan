@@ -29,7 +29,7 @@ mod on_device {
         dispatched, dispatched_on, each_device, each_device_in_both_forms, ran,
     };
     use crate::tests::draw::on_device::{kernel_state, put, texels_of};
-    use crate::tests::skips::{other_form, skipped};
+    use crate::tests::skips::{other_form, skipped, NO_LINEAR};
     use crate::texture::TextureObject;
     use crate::{
         Buffer, CommandQueue, ComputePipelineDescriptor, ComputePipelineState, Device,
@@ -361,8 +361,10 @@ mod on_device {
                 offset: 0,
                 bytes_per_row: 32u64.next_multiple_of(align(PixelFormat::RG16Unorm)),
             };
-            let memory = (device.linear_memory_alignment(&small_chroma.descriptor()))
-                .expect("a linear image");
+            let Some(memory) = device.linear_memory_alignment(&small_chroma.descriptor()) else {
+                skipped(name, NO_LINEAR);
+                return;
+            };
             small_chroma.offset = small_luma.end().next_multiple_of(memory);
             let [nv12, yuv444, yuv444_4k] = byte_surfaces();
 

@@ -34,7 +34,7 @@ pub(crate) mod on_device {
         descriptor, examples, state, vertices, Buffers, CONSTEXPR,
     };
     use crate::tests::layouts::{followed, named, Recording};
-    use crate::tests::skips::skipped;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::tests::surface::on_device::{exports_for, OPAQUE};
     use crate::texture::TextureObject;
     use crate::{
@@ -473,6 +473,14 @@ pub(crate) mod on_device {
             let Some((surface, marked)) = rgba_surface(name, &device) else {
                 return;
             };
+            // The planes' descriptor.
+            let mut plane =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+            plane.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            if device.linear_memory_alignment(&plane).is_none() {
+                skipped(name, NO_LINEAR);
+                return;
+            }
             let queue = device.new_command_queue(4).expect("a queue");
             let [one, two] = [&surface.planes()[0], &surface.planes()[1]];
 

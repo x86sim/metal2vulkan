@@ -94,7 +94,7 @@ mod on_device {
     use crate::tests::draw::on_device::{bytes_of, fixture, put, texels_of};
     use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
     use crate::tests::layouts::{coherence_calls, Recording};
-    use crate::tests::skips::skipped;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::texture::TextureObject;
     use crate::{
         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandBuffer,
@@ -591,6 +591,10 @@ mod on_device {
             let width = u32::try_from(row / 4).expect("a width");
             let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, HEIGHT);
             d.usage = TextureUsage::SHADER_READ;
+            if device.linear_memory_alignment(&d).is_none() {
+                skipped(name, NO_LINEAR);
+                return;
+            }
             let _grant = (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");

@@ -2202,7 +2202,7 @@ mod on_device {
     };
     use crate::tests::command::on_device::{each_device, ran};
     use crate::tests::draw::on_device::{put, texels_of};
-    use crate::tests::skips::skipped;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::texture::TextureObject;
     use crate::{
         BufferLayout, ClearColor, IndexClass, LoadAction, MemoryClass, PixelFormat, Region,
@@ -2242,6 +2242,11 @@ mod on_device {
             (device.grant_indices(IndexClass::Texture, first, 2)).expect("a grant");
             let mut d =
                 TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
+            d.usage = TextureUsage::SHADER_READ;
+            if device.linear_memory_alignment(&d).is_none() {
+                skipped(name, NO_LINEAR);
+                return;
+            }
             forget();
             // A render target where the device takes one in place.
             d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;

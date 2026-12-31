@@ -22,6 +22,7 @@ mod on_device {
     use crate::device::Core;
     use crate::tests::command::on_device::{each_device, each_device_in_both_forms, ran, stocked};
     use crate::tests::draw::on_device::write;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::texture::TextureObject;
     use crate::{
         Buffer, BufferTextureClass, ClearColor, Error, Gap, IndexClass, LoadAction, MemoryClass,
@@ -110,7 +111,10 @@ mod on_device {
             let mut d =
                 TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
             d.usage = TextureUsage::SHADER_READ;
-            let memory = (device.linear_memory_alignment(&d)).expect("a linear image");
+            let Some(memory) = device.linear_memory_alignment(&d) else {
+                skipped(name, NO_LINEAR);
+                return;
+            };
             let offset = align.next_multiple_of(memory);
 
             let counters = device.counters();
@@ -345,6 +349,13 @@ mod on_device {
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let pitch = SIDE_ROW.next_multiple_of(answer);
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+            d.usage = TextureUsage::SHADER_READ;
+            if device.linear_memory_alignment(&d).is_none() {
+                skipped(name, NO_LINEAR);
+                return;
+            }
             let counters = device.counters();
             let queue = device.new_command_queue(4).expect("a queue");
             let first = IndexClass::Texture.range().start;

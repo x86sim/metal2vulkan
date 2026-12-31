@@ -1354,9 +1354,13 @@ mod on_device {
                         lacks(&losses)
                     );
                     if unrendered {
+                        // Or the device makes no linear image of it at all.
                         assert_eq!(
                             cause,
-                            Some(OverCause::LinearFeatures),
+                            Some(match device.linear_memory_alignment(&d) {
+                                Some(_) => OverCause::LinearFeatures,
+                                None => OverCause::Linear,
+                            }),
                             "{what}: its word's linear tiling renders not, {:?}",
                             lacks(&losses)
                         );

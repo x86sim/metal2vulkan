@@ -31,6 +31,7 @@ pub(crate) mod on_device {
     use crate::counters::OverCause;
     use crate::tests::command::on_device::{dispatched, each_device, Arena};
     use crate::tests::draw::on_device::kernel_state;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::tests::storage_element::on_device::place_id;
     use crate::tests::texture_buffers::on_device::library;
     use crate::texture::{linear_losses, TextureObject};
@@ -223,14 +224,14 @@ declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d.u.v4i32(ptr addrspac
     }
 
     /// The buffer the texture lies over, its texels' offset and its pitch: at [`AT`] in a Shared
-    /// block of its own, the texels at the linear image's memory alignment, rows at the device's
-    /// pitch.
+    /// block of its own, the texels at the linear image's memory alignment, or a row on where the
+    /// device makes none, rows at the device's pitch.
     fn backing(name: &str, device: &Device) -> (Buffer, u64, u64) {
         let d = descriptor();
         let align = (device.minimum_linear_texture_alignment(d.pixel_format))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let pitch = ROW.next_multiple_of(align);
-        let offset = (device.linear_memory_alignment(&d)).expect("a linear image");
+        let offset = (device.linear_memory_alignment(&d)).unwrap_or(pitch);
         let len = offset + u64::from(SIDE - 1) * pitch + ROW;
         let block = (device.take_block(MemoryClass::Shared, AT + len))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -361,6 +362,10 @@ declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d.u.v4i32(ptr addrspac
     fn every_device_copies_a_texture_whose_listed_format_s_linear_tiling_lacks_the_atomic() {
         let library = library(llvm_assemble_text(KERNELS));
         each_device(|name, _, device| {
+            if device.linear_memory_alignment(&descriptor()).is_none() {
+                skipped(name, NO_LINEAR);
+                return;
+            }
             let (slot, handle) = states(&device, &library);
             (device.core().stands.linear_atomics_dropped).store(true, Ordering::Relaxed);
             let before = linear_features(&device);

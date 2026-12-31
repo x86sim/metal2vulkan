@@ -27,6 +27,7 @@ mod on_device {
     use crate::counters::OverCause;
     use crate::tests::command::on_device::each_device_in_both_forms;
     use crate::tests::import::on_device::HostImport;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::texture::TextureObject;
     use crate::{
         Buffer, Device, Error, IndexClass, MemoryClass, PixelFormat, Refusal, Texture,
@@ -200,7 +201,10 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut d = TextureDescriptor::new(TextureType::Type2D, format, 16, 4);
             d.usage = read;
-            let memory = (device.linear_memory_alignment(&d)).expect("a linear image");
+            let Some(memory) = device.linear_memory_alignment(&d) else {
+                skipped(name, NO_LINEAR);
+                return;
+            };
             let pitch = 64u64.next_multiple_of(align);
             for class in [MemoryClass::Shared, MemoryClass::Private] {
                 for (what, bytes_per_row) in [("at its pitch", pitch), ("past it", pitch + align)] {
