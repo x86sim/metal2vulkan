@@ -315,7 +315,9 @@ fn thread_memory_holds_what_is_written() {
             // A table built and read where only some threads go: each that reads it built it, unless
             // another write may have come between for some of them.
             if let Case::Built | Case::BuiltTwice = case {
-                let (some, more, rest) = (fb.block(), fb.block(), fb.block());
+                // (in the order they stand, by which the builder numbers what `held` names)
+                let (some, more) = (fb.block(), fb.block());
+                let (read, rest) = (fb.block(), fb.block());
                 let c = icmp(fb, t, IntPredicate::Eq, tid, one);
                 fb.cond_br(c, some, rest);
                 fb.switch_to(some);
@@ -325,7 +327,6 @@ fn thread_memory_holds_what_is_written() {
                     store(fb, group, p);
                 }
                 let c = icmp(fb, t, IntPredicate::Ult, tid, four);
-                let read = fb.block();
                 fb.cond_br(c, more, read);
                 fb.switch_to(more);
                 if case == Case::BuiltTwice {

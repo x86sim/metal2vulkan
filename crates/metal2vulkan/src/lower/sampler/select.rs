@@ -12,11 +12,11 @@ use crate::lower::access::handle::{heap_target, static_target, HandleTarget};
 use crate::lower::access::AccessPlan;
 use crate::lower::select::SelectCx;
 use crate::lower::texture::chroma::Bound;
+use crate::lower::texture::heap_groups;
 use crate::lower::texture::{
     chosen_texture, texel_conv, AbsentArgument, ImageRef, NullArm, Prelude, Switch, TexelClass,
     TexelConv, TexelForm, TextureStrategy,
 };
-use crate::lower::texture::heap_groups;
 use crate::memory::handles::{chosen_by_element, Candidate};
 use crate::memory::provenance::HandleClass;
 use crate::pipeline::artifact::PrecisionNote;

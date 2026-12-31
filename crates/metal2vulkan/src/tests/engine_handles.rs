@@ -387,12 +387,7 @@ fn sampled_of(n: u32, by: By, form: (&str, &str, &str)) -> Vec<u8> {
 }
 
 /// [`sampled_of`], sampled `times` times, each at a place of its own, and summed.
-fn sampled_times(
-    times: u32,
-    n: u32,
-    by: By,
-    (bias, offset, clamp): (&str, &str, &str),
-) -> Vec<u8> {
+fn sampled_times(times: u32, n: u32, by: By, (bias, offset, clamp): (&str, &str, &str)) -> Vec<u8> {
     let samples: String = (0..times)
         .map(|i| {
             format!(
@@ -492,7 +487,11 @@ fn a_texture_of_many_slots_is_one_element() {
 #[test]
 fn a_texture_of_few_slots_sampled_often_is_one_element() {
     let often = crate::memory::handles::CHOSEN_USES;
-    let samples = [OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_SWITCH];
+    let samples = [
+        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+        OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+        OP_SWITCH,
+    ];
     for (stem, p) in committed_profiles().expect("profiles") {
         for (times, by, expected) in [
             (often - 1, By::Primitive, [2 * (often - 1), 0, often - 1]),
@@ -567,7 +566,11 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
 #[test]
 fn a_sampler_picked_often_is_one_sample() {
     let often = crate::memory::handles::CHOSEN_USES;
-    let ops = [OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_SWITCH];
+    let ops = [
+        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+        OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+        OP_SWITCH,
+    ];
     for (stem, p) in committed_profiles().expect("profiles") {
         for (times, by, expected) in [
             (often - 1, By::Primitive, [2 * (often - 1), 0, often - 1]),

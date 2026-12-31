@@ -23,7 +23,8 @@
 //!   value), an element of an argument's array of texture or sampler handles, or held thread memory
 //!   (below) through a uniform pointer; device, threadgroup, and other thread memory may be written
 //!   by other invocations or hold per-invocation data;
-//! - allocas that are not held, atomics, and calls, except the per-invocation arithmetic families (`air` math,
+//! - allocas that are not held, atomics, and calls, except the per-invocation arithmetic families
+//!   (`air` math,
 //!   conversions, packing, `bool` vector votes, the simdgroup width, and the `llvm` numeric
 //!   intrinsics), whose result is divergent only when an operand is;
 //! - a phi with a divergent incoming value, or entered from a divergent block.
@@ -291,7 +292,8 @@ struct Access {
 /// loads, so that every write of them is known (the module docs, "Held thread memory").
 #[derive(Default)]
 struct HeldMemory {
-    /// Each held alloca, in instruction order, with its first word among [`divergent`](Self::divergent).
+    /// Each held alloca, in instruction order, with its first word among
+    /// [`divergent`](Self::divergent).
     allocas: Vec<(InstId, u32)>,
     /// Every access, by instruction, a copy's read before its write.
     accesses: Vec<Access>,
@@ -348,13 +350,16 @@ impl HeldMemory {
             m.tick(read.last.saturating_sub(read.first))?;
             let before = |w: &u32| {
                 let write = self.accesses.get(*w as usize).filter(|w| w.settled);
-                let places = write.and_then(|w| place.get(w.at.index()).zip(place.get(read.at.index())));
+                let places =
+                    write.and_then(|w| place.get(w.at.index()).zip(place.get(read.at.index())));
                 places.is_some_and(|((wb, wk), (rb, rk))| match wb == rb {
                     true => wk < rk,
                     false => e.dom.dominates(*wb, *rb),
                 })
             };
-            let settled = writer.get(self.words(&read)).is_some_and(|w| w.iter().all(before));
+            let settled = writer
+                .get(self.words(&read))
+                .is_some_and(|w| w.iter().all(before));
             if let Some(a) = self.accesses.get_mut(k) {
                 a.settled = settled;
             }
@@ -391,12 +396,18 @@ impl HeldMemory {
             let index = u32::try_from(self.allocas.len()).unwrap_or(u32::MAX);
             let before = self.accesses.len();
             let access = |at, offsets: Option<(i64, i64)>, size: Option<u64>, writes| {
-                let range = offsets.zip(size).filter(|_| !whole).and_then(|((lo, past), size)| {
-                    let first = u64::try_from(lo).ok()?;
-                    let end = first.checked_add(u64::try_from(past).ok()?)?.checked_add(size)?;
-                    let last = u32::try_from(end.div_ceil(4)).ok()?;
-                    Some((u32::try_from(first / 4).ok()?, last)).filter(|_| last <= words)
-                });
+                let range = offsets
+                    .zip(size)
+                    .filter(|_| !whole)
+                    .and_then(|((lo, past), size)| {
+                        let first = u64::try_from(lo).ok()?;
+                        let end = first
+                            .checked_add(u64::try_from(past).ok()?)?
+                            .checked_add(size)?;
+                        let last = u32::try_from(end.div_ceil(4)).ok()?;
+                        let first = u32::try_from(first / 4).ok()?;
+                        (last <= words).then_some((first, last))
+                    });
                 let (first, last) = range.unwrap_or((0, words));
                 Access {
                     at,
@@ -404,7 +415,9 @@ impl HeldMemory {
                     first,
                     last,
                     writes,
-                    settled: writes && range.is_some() && offsets.is_some_and(|(_, past)| past == 0),
+                    settled: writes
+                        && range.is_some()
+                        && offsets.is_some_and(|(_, past)| past == 0),
                 }
             };
             steps.clear();
@@ -487,14 +500,18 @@ impl HeldMemory {
             m.grow(&mut self.allocas, 1)?;
             self.allocas.push((at, start));
             m.grow(&mut self.divergent, words as usize)?;
-            self.divergent.resize(self.divergent.len() + words as usize, false);
+            self.divergent
+                .resize(self.divergent.len() + words as usize, false);
             m.grow(&mut self.partial, words as usize)?;
-            self.partial.resize(self.partial.len() + words as usize, false);
+            self.partial
+                .resize(self.partial.len() + words as usize, false);
         }
         m.release(crate::budget::vec_bytes(&steps));
-        self.accesses.sort_unstable_by_key(|a| (a.at, a.writes, a.first));
+        self.accesses
+            .sort_unstable_by_key(|a| (a.at, a.writes, a.first));
         m.grow(&mut self.by_alloca, self.accesses.len())?;
-        self.by_alloca.extend(0..u32::try_from(self.accesses.len()).unwrap_or(0));
+        self.by_alloca
+            .extend(0..u32::try_from(self.accesses.len()).unwrap_or(0));
         let accesses = &self.accesses;
         (self.by_alloca).sort_by_key(|&k| accesses.get(k as usize).map(|a| a.alloca));
         Ok(())
@@ -511,12 +528,16 @@ impl HeldMemory {
     }
 
     fn holds(&self, alloca: InstId) -> bool {
-        self.allocas.binary_search_by_key(&alloca, |(at, _)| *at).is_ok()
+        self.allocas
+            .binary_search_by_key(&alloca, |(at, _)| *at)
+            .is_ok()
     }
 
     /// The accesses instruction `at` makes of held memory: the reads, or the writes.
     fn made(&self, at: InstId, writes: bool) -> impl Iterator<Item = &Access> {
-        let first = self.accesses.partition_point(|a| (a.at, a.writes) < (at, writes));
+        let first = self
+            .accesses
+            .partition_point(|a| (a.at, a.writes) < (at, writes));
         (self.accesses.iter().skip(first)).take_while(move |a| (a.at, a.writes) == (at, writes))
     }
 
@@ -541,7 +562,9 @@ impl HeldMemory {
         work: &mut Vec<Item>,
         m: &mut Meter,
     ) -> Result<(), Error> {
-        let mut k = self.accesses.partition_point(|a| (a.at, a.writes) < (at, true));
+        let mut k = self
+            .accesses
+            .partition_point(|a| (a.at, a.writes) < (at, true));
         while let Some(&a) = self.accesses.get(k).filter(|a| a.at == at) {
             k += 1;
             let words = self.words(&a);
@@ -558,7 +581,8 @@ impl HeldMemory {
             words.fill(true);
             m.tick(a.last.saturating_sub(a.first))?;
             let of = |k: u32| self.accesses.get(k as usize);
-            let first = (self.by_alloca).partition_point(|&k| of(k).is_some_and(|b| b.alloca < a.alloca));
+            let first =
+                (self.by_alloca).partition_point(|&k| of(k).is_some_and(|b| b.alloca < a.alloca));
             for b in (self.by_alloca.iter().skip(first)).map_while(|&k| of(k)) {
                 if b.alloca != a.alloca {
                     break;
