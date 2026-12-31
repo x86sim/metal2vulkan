@@ -33,7 +33,7 @@ mod on_device {
     use crate::tests::command::on_device::each_device;
     use crate::tests::copy_over::on_device::run;
     use crate::tests::draw::on_device::{bytes_of, write};
-    use crate::tests::skips::skipped;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::texture::TextureObject;
     use crate::{
         Buffer, ClearColor, ColorAttachmentDescriptor, ComputePipelineDescriptor,
@@ -456,6 +456,13 @@ mod on_device {
     fn a_texture_over_a_buffer_in_place_writes_only_its_texels() {
         let library = examples();
         each_device(|name, _, device| {
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, WIDTH, HEIGHT);
+            d.usage = TextureUsage::SHADER_READ;
+            if device.linear_memory_alignment(&d).is_none() {
+                skipped(name, NO_LINEAR);
+                return;
+            }
             let pipelines = pipelines(name, &device, &library);
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, 4)).expect("a grant");

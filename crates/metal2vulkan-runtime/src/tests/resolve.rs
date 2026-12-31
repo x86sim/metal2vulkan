@@ -1549,14 +1549,15 @@ pub(crate) mod on_device {
                     index += 1;
                     let in_place = over.copied_over().is_none();
                     if pitch == rounded && !short {
-                        let compatible = device
-                            .linear_takes_buffer_memory(&buffer, &td)
-                            .expect("the linear image");
-                        assert_eq!(in_place, compatible, "{name}: {kind} at {pitch}");
-                        if !compatible {
+                        let takes = device.linear_takes_buffer_memory(&buffer, &td);
+                        assert_eq!(in_place, takes == Some(true), "{name}: {kind} at {pitch}");
+                        if !in_place {
                             assert_eq!(
                                 buffer.texture_copy_cause(&td, 0, pitch).expect("the cause"),
-                                Some(crate::OverCause::ImageMemory),
+                                Some(match takes {
+                                    Some(_) => crate::OverCause::ImageMemory,
+                                    None => crate::OverCause::Linear,
+                                }),
                                 "{name}: {kind} at {pitch}"
                             );
                         }

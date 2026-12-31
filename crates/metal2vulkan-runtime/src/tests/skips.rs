@@ -20,6 +20,11 @@ pub(crate) fn skipped(name: &str, why: impl std::fmt::Display) {
     println!("SKIPPED: {name}: {why}");
 }
 
+/// What a test of textures in place over a buffer lacks on a device that makes no linear image for
+/// them (`Device::linear_memory_alignment` answers `None`): Direct3D 12 under Mesa's Dozen has none.
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+pub(crate) const NO_LINEAR: &str = "makes no linear image, so no texture over a buffer in place";
+
 /// Says that one form of a test that runs in two (`each_device_in_both_forms`) has nothing to do on
 /// device `name`, for `why`. The other form runs the test there, so the test is not a skipped one.
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]

@@ -58,7 +58,7 @@ pub(crate) mod on_device {
         target, texels_of, vertices, Buffers,
     };
     use crate::tests::import::on_device::HostImport;
-    use crate::tests::skips::skipped;
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::texture::{kept_features, TextureObject};
     use crate::{
         Buffer, ColorAttachmentDescriptor, ComputeCommandEncoder, ComputePipelineState, Device,
@@ -1209,6 +1209,10 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
     fn every_device_keeps_in_place_a_texture_over_a_buffer_that_shaders_do_not_write() {
         each_device(|name, _, device| {
             let read = srgb(TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW);
+            if device.linear_memory_alignment(&read).is_none() {
+                skipped(name, NO_LINEAR);
+                return;
+            }
             let align = (device.minimum_linear_texture_alignment(read.pixel_format))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let pitch = 8u64.next_multiple_of(align);
@@ -1254,6 +1258,13 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
     #[test]
     fn every_device_refuses_in_place_alone_a_texture_whose_linear_image_stores_no_view() {
         each_device(|name, _, device| {
+            if device
+                .linear_memory_alignment(&srgb(TextureUsage::SHADER_READ))
+                .is_none()
+            {
+                skipped(name, NO_LINEAR);
+                return;
+            }
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8UnormSRGB))

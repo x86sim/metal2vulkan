@@ -1206,7 +1206,7 @@ pub(crate) mod on_device {
                         (formats.into_iter()).any(|(format, _)| lacks_storage(&device, format));
                     assert_eq!(
                         cause == Some(OverCause::LinearFeatures),
-                        lacking,
+                        lacking && cause != Some(OverCause::Linear),
                         "{name}: {pf:?} {plane}: an explicit target is the counted copy for its \
                          store exactly where the plane's linear tiling lacks the storage: {cause:?}"
                     );

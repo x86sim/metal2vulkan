@@ -25,6 +25,7 @@ pub(crate) mod on_device {
     use crate::tests::draw::on_device::{
         descriptor, examples, pass, read, target, vertices, Buffers, CONSTEXPR, SIDE,
     };
+    use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::texture::TextureObject;
     use crate::{
         Buffer, BufferLayout, CommandQueue, Device, Error, IndexClass, MemoryClass, PixelFormat,
@@ -194,7 +195,10 @@ pub(crate) mod on_device {
                     SIDE,
                 );
                 d.usage = usage;
-                let memory = (device.linear_memory_alignment(&d)).expect("a linear image");
+                let Some(memory) = device.linear_memory_alignment(&d) else {
+                    skipped(name, NO_LINEAR);
+                    return;
+                };
                 let buffer = shared(name, &device, memory + u64::from(SIDE - 1) * pitch + ROW);
                 write_rows(&buffer, memory, pitch, &texels(0));
                 let answer = (buffer.texture_copy_cause(&d, memory, pitch))

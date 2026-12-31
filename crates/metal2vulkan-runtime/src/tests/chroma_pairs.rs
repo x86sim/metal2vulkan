@@ -387,7 +387,8 @@ pub(crate) mod on_device {
                     assert_eq!(made, answer, "{label}: the form made against the answer");
                     let live = device.counters().gauges().chroma_textures;
                     assert_eq!(live, 1, "{label}: the texture counted live");
-                    if case.in_place {
+                    // A device that makes no linear image copies them all.
+                    if case.in_place && device.linear_memory_alignment(&d).is_some() {
                         assert_eq!(made, None, "{label}: in place");
                     }
 
