@@ -162,7 +162,22 @@ pub(super) fn sampler_word(
                 fb,
                 Pixel::Spec(n),
             )?)),
-            SamplerRef::Constexpr(words) => Ok(Word::Known(known(cx, words)?)),
+            SamplerRef::Constexpr(words) => {
+                let word = known(cx, words)?;
+                let mut alike = true;
+                for other in super::choice::candidates(cx, words) {
+                    alike &= known(cx, other)? == word;
+                }
+                if alike {
+                    return Ok(Word::Known(word));
+                }
+                let read = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, words| {
+                    let word = known(cx, words)?;
+                    fb.u32_value(word)
+                };
+                (super::choice::chosen(cx, fb, words, read)?.map(Word::Read))
+                    .ok_or_else(|| cx.fail("a chosen sampler without its word"))
+            }
         },
         Source::HeapSampler { sampler, .. } | Source::SlotSampler { sampler, .. } => Ok(
             Word::Read(super::emit::sampler_word(cx, fb, Pixel::Heap(sampler))?),

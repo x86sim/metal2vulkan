@@ -766,6 +766,9 @@ pub struct Switch {
     pub null: NullArm,
     /// What the switch computes before it dispatches, in the use's own position.
     pub prelude: Prelude,
+    /// The one handle, a sampler's, is the same in the invocations that run beside each other
+    /// (`memory::handles::Alike`), and the arms are [`Switch::sampler_picks`].
+    pub alike: bool,
 }
 
 /// What a switch-at-use computes before its dispatch, in the use's own position, so that no
@@ -841,6 +844,30 @@ impl Switch {
             out.push((lits.as_slice(), x.as_ref()));
         }
         Some(out)
+    }
+
+    /// The arms' one sampling, the first arm's, and each arm's handle index and constexpr sampler,
+    /// where the switch is over a sampler alone and the arms differ in nothing else
+    /// (`sampler::choice`).
+    pub(crate) fn sampler_picks(&self) -> Option<(&Sampling, Vec<(u32, [u64; 2])>)> {
+        if self.handles.len() != 1 || self.arms.len() < 2 {
+            return None;
+        }
+        let mut one: Option<(&Sampling, Sampling)> = None;
+        let mut samplers = Vec::with_capacity(self.arms.len());
+        for (lits, s) in &self.arms {
+            let (&[literal], TextureStrategy::Sampling(x)) = (lits.as_slice(), s) else {
+                return None;
+            };
+            let (shape, words) = x.sampler_pick()?;
+            match &one {
+                None => one = Some((x.as_ref(), shape)),
+                Some((_, first)) if *first == shape => {}
+                Some(_) => return None,
+            }
+            samplers.push((literal, words));
+        }
+        one.map(|(x, _)| (x, samplers))
     }
 
     fn words(&self) -> u32 {
@@ -1568,6 +1595,7 @@ pub fn select(
             arms: Vec::new(),
             null: null(cx)?,
             prelude: Prelude::Nothing,
+            alike: false,
         }))),
         HandleTarget::Switch { handle, cands } => {
             let mut arms = Vec::with_capacity(cands.len());
@@ -1587,6 +1615,7 @@ pub fn select(
                 arms,
                 null: null(cx)?,
                 prelude: Prelude::Nothing,
+                alike: false,
             })))
         }
     }

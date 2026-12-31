@@ -18,7 +18,8 @@
 //! ordinary static candidate and needs no descriptor array.
 //!
 //! **Uses**. An operation whose texture or sampler has one candidate reads that slot's binding
-//! directly. A sample or gather of a texture of [`CHOSEN_SLOTS`] slots or more that the invocations
+//! directly. A sample or gather of a texture of [`CHOSEN_SLOTS`] slots or more, or of several that
+//! the function samples [`CHOSEN_USES`] times or more, that the invocations
 //! beside it choose alike ([`Alike`]), and a level query of a texture of several, reads
 //! one set-1 element, its handle made of the pushed resource ID of the slot the handle index names
 //! ([`HeapGroups`], `access::handle::plan_chosen`): the null handle and a texture a function
@@ -1726,11 +1727,19 @@ fn strided_member<'s>(
 /// element; below it, the operation is a switch over the slots.
 pub const CHOSEN_SLOTS: usize = 8;
 
+/// The fewest samples and gathers of one handle in a function that read it as one set-1 element
+/// however few slots it chooses among. A switch at each of them holds a sample a slot, and past a
+/// few a driver pays for the code: CoreAnimation's and RealityKit's largest functions sample one of
+/// two textures up to 52 times a handle, over a thousand times in all, and Dozen compiled each of
+/// their pipelines for up to 30 s.
+pub const CHOSEN_USES: u32 = 16;
+
 /// Whether the texture handle `v` is one and the same in the invocations that run beside each
 /// other: a fragment function's of one quad, another function's of one workgroup.
 pub type Alike<'a> = dyn FnMut(Value, &mut Meter) -> Result<bool, Error> + 'a;
 
-/// Whether operation `op` on the texture handle `tex`, of the candidates `cands`, reads one set-1
+/// Whether operation `op` on the texture handle `tex`, of the candidates `cands`, which `uses`
+/// samples and gathers of the function take ([`HeapGroups::uses`]), reads one set-1
 /// element. The switch's cost grows with the slots and the element's does not, but an element that
 /// differs between the invocations of a quad costs a device that reads its descriptor for one
 /// invocation after another more than the switch does, and takes the coordinate's derivatives with
@@ -1743,7 +1752,7 @@ pub type Alike<'a> = dyn FnMut(Value, &mut Meter) -> Result<bool, Error> + 'a;
 /// pixels of a quad may choose otherwise; without them few slots keep the switch.
 pub fn chosen_by_element(
     op: &crate::air::intrinsics::TexOp,
-    (tex, cands): (Value, &[Candidate]),
+    (tex, cands, uses): (Value, &[Candidate], u32),
     quads: bool,
     alike: &mut Alike<'_>,
     m: &mut Meter,
@@ -1751,7 +1760,7 @@ pub fn chosen_by_element(
     use crate::air::intrinsics::TexOp;
     let slots = (cands.iter()).filter(|c| matches!(c, Candidate::Texture(_)));
     let slots = slots.count();
-    let many = slots >= CHOSEN_SLOTS;
+    let many = slots >= CHOSEN_SLOTS || (slots > 1 && uses >= CHOSEN_USES);
     Ok(match op {
         TexOp::CalculateLod { .. } => many || (slots > 1 && (quads || alike(tex, m)?)),
         _ => many && alike(tex, m)?,
@@ -1804,9 +1813,19 @@ pub struct HeapGroups {
     placed: BTreeSet<InstId>,
     /// Those whose bytes nothing reads.
     unread: BTreeSet<InstId>,
+    /// How many samples and gathers take each static handle.
+    uses: BTreeMap<InstId, u32>,
 }
 
 impl HeapGroups {
+    /// How many samples and gathers of the function take static texture handle `tex`.
+    pub fn uses(&self, tex: Value) -> u32 {
+        match tex {
+            Value::Inst(id) => self.uses.get(&id).copied().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     /// Whether store `at` puts a texture's handle in thread memory held as data, where something may
     /// read it: a load of a handle, there or where a copy moves it, whose group then holds the
     /// texture; or a load or a copy of the bytes.
@@ -2000,6 +2019,8 @@ struct Working {
     index: BTreeMap<InstId, u32>,
     /// Those of `index` that are static handles a sampling chooses among slots by.
     chosen: BTreeSet<InstId>,
+    /// [`HeapGroups`]' uses of each static handle.
+    uses: BTreeMap<InstId, u32>,
     uf: UnionFind,
     /// What the load of each handle and the operations on it say of its texture.
     seed: Vec<Seed>,
@@ -2051,6 +2072,17 @@ impl Working {
             m.tick(1)?;
             if heap_handle(mp, Value::Inst(id)) == Some(HandleClass::Texture) {
                 self.enter(id, m)?;
+            }
+        }
+        for (_, inst) in body.insts.iter() {
+            m.tick(1)?;
+            if let Some((op, id)) = self.chooser(mp, inst) {
+                if !matches!(op, crate::air::intrinsics::TexOp::CalculateLod { .. }) {
+                    if !self.uses.contains_key(&id) {
+                        self.charge(map_entry_bytes::<InstId, u32>(), m)?;
+                    }
+                    *self.uses.entry(id).or_default() += 1;
+                }
             }
         }
         for (_, inst) in body.insts.iter() {
@@ -2295,6 +2327,7 @@ impl Working {
             kept,
             placed: self.placed.clone(),
             unread: self.unread.clone(),
+            uses: std::mem::take(&mut self.uses),
         })
     }
 
@@ -2307,6 +2340,40 @@ impl Working {
         Ok(())
     }
 
+    /// The operation of `inst` and the static texture handle it takes, where it is a sample, a gather
+    /// or a level query of one.
+    fn chooser<'i>(
+        &self,
+        mp: &MemoryPlan,
+        inst: &'i crate::air::ir::Inst,
+    ) -> Option<(&'i crate::air::intrinsics::TexOp, InstId)> {
+        use crate::air::intrinsics::{AirIntrinsic, TexOp, TexRole};
+        let InstKind::Call(call) = &inst.kind else {
+            return None;
+        };
+        let crate::air::ir::Callee::Air {
+            op: AirIntrinsic::Texture(t),
+            ..
+        } = &call.callee
+        else {
+            return None;
+        };
+        if !matches!(
+            t.op,
+            TexOp::Sample { .. }
+                | TexOp::SampleGrad { .. }
+                | TexOp::Gather { .. }
+                | TexOp::CalculateLod { .. }
+        ) {
+            return None;
+        }
+        let operand = (t.layout().index(TexRole::Texture)).and_then(|i| call.args.get(i));
+        match operand {
+            Some(&Value::Inst(id)) if is_static(mp, Value::Inst(id)) => Some((&t.op, id)),
+            _ => None,
+        }
+    }
+
     /// Enter the texture `inst` samples, gathers or queries the level of, where it is a static
     /// handle [`chosen_by_element`].
     fn choose(
@@ -2317,31 +2384,10 @@ impl Working {
         (quads, alike): (bool, &mut Alike<'_>),
         m: &mut Meter,
     ) -> Result<(), Error> {
-        use crate::air::intrinsics::{AirIntrinsic, TexOp, TexRole};
-        let InstKind::Call(call) = &inst.kind else {
+        let Some((op, id)) = self.chooser(mp, inst) else {
             return Ok(());
         };
-        let crate::air::ir::Callee::Air {
-            op: AirIntrinsic::Texture(t),
-            ..
-        } = &call.callee
-        else {
-            return Ok(());
-        };
-        if !matches!(
-            t.op,
-            TexOp::Sample { .. }
-                | TexOp::SampleGrad { .. }
-                | TexOp::Gather { .. }
-                | TexOp::CalculateLod { .. }
-        ) {
-            return Ok(());
-        }
-        let operand = (t.layout().index(TexRole::Texture)).and_then(|i| call.args.get(i));
-        let Some(&Value::Inst(id)) = operand else {
-            return Ok(());
-        };
-        if self.index.contains_key(&id) || !is_static(mp, Value::Inst(id)) {
+        if self.index.contains_key(&id) {
             return Ok(());
         }
         // A handle without static candidates is refused where the operation is selected.
@@ -2349,8 +2395,9 @@ impl Working {
             Err(Error::Unsupported(_)) => return Ok(()),
             cands => cands?,
         };
-        if cands.len() > 1 && chosen_by_element(&t.op, (Value::Inst(id), &cands), quads, alike, m)?
-        {
+        let uses = self.uses.get(&id).copied().unwrap_or(0);
+        let handle = (Value::Inst(id), cands.as_slice(), uses);
+        if cands.len() > 1 && chosen_by_element(op, handle, quads, alike, m)? {
             self.enter(id, m)?;
             self.charge(
                 crate::budget::tree_bytes(1, std::mem::size_of::<InstId>()),

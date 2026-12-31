@@ -109,6 +109,10 @@ fn switch(
             cx, fb, &c, &null,
         )?));
     }
+    let null = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| null_value(cx, fb, &sw.null);
+    if let Some(one) = crate::lower::sampler::choice::emit(cx, fb, sw, grads, &null)? {
+        return Ok(Some(one));
+    }
     let mut arms: Vec<(&[u32], Leaf<'_>)> = Vec::with_capacity(sw.arms.len());
     for (l, s) in &sw.arms {
         let leaf = match sw.prelude {
