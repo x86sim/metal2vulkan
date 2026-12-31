@@ -20,7 +20,9 @@
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
-    use crate::tests::command::on_device::{each_device, finished, private_heap, ran};
+    use crate::tests::command::on_device::{
+        each_device, finished, private_heap, private_heap_of, ran,
+    };
     use crate::tests::draw::on_device::{examples, library, pass, SIDE};
     use crate::{
         Block, Buffer, CommandBuffer, ComputePipelineDescriptor, ComputePipelineState, Device,
@@ -995,6 +997,111 @@ pub(crate) mod on_device {
             assert_eq!(counts[1], counts[0], "{name}: the newer one's move");
             drop(queue);
             (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        });
+    }
+
+    /// The runs of [`texture_to_buffer`].
+    const BUFFER_RUNS: u32 = 64;
+
+    /// The bytes a program hands from a texture of its heap to a buffer over them, as Metal
+    /// Performance Shaders hands a pooling's output to the unpacked weights of the convolution after
+    /// it: [`BUFFER_RUNS`] runs, each a command buffer of two serial compute encoders and a blit. The
+    /// first writes A, a heap texture of `shape` at offset 0, and reads it; the second writes W, a
+    /// heap buffer over A's bytes, with `rows_read` of S, a texture of a heap of its own that it
+    /// writes first; the blit copies W out. A line for each run whose copy is not S's texels,
+    /// naming the 64-byte lines that differ, the first 16 runs; and a printed count of the runs.
+    fn texture_to_buffer(
+        name: &str,
+        device: &Device,
+        kernels: &Kernels,
+        (format, width, height): (PixelFormat, u32, u32),
+    ) -> Vec<String> {
+        let (block, heap) = private_heap(name, device);
+        let (s_block, s_heap) = private_heap_of(name, device, BIG);
+        let first = 4540;
+        let _grant = (device.grant_indices(IndexClass::Texture, first, 4))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let queue = device.new_command_queue(4).expect("a queue");
+        let a = place(name, device, heap, (60, format, width, height), first);
+        let s = place(
+            name,
+            device,
+            s_heap,
+            (61, PixelFormat::RGBA32Float, 128, 128),
+            first + 2,
+        );
+        let len = u64::from(s.width * s.height) * 16;
+        let w = (device.new_heap_buffer(heap, 0, len)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut buffers = Buffers::apart(name, device, 4, BIG);
+        let (a_in, s_in) = (input(&a), input(&s));
+        let want: Vec<u8> = reads(&s, &s_in)
+            .iter()
+            .flat_map(|f| f.to_ne_bytes())
+            .collect();
+        let inputs = [&a_in, &s_in].map(|floats| buffers.of(name, device, floats));
+        let a_out = buffers.of(name, device, &vec![f32::NAN; a_in.len()]);
+        let w_out = buffers.of(name, device, &vec![f32::NAN; s_in.len()]);
+        let mut lines = Vec::new();
+        let mut runs_wrong = 0;
+        for run in 0..BUFFER_RUNS {
+            let contents = w_out.contents().expect("Shared");
+            // SAFETY: the buffer's bytes, which no command uses between runs.
+            unsafe { contents.as_ptr().write_bytes(0xff, w_out.length() as usize) };
+            let cb = queue.command_buffer().expect("a command buffer");
+            for (p, input, out) in [(&a, &inputs[0], &a_out), (&s, &inputs[1], &w)] {
+                let mut e = (cb.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+                write_then_read(name, &mut e, kernels, p, (input, out));
+                e.end_encoding();
+            }
+            let mut blit = cb.blit_command_encoder().expect("a blit encoder");
+            (blit.copy_from_buffer_to_buffer(&w, 0, &w_out, 0, len)).expect("a copy");
+            blit.end_encoding();
+            cb.commit().expect("a commit");
+            finished(name, &cb);
+            assert_eq!(cb.error(), None, "{name}: run {run}");
+            let got = bytes(&w_out);
+            let differ: Vec<usize> = (got.chunks(64).zip(want.chunks(64)))
+                .enumerate()
+                .filter(|(_, (got, want))| got != want)
+                .map(|(line, _)| line * 64)
+                .collect();
+            if !differ.is_empty() {
+                runs_wrong += 1;
+                if lines.len() < 16 {
+                    lines.push(format!(
+                        "run {run}: {} of {} lines of 64 bytes differ, from byte {:?}",
+                        differ.len(),
+                        len / 64,
+                        &differ[..differ.len().min(8)]
+                    ));
+                }
+            }
+        }
+        println!(
+            "heap texture to buffer: {name}: {format:?} {width}x{height}: {runs_wrong} of \
+             {BUFFER_RUNS} runs read a line not written"
+        );
+        drop((a, s, w, inputs, a_out, w_out, buffers, queue));
+        for block in [block, s_block] {
+            (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+        lines
+    }
+
+    /// A buffer of a heap written over the bytes of a texture the encoder before wrote and read:
+    /// run after run, a copy of the buffer is what was written into it.
+    #[test]
+    fn every_device_reads_a_buffer_written_over_a_heap_texture_s_bytes_run_after_run() {
+        let libraries = libraries();
+        each_device(|name, _, device| {
+            let kernels = kernels(name, &device, &libraries);
+            let lines = texture_to_buffer(
+                name,
+                &device,
+                &kernels,
+                (PixelFormat::RGBA16Float, 512, 256),
+            );
+            assert!(lines.is_empty(), "{name}: {lines:#?}");
         });
     }
 }
