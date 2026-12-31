@@ -27,8 +27,8 @@ use crate::memory::BlockId;
 use crate::over::{self, Reached, Sides, Span, Through};
 use crate::past::{Past, Slots, KERNEL_BUFFER_SLOTS};
 use crate::pipeline::{
-    address_word, Compiled, ComputePipelineState, Field, FieldValue, Form, Interface, Kernel, Need,
-    Place, SlotUse, VariantRefusal, WordsRun, PUSH_STAGES, SQUARE,
+    address_word, Compiled, ComputePipelineState, Field, FieldValue, Form, Interface, Kernel,
+    Memory, Need, OwnMemory, Place, SlotUse, VariantRefusal, WordsRun, PUSH_STAGES, SQUARE,
 };
 use crate::record::Reach;
 use crate::render::TABLES;
@@ -429,6 +429,9 @@ struct DispatchFacts {
     /// The facts hold: the bound buffers are aligned as the state's kernels take them, those that
     /// moved since the facts were found among them.
     aligned: bool,
+    /// The threadgroup memory set leaves no room for the scratch of the state's emulated
+    /// simdgroups ([`past_scratch`]): the content that runs keeps the device's subgroups.
+    pinned: bool,
     /// The module whose kernel the facts below are of, while they hold.
     module: Option<Module>,
     /// A buffer the kernel reaches has a device copy, a texture it writes is over one, or a
@@ -1900,11 +1903,22 @@ impl ComputeCommandEncoder {
                 self.facts.find_again();
             }
         }
+        let pinned = !COMMANDS
+            && past_scratch(
+                interface,
+                &self.threadgroup_lengths,
+                size,
+                &self.core.limits,
+            );
+        if pinned != self.facts.pinned {
+            self.facts.find_again();
+            self.facts.pinned = pinned;
+        }
         // Every module of a state is the same function, with the same arguments and alignments,
         // so the whole module answers this check and the next, once after each change, and the
         // module that runs answers for itself below, where it is another; a buffer bound at a
         // multiple of 4 below its argument's alignment is the variant's below.
-        if !COMMANDS && !self.facts.aligned {
+        if !COMMANDS && !self.facts.aligned && !pinned {
             if let Some(facts) = facts_without_textures(&self.core, table, state)? {
                 self.facts = DispatchFacts {
                     fixed: !self.past.is_empty(),
@@ -2082,10 +2096,11 @@ impl ComputeCommandEncoder {
                 },
                 rows: rows != 0,
                 records: commands.is_some(),
+                pinned,
                 ..MadeFor::of(chroma)
             };
             let other = chroma.any() || extended != state.extended();
-            let lowered = first.is_some() || words != 0 || other || rows != 0;
+            let lowered = first.is_some() || words != 0 || other || rows != 0 || pinned;
             self.facts.variant = match lowered || commands.is_some() {
                 false => None,
                 true => match state.variant(&made_for) {
@@ -3183,6 +3198,37 @@ pub(crate) fn stepped_lengths(
         lengths.copy_from_slice(stepped);
     }
     Ok(())
+}
+
+/// Whether the lengths `set` give a threadgroup of `size` threads more memory than the device has
+/// with the scratch `interface`'s emulated simdgroups take, and no more without it: a dispatch
+/// Metal runs, which runs a content on the device's own subgroups. One with a partial simdgroup
+/// needs the emulated ones, and one with an explicit imageblock keeps them.
+fn past_scratch(
+    interface: &Interface,
+    set: &[(u32, u32)],
+    size: [u32; 3],
+    limits: &crate::device::EncoderLimits,
+) -> bool {
+    let memory = &interface.memory;
+    let OwnMemory::Emulated { arena, .. } = memory.own else {
+        return false;
+    };
+    let threads = size.iter().map(|&axis| u64::from(axis)).product::<u64>();
+    if interface.imageblock.is_some() || threads % 32 != 0 {
+        return false;
+    }
+    let mut lengths = [0; BUFFER_SLOTS as usize];
+    for (length, &index) in lengths.iter_mut().zip(&interface.threadgroups) {
+        *length = threadgroup_length(set, index);
+    }
+    let lengths = &lengths[..interface.threadgroups.len().min(BUFFER_SLOTS as usize)];
+    let bare = Memory {
+        own: OwnMemory::Static(arena.unwrap_or(0)),
+        ..*memory
+    };
+    let max = u64::from(limits.max_shared_memory);
+    memory.bytes(lengths, 0, threads) > max && bare.bytes(lengths, 0, threads) <= max
 }
 
 /// The length `set` gives threadgroup memory index `index`, 0 where it gives none.

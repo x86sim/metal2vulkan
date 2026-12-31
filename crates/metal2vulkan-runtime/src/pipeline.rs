@@ -1665,6 +1665,7 @@ impl Compiled {
                 // holds, in the high half (`LoweringInputs::storage_constant_buffers`).
                 inputs.uniform_constant_buffers = core.constant_views && !made_for.records;
                 inputs.indirect_records = made_for.records;
+                inputs.pinned_simdgroups = made_for.pinned;
                 // Each buffer held to what its accesses state, which this state can lower again for
                 // a dispatch that binds one at a multiple of 4 below it
                 // (`LoweringInputs::stated_alignments`).

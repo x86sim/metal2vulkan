@@ -1646,6 +1646,7 @@ fn finish(
     let quad_free =
         !variant && simd::quad_only(&sel.strategy) && subgroup::quad_free(&cx.simd, stage, model);
     let widest = !variant
+        && !cx.inputs.pinned_simdgroups
         && !quad_free
         && widest_pin == simd::WidestPin::Weighed
         && simd::widest_pin(&cx, &sel.strategy, m)?;

@@ -29,6 +29,33 @@ fn fixture() -> Vec<u8> {
     llvm_assemble(&engine_dir().join("wps_shuffles.ll"))
 }
 
+/// Under `LoweringInputs::pinned_simdgroups` a kernel over the rule's bounds keeps the 32 lanes with
+/// full subgroups the `Direct` tier pins, and is no emulated one.
+#[test]
+fn pinned_simdgroups_keep_a_large_kernel_on_the_device_s_subgroups() {
+    let bc = fixture();
+    let library = Library::from_air(&bc).expect("library");
+    let dev = Device::from_queries(description("intel-irisxe-anv").expect("committed description"))
+        .expect("device");
+    let function = library.function("wps_float_k32_s64").expect("entry");
+    for pinned_simdgroups in [false, true] {
+        let inputs = LoweringInputs {
+            pinned_simdgroups,
+            ..LoweringInputs::default()
+        };
+        let compiled = dev
+            .compile_function(
+                &FunctionDescriptor::new(function.clone()),
+                &inputs,
+                &Budget::standard(),
+            )
+            .unwrap_or_else(|e| panic!("pinned {pinned_simdgroups}: {e}"));
+        let size = pinned_simdgroups.then_some(32);
+        assert_eq!(compiled.required_subgroup_size(), size);
+        assert_eq!(compiled.requires_full_subgroups(), pinned_simdgroups);
+    }
+}
+
 /// How a profile's kernel stage meets the rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {

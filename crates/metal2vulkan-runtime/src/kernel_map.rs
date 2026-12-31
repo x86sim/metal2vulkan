@@ -110,6 +110,10 @@ pub(crate) struct MadeFor {
     /// function, which interpolates at a sample, reads at the position the pass gives the sample
     /// (`LoweringInputs::placed_samples`).
     pub(crate) placed: bool,
+    /// The kernel's simdgroups stay on the device's subgroups, for a dispatch whose threadgroup
+    /// memory leaves no room for the scratch of emulated ones
+    /// (`LoweringInputs::pinned_simdgroups`).
+    pub(crate) pinned: bool,
 }
 
 impl MadeFor {
