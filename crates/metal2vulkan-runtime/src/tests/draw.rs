@@ -3070,60 +3070,73 @@ pub(crate) mod on_device {
         use metal2vulkan::metal::BlendFactor;
         let examples = examples();
         let engine = library(&engine_dir().join("stage_io.ll"));
-        let mut d = descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
-        d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
-            (engine.function("stage_io_fragment_dual_source")).expect("the function"),
-        )));
-        if let Some(color) = &mut d.color_attachments[0] {
-            color.blending_enabled = true;
-            color.source_rgb_blend_factor = BlendFactor::Source1Color;
-            color.destination_rgb_blend_factor = BlendFactor::Zero;
-            color.source_alpha_blend_factor = BlendFactor::Source1Alpha;
-            color.destination_alpha_blend_factor = BlendFactor::Zero;
-        }
-        each_device(|name, _, device| {
-            if !device.translator().profile().fragment().dual_src_blend {
-                refuses_dual_source(name, "the second output", &device, &d);
-                return;
+        let state_of = |format| {
+            let mut d = descriptor(&examples, "colored_fragment", format);
+            d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+                (engine.function("stage_io_fragment_dual_source")).expect("the function"),
+            )));
+            if let Some(color) = &mut d.color_attachments[0] {
+                color.blending_enabled = true;
+                color.source_rgb_blend_factor = BlendFactor::Source1Color;
+                color.destination_rgb_blend_factor = BlendFactor::Zero;
+                color.source_alpha_blend_factor = BlendFactor::Source1Alpha;
+                color.destination_alpha_blend_factor = BlendFactor::Zero;
             }
-            let state = state(name, &device, &d);
-            let mut buffers = Buffers::new(&device);
-            let (positions, colors) = vertices(&device, &mut buffers);
-            let color = target(
-                &device,
+            d
+        };
+        // The texel's word, red first, each channel's place in it and its greatest code.
+        let formats = [
+            (
                 PixelFormat::RGBA8Unorm,
-                TextureUsage::RENDER_TARGET,
-            );
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
-            draw(encoder.set_render_pipeline_state(&state));
-            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
-            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
-            // The second triangle covers the target.
-            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
-            encoder.end_encoding();
-            ran(name, &command_buffer);
-            let quarter = |v: f32| (v.min(1.0) * 0.25 * 255.0).round() as u8;
-            let want: Vec<u8> = (0..SIDE)
-                .flat_map(|y| (0..SIDE).map(move |x| (x, y)))
-                .flat_map(|(x, y)| {
-                    [
-                        quarter(x as f32 + 0.5),
-                        quarter(y as f32 + 0.5),
-                        0,
-                        quarter(1.0),
-                    ]
-                })
-                .collect();
-            let got = read(&color, 4);
-            // A unit of the last place either way: the blend's product is the device's.
-            let near =
-                got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| g.abs_diff(*w) <= 1);
-            assert!(near, "{name}: the texels {got:?}, against {want:?}");
-            println!("{name}: a fragment function's second output blended as the second source");
+                [(0, 255), (8, 255), (16, 255), (24, 255)],
+            ),
+            (
+                PixelFormat::BGR10A2Unorm,
+                [(20, 1023), (10, 1023), (0, 1023), (30, 3)],
+            ),
+        ];
+        each_device(|name, _, device| {
+            for (format, channels) in formats {
+                let d = state_of(format);
+                if !device.translator().profile().fragment().dual_src_blend {
+                    refuses_dual_source(name, "the second output", &device, &d);
+                    continue;
+                }
+                let state = state(name, &device, &d);
+                let mut buffers = Buffers::new(&device);
+                let (positions, colors) = vertices(&device, &mut buffers);
+                let color = target(&device, format, TextureUsage::RENDER_TARGET);
+                let queue = device.new_command_queue(4).expect("a queue");
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let draw =
+                    |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+                draw(encoder.set_render_pipeline_state(&state));
+                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                // The second triangle covers the target.
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+                encoder.end_encoding();
+                ran(name, &command_buffer);
+                let got = read(&color, 4);
+                assert_eq!(got.len(), (4 * SIDE * SIDE) as usize, "{name}: {format:?}");
+                for (at, word) in got.as_chunks::<4>().0.iter().enumerate() {
+                    let word = u32::from_le_bytes(*word);
+                    let (x, y) = (at as u32 % SIDE, at as u32 / SIDE);
+                    let first = [x as f32 + 0.5, y as f32 + 0.5, 0.0, 1.0];
+                    for (c, (shift, most)) in channels.into_iter().enumerate() {
+                        let want = (first[c].min(1.0) * 0.25 * most as f32).round() as u32;
+                        let got = (word >> shift) & most;
+                        // A unit of the last place either way: the blend's product is the device's.
+                        assert!(
+                            got.abs_diff(want) <= 1,
+                            "{name}: {format:?}: ({x}, {y}): channel {c}: {got}, not {want}"
+                        );
+                    }
+                }
+                println!("{name}: {format:?}: a second output blended as the second source");
+            }
         });
     }
 

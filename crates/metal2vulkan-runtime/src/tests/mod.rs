@@ -291,6 +291,7 @@ mod places;
 mod plane_parts;
 mod planned_copy_cause;
 mod point_size_note;
+mod point_squares;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod pointers_before_an_address;
 mod pool_reach;
