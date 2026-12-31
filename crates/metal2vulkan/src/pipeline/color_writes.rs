@@ -171,7 +171,11 @@ fn color_form(
     if metal::format::extended_unorm(pf) {
         let mut write = ExtendedUnormColor::new(pf);
         (write.blend, write.plane) = (extended_unorm_blend((color, c), attachments, p), plane);
-        return ColorForm::Unorm(write);
+        // By the format the pipeline's state takes; one the device lacks is refused there.
+        let usages = BTreeSet::from([FormatUsage::ColorAttachment]);
+        let exchanged = metal::format::vk_format(pf, &usages, p)
+            .is_ok_and(|held| metal::format::extended_unorm_exchanged(pf, held.format));
+        return ColorForm::Unorm(write.with_exchanged(exchanged));
     }
     if let Some(word) = word_color(color, c, alpha_to_coverage, p) {
         return ColorForm::Word(word);
