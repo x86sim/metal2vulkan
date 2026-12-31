@@ -2338,6 +2338,7 @@ fn a_render_stage_s_threadgroup_is_any_of_its_threads() {
     }
     let mut vulkan_models = 0;
     let mut waitless = Vec::new();
+    let mut storeless = 0;
     for (stem, p) in profiles {
         let barrier_of = |bc: &[u8], what: &str| {
             let a = compile(bc, "fw_barrier", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -2392,7 +2393,22 @@ fn a_render_stage_s_threadgroup_is_any_of_its_threads() {
             assert!(sem.uniform_memory && sem.make_available && sem.make_visible);
             vulkan_models += 1;
         }
+        // A sequentially consistent fence stores, and so do the functions of `stage_fences`.
+        let stores_in_vertex = fields.leaf.vertex_stores_and_atomics;
+        let stores = Feature::StageStoresAndAtomics;
+        let of_the_stores = |e: &Error| matches!(e, Error::Unsupported(u) if u.feature == stores);
         for (entry, threadgroup, device) in &fences {
+            if *entry == "fw_cells" && !stores_in_vertex {
+                for bc in [threadgroup, device] {
+                    let refused = compile(bc, entry, &p).map(|_| ());
+                    assert!(
+                        matches!(&refused, Err(e) if of_the_stores(e)),
+                        "{stem}: {refused:?}"
+                    );
+                }
+                storeless += 1;
+                continue;
+            }
             let of = |bc: &[u8]| {
                 compile(bc, entry, &p).unwrap_or_else(|e| panic!("{stem}: {entry}'s fence: {e}"))
             };
@@ -2412,6 +2428,11 @@ fn a_render_stage_s_threadgroup_is_any_of_its_threads() {
                 Ok(a) => {
                     link_and_validate(&a, &p)
                         .unwrap_or_else(|e| panic!("{stem}: {entry}: L3: {e}"));
+                    continue;
+                }
+                Err(e)
+                    if entry.starts_with("vertex_") && !stores_in_vertex && of_the_stores(&e) =>
+                {
                     continue;
                 }
                 Err(e) => e,
@@ -2443,8 +2464,16 @@ fn a_render_stage_s_threadgroup_is_any_of_its_threads() {
         }
     }
     assert!(vulkan_models > 0, "no profile with the Vulkan memory model");
-    let floor = ["runtime-floor", "runtime-floor without the scope"];
+    let floor = [
+        "runtime-floor",
+        "runtime-typical",
+        "runtime-floor without the scope",
+    ];
     assert_eq!(waitless, floor, "the profiles without the wait");
+    assert!(
+        storeless > 0,
+        "no profile without stores in a vertex function"
+    );
 }
 
 /// The declaration of the function that `call`, its name and its `i32` arguments, calls.

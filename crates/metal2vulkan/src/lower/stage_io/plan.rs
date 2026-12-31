@@ -2525,7 +2525,9 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         )),
         Stage::Kernel | Stage::Object | Stage::Mesh => None,
     };
-    let writes = cx.memory.slots.iter().any(|s| s.access.write || s.atomic);
+    // A sequentially consistent fence adds to the device's fence word (`sync::barrier`).
+    let writes = cx.families.barrier.fence_word
+        || cx.memory.slots.iter().any(|s| s.access.write || s.atomic);
     if let Some((false, feature)) = store.filter(|_| writes) {
         return Err(needs(Feature::StageStoresAndAtomics, feature));
     }

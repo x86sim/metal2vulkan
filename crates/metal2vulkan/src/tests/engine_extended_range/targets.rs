@@ -1144,6 +1144,45 @@ fn unmodelled_extended_range_targets_are_refused() {
     }
 }
 
+/// On a device that renders no `A2R10G10B10_UNORM_PACK32` (Mesa's Dozen: Direct3D 12 has no such
+/// format), the color plane of `RGB10A8_2P_XR10` is held in `A2B10G10R10_UNORM_PACK32`, and the
+/// function writes red and blue exchanged as the state's mask and the pass's clear are.
+#[test]
+fn a_two_plane_color_is_written_in_its_fallback_image_s_order() {
+    use crate::pipeline::lower_inputs::ExtendedUnormColor;
+    use vk::ColorComponentFlags as C;
+    let bc = fixture();
+    let pf = PixelFormat::RGB10A82PXR10;
+    let r = pipeline_of(pf, ColorWriteMask::RED, false);
+    for stem in VENUES {
+        for (lacks, format, red) in [
+            (false, vk::Format::A2R10G10B10_UNORM_PACK32, C::R),
+            (true, vk::Format::A2B10G10R10_UNORM_PACK32, C::B),
+        ] {
+            let mut p = venue(stem);
+            if lacks {
+                p.edit(|x| {
+                    let formats = &mut x.image_formats.formats;
+                    formats.remove(&vk::Format::A2R10G10B10_UNORM_PACK32);
+                });
+            }
+            let v = compile(&bc, "rt6_fill_vertex", &p).expect("vertex");
+            let f = compile_with(&bc, "rt6_fill_rgba32float", &p, &fragment_inputs(&r, &p))
+                .unwrap_or_else(|e| panic!("{stem} {lacks}: {e}"));
+            assert_eq!(
+                f.interface.io.held(0).unorm(),
+                Some(ExtendedUnormColor::new(pf).with_plane(1).with_exchanged(lacks)),
+                "{stem}"
+            );
+            let l = link(&[&v, &f], &render(&r), &p)
+                .unwrap_or_else(|e| panic!("{stem} {lacks}: link: {e}"));
+            let state = l.graphics.as_ref().expect("graphics").color_attachments[0];
+            let state = state.expect("attachment");
+            assert_eq!((state.format, state.write_mask), (format, red | C::A), "{stem}");
+        }
+    }
+}
+
 /// Two `RGB10A8_2P_XR10` attachments, 0 and 2, beside an `RGBA8Unorm` attachment 1, under
 /// `color_groups`' `cg_five` (colors 0 to 4, its colors 3 and 4 stored nowhere), on every venue:
 /// the function records each with its alpha plane at Vulkan's color attachments 3 and 4, in index

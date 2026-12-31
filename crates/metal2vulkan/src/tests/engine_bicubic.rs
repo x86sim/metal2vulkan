@@ -1035,7 +1035,7 @@ fn an_argument_buffers_texture_takes_the_filter_of_a_slot_of_its_format() {
             let bits = |out: &[[f32; 4]]| -> Vec<[u32; 4]> {
                 out.iter().map(|x| x.map(f32::to_bits)).collect()
             };
-            let id = identity_harness::resource_id(0, identity_harness::word(*pf));
+            let id = identity_harness::resource_id(1, identity_harness::word(*pf));
             assert_eq!(bits(&through(id)), bits(&want), "{name} {pf:?}");
         }
     }
