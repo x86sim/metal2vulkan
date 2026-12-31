@@ -56,6 +56,7 @@ mod engine_copy;
 mod engine_counter_sums;
 mod engine_coverage_loop;
 mod engine_dead_fetch;
+mod engine_own_blend;
 mod engine_dead_reads;
 mod engine_debug_info;
 mod engine_declared_varyings;

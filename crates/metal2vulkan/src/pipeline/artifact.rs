@@ -830,6 +830,11 @@ pub enum PrecisionNote {
     /// code up to 770 from Metal's under the worst factors. A fade by a blend color outside
     /// `[0, 1]`, which Vulkan clamps too, stores a code up to 439 from Metal's.
     ExtendedRangeBlendWindow,
+    /// A fragment function's own blend over a color of normalized codes, made the device's
+    /// (`LoweringInputs::own_blend`): the device clamps the color laid over and its coverage to
+    /// `[0, 1]` before it blends, where Metal's function clamps the sum. Metal's code where both lie
+    /// there; else apart from it by what the clamp took.
+    OwnBlendWindow,
     /// A linearly filtered sample of a texture held as its planes: the device filters each plane
     /// and the module converts the filtered codes, where Metal filters its own converted texels. A
     /// nearest sample and a read are Metal's. The bounds, by format and surface, are docs/API.md's:
@@ -1000,6 +1005,7 @@ impl PrecisionNote {
             PrecisionNote::ExtendedRangeBlendWindow => {
                 "metal2vulkan-degrade-extended-range-blend-window"
             }
+            PrecisionNote::OwnBlendWindow => "metal2vulkan-degrade-own-blend-window",
             PrecisionNote::PlaneSampleConversion => "metal2vulkan-degrade-plane-sample-conversion",
             PrecisionNote::ExtendedRangeFetch => "metal2vulkan-degrade-extended-range-fetch",
             PrecisionNote::UndefinedFetchInHelpers => {

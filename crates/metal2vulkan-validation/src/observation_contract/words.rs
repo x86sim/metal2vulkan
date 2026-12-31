@@ -310,6 +310,7 @@ pub fn reach(note: PrecisionNote) -> Reach {
         | N::RotatedBlendRounding
         | N::ExtendedRangeBlend
         | N::ExtendedRangeBlendWindow
+        | N::OwnBlendWindow
         | N::ExtendedRangeDocumentedPadding
         | N::ThreadPointerBits
         | N::ExtendedRangeFetch

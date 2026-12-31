@@ -81,6 +81,7 @@ fn every_precision_note_has_its_table_row() {
         (N::DeviceAlphaCoverage, Allowance::Recorded { holds: true }),
         (N::RotatedBlendRounding, Allowance::Recorded { holds: true }),
         (N::ExtendedRangeBlend, Allowance::Recorded { holds: true }),
+        (N::OwnBlendWindow, Allowance::Recorded { holds: true }),
         (
             N::ExtendedRangeBlendWindow,
             Allowance::Recorded { holds: true },
@@ -158,6 +159,7 @@ fn every_recorded_note_answers_whether_it_holds_a_word() {
         (N::RotatedBlendRounding, true),
         (N::ExtendedRangeBlend, true),
         (N::ExtendedRangeBlendWindow, true),
+        (N::OwnBlendWindow, true),
         (N::ExtendedRangeDocumentedPadding, true),
         (N::ThreadPointerBits, true),
         (N::ExtendedRangeFetch, true),

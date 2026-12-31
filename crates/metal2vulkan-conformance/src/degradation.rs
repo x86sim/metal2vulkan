@@ -93,6 +93,7 @@ pub const ALL: &[Degradation] = &[
     Degradation::RoundedSampleDepthCopy,
     Degradation::ExtendedRangeBlend,
     Degradation::ExtendedRangeBlendWindow,
+    Degradation::OwnBlendWindow,
     Degradation::PlaneSampleConversion,
     Degradation::ExtendedRangeFetch,
     Degradation::UndefinedFetchInHelpers,

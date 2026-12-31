@@ -2055,6 +2055,9 @@ pub fn entry(cx: &mut SelectCx<'_>, form: super::StencilForm) -> Result<(), Erro
         // Metal's alpha to one replaces color 0's alpha, in the function's first output there.
         let opaque = color == Some(0) && cx.inputs.opaque_color;
         cx.families.stage_io.interface.opaque_color |= opaque;
+        if color == Some(0) {
+            cx.families.stage_io.interface.own_blend = cx.inputs.own_blend;
+        }
         cx.families.stage_io.outputs.push(PlannedOutput {
             field: o.field,
             link,

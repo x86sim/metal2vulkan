@@ -1432,6 +1432,18 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   constant blend color or dual-source outputs, `alphaToOneEnabled` when it affects written alpha
   or RGB factors, and `alphaToCoverageEnabled` on attachment 0 when alpha is written stay on the
   existing path. A copy between draws cannot replace the ordered read within a draw.
+- A fragment function that reads color 0 only to lay its own color over it, returning in every lane
+  `S + K * D` of that lane `D`, leaves the blend to the device where nothing else orders such reads
+  within a draw (`LoweringInputs::own_blend`; `VK_EXT_shader_tile_image` and
+  `VK_EXT_rasterization_order_attachment_access` do). It returns `S` and, as the second output, `K`,
+  and reads no color; the pipeline blends by one and the second output's color, added, in Metal's
+  order and with no barrier. This takes `dualSrcBlend`, one color attachment, no blending of the
+  pipeline's own, no alpha to coverage or to one, and a 16 or 32-bit float format or an 8-bit
+  `RGBA8` or `BGRA8` one, `_sRGB` or not. The device clamps `S` and `K` to `[0, 1]` before it blends
+  into 8 bits, so there only `K = 1 - x`, or the color left as it was, is taken, with
+  `PrecisionNote::OwnBlendWindow`. A private alpha test or logic operation, or a stencil output on a
+  device without stencil export, keeps the function's own blend. Into floats a lane that keeps
+  nothing of `D` is `S + 0 * D`, which is `S` unless `D` is infinite or a NaN.
 - A fragment function that reads a color attachment (framebuffer fetch) reads it as an input
   attachment, and the consumer records a barrier of the subpass's dependency on itself, by region,
   before each draw that reads input attachments after an earlier draw of the subpass, or its load
@@ -3445,6 +3457,13 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   codes' range reads Metal's clamp, a NaN color channel reads 0 where Metal reads code 0's value
   (`-0.7529`), and a negative zero reads `+0`. The conformance ledger's rows hold each venue's
   count of differing elements.
+- `metal2vulkan-degrade-own-blend-window` (precision).
+  `PrecisionNote::OwnBlendWindow`: A fragment function that lays its color over an 8-bit color
+  attachment it reads has that blend made the device's (`LoweringInputs::own_blend`). The device
+  clamps the color laid over and one minus its coverage to `[0, 1]` before it blends, where Metal's
+  function clamps their sum. Inside `[0, 1]` the stored code is Metal's within the device's blend
+  arithmetic; a color or a coverage outside it (an out-of-gamut color at a partly covered edge)
+  stores a code apart from Metal's by what the clamp took.
 - `metal2vulkan-degrade-plane-sample-conversion` (precision).
   `PrecisionNote::PlaneSampleConversion`: A sample of a texture held as its planes
   (`YCBCR8_420_2P`, `YCBCR8_422_2P`, `YCBCR8_444_2P`, `YCBCR10_420_2P`, `YCBCR10_422_2P`,

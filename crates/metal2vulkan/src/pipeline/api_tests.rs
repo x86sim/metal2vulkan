@@ -266,6 +266,7 @@ mod serde_round_trips {
             alpha_test: Some(metal::CompareFunction::GreaterEqual),
             depth_compare_clamp_mask: 0x8000_0005,
             opaque_color: true,
+            own_blend: Some(true),
             threadgroup_size_matches_tile_size: true,
             texture_write_rounding: metal::TextureWriteRoundingMode::NearestEven,
             uniform_varyings: BTreeSet::from([VaryingKey::user(b"user(tint)")]),
