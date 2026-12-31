@@ -137,6 +137,7 @@ mod serde_round_trips {
                 metal::TextureSwizzleChannels::DEFAULT,
             )]),
             emulated_simdgroups: true,
+            pinned_simdgroups: true,
             stage_input: Some({
                 let mut d = StageInputDescriptor::new();
                 d.attributes.insert(

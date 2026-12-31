@@ -112,6 +112,12 @@ pub struct LoweringInputs {
     /// as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub emulated_simdgroups: bool,
+    /// A kernel's simdgroups stay on the profile's subgroups where those run them, however many
+    /// registers their widest mode takes (`lower::simd::widest_pin`): the content of a dispatch
+    /// whose threadgroup memory fits the device's without the scratch of emulated simdgroups, and
+    /// not with it. Any other function compiles as without it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pinned_simdgroups: bool,
     /// A kernel's stage-input descriptor (`MTLComputePipelineDescriptor.stageInputDescriptor`): how
     /// each `[[stage_in]]` attribute is fetched from its buffer. A kernel reading a stage-in
     /// attribute needs it (`NeedsInput(StageInputDescriptor)` without it);

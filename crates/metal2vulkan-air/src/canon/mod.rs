@@ -106,7 +106,9 @@
 //!    form, their extent, stride and origin built from the elements per row, the origin and the
 //!    constant transpose flag (`legacy_matrix`). **Aggregate accesses**: a load or store of a whole
 //!    array or struct in buffer, threadgroup or stack memory becomes its scalar and vector members'
-//!    accesses, joined by `insertvalue` or split by `extractvalue` (`aggregates`). **Constant
+//!    accesses, joined by `insertvalue` or split by `extractvalue` (`aggregates`). **Lanes read**: a
+//!    vector load of buffer memory is one of the lanes up to the last one read of it (`lanes`), as
+//!    the rest may lie past the buffer. **Constant
 //!    references**: in a kernel, each plain load of a scalar or vector from a `constant T&`
 //!    parameter's object, at an offset fixed at translation time, is made in the entry block where
 //!    nothing on any path before it may write device memory and no other root shares the
@@ -181,6 +183,7 @@ mod inline;
 mod inline_sampler;
 mod interface;
 mod interpolant_choice;
+mod lanes;
 mod legacy_matrix;
 mod link;
 #[cfg(test)]
@@ -910,6 +913,8 @@ pub fn specialize_dynamic(
     // Aggregate loads and stores of buffer, threadgroup and stack memory as their members'
     // accesses.
     let body = aggregates::expand(body, &mut parts, func, m)?;
+    // Vector loads of buffer memory, as long as what is read of them.
+    let body = lanes::narrow(body, &mut parts, &params, m)?;
     // The choices between structs that thread memory read as a value leaves, as above, and the structs
     // too large for lowering to hold as one value.
     let body = members::chosen(body, &mut parts, &params, m)?;

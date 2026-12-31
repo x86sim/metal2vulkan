@@ -8682,8 +8682,12 @@ cache is answered compile-required on both.
   walk votes in a word of that memory, which it saves and restores: three workgroup barriers more a
   round of the loop, in its ragged grids alone. Where lengths the encoder sets leave none, the
   ragged grid is refused (`Limit::ThreadgroupMemory`). The device's answer does not
-  count an emulated SIMD group's scratch, whose bytes vary by kernel, so a kernel at the answer
-  whose SIMD groups are emulated can still pass the device's limit (`Limit::ThreadgroupMemory`).
+  count an emulated SIMD group's scratch, whose bytes vary by kernel. A dispatch at the answer whose
+  kernel's SIMD groups are emulated for its registers' sake alone (`lower::simd::widest_pin`) runs
+  a variant on the device's own subgroups (`LoweringInputs::pinned_simdgroups`), as
+  `MPSCNNConvolution`'s Winograd kernels do, which set all of a Mac's 32,768 bytes; where the
+  device has no such subgroups, or the threadgroup is not whole SIMD groups, it can still pass the
+  device's limit (`Limit::ThreadgroupMemory`). Test: `tests::pinned_scratch`.
 - A kernel on emulated SIMD groups whose static threadgroup memory leaves no room for one SIMD
   group's scratch exchanges through words of that memory, which each thread saves before the
   exchange and restores after it: four workgroup barriers more an exchange than beside a scratch,
