@@ -4,6 +4,10 @@
 
 A full rewrite: nothing of 0.1.0's API or command line remains.
 
+- **Reflection**: A kernel's buffer bindings say which are OpenCL arguments passed by value
+  and which lie in the constant address space.
+- **AIR** accepts LLVM memory intrinsics whose typed pointers name structures such as
+  `struct.Corner`. A dot in a structure name could make the reader reject the declaration.
 - **Compute**: Emulated SIMD groups exchange values through a kernel's own static threadgroup
   array, and restore its contents, where the array leaves no room for their scratch.
 - **Translator** (`metal2vulkan`): Metal AIR (a metallib or AIR bitcode) to Vulkan SPIR-V through
@@ -21,6 +25,8 @@ A full rewrite: nothing of 0.1.0's API or command line remains.
   buffers run on a Vulkan device through `ash`. Textures over buffers check large sets of prior
   writes by binary search in the ranges already sorted during recording. A heap texture's first
   layout transition waits for earlier draws that read overlapping bytes, even within a render pass.
+  Textures over a dma-buf can use an explicit linear layout when the driver's chosen row pitch
+  or alignment would otherwise require a copy.
   Consecutive render passes reading a mipmapped attachment through a shadow can keep unchanged
   levels across views of part or all of the mip chain. A draw may read one level or slice of a
   colour image that its pass renders at several, as

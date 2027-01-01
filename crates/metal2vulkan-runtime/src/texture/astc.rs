@@ -131,7 +131,13 @@ impl Texture {
     /// Whether its blocks lie apart from its image (the module docs), so that a copy of its bytes
     /// is one of [`block_region`](Self::block_region)'s.
     pub(crate) fn holds_blocks(&self) -> bool {
-        self.blocks().is_some()
+        self.block_extent().is_some()
+    }
+
+    /// The texels of one of its blocks, where they lie apart from its image.
+    pub(crate) fn block_extent(&self) -> Option<[u32; 2]> {
+        self.blocks()
+            .map(|(_, blocks)| blocks.decode.block_extent())
     }
 
     /// `region` of `level` and `slice` in blocks, checked as [`place`](super::place) checks a

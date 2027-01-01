@@ -415,7 +415,8 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
                 run.replace((&shared, &mut model), (1, 0, part), seed + 90);
                 run.check("replace_region", &shared, &model, |_, _| ());
                 // Blits into a Private texture: each level from the first, then a part of one from
-                // a buffer, its rows apart, and a part of one level into another's.
+                // a buffer, its rows apart, a part of one level into another's, and two blocks by two
+                // into the last one, which alone is inside the texture.
                 let (private, mut copied) = make(StorageMode::Private);
                 run.check("nothing written", &private, &copied, |_, _| ());
                 let place = |slice, level, origin| TexturePlace {
@@ -432,6 +433,8 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
                 copied.write(0, 0, to, &blocks);
                 let moved = copied.read(0, 1, from);
                 copied.write(1, 0, from, &moved);
+                let last = (copied.blocks(0).map(|count| count - 1), [1, 1]);
+                copied.write(1, 0, last, &model.read(1, 0, from));
                 run.check("blits", &private, &copied, |encoder, buffers| {
                     let done = |copy: Result<(), crate::Error>| {
                         copy.unwrap_or_else(|error| panic!("{}: {format:?}: {error}", run.name))
@@ -457,6 +460,10 @@ declare { <4 x float>, i8 } @air.read_texture_2d_array.v4f32(ptr addrspace(1), p
                     let size = model.region(1, from).size;
                     let (at, onto) = (place(0, 1, [0; 3]), place(1, 0, [0; 3]));
                     done(encoder.copy_from_texture(&private, at, size, &private, onto));
+                    let size = model.region(0, ([0, 0], [2, 2])).size;
+                    let (at, onto) = (place(1, 0, [0; 3]), model.region(0, last).origin);
+                    let onto = place(1, 0, onto);
+                    done(encoder.copy_from_texture(&shared, at, size, &private, onto));
                 });
             }
         });

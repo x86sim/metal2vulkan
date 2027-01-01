@@ -1314,13 +1314,13 @@ impl CommandBuffer {
         let Some(mut building) = taken else {
             return Ok(None);
         };
-        building.reach();
         let ended = building.finish();
         if ended.is_err() || building.gpu.is_empty() {
             // Its drop gives back what it took.
             self.state().building = Some(building);
             return ended.map(|()| None);
         }
+        building.reach();
         building.list_handed();
         building.wrote_named();
         core.counters.add(&mut building.tally);
@@ -1880,9 +1880,8 @@ impl CommandBuffer {
         // does not take; a sealed one's ended already.
         let deferred = !building.deferred.is_empty();
         if !sealed {
-            match deferred {
-                true => building.resume(),
-                false => building.reach(),
+            if deferred {
+                building.resume();
             }
             if let Err(error) = building.finish() {
                 self.state().building = Some(building);
@@ -1898,9 +1897,9 @@ impl CommandBuffer {
                 self.seal(building);
                 return Err(error);
             }
-            building.reach();
         }
         if deferred || !sealed {
+            building.reach();
             building.list_handed();
         }
         // The core, not a handle: the command buffer gives its handle up before another thread
@@ -2021,6 +2020,73 @@ impl CommandBuffer {
         core.work.wake(work);
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         crate::encoded::at(&core.work.commit_let_go);
+        drop(core);
+        drop(last);
+        Ok(())
+    }
+
+    /// No Metal counterpart: commits it with none of its commands, for a consumer whose
+    /// [`commit`](Self::commit) failed. It ends with [`CommandBufferError::NotRun`] in its place in
+    /// its queue, the one it was enqueued at or the queue's end, behind the work before it: its
+    /// scheduled and its completed handlers run there, the waits for it return, and it gives its
+    /// place up, so that nothing behind it waits for a commit that does not come. It signals none of
+    /// its events, and the drawables it presents stay acquired, as of one dropped uncommitted. The
+    /// queue's other command buffers are left alone, which
+    /// [`abandon`](crate::CommandQueue::abandon) does not do. A place at the queue's end is taken as
+    /// it is called, so another command buffer committed since the failed commit is ahead of it.
+    ///
+    /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`]; [`Error::Quiesced`], which leaves it as
+    /// it was.
+    pub fn give_up(&self) -> Result<(), Error> {
+        let building = {
+            let mut state = self.state();
+            if state.encoding {
+                return Err(Error::Refused(Refusal::EncoderOpen));
+            }
+            (state.building.take()).ok_or(Error::Refused(Refusal::Committed))?
+        };
+        let core = Arc::clone(building.device.core());
+        let mut work = core.work.lock();
+        if work.closed() {
+            drop(work);
+            self.state().building = Some(building);
+            return Err(Error::Quiesced);
+        }
+        // What its drop would give back, but for its place, which its retirement does.
+        let (device, gpu, used, stamps, dropped) = building.emptied();
+        let mut state = self.state();
+        let handlers = (state.handlers.take()).expect("a command buffer not yet committed");
+        state.times.kernel_start = times::host_time();
+        let seq = work.seq();
+        core.pool.committed(seq, false, state.times.kernel_start);
+        core.submit_calls.committed(false);
+        let pending = Pending {
+            seq,
+            next: 0,
+            value: 0,
+            gpu,
+            handlers,
+            stamps: None,
+            withdrawn: None,
+            error: Some(state.ended.unwrap_or(CommandBufferError::NotRun)),
+            held: None,
+            out: false,
+            committed: state.times.kernel_start,
+            since: Since::default(),
+            uncommitted: None,
+        };
+        state.status = CommandBufferStatus::Committed;
+        drop(state);
+        let last = device.release();
+        work.commit(&self.inner, pending);
+        core.work.wake(work);
+        if dropped {
+            core.pool.nudge();
+        }
+        used.give_back(&core);
+        if let Some(pair) = stamps {
+            core.stamps.give_back(pair);
+        }
         drop(core);
         drop(last);
         Ok(())
@@ -2217,8 +2283,8 @@ impl CommandBuffer {
     /// memory, its copies back included, with the same limit as at its completion: where the device's
     /// Shared memory is not host-coherent, a write through an address alone, with no binding and no
     /// `use_resource` declaration of its buffer, is not covered. There the first call that finds the
-    /// end passed flushes and invalidates what the command buffer may write, as its completion does,
-    /// and no call returns true before that is done.
+    /// end passed flushes and invalidates what the command buffer may write unless already
+    /// settled, and no call returns true before that is done.
     ///
     /// No Metal counterpart: Metal shows a command buffer's end by `MTLCommandBufferStatusCompleted`
     /// alone. It is for a host that answers a guest's fence before the completed handlers run.
@@ -2619,8 +2685,8 @@ impl Building {
         }
     }
 
-    /// At commit, before its commands end: what it reaches of Shared memory, where the Shared type
-    /// is not host-coherent; no command is recorded after it but its end's (`crate::coherence`).
+    /// At commit, once its commands end: what it reaches of Shared memory, where the Shared type
+    /// is not host-coherent (`crate::coherence`).
     fn reach(&mut self) {
         let gpu = &mut self.gpu;
         if let Some(held) = &mut gpu.coherence {
@@ -5792,8 +5858,7 @@ pub(crate) fn retire(
     // is tested once.
     if let Some(coherence) = &core.coherence {
         for reach in gpu.reaches() {
-            coherence.settle(core, coherence::Point::Retirement, &reach.written);
-            coherence.retired(reach);
+            coherence.retire(core, reach);
         }
     }
     core.pool.ended();
@@ -5935,13 +6000,13 @@ impl Retired {
     }
 }
 
-impl Drop for CbInner {
-    fn drop(&mut self) {
-        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        // A command buffer never committed gives back its recorder, its pair of timestamp
-        // queries, which no submission wrote, so they stay reset, its occlusion queries' pools,
-        // and its place in the queue; a committed one did so when it retired.
-        if let Some(Building {
+impl Building {
+    /// Takes back what it recorded, none of which goes to the GPU: the device, its record emptied, what
+    /// goes back to the device ([`Used::give_back`]) with its pair of timestamp queries, which no
+    /// submission wrote, and whether the block-maker thread is to be woken
+    /// (`SubmitCalls::dropped`).
+    fn emptied(self: Box<Self>) -> (Device, Box<Gpu>, Used, Option<Pair>, bool) {
+        let Building {
             device,
             mut gpu,
             stamps,
@@ -5949,23 +6014,37 @@ impl Drop for CbInner {
             presents,
             mut tally,
             ..
-        }) = state.building.take().map(|building| *building)
-        {
-            // Undo uncommitted presents first so a drawable both acquired and presented on this
-            // command buffer returns to its pre-acquire turn below; any other presented drawable
-            // stays acquired for another present.
-            for (drawable, _, generation) in &presents {
-                drawable.unpresent(*generation);
-            }
-            for (drawable, from_present, generation) in acquires.iter().rev() {
-                drawable.unacquire(*from_present, *generation);
-            }
+        } = *self;
+        // Undo uncommitted presents first so a drawable both acquired and presented on this
+        // command buffer returns to its pre-acquire turn below; any other presented drawable
+        // stays acquired for another present.
+        for (drawable, _, generation) in &presents {
+            drawable.unpresent(*generation);
+        }
+        for (drawable, from_present, generation) in acquires.iter().rev() {
+            drawable.unacquire(*from_present, *generation);
+        }
+        let core = device.core();
+        core.counters.add(&mut tally);
+        let dropped = gpu.recorder.is_some() && core.submit_calls.dropped();
+        let used = gpu.clear();
+        (device, gpu, used, stamps, dropped)
+    }
+}
+
+impl Drop for CbInner {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // A command buffer never committed gives back its recorder, its pair of timestamp
+        // queries, which no submission wrote, so they stay reset, its occlusion queries' pools,
+        // and its place in the queue; a committed one did so when it retired.
+        if let Some(building) = state.building.take() {
+            let (device, gpu, used, stamps, dropped) = building.emptied();
             let core = device.core();
-            core.counters.add(&mut tally);
-            if gpu.recorder.is_some() && core.submit_calls.dropped() {
+            if dropped {
                 core.pool.nudge();
             }
-            gpu.clear().give_back(core);
+            used.give_back(core);
             if let Some(pair) = stamps {
                 core.stamps.give_back(pair);
             }

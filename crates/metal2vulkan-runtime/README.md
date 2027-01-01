@@ -490,17 +490,36 @@ in its memory.
   so spends its own thread on those frees, each idle allocation's `BlockMappings::unmap` and
   `vkFreeMemory`, each free after the submits it waits out as the block-maker thread's do (Known
   gaps of memory blocks), and only where its allocation already failed.
-- A Private allocation takes the device-local Private type. Where that allocation itself fails
-  out of device memory (never a budget poll), it takes the next memory type the resource allows,
-  in the device's order: `BlockInfo::device_local` is false for such a block, and
-  `Gauges::spilled_bytes` counts the bytes until they are freed. A spilled allocation is freed
-  once its last block is given back, so the next tries device-local memory again; one that the
-  block-maker thread made ahead of need on a full device, and that no block landed in, goes by the
-  idle rule once a device-local allocation of 16 MiB of its class is idle beside it. Textures are not
-  placed in a spilled block: a texture then takes an allocation of its own, which spills in the
-  same way where the image allows another type. A Managed buffer's device copy that the consumer
-  places in a spilled block is still its second copy, so `did_modify_range` and a GPU write keep
-  Metal's two-copy rule.
+- A Private allocation takes the first device-local type. It moves to the parameter ring's type
+  (below), which the host can map too, only where nothing Vulkan answers tells the two apart but
+  that map: on an integrated GPU or a CPU (`Device::has_unified_memory`) with exactly one memory
+  heap, where the two types' flags differ in `HOST_VISIBLE` and `HOST_COHERENT` alone and every kind
+  of image the runtime makes, one shared with another device among them, takes both types or
+  neither. Vulkan has no answer that says two types are one memory, so a difference it does not show
+  costs speed there, never a wrong picture. On such a device of one heap, where the host can map the
+  Private type, by this rule or as its first, the block-maker thread reads the first byte of each
+  Private allocation once it is made, ahead of the submission: of its own makes, and of a long
+  block's or a texture's own memory that another thread made and went on with. Intel's kernel driver
+  gathers and clears an allocation's pages at its first use, a submission's or a host read's,
+  whichever comes first, and a submission that does it holds each one after it: on an Iris Xe (Mesa
+  26.2.6, i915) 11 ms for 64 MiB. A submission that comes before that read waits as it would without
+  it. One heap does not prove that a driver gathers pages late: where it gathers them at the make,
+  the read costs one touch for each allocation and finds its page there. It reads none while another
+  `vkAllocateMemory` of the device is inside the driver: a kernel driver may hold the lock of all
+  the process's memory for such a call, and a page fault beside it can wait there with the process's
+  own memory lock held. The thread that makes the memory maps one page of it, which stays mapped as
+  long as the memory lives, and the free waits for a read under way. So a unit made ahead of need
+  holds its 16 MiB of host memory from its make, not from its first use; one is kept while the
+  device holds a block, and none once it holds none. Where a Private allocation itself fails out of
+  device memory (never a budget poll), it takes the next memory type the resource allows, in the
+  device's order: `BlockInfo::device_local` is false for such a block, and `Gauges::spilled_bytes`
+  counts the bytes until they are freed. A spilled allocation is freed once its last block is given
+  back, so the next tries device-local memory again; one that the block-maker thread made ahead of
+  need on a full device, and that no block landed in, goes by the idle rule once a device-local
+  allocation of 16 MiB of its class is idle beside it. Textures are not placed in a spilled block: a
+  texture then takes an allocation of its own, which spills in the same way where the image allows
+  another type. A Managed buffer's device copy that the consumer places in a spilled block is still
+  its second copy, so `did_modify_range` and a GPU write keep Metal's two-copy rule.
 - The parameter ring's blocks (2 MiB, and a longer one for `set_bytes` data past 64 KiB) and the
   zero source lie in the first memory type that is device-local, host-visible and host-coherent.
   Where a card's resizable BAR is off, that type is a heap of 246 MiB (an RTX 2080 and an RTX
@@ -876,17 +895,19 @@ enables it (Chosen by a query, "Capture and replay"):
   `Device::dma_buf_replay_granule()`. That call answers `None` on a device that replays no import's
   address, so a consumer pads nothing there. An import of one dma-buf of another length, and every
   import of host memory, is made as on a device without the feature.
-- `Block::capture_info` reads a block's `BlockCaptureInfo`: its class, its allocation's length,
-  its offset there, its length, its device address, its allocation's two opaque capture
-  addresses, whether it is an import, whose memory has no such address, and whether it was taken for
-  buffers alone, which the block taken again is too. A capture kept by a build before that word has
-  none and reads false: a block for anything, as that build's were. It is plain data, which
-  the consumer keeps across the process's end. A block whose address is not taken again is refused
-  naming why (`Refusal::Unreplayable`): an exported block (`Unreplayable::Exported`), a dma-buf's
-  import off the granule (`Unreplayable::ImportLength`), one that found the device's sparse address
-  space full (`Unreplayable::AddressSpace`), and any other import (`Unreplayable::Imported`). So a
-  consumer learns that one lives while the guest still runs. Every block's is refused on a device
-  without capture and replay (`Limit::NoCaptureReplay`).
+- `Block::capture_info` reads a block's `BlockCaptureInfo`: its class, its allocation's length, its
+  offset there, its length, its device address, its allocation's two opaque capture addresses,
+  whether it is an import, whose memory has no such address, whether it was taken for buffers alone,
+  which the block taken again is too, and whether it is Private memory the host can map
+  (`BlockCaptureInfo::host_mapped`), which decides the memory type an allocation made for the block
+  taken again is made in. A capture kept by a build before either word has none and reads false: a
+  block for anything, in the Private type that build took, as that build's were. It is plain data,
+  which the consumer keeps across the process's end. A block whose address is not taken again is
+  refused naming why (`Refusal::Unreplayable`): an exported block (`Unreplayable::Exported`), a
+  dma-buf's import off the granule (`Unreplayable::ImportLength`), one that found the device's
+  sparse address space full (`Unreplayable::AddressSpace`), and any other import
+  (`Unreplayable::Imported`). So a consumer learns that one lives while the guest still runs. Every
+  block's is refused on a device without capture and replay (`Limit::NoCaptureReplay`).
 - `Device::replay_identity` answers opaque bytes that name the version of what a capture means, the
   physical device (its `deviceUUID`, `vendorID` and `deviceID`) and its driver (its `driverUUID` and
   `driverVersion`). That version is apart from the runtime's others and moves only where a capture's
@@ -1081,24 +1102,25 @@ at these points:
   synchronize (a write, below) touch the block of its bytes.
 - Before the host can see the GPU's progress, it flushes the Shared memory a command buffer may
   write, then invalidates it. That happens as the command buffer completes, before its status reads
-  completed, a wait for it returns or its completed handlers run. It also happens before a shared
-  event's value that a GPU signal raised reaches a listener, `SharedEvent::signaled_value` or
-  `SharedEvent::wait_until_signaled_value`, and then it covers every command buffer committed and
-  not yet completed. And it happens before `CommandBuffer::reached_end` first answers true ahead of
-  the status, over that command buffer alone, whose completion then does it once more. A command
-  buffer may write: a blit's destination (the written byte span for ranged buffer blits and fills,
-  or the whole buffer where more than 64 of them lie apart), a binding its function's interface
-  writes, a resource it declares with `use_resource` for writing, a render pass's attachments and
-  resolve targets, a visibility result buffer, a synchronize's buffer, and the whole Shared memory
-  of every heap it uses; where a command may write through something other than its bound slots
-  (`CommandBuffer::writes_unbound`), also every texture over a Shared buffer in an image of its own
-  that it keeps. A texture over a Shared buffer among these counts as the whole buffer it lies over,
-  not only its own bytes in it, and one placed in a Shared heap's block as its image's bytes there.
-  A texture over a Shared buffer in an image of its own goes back to its buffer by a copy that the
-  command buffer which wrote it records, so that command buffer is the one that may write the
-  buffer. A block declared with `CommandBuffer::declare_read_block` is not written. The flush comes
-  first because Vulkan leaves a range undefined when the host wrote it and it is invalidated without
-  a flush.
+  completed, a wait for it returns or its completed handlers run, unless its final submission was
+  already settled. It also happens before a shared event's value that a GPU signal raised reaches
+  a listener, `SharedEvent::signaled_value` or `SharedEvent::wait_until_signaled_value`, over
+  every command buffer not yet completed whose submitted segment has completed since its last
+  settle. And it happens before `CommandBuffer::reached_end` first answers true ahead of the
+  status, over that command buffer alone unless already settled, after which its completion does
+  not settle it again. A command buffer may write: a blit's destination (the written byte span for
+  ranged buffer blits and fills, or the whole buffer where more than 64 of them lie apart), a
+  binding its function's interface writes, a resource it declares with `use_resource` for writing,
+  a render pass's attachments and resolve targets, a visibility result buffer, a synchronize's
+  buffer, and the whole Shared memory of every heap it uses; where a command may write through
+  something other than its bound slots (`CommandBuffer::writes_unbound`), also every texture over
+  a Shared buffer in an image of its own that it keeps. A texture over a Shared buffer among these
+  counts as the whole buffer it lies over, not only its own bytes in it, and one placed in a
+  Shared heap's block as its image's bytes there. A texture over a Shared buffer in an image of
+  its own goes back to its buffer by a copy that the command buffer which wrote it records, so
+  that command buffer is the one that may write the buffer. A block declared with
+  `CommandBuffer::declare_read_block` is not written. The flush comes first because Vulkan leaves
+  a range undefined when the host wrote it and it is invalidated without a flush.
 - Around its own host accesses: the bytes `Texture::replace_region` stages are flushed before
   their copy; the bytes a copy stages for `Texture::get_bytes` are flushed and
   invalidated before it reads them.
@@ -1488,7 +1510,9 @@ texture over the same bytes acquires them again at its own move home.
 
 Where the device makes no such linear image for the texture (the external image query refuses the
 dma-buf handle with linear tiling, answers it dedicated-only, or falls short of the texture's
-extent, or the linear tiling lacks a feature the texture's uses need), the texture is in place as
+extent, or the linear tiling lacks a feature the texture's uses need), or makes it but lays its rows
+at another pitch than the texture's or needs an alignment the texture's place does not meet, the
+texture is in place as
 an explicit `DRM_FORMAT_MOD_LINEAR` image on an import of its own of the same dma-buf. That takes
 four things more. First, the device enables `VK_EXT_image_drm_format_modifier`. Second, its
 modifier list for each format the image takes (`VkDrmFormatModifierPropertiesList2EXT`) holds
@@ -1515,7 +1539,11 @@ whose pitch in texels times its rows is no multiple of 64 texels, nor of 256 byt
 those are more, is destroyed and the texture is the counted copy too, as the Radeon RX 550 reads
 such a plane's rows at a larger pitch (Known gaps of memory blocks). The cause's
 `PlaneLayoutCause` says which of the four (`PastDmaBuf`, `Refused`, `Moved`, `Misread`) took the
-copy, in each copied kind's `OverCause` (Counters).
+copy, in each copied kind's `OverCause` (Counters). Where the linear image was made first and
+missed, the explicit one is asked after it, and where that is not in place either, for any of these
+causes or the import's below, the copy keeps the linear image's cause, `OverCause::Pitch` or
+`OverCause::Alignment`: a kernel may then still take the rows of a texture copied for its pitch with
+no copy.
 The texture's
 import takes a duplicate of the block's fd, of the
 dma-buf's whole length, dedicated to the image (`VkMemoryDedicatedAllocateInfo`), with device
@@ -3296,6 +3324,9 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   memory another party may write meanwhile, such as a guest's RAM), and reads them in place, each
   byte of the region once, by raw copies, deciding nothing from their values and keeping no
   pointer past the call: the CPU copies the region's bytes once, at the call, as Metal's does.
+  Metal's call synchronizes with no GPU work on the texture, and the program has waited for what
+  uses it: one committed before the call and not complete may read the bytes from before it or from
+  after it, as the upload may go ahead of it in one submission.
   `get_bytes` records the copy out into the upload, submits it at once, waits for it and copies
   the bytes out, a read past 4 MiB band by band (the staging regions, below); as in Metal, the
   program has waited for the work that writes the texture.
@@ -5871,6 +5902,12 @@ same colour with the larger mantissas.
   every later one that does, through
   barriers of their own or a command buffer's end barrier. Each Vulkan command buffer ends with a
   barrier, which orders it before the later ones on the device's one `VkQueue`.
+- If `commit` refuses a command buffer and the consumer will not retry it, the consumer can call
+  `CommandBuffer::give_up` before dropping it. This retires that command buffer in queue order
+  without running its commands or signalling its events. Its handlers run and its waiters return.
+  It keeps its enqueued place until retirement, or takes a place at the tail if never enqueued.
+  The error is `NotRun` unless the device or queue already ended it. Other command buffers keep
+  their work. The caller must still arrange any signals they depend on. End an open encoder first.
 - `CommandQueue::abandon` ends every command buffer of the queue held at an event wait or not yet
   scheduled with `NotRun` and runs its handlers, as a Mac drops a dead process's held work, each
   retiring in the queue's order. Segments already submitted still complete, and so does a group
@@ -6289,8 +6326,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   command's draw reads them in, one that holds them all, or that it draws nothing; and the records of an indirect command
   buffer's dispatches, whose states are looked up the same way, and whose threadgroup sizes and
   memory lengths are checked against the limits an encoder's own are before a pipeline is made for
-  them, which decide what a command of that execution runs, or that the execution is refused. The
-  parameter ring
+  them, which decide what a command of that execution runs, or that the execution is refused; and
+  the first byte of Private memory on an integrated GPU or a CPU, read so that the driver gathers
+  the memory's pages, whose value is dropped. The parameter ring
   and an indirect dispatch's arguments are read only by the GPU: the runtime writes the ring and
   never reads it back, and never reads the arguments.
 - Guest processes are not isolated from each other. One device serves every guest process, and
@@ -6779,13 +6817,22 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   more than one level, record nothing and fail the command buffer with
   `CommandBufferError::InvalidResource`, as plain Metal fails it (`MTLResource.h`: "Blit
   operations are disallowed"; Textures above).
+- A region between two textures that starts inside the destination and ends past its edge lands the
+  texels inside it and changes no other, along each axis: past the bottom, the right, the images of
+  a 3D texture, and the one image of a 2D slice. The edge of a compressed level is its last block's.
+  Plain Metal does so where its validation layer stops the call ("(destinationOrigin.y +
+  destinationSize.height)(2176) must be <= height(2160)."), and macOS makes such a call: its viewer
+  of High Performance Screen Sharing puts a display of 2160 rows together from strips of 544 (probe
+  `copies_past_an_edge.m` in the conformance crate, an Apple M2 Max: 2,800 copies of random regions
+  between textures of twelve formats).
 - Refused: textures of two
   pixel formats or two sample counts, which Apple's page for the copy rules out and whose copy the Macs answer apart (`Refusal::TextureCopyMismatch`, whose doc has
-  the measured rows), and what Metal's validation refuses, a region outside either texture or off
-  its block grid (`Refusal::TextureRegion`), a size past the block the level's edge rounds up to
-  among them (8 x 4 at a level of 4 x 2, which the validation layer stops and plain Metal answers
-  differently by each call). A size of no whole blocks that stops at the source level's edge
-  and inside the destination's level is off the destination's grid too: 4 x 2 texels of a
+  the measured rows), and what Metal's validation refuses, a region past the source's edge, where
+  plain Metal repeats the texels of that edge, one that starts past the destination's, or one off
+  its block grid (`Refusal::TextureRegion`), a size past the block the source level's edge rounds up
+  to among them (8 x 4 from a level of 4 x 2), and a size of no whole blocks past either edge. A
+  size of no whole blocks that stops at the source level's edge and inside the destination's level
+  is off the destination's grid too: 4 x 2 texels of a
   compressed level of 4 x 2 into the second block of a level of 8 x 4, the size Apple's page
   asks for. It stays refused for three facts:
   - the validation layer stops it ("size.height(2) must be a multiple of MTLPixelFormatBC1_RGBA

@@ -59,6 +59,8 @@
 //! - a command buffer's end, seen by `CommandBuffer::reached_end` before its status reads completed:
 //!   what it may write is flushed and invalidated before the first call that answers true returns,
 //!   and by no later one;
+//! - a settle whose invalidate failed: made again as an event's next value is seen, or as the
+//!   command buffer completes;
 //! - a glyph or tile upload's route, a blit of a sub-range of a 4 KiB Shared source the host
 //!   wrote, its rows no multiple of 64 bytes apart, into an R8 texture over a Shared buffer that
 //!   is also a render attachment: the source and the texture's buffer flushed before the
@@ -86,14 +88,14 @@ mod on_device {
     use crate::coherence::{merge, Coherence, Range, Ranges, SEPARATE};
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::{
-        dispatched_on, each_device, each_device_under_the_view, finished, on_each_device, ran,
-        shared_event, within, PATIENCE,
+        dispatched_on, each_device, each_device_under_the_view, finished, not_coherent,
+        on_each_device, ran, shared_event, within, PATIENCE,
     };
     use crate::tests::copy_over::on_device::FILL;
     use crate::tests::draw::on_device as draw;
     use crate::tests::draw::on_device::{bytes_of, fixture, put, texels_of};
     use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
-    use crate::tests::layouts::{coherence_calls, Recording};
+    use crate::tests::layouts::{coherence_calls, fail_next_invalidate, Recording};
     use crate::tests::skips::{skipped, NO_LINEAR};
     use crate::texture::TextureObject;
     use crate::{
@@ -1074,8 +1076,8 @@ mod on_device {
     /// Under the view, a fill of a Shared buffer whose end the host sees by
     /// `CommandBuffer::reached_end`, the completion side held: the first call that answers true
     /// flushes and invalidates the buffer over its atoms, once, and the host reads the fill's bytes;
-    /// calls after it, and one before the commit, make none. The completion settles the buffer once
-    /// more, and a byte the host wrote there in between stays.
+    /// calls after it, and one before the commit, make none. The completion skips settling the
+    /// buffer again, and a byte the host wrote there in between stays.
     #[test]
     fn every_device_opened_under_the_view_settles_the_writes_once_as_an_end_is_seen() {
         let _recording = Recording::start();
@@ -1137,9 +1139,8 @@ mod on_device {
             );
             assert_eq!(asked, [0; 9], "{name}: a second true settles nothing");
             assert_eq!(
-                completed,
-                [1, widened, 1, widened, 0, 0, widened, 0, 0],
-                "{name}: the completion's own settle"
+                completed, [0; 9],
+                "{name}: already settled when its end was seen, so completion skips settling again"
             );
             let bytes = bytes_of(&buffer);
             assert!(
@@ -1251,11 +1252,400 @@ mod on_device {
         });
     }
 
+    /// Under the view: observing a GPU-raised shared event settles only command buffers whose
+    /// submitted segment has completed since their last settle, skips both command buffers waiting
+    /// on an unsignaled event (unsubmitted) and command buffers already submitted to the GPU but
+    /// not yet completed, skips command buffers already settled at their final segment on
+    /// subsequent events, and skips a duplicate retirement settle when the final segment was
+    /// already settled on the event.
+    #[test]
+    fn every_device_opened_under_the_view_skips_uncompleted_and_already_settled_writes_on_event_seen(
+    ) {
+        use crate::submit::HoldAt;
+        use crate::tests::command::on_device::Latch;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let _recording = Recording::start();
+        const LEN: u64 = 64;
+        each_device_under_the_view(|name, _, device, _| {
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let queue_a = device.new_command_queue(4).expect("queue a");
+            let queue_b = device.new_command_queue(4).expect("queue b");
+            let queue_c = device.new_command_queue(4).expect("queue c");
+            let block_a = (device.take_block(MemoryClass::Shared, 1)).expect("block a");
+            let block_b = (device.take_block(MemoryClass::Shared, 1)).expect("block b");
+            let block_c = (device.take_block(MemoryClass::Shared, 1)).expect("block c");
+            let buf_a = (device.new_buffer(block_a.id, 0, LEN, Some(0))).expect("buf a");
+            let buf_b = (device.new_buffer(block_b.id, 0, LEN, Some(0))).expect("buf b");
+            let buf_c = (device.new_buffer(block_c.id, 0, LEN, Some(0))).expect("buf c");
+            // First fills so the counted ones meet no first use.
+            fill(name, &queue_a, &buf_a, 0..LEN, 1);
+            fill(name, &queue_b, &buf_b, 0..LEN, 2);
+            fill(name, &queue_c, &buf_c, 0..LEN, 3);
+            let event_a = shared_event(&device);
+            let event_b = shared_event(&device);
+            let widened_a = atoms(block_a.offset, LEN, atom);
+            let widened_b = atoms(block_b.offset, LEN, atom);
+            let widened_c = atoms(block_c.offset, LEN, atom);
+
+            // Phase 1: unsubmitted waiting cb_b + completed in-flight cb_a (rounds held).
+            let rounds = device.core().done.hold_rounds();
+
+            let cb_b = queue_b.command_buffer().expect("cb b");
+            (cb_b.encode_wait_for_event(event_b.as_event(), 1)).expect("wait b");
+            let mut enc_b = cb_b.blit_command_encoder().expect("enc b");
+            (enc_b.fill_buffer(&buf_b, 0..LEN, 0x5b))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc_b.end_encoding();
+            cb_b.commit().expect("commit b");
+
+            let before_a = counters.metrics();
+            let cb_a = queue_a.command_buffer().expect("cb a");
+            let mut enc_a = cb_a.blit_command_encoder().expect("enc a");
+            (enc_a.fill_buffer(&buf_a, 0..LEN, 0x4a))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc_a.end_encoding();
+            (cb_a.encode_signal_event(event_a.as_event(), 1)).expect("signal a 1");
+            cb_a.commit().expect("commit a");
+
+            let met_a1 = (event_a.wait_until_signaled_value(1, PATIENCE)).expect("wait a 1");
+            let after_first_event = counters.metrics();
+            let a_bytes = bytes_of(&buf_a);
+            let a_status = cb_a.status();
+
+            // Another GPU signal while cb_a is still in flight and cb_b is still waiting must
+            // settle neither cb_a (already settled at its final segment) nor cb_b (not completed).
+            let cb_sig = queue_a.command_buffer().expect("cb sig");
+            (cb_sig.encode_signal_event(event_a.as_event(), 2)).expect("signal a 2");
+            cb_sig.commit().expect("commit sig");
+            let met_a2 = (event_a.wait_until_signaled_value(2, PATIENCE)).expect("wait a 2");
+            let after_second_event = counters.metrics();
+
+            // Release rounds and event_b before asserting so a failure never leaves work hung.
+            drop(rounds);
+            finished(name, &cb_a);
+            finished(name, &cb_sig);
+            let after_a_retire = counters.metrics();
+
+            event_b.set_signaled_value(1);
+            finished(name, &cb_b);
+            let after_b = counters.metrics();
+            let b_bytes = bytes_of(&buf_b);
+
+            assert!(met_a1 && met_a2, "{name}: event_a signals reached");
+            assert_eq!(cb_a.error(), None, "{name}: cb_a");
+            assert_eq!(cb_b.error(), None, "{name}: cb_b");
+            assert_eq!(
+                calls(&before_a, &after_first_event),
+                [
+                    2,
+                    2 * widened_a,
+                    1,
+                    widened_a,
+                    0,
+                    widened_a,
+                    0,
+                    widened_a,
+                    0
+                ],
+                "{name}: event_a=1 flushes cb_a and settles cb_a alone (skipping waiting cb_b)"
+            );
+            assert!(
+                a_bytes.iter().all(|&b| b == 0x4a),
+                "{name}: cb_a's bytes visible at event_a=1"
+            );
+            assert_ne!(
+                a_status,
+                CommandBufferStatus::Completed,
+                "{name}: cb_a still in flight while rounds are held"
+            );
+            assert_eq!(
+                calls(&after_first_event, &after_second_event),
+                [0; 9],
+                "{name}: second event neither re-settles cb_a nor settles uncompleted cb_b"
+            );
+            assert_eq!(
+                calls(&after_second_event, &after_a_retire),
+                [0; 9],
+                "{name}: cb_a retirement skips duplicate settle"
+            );
+            assert_eq!(
+                calls(&after_a_retire, &after_b),
+                one_submission(widened_b, widened_b),
+                "{name}: cb_b flushes on submission and settles once on retirement"
+            );
+            assert!(
+                b_bytes.iter().all(|&b| b == 0x5b),
+                "{name}: cb_b's bytes visible at retirement"
+            );
+
+            // Phase 2: submitted-but-uncompleted cb_c held on the GPU via Latch is also skipped
+            // when earlier cb_a2 signals event_a=3.
+            let rounds2 = device.core().done.hold_rounds();
+            let before_p2 = counters.metrics();
+            let cb_a2 = queue_a.command_buffer().expect("cb a2");
+            let mut enc_a2 = cb_a2.blit_command_encoder().expect("enc a2");
+            (enc_a2.fill_buffer(&buf_a, 0..LEN, 0x4b))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc_a2.end_encoding();
+            (cb_a2.encode_signal_event(event_a.as_event(), 3)).expect("signal a 3");
+            let a2_submitted = Arc::new(AtomicBool::new(false));
+            let a2_flag = Arc::clone(&a2_submitted);
+            (cb_a2.add_submitted_handler(move |_| a2_flag.store(true, Ordering::Release)))
+                .expect("a2 submitted handler");
+            cb_a2.commit().expect("commit a2");
+            within("cb_a2 submitted", || a2_submitted.load(Ordering::Acquire));
+
+            let latch = Latch::on_the_next(&device, HoldAt::First);
+            let cb_c = queue_c.command_buffer().expect("cb c");
+            let mut enc_c = cb_c.blit_command_encoder().expect("enc c");
+            (enc_c.fill_buffer(&buf_c, 0..LEN, 0x6c))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc_c.end_encoding();
+            let c_submitted = Arc::new(AtomicBool::new(false));
+            let c_flag = Arc::clone(&c_submitted);
+            (cb_c.add_submitted_handler(move |_| c_flag.store(true, Ordering::Release)))
+                .expect("c submitted handler");
+            cb_c.commit().expect("commit c");
+            within("cb_c submitted", || c_submitted.load(Ordering::Acquire));
+
+            let met_a3 = (event_a.wait_until_signaled_value(3, PATIENCE)).expect("wait a 3");
+            let after_a3 = counters.metrics();
+            let a2_bytes = bytes_of(&buf_a);
+
+            // Drop rounds2 before latch (Latch::drop calls wait_idle).
+            drop(rounds2);
+            drop(latch);
+            finished(name, &cb_a2);
+            finished(name, &cb_c);
+            let after_c = counters.metrics();
+            let c_bytes = bytes_of(&buf_c);
+
+            assert!(met_a3, "{name}: event_a reached 3");
+            assert_eq!(cb_a2.error(), None, "{name}: cb_a2");
+            assert_eq!(cb_c.error(), None, "{name}: cb_c");
+            let p2_event = calls(&before_p2, &after_a3);
+            assert_eq!(
+                [p2_event[2], p2_event[3], p2_event[4]],
+                [1, widened_a, 0],
+                "{name}: event_a=3 settles cb_a2 alone (skipping submitted-but-held cb_c)"
+            );
+            assert_eq!(
+                p2_event[5..],
+                [widened_a + widened_c, 0, widened_a, 0],
+                "{name}: reach flushes cb_a2 and cb_c; event settle covers cb_a2 alone"
+            );
+            assert!(
+                a2_bytes.iter().all(|&b| b == 0x4b),
+                "{name}: cb_a2's bytes visible at event_a=3"
+            );
+            assert_eq!(
+                calls(&after_a3, &after_c),
+                [1, widened_c, 1, widened_c, 0, 0, widened_c, 0, 0],
+                "{name}: cb_a2 skips retirement settle; cb_c settles once on retirement"
+            );
+            assert!(
+                c_bytes.iter().all(|&b| b == 0x6c),
+                "{name}: cb_c's bytes visible at retirement"
+            );
+        });
+    }
+
+    /// Under the view: a split command buffer paused between its first signal and its wait is not
+    /// re-settled when an unrelated event advances on another queue, settles its second segment
+    /// when that segment's signal is seen, and skips a duplicate settle on retirement.
+    #[test]
+    fn every_device_opened_under_the_view_does_not_resettle_a_waiting_split_command_buffer() {
+        let _recording = Recording::start();
+        const LEN: u64 = 64;
+        each_device_under_the_view(|name, _, device, _| {
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let queue_a = device.new_command_queue(4).expect("queue a");
+            let queue_b = device.new_command_queue(4).expect("queue b");
+            let block = (device.take_block(MemoryClass::Shared, 1)).expect("block");
+            let buffer = (device.new_buffer(block.id, 0, LEN, Some(0))).expect("buffer");
+            fill(name, &queue_a, &buffer, 0..LEN, 1);
+            let event_a = shared_event(&device);
+            let event_b = shared_event(&device);
+            let widened = atoms(block.offset, LEN, atom);
+
+            let cb = queue_a.command_buffer().expect("split cb");
+            let mut enc1 = cb.blit_command_encoder().expect("enc 1");
+            (enc1.fill_buffer(&buffer, 0..LEN, 0x61))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc1.end_encoding();
+            (cb.encode_signal_event(event_a.as_event(), 1)).expect("signal 1");
+            (cb.encode_wait_for_event(event_a.as_event(), 2)).expect("wait 2");
+            let mut enc2 = cb.blit_command_encoder().expect("enc 2");
+            (enc2.fill_buffer(&buffer, 0..LEN, 0x62))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc2.end_encoding();
+            (cb.encode_signal_event(event_a.as_event(), 3)).expect("signal 3");
+            cb.commit().expect("commit split");
+
+            let met_1 = (event_a.wait_until_signaled_value(1, PATIENCE)).expect("wait a 1");
+            let seg1_bytes = bytes_of(&buffer);
+
+            let before_other = counters.metrics();
+            let cb_other = queue_b.command_buffer().expect("other cb");
+            (cb_other.encode_signal_event(event_b.as_event(), 1)).expect("signal b 1");
+            cb_other.commit().expect("commit other");
+            let met_other = (event_b.wait_until_signaled_value(1, PATIENCE)).expect("wait b 1");
+            finished(name, &cb_other);
+            let after_other = counters.metrics();
+
+            // Hold completion rounds so segment 2's signal is observed before retirement.
+            let rounds = device.core().done.hold_rounds();
+            event_a.set_signaled_value(2);
+            let met_3 = (event_a.wait_until_signaled_value(3, PATIENCE)).expect("wait a 3");
+            let after_seg2_event = counters.metrics();
+            let seg2_bytes = bytes_of(&buffer);
+
+            drop(rounds);
+            finished(name, &cb);
+            let after_done = counters.metrics();
+
+            assert!(met_1 && met_other && met_3, "{name}: events signaled");
+            assert_eq!(cb.error(), None, "{name}: split cb");
+            assert!(
+                seg1_bytes.iter().all(|&b| b == 0x61),
+                "{name}: segment 1 bytes visible"
+            );
+            assert_eq!(
+                calls(&before_other, &after_other),
+                [0; 9],
+                "{name}: unrelated event does not re-settle paused split command buffer"
+            );
+            assert_eq!(
+                calls(&after_other, &after_seg2_event),
+                [2, 2 * widened, 1, widened, 0, widened, 0, widened, 0],
+                "{name}: segment 2 flushes on submission and settles once on event_a=3"
+            );
+            assert!(
+                seg2_bytes.iter().all(|&b| b == 0x62),
+                "{name}: segment 2 bytes visible at event_a=3"
+            );
+            assert_eq!(
+                calls(&after_seg2_event, &after_done),
+                [0; 9],
+                "{name}: split cb retirement skips duplicate settle after segment 2 event"
+            );
+        });
+    }
+
+    /// Under the view: an invalidate that failed leaves the command buffer's writes to be settled
+    /// again. One that failed as a shared event's value was seen is made again as the event's next
+    /// value is seen, and one that failed as an end was seen as the command buffer completes; the
+    /// completion behind a settle that went well makes none.
+    #[test]
+    fn every_device_opened_under_the_view_settles_again_what_a_failed_call_left() {
+        let _recording = Recording::start();
+        const LEN: u64 = 64;
+        each_device_under_the_view(|name, _, device, _| {
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let handle = device.core().device.handle();
+            let queue = device.new_command_queue(4).expect("a queue");
+            let block = (device.take_block(MemoryClass::Shared, 1)).expect("a block");
+            let buffer = (device.new_buffer(block.id, 0, LEN, Some(0))).expect("a buffer");
+            // The first fill, so the counted ones meet no first use.
+            fill(name, &queue, &buffer, 0..LEN, 1);
+            let event = shared_event(&device);
+            let widened = atoms(block.offset, LEN, atom);
+            let signalled = |value, filled: Option<u8>| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                if let Some(byte) = filled {
+                    let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+                    (encoder.fill_buffer(&buffer, 0..LEN, byte))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    encoder.end_encoding();
+                }
+                (command_buffer.encode_signal_event(event.as_event(), value)).expect("a signal");
+                command_buffer.commit().expect("a commit");
+                command_buffer
+            };
+
+            // The completion side held, so that each value and the end are seen in flight.
+            let before = counters.metrics();
+            let rounds = device.core().done.hold_rounds();
+            fail_next_invalidate(handle);
+            let filled = signalled(1, Some(0x51));
+            let first = (event.wait_until_signaled_value(1, PATIENCE)).expect("a wait");
+            let failed = counters.metrics();
+            let empty = signalled(2, None);
+            let second = (event.wait_until_signaled_value(2, PATIENCE)).expect("a wait");
+            let again = counters.metrics();
+            let bytes = bytes_of(&buffer);
+            drop(rounds);
+            finished(name, &filled);
+            finished(name, &empty);
+            let completed = counters.metrics();
+
+            let rounds = device.core().done.hold_rounds();
+            fail_next_invalidate(handle);
+            let ended = signalled(3, Some(0x52));
+            within("the end", || ended.reached_end());
+            let end_failed = counters.metrics();
+            drop(rounds);
+            finished(name, &ended);
+            let end_completed = counters.metrics();
+
+            assert!(first && second, "{name}: the values seen");
+            for command_buffer in [&filled, &empty, &ended] {
+                assert_eq!(command_buffer.error(), None, "{name}");
+            }
+            assert_eq!(
+                calls(&before, &failed),
+                [2, 2 * widened, 1, widened, 1, widened, 0, widened, 0],
+                "{name}: the settle that failed as the first value was seen"
+            );
+            assert_eq!(
+                calls(&failed, &again),
+                [1, widened, 1, widened, 0, 0, 0, widened, 0],
+                "{name}: the settle made again as the second value was seen"
+            );
+            assert!(
+                bytes.iter().all(|&byte| byte == 0x51),
+                "{name}: the fill's bytes past it"
+            );
+            assert_eq!(
+                calls(&again, &completed),
+                [0; 9],
+                "{name}: none at the completion behind it"
+            );
+            assert_eq!(
+                calls(&completed, &end_failed),
+                [2, 2 * widened, 1, widened, 1, widened, widened, 0, 0],
+                "{name}: the settle that failed as the end was seen"
+            );
+            assert_eq!(
+                calls(&end_failed, &end_completed),
+                [1, widened, 1, widened, 0, 0, widened, 0, 0],
+                "{name}: the settle made again at the completion"
+            );
+            assert!(
+                bytes_of(&buffer).iter().all(|&byte| byte == 0x52),
+                "{name}: the second fill's bytes past the completion"
+            );
+        });
+    }
+
     /// Under the view, the route of a glyph or tile upload: a blit of a sub-range of a 4 KiB
     /// Shared source in a pool block, at an offset of 64 there, its rows 100 bytes apart (no
     /// multiple of 64), into an R8 texture over a Shared buffer that is also a render attachment,
     /// whose buffer the host then reads. The host writes the source right before the commit. The
-    /// submission's flush counts the source by its bytes widened to the atom, with the texture's
+    /// submission's flush counts the source by its copied byte span widened to the atom, with the texture's
     /// buffer; the completion flushes and invalidates the texture's buffer, which then holds the
     /// source's rows in the region and the zeros of its make elsewhere. From a source of the same
     /// layout in host memory's import, whose type is host-coherent, the submission flushes the
@@ -2143,45 +2533,73 @@ mod on_device {
         });
     }
 
-    /// Under the view: ranged blits on large Shared buffers (`copy_from_buffer_to_buffer` including
-    /// a second copy in the same run, `copy_from_texture_to_buffer`, and coalesced ascending
-    /// `fill_buffer` calls) flush and settle only the byte spans they touch, not the whole backing
-    /// buffer; declaring the same buffer with `use_resource` in a compute encoder in the same
-    /// command buffer promotes its reach flush back to the whole buffer.
+    /// Under the view: ranged blits on large Shared buffers placed at nonzero offsets in their
+    /// blocks (`copy_from_buffer_to_buffer` including a second copy in the same run, disjoint and
+    /// overlapping self-copies, and `goes_ahead` past an open render pass;
+    /// `copy_from_texture_to_buffer`; and ascending `fill_buffer` calls on `Run::Fills`) flush and
+    /// settle only the atom-widened byte spans they touch, not the whole backing buffer. A
+    /// non-ranged keep of the same buffer in the same command buffer (`use_resource` via
+    /// `lend_buffer_object` in either order, or an indirect compute dispatch via `keep_object`)
+    /// promotes its reach flush back to the whole buffer.
     #[test]
     fn every_device_opened_under_the_view_narrows_ranged_blit_coherence_to_touched_spans() {
         let _recording = Recording::start();
         const BIG: u64 = 65_536;
-        const SPAN: u64 = 512;
+        // Nonzero offsets that are 16-byte aligned (valid for fills, indirect args, and RGBA8
+        // texture copies) yet not multiples of 64 or 256, paired with spans that cross atom
+        // boundaries so a shifted or dropped base offset changes the exact byte count.
+        const SRC_BASE: u64 = 32;
+        const DST_BASE: u64 = 48;
+        let fill_air = llvm_assemble_text(FILL);
+        let fill_lib = Library::from_air(&fill_air).expect("the library");
+        let fill_fn = fill_lib.function("fill").expect("the kernel");
+        let fill_desc =
+            ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(fill_fn)));
+        let examples = draw::examples();
+        let colored_desc = draw::descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
         each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
                 device: &device,
             };
+            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             settled(&device);
             let queue = device.new_command_queue(4).expect("a queue");
-            let shared_src = (device.take_block(MemoryClass::Shared, BIG)).expect("src block");
-            let shared_dst = (device.take_block(MemoryClass::Shared, BIG)).expect("dst block");
-            let src = (device.new_buffer(shared_src.id, 0, BIG, Some(0))).expect("src buffer");
-            let dst = (device.new_buffer(shared_dst.id, 0, BIG, Some(0))).expect("dst buffer");
+            let shared_src =
+                (device.take_block(MemoryClass::Shared, BIG + 1024)).expect("src block");
+            let shared_dst =
+                (device.take_block(MemoryClass::Shared, BIG + 1024)).expect("dst block");
+            let src =
+                (device.new_buffer(shared_src.id, SRC_BASE, BIG, Some(0))).expect("src buffer");
+            let dst =
+                (device.new_buffer(shared_dst.id, DST_BASE, BIG, Some(0))).expect("dst buffer");
             let priv_blk = (device.take_block(MemoryClass::Private, BIG)).expect("priv block");
             let priv_buf = (device.new_buffer(priv_blk.id, 0, BIG, None)).expect("priv buffer");
+            let src_at = |off: u64| shared_src.offset + SRC_BASE + off;
+            let dst_at = |off: u64| shared_dst.offset + DST_BASE + off;
+            let whole_src = atoms(src_at(0), BIG, atom);
 
             // 1. Sub-range copy_from_buffer_to_buffer (two copies in one run: copy_into + copy_beside).
+            const C1_SRC: u64 = 4096 - 13;
+            const C1_DST: u64 = 8192 - 7;
+            const C1_LEN: u64 = 528;
+            const C2_SRC: u64 = 16384 + 19;
+            const C2_DST: u64 = 24576 + 11;
+            const C2_LEN: u64 = 520;
             let src_copy = |seed: u8| {
                 let mut host = vec![0u8; BIG as usize];
-                let p1 = pattern(SPAN, seed);
-                let p2 = pattern(SPAN, seed.wrapping_add(1));
-                host[4096..4096 + SPAN as usize].copy_from_slice(&p1);
-                host[16384..16384 + SPAN as usize].copy_from_slice(&p2);
+                let p1 = pattern(C1_LEN, seed);
+                let p2 = pattern(C2_LEN, seed.wrapping_add(1));
+                host[C1_SRC as usize..(C1_SRC + C1_LEN) as usize].copy_from_slice(&p1);
+                host[C2_SRC as usize..(C2_SRC + C2_LEN) as usize].copy_from_slice(&p2);
                 write(&src, &host);
                 let before = counters.metrics();
                 let cb = queue.command_buffer().expect("cb");
                 let mut enc = cb.blit_command_encoder().expect("enc");
-                (enc.copy_from_buffer_to_buffer(&src, 4096, &dst, 8192, SPAN))
+                (enc.copy_from_buffer_to_buffer(&src, C1_SRC, &dst, C1_DST, C1_LEN))
                     .unwrap_or_else(|e| panic!("{name}: copy 1: {e}"));
-                (enc.copy_from_buffer_to_buffer(&src, 16384, &dst, 24576, SPAN))
+                (enc.copy_from_buffer_to_buffer(&src, C2_SRC, &dst, C2_DST, C2_LEN))
                     .unwrap_or_else(|e| panic!("{name}: copy 2: {e}"));
                 enc.end_encoding();
                 ran(name, &cb);
@@ -2190,10 +2608,8 @@ mod on_device {
             };
             src_copy(1);
             let (made, p1, p2) = src_copy(3);
-            let exp_src = atoms(shared_src.offset + 4096, SPAN, atom)
-                + atoms(shared_src.offset + 16384, SPAN, atom);
-            let exp_dst = atoms(shared_dst.offset + 8192, SPAN, atom)
-                + atoms(shared_dst.offset + 24576, SPAN, atom);
+            let exp_src = atoms(src_at(C1_SRC), C1_LEN, atom) + atoms(src_at(C2_SRC), C2_LEN, atom);
+            let exp_dst = atoms(dst_at(C1_DST), C1_LEN, atom) + atoms(dst_at(C2_DST), C2_LEN, atom);
             assert!(
                 exp_src < BIG && exp_dst < BIG,
                 "{name}: test spans must stay below BIG"
@@ -2204,17 +2620,27 @@ mod on_device {
                 "{name}: buffer-to-buffer copy run flushes/settles only copied spans"
             );
             let got = bytes_of(&dst);
-            assert_eq!(&got[8192..8192 + SPAN as usize], p1.as_slice());
-            assert_eq!(&got[24576..24576 + SPAN as usize], p2.as_slice());
+            assert_eq!(
+                &got[C1_DST as usize..(C1_DST + C1_LEN) as usize],
+                p1.as_slice()
+            );
+            assert_eq!(
+                &got[C2_DST as usize..(C2_DST + C2_LEN) as usize],
+                p2.as_slice()
+            );
 
-            // 2. Coalesced ascending disjoint fill_buffer calls on Run::Fills fast path.
+            // 2. Ascending disjoint fill_buffer calls sharing one Run::Fills fast path.
+            const F1_OFF: u64 = 1024 - 4;
+            const F1_LEN: u64 = 520;
+            const F2_OFF: u64 = 32768 - 8;
+            const F2_LEN: u64 = 524;
             let fills = |v1: u8, v2: u8| {
                 let before = counters.metrics();
                 let cb = queue.command_buffer().expect("cb");
                 let mut enc = cb.blit_command_encoder().expect("enc");
-                (enc.fill_buffer(&dst, 1024..1024 + SPAN, v1))
+                (enc.fill_buffer(&dst, F1_OFF..F1_OFF + F1_LEN, v1))
                     .unwrap_or_else(|e| panic!("{name}: fill 1: {e}"));
-                (enc.fill_buffer(&dst, 32768..32768 + SPAN, v2))
+                (enc.fill_buffer(&dst, F2_OFF..F2_OFF + F2_LEN, v2))
                     .unwrap_or_else(|e| panic!("{name}: fill 2: {e}"));
                 enc.end_encoding();
                 ran(name, &cb);
@@ -2222,22 +2648,27 @@ mod on_device {
             };
             fills(0x11, 0x22);
             let made = fills(0x33, 0x44);
-            let exp_fills = atoms(shared_dst.offset + 1024, SPAN, atom)
-                + atoms(shared_dst.offset + 32768, SPAN, atom);
+            let exp_fills =
+                atoms(dst_at(F1_OFF), F1_LEN, atom) + atoms(dst_at(F2_OFF), F2_LEN, atom);
             assert_eq!(
                 made,
                 one_submission(exp_fills, exp_fills),
-                "{name}: coalesced fill_buffer flushes and settles both filled spans alone"
+                "{name}: Run::Fills flushes and settles both filled spans alone"
             );
             let got = bytes_of(&dst);
-            assert!(got[1024..1024 + SPAN as usize].iter().all(|&b| b == 0x33));
-            assert!(got[32768..32768 + SPAN as usize].iter().all(|&b| b == 0x44));
+            assert!(got[F1_OFF as usize..(F1_OFF + F1_LEN) as usize]
+                .iter()
+                .all(|&b| b == 0x33));
+            assert!(got[F2_OFF as usize..(F2_OFF + F2_LEN) as usize]
+                .iter()
+                .all(|&b| b == 0x44));
 
             // 3. Sub-range copy_from_texture_to_buffer into a large Shared staging buffer.
             let td = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
             let tex = (device.new_texture_for_views(&td)).expect("standalone texture");
             let tex_row = 32u64;
             let tex_span = tex_row * 8;
+            const RB_OFF: u64 = 4096 - 16;
             let tex_data = pattern(tex_span, 9);
             tex.replace_region(
                 Region {
@@ -2256,7 +2687,7 @@ mod on_device {
                 let cb = queue.command_buffer().expect("cb");
                 let mut enc = cb.blit_command_encoder().expect("enc");
                 let layout = BufferLayout {
-                    offset: 4096,
+                    offset: RB_OFF,
                     bytes_per_row: tex_row,
                     bytes_per_image: 0,
                 };
@@ -2274,23 +2705,23 @@ mod on_device {
             };
             readback();
             let made = readback();
-            let exp_rb = atoms(shared_dst.offset + 4096, tex_span, atom);
+            let exp_rb = atoms(dst_at(RB_OFF), tex_span, atom);
             assert_eq!(
                 made,
                 one_submission(exp_rb, exp_rb),
                 "{name}: texture-to-buffer copy flushes and settles only destination span"
             );
             assert_eq!(
-                &bytes_of(&dst)[4096..4096 + tex_span as usize],
+                &bytes_of(&dst)[RB_OFF as usize..(RB_OFF + tex_span) as usize],
                 tex_data.as_slice()
             );
 
-            // 4. Promotion: ranged blit followed by use_resource promotes reach flush to whole buffer.
+            // 4. Promotion via lend_buffer_object: ranged blit followed by use_resource.
             let promoted = || {
                 let before = counters.metrics();
                 let cb = queue.command_buffer().expect("cb");
                 let mut enc = cb.blit_command_encoder().expect("enc");
-                (enc.copy_from_buffer_to_buffer(&src, 0, &priv_buf, 0, SPAN))
+                (enc.copy_from_buffer_to_buffer(&src, 0, &priv_buf, 0, C1_LEN))
                     .unwrap_or_else(|e| panic!("{name}: copy to priv: {e}"));
                 enc.end_encoding();
                 let mut compute = cb
@@ -2304,7 +2735,6 @@ mod on_device {
             };
             promoted();
             let made = promoted();
-            let whole_src = atoms(shared_src.offset, BIG, atom);
             assert_eq!(
                 made,
                 one_submission(whole_src, 0),
@@ -2322,7 +2752,7 @@ mod on_device {
                     .unwrap_or_else(|e| panic!("{name}: use_resource first: {e}"));
                 compute.end_encoding();
                 let mut enc = cb.blit_command_encoder().expect("enc");
-                (enc.copy_from_buffer_to_buffer(&src, 0, &priv_buf, 0, SPAN))
+                (enc.copy_from_buffer_to_buffer(&src, 0, &priv_buf, 0, C1_LEN))
                     .unwrap_or_else(|e| panic!("{name}: copy after use_resource: {e}"));
                 enc.end_encoding();
                 ran(name, &cb);
@@ -2336,31 +2766,168 @@ mod on_device {
                 "{name}: ranged blit after non-ranged keep preserves whole reach flush"
             );
 
-            // 6. Disjoint self-copy on one Shared buffer narrows both read and write spans.
+            // 6. Promotion via keep_object: ranged blit followed by indirect compute dispatch.
+            let fill = (device
+                .new_compute_pipeline_state(&fill_desc, crate::tests::no_constexpr_samplers))
+            .unwrap_or_else(|e| panic!("{name}: fill: {e}"));
+            let mut priv_tex_d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
+            priv_tex_d.storage_mode = StorageMode::Private;
+            priv_tex_d.usage = TextureUsage::SHADER_WRITE;
+            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 1))
+                .unwrap_or_else(|e| panic!("{name}: grant_indices: {e}"));
+            let priv_tex = (device.new_texture(&priv_tex_d, Some(4096)))
+                .unwrap_or_else(|e| panic!("{name}: priv_tex: {e}"));
+            let mut indirect_args = vec![0u8; BIG as usize];
+            for (i, word) in [1u32, 1, 1].into_iter().enumerate() {
+                indirect_args[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            }
+            write(&src, &indirect_args);
+            let promoted_keep = || {
+                let before = counters.metrics();
+                let cb = queue.command_buffer().expect("cb");
+                let mut enc = cb.blit_command_encoder().expect("enc");
+                (enc.copy_from_buffer_to_buffer(&src, C1_SRC, &priv_buf, 0, C1_LEN))
+                    .unwrap_or_else(|e| panic!("{name}: copy before indirect: {e}"));
+                enc.end_encoding();
+                let mut compute = cb
+                    .compute_command_encoder(DispatchType::Serial)
+                    .expect("compute");
+                ok(compute.set_compute_pipeline_state(&fill));
+                ok(compute.set_texture(Some(&priv_tex), 0));
+                ok(compute.dispatch_threadgroups_with_indirect_buffer(&src, 0, [1, 1, 1]));
+                compute.end_encoding();
+                ran(name, &cb);
+                calls(&before, &counters.metrics())
+            };
+            promoted_keep();
+            let made = promoted_keep();
+            assert_eq!(
+                made,
+                one_submission(whole_src, 0),
+                "{name}: indirect dispatch (keep_object) promotes ranged blit buffer to whole reach flush"
+            );
+
+            // 7. Disjoint self-copy on one Shared buffer narrows both read and write spans.
+            const DSELF_SRC: u64 = 2048 - 7;
+            const DSELF_DST: u64 = 40960 + 13;
+            const DSELF_LEN: u64 = 520;
             let self_copy = |seed: u8| {
                 let mut host = vec![0u8; BIG as usize];
-                let p = pattern(SPAN, seed);
-                host[2048..2048 + SPAN as usize].copy_from_slice(&p);
+                let p = pattern(DSELF_LEN, seed);
+                host[DSELF_SRC as usize..(DSELF_SRC + DSELF_LEN) as usize].copy_from_slice(&p);
                 write(&dst, &host);
                 let before = counters.metrics();
                 let cb = queue.command_buffer().expect("cb");
                 let mut enc = cb.blit_command_encoder().expect("enc");
-                (enc.copy_from_buffer_to_buffer(&dst, 2048, &dst, 40960, SPAN))
-                    .unwrap_or_else(|e| panic!("{name}: self copy: {e}"));
+                (enc.copy_from_buffer_to_buffer(&dst, DSELF_SRC, &dst, DSELF_DST, DSELF_LEN))
+                    .unwrap_or_else(|e| panic!("{name}: disjoint self copy: {e}"));
                 enc.end_encoding();
                 ran(name, &cb);
                 (calls(&before, &counters.metrics()), p)
             };
             self_copy(5);
             let (made, p) = self_copy(7);
-            let exp_self_src = atoms(shared_dst.offset + 2048, SPAN, atom);
-            let exp_self_dst = atoms(shared_dst.offset + 40960, SPAN, atom);
+            let exp_self_src = atoms(dst_at(DSELF_SRC), DSELF_LEN, atom);
+            let exp_self_dst = atoms(dst_at(DSELF_DST), DSELF_LEN, atom);
             assert_eq!(
                 made,
                 one_submission(exp_self_src + exp_self_dst, exp_self_dst),
                 "{name}: disjoint self-copy flushes both spans and settles only destination span"
             );
-            assert_eq!(&bytes_of(&dst)[40960..40960 + SPAN as usize], p.as_slice());
+            assert_eq!(
+                &bytes_of(&dst)[DSELF_DST as usize..(DSELF_DST + DSELF_LEN) as usize],
+                p.as_slice()
+            );
+
+            // 8. Overlapping self-copy covers the full source and destination extents, not one chunk.
+            const OSELF_SRC: u64 = 2048 - 12;
+            const OSELF_DST: u64 = OSELF_SRC + 128;
+            const OSELF_LEN: u64 = 520;
+            let overlap_copy = |seed: u8| {
+                let mut host = vec![0u8; BIG as usize];
+                let p = pattern(OSELF_LEN, seed);
+                host[OSELF_SRC as usize..(OSELF_SRC + OSELF_LEN) as usize].copy_from_slice(&p);
+                write(&dst, &host);
+                let before = counters.metrics();
+                let cb = queue.command_buffer().expect("cb");
+                let mut enc = cb.blit_command_encoder().expect("enc");
+                (enc.copy_from_buffer_to_buffer(&dst, OSELF_SRC, &dst, OSELF_DST, OSELF_LEN))
+                    .unwrap_or_else(|e| panic!("{name}: overlapping self copy: {e}"));
+                enc.end_encoding();
+                ran(name, &cb);
+                (calls(&before, &counters.metrics()), p)
+            };
+            overlap_copy(11);
+            let (made, p) = overlap_copy(13);
+            // Source and destination overlap, so their reach spans merge into one contiguous span.
+            let exp_overlap_reach =
+                atoms(dst_at(OSELF_SRC), OSELF_DST + OSELF_LEN - OSELF_SRC, atom);
+            let exp_overlap_dst = atoms(dst_at(OSELF_DST), OSELF_LEN, atom);
+            assert_eq!(
+                made,
+                one_submission(exp_overlap_reach, exp_overlap_dst),
+                "{name}: overlapping self-copy flushes full union and settles full destination span"
+            );
+            assert_eq!(
+                &bytes_of(&dst)[OSELF_DST as usize..(OSELF_DST + OSELF_LEN) as usize],
+                p.as_slice()
+            );
+
+            // 9. Copy recorded on the goes_ahead path past an open render pass.
+            let colored = draw::state(name, &device, &colored_desc);
+            let mut rt_d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
+            rt_d.storage_mode = StorageMode::Private;
+            rt_d.usage = TextureUsage::RENDER_TARGET;
+            let rt =
+                (device.new_texture_for_views(&rt_d)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            const AHEAD_SRC: u64 = 6144 - 5;
+            const AHEAD_DST: u64 = 12288 + 9;
+            const AHEAD_LEN: u64 = 520;
+            let ahead_copy = |seed: u8| {
+                let mut host = vec![0u8; BIG as usize];
+                let p = pattern(AHEAD_LEN, seed);
+                host[AHEAD_SRC as usize..(AHEAD_SRC + AHEAD_LEN) as usize].copy_from_slice(&p);
+                write(&src, &host);
+                let before = counters.metrics();
+                let cb = queue.command_buffer().expect("cb");
+                let mut render = (cb.render_command_encoder(&draw::pass(&rt, None)))
+                    .unwrap_or_else(|e| panic!("{name}: render: {e}"));
+                ok(render.set_render_pipeline_state(&colored));
+                ok(render.set_vertex_buffer(Some(&priv_buf), 0, 0));
+                ok(render.set_vertex_buffer(Some(&priv_buf), 0, 1));
+                ok(render.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                render.end_encoding();
+                let mut enc = cb.blit_command_encoder().expect("enc");
+                (enc.copy_from_buffer_to_buffer(&src, AHEAD_SRC, &dst, AHEAD_DST, AHEAD_LEN))
+                    .unwrap_or_else(|e| panic!("{name}: copy ahead: {e}"));
+                enc.end_encoding();
+                ran(name, &cb);
+                let after = counters.metrics();
+                (
+                    calls(&before, &after),
+                    after.copies_ahead - before.copies_ahead,
+                    p,
+                )
+            };
+            ahead_copy(15);
+            let (made, ahead_count, p) = ahead_copy(17);
+            assert_eq!(
+                ahead_count, 1,
+                "{name}: copy past open render pass must take the goes_ahead path"
+            );
+            let exp_ahead_src = atoms(src_at(AHEAD_SRC), AHEAD_LEN, atom);
+            let exp_ahead_dst = atoms(dst_at(AHEAD_DST), AHEAD_LEN, atom);
+            assert_eq!(
+                made,
+                one_submission(exp_ahead_src + exp_ahead_dst, exp_ahead_dst),
+                "{name}: goes_ahead copy flushes and settles only copied spans"
+            );
+            assert_eq!(
+                &bytes_of(&dst)[AHEAD_DST as usize..(AHEAD_DST + AHEAD_LEN) as usize],
+                p.as_slice()
+            );
         });
     }
 
@@ -2377,15 +2944,8 @@ mod on_device {
         type Spans<'a> = &'a [(&'a Buffer, u64, u64)];
         type Blit<'a> = &'a dyn Fn(&mut crate::BlitCommandEncoder) -> Result<(), Error>;
         const LEN: u64 = 16_384;
-        let runtime = crate::tests::validation::instance(&[]);
-        let (_, vk_instance) = runtime.raw();
-        on_each_device(&runtime, |name, _, device| {
-            let physical = device.raw().physical_device;
-            // SAFETY: the device's physical device is one of the instance's.
-            let memory = unsafe { vk_instance.get_physical_device_memory_properties(physical) };
-            let memory = crate::tests::command::on_device::viewed(memory);
-            let coherence = (Coherence::of(&memory, device.memory_types(), 64))
-                .unwrap_or_else(|| panic!("{name}: the view leaves the Shared type not coherent"));
+        each_device(|name, instance, device| {
+            let coherence = not_coherent(instance, &device);
             let atom = coherence.atom;
             let queue = device.new_command_queue(4).expect("a queue");
             let recording = || {

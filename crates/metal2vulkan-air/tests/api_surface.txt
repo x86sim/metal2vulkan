@@ -73,6 +73,7 @@ abi VisibleParam struct(E)
 abi VisibleParamKind enum(E)
 abi VisibleSymbol struct(E)
 abi VisibleTarget enum(E)
+abi by_value_arguments fn
 abi data_type_is use(check::data_type_is)
 abi decode fn
 bitcode AttrList use(attrs::AttrList)
@@ -134,6 +135,8 @@ canon discard_sink mod
 canon function_table mod
 canon imports_dynamically use(link::imports_dynamically)
 canon opencl mod
+canon own_blend mod
+canon placed mod
 canon plain mod
 canon program_scope use(global_binding::program_scope)
 canon rate_map_data mod
@@ -146,6 +149,10 @@ canon::discard_sink Facts struct(O)
 canon::discard_sink Placement enum(E)
 canon::discard_sink is_non_quad fn
 canon::discard_sink placement fn
+canon::own_blend split fn
+canon::own_blend splits fn
+canon::placed Product struct(E)
+canon::placed product fn
 canon::function_table FIRST_ENTRY_WORD const
 canon::function_table FIRST_FUNCTION_WORD const
 canon::function_table PRESENT_WORD const

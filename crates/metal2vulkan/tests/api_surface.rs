@@ -457,6 +457,7 @@ surface! {
         enum StorageFormatClass N;
         enum Symbol N;
         struct VaryingKey E;
+        struct Product E;
         struct PulledAttribute N;
         struct VertexAttribute N;
         struct VertexBinding N;
