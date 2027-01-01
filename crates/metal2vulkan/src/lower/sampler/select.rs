@@ -375,9 +375,9 @@ pub fn select_sampling(
         return AbsentArgument::select(cx, at, inst);
     }
     if matches!(sampler, HandleTarget::Null) {
-        // A texture that may be present sampled through the null sampler (a `null`, `undef`, or
-        // `poison` handle; an absent sampler argument's observed samples are absent reads): Metal
-        // defines no result and none is measured.
+        // A texture that may be present sampled through the null sampler (a `null` handle; an
+        // absent sampler argument's observed samples, and those of the `undef` Apple's compiler
+        // leaves in its place, are absent reads): Metal defines no result and none is measured.
         return Err(refuse());
     }
     if !texture.switched() && !sampler.switched() {

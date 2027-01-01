@@ -965,6 +965,47 @@ fn kernel_attributes_and_predicates() {
     );
 }
 
+/// Which arguments a kernel takes by value, from its metadata: gated by a function constant or not,
+/// and no other constant buffer. Another function takes none.
+#[test]
+fn a_kernels_by_value_arguments_are_told_from_its_buffers() {
+    let of = |gated: bool, by_value: bool| {
+        let mut b = ModuleBuilder::new();
+        let params = kernel_params(&mut b);
+        let void = b.void();
+        let f = entry_fn(&mut b, "k", void, &params);
+        let i8t = b.int(8);
+        let zero = b.constant(i8t, Const::Int(0));
+        let pred = b.simple_global("pred", i8t, AddrSpace::Constant, Some(zero));
+        let pnode = node(&mut b, &[G(pred), S("bool"), S("use_s")]);
+        let mut arg = if by_value {
+            constant_arg(2, 4, 8, &[])
+        } else {
+            let mut reference = buffer_arg(2);
+            (reference[5], reference[7]) = (S("air.read"), I(2));
+            reference
+        };
+        if gated {
+            arg.splice(1..1, [S("air.function_constant"), N(pnode)]);
+        }
+        let args = [buffer_arg(0), texture_arg(1), arg, gid_arg(3)];
+        let arg_nodes: Vec<_> = args.iter().map(|a| N(node(&mut b, a))).collect();
+        let inputs = node(&mut b, &arg_nodes);
+        let outputs = node(&mut b, &[]);
+        let e = node(&mut b, &[F(f), N(outputs), N(inputs)]);
+        b.named_md("air.kernel", &[e]);
+        let m = b.finish().unwrap();
+        decode(&m, &PointeeTable::default(), &mut meter()).expect("the kernel decodes");
+        let ask = |f| by_value_arguments(&m, f, &mut meter()).expect("its by-value arguments");
+        assert_eq!(ask(FuncId::new(u32::MAX)), []);
+        ask(f)
+    };
+    for gated in [false, true] {
+        assert_eq!(of(gated, true), [2]);
+        assert_eq!(of(gated, false), []);
+    }
+}
+
 /// A kernel whose root carries the trailing attribute `attr` builds.
 fn kernel_with_attribute(
     attr: impl FnOnce(&mut ModuleBuilder) -> O<'static>,
@@ -2049,7 +2090,7 @@ fn a_vertex_input_s_location_may_carry_its_user_key() {
         );
     }
     let key = S("generated(__air_placeholder__)");
-    let refused: [&[O<'_>]; 3] = [
+    let refused: [&[O<'_>]; 4] = [
         // A second string after the location.
         &[
             I(0),
@@ -2062,6 +2103,8 @@ fn a_vertex_input_s_location_may_carry_its_user_key() {
         ],
         // The string after another attribute.
         &input(None, &[key]),
+        // What only a control point's field may be named.
+        &input(Some("air.position"), &[]),
         // The string after a buffer's location.
         &[
             I(0),
@@ -2079,6 +2122,51 @@ fn a_vertex_input_s_location_may_carry_its_user_key() {
             AbiError::UnknownKey,
         );
     }
+}
+
+/// Apple's OpenGL front end follows the location of each field of a control point with the name of the
+/// tessellation shader's input, `user(slot0)`, and of the one that is `gl_Position` with
+/// `air.position`. A field is fetched from its attribute, so both are read and dropped; another key
+/// of the format there, and `air.position` anywhere else in the node, is refused.
+#[test]
+fn a_control_point_s_field_may_carry_its_name() {
+    let of = |key: Option<&'static str>, last: Option<&'static str>| {
+        module_with(|b| {
+            let void = b.void();
+            let handle = b.ptr(AddrSpace::Thread);
+            let f = entry_fn(b, "f", void, &[handle]);
+            let none = node(b, &[S("air.patch_control_point_function"), Z]);
+            let mut ops = vec![S("air.location_index"), I(1), I(1)];
+            ops.extend(key.map(S));
+            ops.extend([S("air.arg_type_name"), S("float4"), S("air.arg_name")]);
+            ops.push(S("a"));
+            ops.extend(last.map(S));
+            let field = node(b, &ops);
+            let input = node(
+                b,
+                &[I(0), S("air.patch_control_point_input"), N(none), N(field)],
+            );
+            let inputs = node(b, &[N(input)]);
+            let outputs = node(b, &[]);
+            let patch = node(
+                b,
+                &[
+                    S("air.patch"),
+                    S("triangle"),
+                    S("air.patch_control_point"),
+                    I(3),
+                ],
+            );
+            let e = node(b, &[F(f), N(outputs), N(inputs), N(patch)]);
+            b.named_md("air.vertex", &[e]);
+        })
+    };
+    let plain = of(None, None).unwrap();
+    for key in ["user(slot0)", "air.position"] {
+        assert_eq!(of(Some(key), None).unwrap(), plain, "{key}");
+    }
+    expect_abi(of(Some("air.point_size"), None), AbiError::UnknownKey);
+    expect_abi(of(None, Some("air.position")), AbiError::UnknownKey);
 }
 
 /// Apple's OpenGL front end follows a kernel's stage-in attribute's location with the attribute's
@@ -3851,6 +3939,151 @@ fn a_module_of_opengl_s_front_end_names_its_language() {
     expect_abi(stated(&[gl, ("Metal", 1)]), AbiError::BadValue);
 }
 
+/// Apple's OpenGL renderer links functions of its own, in Metal 2.3 and with framebuffer fetch enabled,
+/// into a fragment function that takes a derivative, and the lists then state both compilers' answers.
+/// The module's one entry point is the program's, and so is the language, in whatever order; whose
+/// option is whose the lists do not say, so it stays unstated where they disagree. So it is of the
+/// kernel the renderer makes of a vertex or geometry shader and of a post-tessellation vertex
+/// function, where the list of what its code generator returns stands empty. That holds for such a
+/// module alone: without that list, without an entry point or with two, or where OpenGL's languages
+/// or Metal's versions contradict each other, the lists are refused as elsewhere.
+#[test]
+fn a_program_the_opengl_renderer_linked_its_functions_into_is_opengl_s() {
+    struct Linked {
+        languages: &'static [(&'static str, u64)],
+        options: &'static [&'static str],
+        /// The nodes of `gld.plugin_info`; `None` for a module without the list.
+        returned: Option<usize>,
+        stages: &'static [&'static str],
+    }
+    const GL: (&str, u64) = ("OpenGL GLSL", 1);
+    const PROGRAM: (&str, u64) = ("OpenGL Program", 1);
+    const METAL: (&str, u64) = ("Metal", 2);
+    const ON: &str = "air.compile.framebuffer_fetch_enable";
+    const OFF: &str = "air.compile.framebuffer_fetch_disable";
+    let of = |l: &Linked| {
+        module_with(|b| {
+            let languages: Vec<MdId> = (l.languages.iter())
+                .map(|&(name, major)| node(b, &[S(name), I(major), I(0), I(0)]))
+                .collect();
+            b.named_md("air.language_version", &languages);
+            let options: Vec<MdId> = l.options.iter().map(|&o| node(b, &[S(o)])).collect();
+            b.named_md("air.compile_options", &options);
+            if let Some(returned) = l.returned {
+                let returned: Vec<MdId> = (0..returned)
+                    .map(|_| node(b, &[S("gld.plugin_return_data"), S("")]))
+                    .collect();
+                b.named_md("gld.plugin_info", &returned);
+            }
+            for (k, &stage) in l.stages.iter().enumerate() {
+                let void = b.void();
+                let f = entry_fn(b, &format!("entry{k}"), void, &[]);
+                let empty = node(b, &[]);
+                let n = node(b, &[F(f), N(empty), N(empty)]);
+                b.named_md(stage, &[n]);
+            }
+        })
+    };
+    let one = Version {
+        major: 1,
+        minor: 0,
+        patch: 0,
+    };
+    let linked = Linked {
+        languages: &[GL, METAL, METAL, METAL],
+        options: &[OFF, ON],
+        returned: Some(1),
+        stages: &["air.fragment"],
+    };
+    let accepted = |l: &Linked, language| {
+        let abi = of(l).unwrap();
+        assert_eq!(abi.language, Some(language));
+        assert_eq!(abi.compile.framebuffer_fetch, None);
+    };
+    accepted(&linked, LanguageVersion::OpenGl(one));
+    for (option, stated) in [(ON, true), (OFF, false)] {
+        let agreed = Linked {
+            options: if stated { &[ON, ON] } else { &[OFF, OFF] },
+            ..linked
+        };
+        let abi = of(&agreed).unwrap();
+        assert_eq!(abi.compile.framebuffer_fetch, Some(stated), "{option}");
+    }
+    let turned = Linked {
+        languages: &[METAL, GL, GL],
+        options: &[ON, OFF, ON],
+        stages: &["air.vertex"],
+        ..linked
+    };
+    accepted(&turned, LanguageVersion::OpenGl(one));
+    let assembled = Linked {
+        languages: &[PROGRAM, METAL],
+        ..linked
+    };
+    accepted(&assembled, LanguageVersion::OpenGlProgram(one));
+    for stages in [&["air.kernel"], &["air.vertex"]] as [&'static [_]; 2] {
+        let empty = Linked {
+            returned: Some(0),
+            stages,
+            ..linked
+        };
+        accepted(&empty, LanguageVersion::OpenGl(one));
+    }
+    let refused = [
+        Linked {
+            returned: None,
+            ..linked
+        },
+        Linked {
+            returned: None,
+            stages: &["air.kernel"],
+            ..linked
+        },
+        Linked {
+            returned: None,
+            stages: &["air.vertex"],
+            ..linked
+        },
+        Linked {
+            stages: &["air.kernel", "air.kernel"],
+            ..linked
+        },
+        Linked {
+            stages: &[],
+            ..linked
+        },
+        Linked {
+            stages: &["air.vertex", "air.fragment"],
+            ..linked
+        },
+        Linked {
+            stages: &["air.fragment", "air.kernel"],
+            ..linked
+        },
+        Linked {
+            languages: &[GL, METAL, ("Metal", 3)],
+            ..linked
+        },
+        Linked {
+            languages: &[GL, PROGRAM, METAL],
+            ..linked
+        },
+    ];
+    for l in &refused {
+        expect_abi(of(l), AbiError::BadValue);
+    }
+    // One compiler's answers are not two's: its option is still refused where it contradicts itself.
+    for languages in [&[GL, GL] as &'static [_], &[METAL]] {
+        expect_abi(
+            of(&Linked {
+                languages,
+                ..linked
+            }),
+            AbiError::BadValue,
+        );
+    }
+}
+
 /// The versions a module Metal links at run time merges from its modules repeat like its compile
 /// options, and so does a signature: a repeat states nothing new. A list of two values, or of
 /// none, is refused naming the list.
@@ -3980,6 +4213,61 @@ fn debug_info_and_recorded_sources_have_closed_shapes() {
             b.named_md("llvm.commandline", &[n]);
         }),
         AbiError::UnknownKey,
+    );
+}
+
+/// The list the OpenGL code generator adds to its modules, empty or with the data it returns to the
+/// renderer: the module decodes to the ABI it has without it.
+#[test]
+fn opengl_plugin_info_leaves_the_abi_unchanged() {
+    let textures = |b: &mut ModuleBuilder| {
+        let f = node(b, &[I(7), S("air.max_textures"), I(128)]);
+        b.named_md("llvm.module.flags", &[f]);
+    };
+    let plain = module_with(textures).unwrap();
+    let empty = module_with(|b| {
+        textures(b);
+        b.named_md("gld.plugin_info", &[]);
+    });
+    assert_eq!(empty.unwrap(), plain);
+    let data = module_with(|b| {
+        textures(b);
+        let first = node(b, &[S("gld.plugin_return_data"), S("\u{1}\0\u{2}")]);
+        let second = node(b, &[S("gld.plugin_return_data"), S("")]);
+        b.named_md("gld.plugin_info", &[first, second]);
+    });
+    assert_eq!(data.unwrap(), plain);
+}
+
+/// The OpenGL list is read by its shape: another tag, an entry without its data or with more than
+/// it, data that is no string, and an entry that is no node are refused.
+#[test]
+fn opengl_plugin_info_has_a_closed_shape() {
+    let of = |item: fn(&mut ModuleBuilder) -> MdId| {
+        module_with(|b| {
+            let n = item(b);
+            b.named_md("gld.plugin_info", &[n]);
+        })
+    };
+    expect_abi(
+        of(|b| node(b, &[S("gld.other"), S("")])),
+        AbiError::UnknownKey,
+    );
+    expect_abi(
+        of(|b| node(b, &[S("gld.plugin_return_data")])),
+        AbiError::MissingKey,
+    );
+    expect_abi(
+        of(|b| node(b, &[S("gld.plugin_return_data"), S(""), S("")])),
+        AbiError::UnknownKey,
+    );
+    expect_abi(
+        of(|b| node(b, &[S("gld.plugin_return_data"), I(1)])),
+        AbiError::BadValue,
+    );
+    expect_abi(
+        of(|b| b.md_string("gld.plugin_return_data")),
+        AbiError::BadValue,
     );
 }
 

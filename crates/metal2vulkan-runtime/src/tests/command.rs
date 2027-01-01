@@ -279,8 +279,9 @@ fn a_draw_pushes_from_the_first_word_changed_to_the_last() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::buffer::BufferObject;
+    use crate::coherence::Coherence;
     use crate::device::{lock, Core};
-    use crate::floor::{buffer_requirements, choose, BelowFloor};
+    use crate::floor::{buffer_requirements, choose, host_private, image_types, BelowFloor};
     use crate::memory::{AheadHold, GateAt, IdleClockHold};
     use crate::submit::{HoldAt, GROUP_RUN, IN_FLIGHT, UNSEEN_JOINS};
     use crate::tests::devices_of_the_cfgs_kind;
@@ -712,6 +713,19 @@ pub(crate) mod on_device {
             };
             match (choose(&memory, usable), Device::new(physical, view)) {
                 (Ok(types), Ok(device)) => {
+                    let (raw, core) = (device.raw(), device.core());
+                    let kinds = || {
+                        // SAFETY: the device is live, its exports its own.
+                        unsafe {
+                            image_types(
+                                raw.instance,
+                                raw.physical_device,
+                                raw.device,
+                                &core.exports,
+                            )
+                        }
+                    };
+                    let types = host_private(&memory, types, device.has_unified_memory(), kinds);
                     assert_eq!(device.memory_types(), types, "{name}");
                     run_settled(&instance, name, device, |name, instance, device| {
                         body(name, instance, device, &memory)
@@ -754,6 +768,18 @@ pub(crate) mod on_device {
     ) -> vk::PhysicalDeviceMemoryProperties {
         cached_types_incoherent(&mut memory);
         memory
+    }
+
+    /// The coherence state `device` would hold if its Shared type were not host-coherent, as
+    /// [`viewed`] reads it, with atoms of 64 bytes: what a command buffer given it
+    /// (`Building::hold_coherence_for_test`) records is what one of such a device does.
+    pub(crate) fn not_coherent(instance: &Instance, device: &Device) -> Coherence {
+        let (_, vk_instance) = instance.raw();
+        let physical = device.raw().physical_device;
+        // SAFETY: the device's physical device is one of the instance's.
+        let memory = unsafe { vk_instance.get_physical_device_memory_properties(physical) };
+        (Coherence::of(&viewed(memory), device.memory_types(), 64))
+            .expect("the view leaves the Shared type not coherent")
     }
 
     /// Runs `body` on `device` of `instance`, just made, once the block-maker thread's first work
@@ -1656,6 +1682,72 @@ pub(crate) mod on_device {
                 other,
                 device,
             ));
+        });
+    }
+
+    /// One given up ends `NotRun` in its place alone. In a queue of one place its place comes free
+    /// again, without which the next command buffer's making never returned. In a queue where one
+    /// waits on an event ahead of it, and one is committed behind the place it was enqueued at, both
+    /// of those run, its handlers run after the first one's and before the second's, and what it
+    /// recorded and signals does not come. A second try and a commit after it are refused.
+    #[test]
+    fn every_device_gives_up_a_command_buffer_in_its_place_alone() {
+        each_device(|name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (a, b, c) = (arena.buffer(), arena.buffer(), arena.buffer());
+            let filled = |queue: &CommandQueue, buffer: &Buffer, word: u32| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                fill(&command_buffer, buffer, word);
+                command_buffer
+            };
+            let single = device.new_command_queue(1).expect("a queue of one");
+            for n in 1..4 {
+                filled(&single, &a, 9).give_up().expect("given up");
+                let next = filled(&single, &b, n);
+                next.commit().expect("a commit");
+                finished(name, &next);
+                assert!(word(&a) != 9 && word(&b) == n, "{name}");
+            }
+
+            let (event, own) = (shared_event(&device), shared_event(&device));
+            let queue = queue(&device);
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let told = |cb: &CommandBuffer, scheduled: u32, completed: u32| {
+                let (one, two) = (Arc::clone(&order), Arc::clone(&order));
+                (cb.add_scheduled_handler(move |_| lock(&one).push(scheduled))).expect("a handler");
+                (cb.add_completed_handler(move |_| lock(&two).push(completed))).expect("a handler");
+            };
+            let before = queue.command_buffer().expect("a command buffer");
+            (before.encode_wait_for_event(event.as_event(), 1)).expect("a wait");
+            fill(&before, &a, 3);
+            told(&before, 1, 2);
+            let gone = filled(&queue, &c, 4);
+            (gone.encode_signal_event(own.as_event(), 1)).expect("a signal");
+            told(&gone, 3, 4);
+            let behind = filled(&queue, &b, 5);
+            told(&behind, 5, 6);
+            before.enqueue().expect("a place");
+            gone.enqueue().expect("a place");
+            before.commit().expect("a commit");
+            behind.commit().expect("a commit");
+            gone.give_up().expect("given up");
+            assert!(gone.give_up().is_err() && gone.commit().is_err(), "{name}");
+            assert_eq!(gone.status(), CommandBufferStatus::Committed, "{name}");
+            event.set_signaled_value(1);
+            for cb in [&behind, &gone, &before] {
+                finished(name, cb);
+            }
+            assert_eq!(gone.error(), Some(CommandBufferError::NotRun), "{name}");
+            assert_eq!((before.error(), behind.error()), (None, None), "{name}");
+            assert_eq!((word(&a), word(&b)), (3, 5), "{name}");
+            assert_ne!(word(&c), 4, "{name}");
+            assert_eq!(own.signaled_value(), 0, "{name}");
+            within("every handler", || lock(&order).len() == 6);
+            let told: Vec<_> = (lock(&order).iter().copied())
+                .filter(|&n| ![1, 5].contains(&n))
+                .collect();
+            assert_eq!(told, [2, 3, 4, 6], "{name}");
+            drop((a, b, c, arena, event, own, queue, single, device));
         });
     }
 

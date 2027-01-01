@@ -811,6 +811,15 @@ pub(crate) mod event_step {
     pub(crate) const WAKE: usize = 3;
 }
 
+/// One `vkAllocateMemory` inside the driver, until it drops ([`Counters::making`]).
+pub(crate) struct Making<'a>(&'a AtomicU64);
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct Atomics {
     /// The counts behind [`Metrics`] and those behind [`Gauges`]: apart, so that no gauge a draw
@@ -858,6 +867,12 @@ struct Atomics {
     /// [`Metrics::synchronizations_spared`]: the submit thread's alone, so no command buffer's
     /// [`Tally`] has a place for it.
     synchronizations_spared: AtomicU64,
+    /// The device's `vkAllocateMemory` calls inside the driver now ([`Counters::making`]).
+    makes: AtomicU64,
+    /// The bytes mapped, and those read, to have a driver gather the pages of memory
+    /// (`crate::memory::gather`), for the tests.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    gathers: [AtomicU64; 2],
     /// Segment ends whose barrier reaches the host, for the tests.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     host_reaches: AtomicU64,
@@ -1412,6 +1427,30 @@ impl Counters {
     /// ([`Metrics::idle_reuses_by_age`]).
     pub(crate) fn reused_idle(&self, nanos: u64) {
         self.atomics.idle_reuses_by_age[bucket(&REUSE_AGES_MS, nanos)].fetch_add(1, Relaxed);
+    }
+
+    /// A `vkAllocateMemory` begins now and ends as the answer drops ([`makes`](Self::makes)).
+    pub(crate) fn making(&self) -> Making<'_> {
+        self.atomics.makes.fetch_add(1, Relaxed);
+        Making(&self.atomics.makes)
+    }
+
+    /// Whether a `vkAllocateMemory` of the device is inside the driver now.
+    pub(crate) fn makes(&self) -> bool {
+        self.atomics.makes.load(Relaxed) > 0
+    }
+
+    /// One more byte mapped, or where `read` read, to have a driver gather the pages of memory
+    /// (`crate::memory::gather`).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn gathered(&self, read: bool) {
+        self.atomics.gathers[usize::from(read)].fetch_add(1, Relaxed);
+    }
+
+    /// The bytes [`gathered`](Self::gathered) counted, mapped and read.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn gathers(&self) -> [u64; 2] {
+        [0, 1].map(|at: usize| self.atomics.gathers[at].load(Relaxed))
     }
 
     /// A `vkAllocateMemory` that took `nanos` nanoseconds, on the block-maker thread where
@@ -2113,10 +2152,11 @@ counted! {
     /// `nonCoherentAtomSize`.
     shared_flushed_bytes: u64,
     /// `vkInvalidateMappedMemoryRanges` calls over Shared memory, each after a flush of the same
-    /// ranges: as a command buffer that may write Shared memory retires, before its status reads
-    /// completed or its handlers run; before a shared event's value a GPU signal raised reaches
-    /// the host, over every such command buffer in flight; and before `get_bytes` reads a staging
-    /// span.
+    /// ranges: as a command buffer that may write Shared memory retires (unless its final
+    /// submission was already settled), before its status reads completed or its handlers run, or
+    /// when its end is first seen before that; before a shared event's value a GPU signal raised
+    /// reaches the host, over every such command buffer in flight with a submitted segment
+    /// confirmed complete since its last settle; and before `get_bytes` reads a staging span.
     shared_invalidates: u64 = SharedInvalidates,
     /// The bytes those calls named, widened as the flushes' are.
     shared_invalidated_bytes: u64 = SharedInvalidatedBytes,
@@ -2127,7 +2167,8 @@ counted! {
     /// No Metal counterpart, the runtime's own measure: of
     /// [`shared_flushed_bytes`](Self::shared_flushed_bytes), those the flush before each
     /// submission named, over the Shared memory its command buffers reach (each buffer, buffer
-    /// under a texture and heap block they keep, whole) and the bytes its Managed copy-ins read.
+    /// under a texture and heap block they keep, whole, or the byte spans of a buffer reached
+    /// only through ranged blits) and the bytes its Managed copy-ins read.
     ///
     /// This and the three after it count each flush's bytes once, at the point that made it, so
     /// they sum to [`shared_flushed_bytes`](Self::shared_flushed_bytes); a settle's flush counts
@@ -2141,16 +2182,17 @@ counted! {
     shared_reach_flushed_bytes: u64 = SharedReachFlushedBytes,
     /// No Metal counterpart, the runtime's own measure: of
     /// [`shared_flushed_bytes`](Self::shared_flushed_bytes), those the settle as each command
-    /// buffer retires named, over what its commands may write, before its status reads completed
-    /// or its handlers run, and the one before that where its end was seen first
+    /// buffer retires named (unless its final submission was already settled), over what its
+    /// commands may write, before its status reads completed or its handlers run, or as its end
+    /// was first seen before that
     /// ([`CommandBuffer::reached_end`](crate::CommandBuffer::reached_end)); each is invalidated
     /// after its flush.
     shared_retire_flushed_bytes: u64 = SharedRetireFlushedBytes,
     /// No Metal counterpart, the runtime's own measure: of
     /// [`shared_flushed_bytes`](Self::shared_flushed_bytes), those the settles before a shared
     /// event's value a GPU signal raised reaches the host named, each over what every command
-    /// buffer then committed and not yet retired may write, once for each value seen above the
-    /// last; each is invalidated after its flush.
+    /// buffer in flight with a submitted segment confirmed complete since its last settle may
+    /// write; each is invalidated after its flush.
     shared_event_flushed_bytes: u64 = SharedEventFlushedBytes,
     /// No Metal counterpart, the runtime's own measure: of
     /// [`shared_flushed_bytes`](Self::shared_flushed_bytes), those the runtime's own host

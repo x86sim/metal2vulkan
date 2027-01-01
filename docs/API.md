@@ -12,6 +12,9 @@ This guide walks the flow on the repository's own fixtures. Every `rust` block i
 runs (`tests/api_preview_example.rs` fails when a block here stops matching it). Sections 9 and 10
 also cover the runtime crate (`metal2vulkan-runtime`): the precision notes it carries and its deliberate
 differences from Metal. The runtime's own guide is [its README](../crates/metal2vulkan-runtime/README.md).
+For recovery after a refused commit, see
+[queues, command buffers and events](../crates/metal2vulkan-runtime/README.md#queues-command-buffers-and-events).
+`CommandBuffer::give_up` retires just that buffer. `CommandQueue::abandon` can end other work too.
 
 ## Stability
 
@@ -1170,6 +1173,12 @@ through buffer arguments it reads at any index.
     answers (64 for `(64, 1, 1)`). A dispatch in smaller threadgroups runs, as it does there.
     OpenCL C's hints (`work_group_size_hint(x, y, z)`, `air.work_group_size_hint`, and
     `vec_type_hint(type)`, `air.vec_type_hint`) are read and change nothing, as there.
+  - Argument passing. `BufferBinding::is_by_value()` identifies a scalar, vector or structure
+    passed by value. `BufferBinding::is_constant()` reports the AIR address space. A value and a
+    `__constant` pointer both use constant storage, but only the value returns true for
+    `is_by_value()`. A read-only `__global` pointer returns false for both.
+    For a decoded AIR module, `metal2vulkan_air::abi::by_value_arguments` returns the LLVM
+    parameter indices before OpenCL assigns pipeline slots.
   - OpenCL mode. Metal makes a pipeline of such a kernel only with
     `ComputePipelineDescriptor::open_cl_mode_enabled` (`openCLModeEnabled`, Apple SPI), and the
     crate compiles the kernel as Metal links it then (`LoweringInputs::open_cl_mode`, part of the
@@ -3841,13 +3850,11 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   -32768/32767) where Metal reads -1. Recorded on the pipeline's vertex stage on every device; one
   module serves every format the device fetches. A normalized attribute the shader pulls from its
   buffer instead (an offset, stride or step fixed-function input cannot fetch, a kernel's
-  `[[stage_in]]` attribute) is the module's product of the code and its maximum's reciprocal,
-  rounded once, the signed one clamped to -1: within one `f32` ulp of Metal's quotient (some 8-bit
-  unsigned codes one ulp high, some signed and 16-bit codes one ulp toward zero; 0, the maximum and
-  -1 exact). A `UInt1010102Normalized` 10-bit field is Metal's correctly rounded quotient instead.
-  The function records the note on every device, read as `float` for every normalized format but
-  `UInt1010102Normalized` and `Int1010102Normalized` (Metal's own product), and read as `half` for
-  a 16-bit format (one `half` ulp at four codes). Metal's fetch was measured at every code on an
+  `[[stage_in]]` attribute) is one product of the module's, rounded once, the signed one clamped to
+  -1, and Metal's value at every code of every format but an unsigned 16-bit one, which is within
+  one `f32` ulp of Metal's quotient (0 and the maximum exact). The function records the note on
+  every device, read as `float` for the unsigned 16-bit formats, and read as `half` for either
+  sign's 16-bit ones (one `half` ulp at four codes). Metal's fetch was measured at every code on an
   Apple M3 Max under macOS 27.0.1: `c / (2^b - 1)` unsigned and `max(c / (2^(b-1) - 1), -1)` signed,
   correctly rounded, and to a `half` attribute the quotient rounded once to `half`. llvmpipe
   multiplies by the reciprocal: read at every code (Mesa 26.0.8 on LLVM 21.1.8, arm64), every
@@ -3856,10 +3863,9 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   `UInt1010102Normalized` codes one ulp low; `Int1010102Normalized` Metal's). RADV's unsigned
   formats are Metal's at the sites measured, its signed ones unmeasured. A 16-bit format read as
   `half`, on a device whose `float` is Metal's, differs at codes 65455 and 65519 unsigned, 32759 and
-  -32759 signed. The shader's product, computed exhaustively, is one `f32` ulp from Metal's quotient
-  at 126 of the 256 8-bit unsigned codes (high), and toward zero at 16 signed 8-bit codes, and 512
-  unsigned and 1,536 signed 16-bit codes; read as `half`, one `half` ulp at the same four 16-bit
-  codes.
+  -32759 signed. The shader's product, computed exhaustively, is one `f32` ulp low of Metal's
+  quotient at 512 of the 65,536 unsigned 16-bit codes and Metal's value at every other field's;
+  read as `half`, one `half` ulp at the same four 16-bit codes.
 - `metal2vulkan-degrade-native-half-conversion` (precision). `PrecisionNote::NativeHalfConversion`:
   Native half rounding (a conversion): the module rounds a `half` result it computes in `float` (a
   `half` operation's, a function's, a conversion from `float`'s, a texel's) by the device's

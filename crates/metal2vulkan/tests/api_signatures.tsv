@@ -1401,6 +1401,7 @@ field	metal2vulkan-runtime::BlockCaptureInfo.alloc_len	pub alloc_len: u64
 field	metal2vulkan-runtime::BlockCaptureInfo.buffers_only	pub buffers_only: bool
 field	metal2vulkan-runtime::BlockCaptureInfo.class	pub class: MemoryClass
 field	metal2vulkan-runtime::BlockCaptureInfo.gpu_address	pub gpu_address: u64
+field	metal2vulkan-runtime::BlockCaptureInfo.host_mapped	pub host_mapped: bool
 field	metal2vulkan-runtime::BlockCaptureInfo.imported	pub imported: bool
 field	metal2vulkan-runtime::BlockCaptureInfo.len	pub len: u64
 field	metal2vulkan-runtime::BlockCaptureInfo.offset	pub offset: u64
@@ -1849,6 +1850,7 @@ field	metal2vulkan-runtime::floor::Capabilities.float64	pub float64: bool
 field	metal2vulkan-runtime::floor::Capabilities.image_int64_atomics	pub image_int64_atomics: bool
 field	metal2vulkan-runtime::floor::Capabilities.in_place_colors	pub in_place_colors: u32
 field	metal2vulkan-runtime::floor::Capabilities.indirect_commands	pub indirect_commands: Option<IndirectCommandForm>
+field	metal2vulkan-runtime::floor::Capabilities.line_reach	pub line_reach: Option<f64>
 field	metal2vulkan-runtime::floor::Capabilities.maximal_reconvergence	pub maximal_reconvergence: bool
 field	metal2vulkan-runtime::floor::Capabilities.memory	pub memory: vk::PhysicalDeviceMemoryProperties
 field	metal2vulkan-runtime::floor::Capabilities.pipeline_libraries	pub pipeline_libraries: bool
@@ -2399,6 +2401,7 @@ field	metal2vulkan::pipeline::GraphicsState.logic_op	pub logic_op: Option<vk::Lo
 field	metal2vulkan::pipeline::GraphicsState.max_total_threads_per_mesh_threadgroup	pub max_total_threads_per_mesh_threadgroup: Option<u32>
 field	metal2vulkan::pipeline::GraphicsState.max_total_threads_per_object_threadgroup	pub max_total_threads_per_object_threadgroup: Option<u32>
 field	metal2vulkan::pipeline::GraphicsState.max_vertex_amplification_count	pub max_vertex_amplification_count: u32
+field	metal2vulkan::pipeline::GraphicsState.placed	pub placed: Option<crate::pipeline::Product>
 field	metal2vulkan::pipeline::GraphicsState.rasterization_samples	pub rasterization_samples: vk::SampleCountFlags
 field	metal2vulkan::pipeline::GraphicsState.rasterizer_discard	pub rasterizer_discard: bool
 field	metal2vulkan::pipeline::GraphicsState.reads_barycentric_coord	pub reads_barycentric_coord: bool
@@ -2571,6 +2574,10 @@ field	metal2vulkan::pipeline::PrivateRenderState.sample_mask	pub sample_mask: u6
 field	metal2vulkan::pipeline::PrivateRenderState.two_side_enabled	pub two_side_enabled: bool
 field	metal2vulkan::pipeline::PrivateRenderState.vertex_amplification_mode	pub vertex_amplification_mode: u64
 field	metal2vulkan::pipeline::PrivateRenderState.vertex_depth_compare_clamp_mask	pub vertex_depth_compare_clamp_mask: u32
+field	metal2vulkan::pipeline::Product.attribute	pub attribute: u32
+field	metal2vulkan::pipeline::Product.buffer	pub buffer: u32
+field	metal2vulkan::pipeline::Product.offset	pub offset: u32
+field	metal2vulkan::pipeline::Product.point_size	pub point_size: Option<u32>
 field	metal2vulkan::pipeline::PulledAttribute.attribute	pub attribute: u32
 field	metal2vulkan::pipeline::PulledAttribute.buffer_index	pub buffer_index: u32
 field	metal2vulkan::pipeline::PulledAttribute.format	pub format: metal::VertexFormat
@@ -2763,6 +2770,7 @@ field	metal2vulkan::vk::SamplerDesc.mipmap_mode	pub mipmap_mode: SamplerMipmapMo
 field	metal2vulkan::vk::SpecializationMapEntry.constant_id	pub constant_id: u32
 field	metal2vulkan::vk::SpecializationMapEntry.offset	pub offset: u32
 field	metal2vulkan::vk::SpecializationMapEntry.size	pub size: u32
+fn	metal2vulkan-air::abi::by_value_arguments	pub fn by_value_arguments(module: &Module, func: FuncId, meter: &mut Meter) -> Result<Vec<u32>, Error>
 fn	metal2vulkan-air::abi::data_type_is	pub fn data_type_is(m: &Module, ty: DataType, ir: TypeId) -> bool
 fn	metal2vulkan-air::abi::decode	pub fn decode(module: &Module, pointees: &PointeeTable, meter: &mut Meter) -> Result<AirAbi, Error>
 fn	metal2vulkan-air::bitcode::decode_module	pub fn decode_module(stream: &[u8], opts: DecodeOptions, meter: &mut Meter) -> Result<ModuleTables, Error>
@@ -3293,6 +3301,8 @@ macro-member	metal2vulkan-runtime::Metrics::allocation_retries_made	allocation_r
 macro-member	metal2vulkan-runtime::Metrics::allocations_freed	allocations_freed: u64,
 macro-member	metal2vulkan-runtime::Metrics::allocations_mapped	allocations_mapped: u64 = AllocationsMapped,
 macro-member	metal2vulkan-runtime::Metrics::allocations_mapped_on_takes	allocations_mapped_on_takes: u64 = AllocationsMappedOnTakes,
+macro-member	metal2vulkan-runtime::Metrics::apart_fetch_draws	apart_fetch_draws: u64 = ApartFetchDraws,
+macro-member	metal2vulkan-runtime::Metrics::apart_fetch_runs	apart_fetch_runs: u64 = ApartFetchRuns,
 macro-member	metal2vulkan-runtime::Metrics::aside_copies	aside_copies: u64 = AsideCopies,
 macro-member	metal2vulkan-runtime::Metrics::aside_copy_bytes	aside_copy_bytes: u64 = AsideCopyBytes,
 macro-member	metal2vulkan-runtime::Metrics::astc_decodes	astc_decodes: u64 = AstcDecodes,
@@ -6450,6 +6460,7 @@ method	metal2vulkan-runtime::CommandBuffer::encode_signal_event	pub fn encode_si
 method	metal2vulkan-runtime::CommandBuffer::encode_wait_for_event	pub fn encode_wait_for_event(&self, event: &Event, value: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::enqueue	pub fn enqueue(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::error	pub fn error(&self) -> Option<CommandBufferError>
+method	metal2vulkan-runtime::CommandBuffer::give_up	pub fn give_up(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::gpu_end_time	pub fn gpu_end_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::gpu_start_time	pub fn gpu_start_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::kernel_end_time	pub fn kernel_end_time(&self) -> u64
@@ -6458,6 +6469,7 @@ method	metal2vulkan-runtime::CommandBuffer::present_drawable	pub unsafe fn prese
 method	metal2vulkan-runtime::CommandBuffer::reached_end	pub fn reached_end(&self) -> bool
 method	metal2vulkan-runtime::CommandBuffer::reads_unbound	pub fn reads_unbound(&self) -> bool
 method	metal2vulkan-runtime::CommandBuffer::render_command_encoder	pub fn render_command_encoder(&self, descriptor: &RenderPassDescriptor) -> Result<RenderCommandEncoder, Error>
+method	metal2vulkan-runtime::CommandBuffer::set_settled_bytes	pub fn set_settled_bytes(&self, bytes: Option<Arc<dyn SettledBytes>>) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::set_tag	pub fn set_tag(&self, tag: u64)
 method	metal2vulkan-runtime::CommandBuffer::status	pub fn status(&self) -> CommandBufferStatus
 method	metal2vulkan-runtime::CommandBuffer::tag	pub fn tag(&self) -> u64
@@ -7338,6 +7350,8 @@ method	metal2vulkan::reflection::BufferBinding::buffer_data_size	pub fn buffer_d
 method	metal2vulkan::reflection::BufferBinding::buffer_data_type	pub fn buffer_data_type(&self) -> DataType
 method	metal2vulkan::reflection::BufferBinding::buffer_pointer_type	pub fn buffer_pointer_type(&self) -> Option<PointerType<'_>>
 method	metal2vulkan::reflection::BufferBinding::buffer_struct_type	pub fn buffer_struct_type(&self) -> Option<StructType<'_>>
+method	metal2vulkan::reflection::BufferBinding::is_by_value	pub fn is_by_value(&self) -> bool
+method	metal2vulkan::reflection::BufferBinding::is_constant	pub fn is_constant(&self) -> bool
 method	metal2vulkan::reflection::ComputePipelineReflection::bindings	pub fn bindings(&self) -> &[Binding]
 method	metal2vulkan::reflection::FunctionConstant::data_type	pub fn data_type(&self) -> DataType
 method	metal2vulkan::reflection::FunctionConstant::index	pub fn index(&self) -> u32
@@ -7780,6 +7794,7 @@ struct	metal2vulkan::pipeline::PipelineInterface	#[cfg_attr(feature = "serde", d
 struct	metal2vulkan::pipeline::PipelineLayout	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct PipelineLayout
 struct	metal2vulkan::pipeline::PlacedField	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct PlacedField
 struct	metal2vulkan::pipeline::PrivateRenderState	#[derive(Clone, Copy, Debug)] #[non_exhaustive] pub struct PrivateRenderState
+struct	metal2vulkan::pipeline::Product	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct Product
 struct	metal2vulkan::pipeline::PulledAttribute	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct PulledAttribute
 struct	metal2vulkan::pipeline::PushConstantRange	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct PushConstantRange
 struct	metal2vulkan::pipeline::PushPlacement	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct PushPlacement
@@ -7848,6 +7863,7 @@ trait	metal2vulkan-air::graph::NodeId	pub trait NodeId: Copy + Eq + Ord + Hash +
 trait	metal2vulkan-air::ir::Idx	pub trait Idx: Copy + Eq + Ord + fmt::Debug
 trait	metal2vulkan-runtime::BlockMappings	pub trait BlockMappings: Send + Sync
 trait	metal2vulkan-runtime::RestoreFence	pub trait RestoreFence
+trait	metal2vulkan-runtime::SettledBytes	pub trait SettledBytes: Send + Sync
 trait	metal2vulkan::cache::PipelineArtifact	pub trait PipelineArtifact: Sized + Send + Sync
 trait-impl	metal2vulkan-air::error::Attachment impl fmt::Display	impl fmt::Display for Attachment
 trait-impl	metal2vulkan-air::error::DiagName impl fmt::Debug	impl fmt::Debug for DiagName
@@ -8022,6 +8038,7 @@ trait-item	metal2vulkan-runtime::BlockMappings::map	fn map(&self, allocation: &A
 trait-item	metal2vulkan-runtime::BlockMappings::unmap	fn unmap(&self, allocation: AllocationId)
 trait-item	metal2vulkan-runtime::RestoreFence::after	fn after(&mut self)
 trait-item	metal2vulkan-runtime::RestoreFence::before	fn before(&mut self) -> Result<(), &'static str>
+trait-item	metal2vulkan-runtime::SettledBytes::read	fn read(&self, block: BlockId, at: u64, out: &mut [u8]) -> bool
 trait-item	metal2vulkan::cache::PipelineArtifact::from_bytes	fn from_bytes(bytes: &[u8], device: &Device) -> Result<Self, ArtifactError>
 trait-item	metal2vulkan::cache::PipelineArtifact::from_bytes_for_key	fn from_bytes_for_key(bytes: &[u8], key: &PipelineKey, device: &Device) -> Result<Self, ArtifactError>
 trait-item	metal2vulkan::cache::PipelineArtifact::key	fn key(&self) -> &PipelineKey
