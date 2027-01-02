@@ -6562,6 +6562,7 @@ method	metal2vulkan-runtime::Device::features	pub fn features(&self) -> &[Consum
 method	metal2vulkan-runtime::Device::fill_guessed_stage	pub fn fill_guessed_stage(&self, request: &StageRequest, to_helper: impl Write, from_helper: impl Read) -> Result<StageSpans, StageFill>
 method	metal2vulkan-runtime::Device::fill_stage	pub fn fill_stage(&self, request: &StageRequest, to_helper: impl Write, from_helper: impl Read) -> Result<StageSpans, StageFill>
 method	metal2vulkan-runtime::Device::forget_idle_contents	pub fn forget_idle_contents(&self, idle: Duration) -> usize
+method	metal2vulkan-runtime::Device::forget_idle_pipeline_cache	pub fn forget_idle_pipeline_cache(&self, idle: Duration) -> u64
 method	metal2vulkan-runtime::Device::free_given_back	pub fn free_given_back(&self) -> usize
 method	metal2vulkan-runtime::Device::grant_indices	pub fn grant_indices(&self, class: IndexClass, first: u32, count: u32) -> Result<IndexGrant, Error>
 method	metal2vulkan-runtime::Device::grant_pipeline_state_ids	pub fn grant_pipeline_state_ids(&self, ids: &[u64]) -> Result<Vec<PipelineStateId>, Error>
