@@ -1776,17 +1776,24 @@ impl Part {
         lock(&self.cache).get().cloned().flatten()
     }
 
-    /// Takes its cache out of memory where none asked for it since `before` and its file is there to
-    /// read it from again.
-    fn forget(&self, before: u64) -> Option<Arc<PipelineCache>> {
-        let mut cell = lock(&self.cache);
-        if self.asked.load(Relaxed) > before {
-            return None;
-        }
-        let cache = cell.get().cloned().flatten()?;
-        stamp(self.file.as_ref()?)?;
-        *cell = Arc::default();
-        Some(cache)
+    /// Whether its cache is in memory and none asked for it since `before`.
+    fn is_idle(&self, before: u64) -> bool {
+        self.asked.load(Relaxed) <= before && self.in_memory().is_some()
+    }
+
+    /// Whether its file holds all of it: a last write that failed, or was skipped, leaves none, or the
+    /// shorter data of the write before.
+    fn is_kept(&self, header: &[u8; 32]) -> bool {
+        let read = self.file.as_ref().and_then(|file| read_keys(file, header));
+        read.is_some_and(|(_, len)| len == self.len)
+    }
+
+    /// Takes its cache out of memory.
+    fn forget(&self) -> Option<Arc<PipelineCache>> {
+        std::mem::take(&mut *lock(&self.cache))
+            .get()
+            .cloned()
+            .flatten()
     }
 }
 
@@ -2898,9 +2905,10 @@ impl Caches {
         }
     }
 
-    /// Takes out of memory the full parts no creation asked for in the last `idle`, and destroys
-    /// their caches once no creation holds them; the next creation that needs one reads its file
-    /// again. Answers the bytes of their data.
+    /// Takes out of memory the full parts no creation asked for in the last `idle` whose files hold
+    /// all of them, and destroys their caches once no creation holds them; the next creation that
+    /// needs one reads its file again. Answers the bytes of their data. The files are read without
+    /// the lock creations take.
     ///
     /// # Safety
     ///
@@ -2911,9 +2919,18 @@ impl Caches {
         (device, counters): (&ash::Device, &Counters),
     ) -> u64 {
         let before = host_time().saturating_sub(idle.as_nanos() as u64);
+        let Some(header) = self.header.get() else {
+            return 0;
+        };
+        let parts = lock(&self.pipelines).parts.clone();
+        let idle: Vec<_> = (parts.into_iter())
+            .filter(|part| part.is_idle(before) && part.is_kept(header))
+            .collect();
         let mut pipelines = lock(&self.pipelines);
+        // One removed meanwhile retired its cache already.
         let gone: Vec<_> = (pipelines.parts.iter())
-            .filter_map(|part| Some((part.len, part.forget(before)?)))
+            .filter(|part| idle.iter().any(|idle| Arc::ptr_eq(idle, part)) && part.is_idle(before))
+            .filter_map(|part| Some((part.len, part.forget()?)))
             .collect();
         if gone.is_empty() {
             return 0;

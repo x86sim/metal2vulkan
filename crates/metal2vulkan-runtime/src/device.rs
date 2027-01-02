@@ -1599,8 +1599,9 @@ impl Device {
     }
 
     /// No Metal counterpart (x86Sim): takes out of memory the full parts of the pipeline cache
-    /// (README, The pipeline cache) no creation asked for in the last `idle`. Each is in its file,
-    /// which the next creation that needs it reads again, waiting for it
+    /// (README, The pipeline cache) no creation asked for in the last `idle`. Each is whole in its
+    /// file (one whose last write failed stays), which the next creation that needs it reads again,
+    /// waiting for it
     /// ([`Metrics::pipeline_cache_part_read_nanos`](crate::Metrics::pipeline_cache_part_read_nanos)).
     /// For a long-lived consumer, which makes its pipelines in bursts and otherwise holds every part
     /// any of them is in, up to 256 MiB, for the device's life. Answers the bytes of the parts'
