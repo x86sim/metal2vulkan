@@ -3602,6 +3602,13 @@ attributes #1 = { convergent nounwind willreturn }
         for (name, physical) in &devices {
             let dir = std::env::temp_dir().join(format!("m2v-rt-parts-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
+            // A part's file with the keys it has and the data of a cache of nothing.
+            let emptied = |held: &[u8]| {
+                let data = crate::cache::part_data(held).expect("its data");
+                let keys = &held[40..held.len() - data.len()];
+                let empty = [&data[..32], &[0; 4]].concat();
+                [&crate::cache::part_head(keys, &empty)[..], keys, &empty].concat()
+            };
             let on = || {
                 crate::cache::Caches::bound_next(1, crate::cache::PIPELINE_CACHE_BOUND);
                 let device = on_directory(name, physical, &dir);
@@ -3669,6 +3676,35 @@ attributes #1 = { convergent nounwind willreturn }
             );
             assert_eq!(answered(&device), [3, 0], "{name}: each in its part");
             assert_eq!(read(&device), [false, true, true, true], "{name}");
+
+            // Parts no creation asked for lately leave memory, and are read again when needed.
+            let bytes = || device.counters().gauges().pipeline_cache_bytes;
+            let lately = device.forget_idle_pipeline_cache(Duration::from_secs(3600));
+            assert_eq!(lately, 0, "{name}: parts asked for just now");
+            // One whose file holds less than it does, as after a last write that failed, stays.
+            let files: Vec<_> = (four.iter())
+                .map(|(file, ..)| dir.join(file))
+                .map(|path| (std::fs::read(&path).expect("the part"), path))
+                .collect();
+            for (held, path) in &files {
+                std::fs::write(path, emptied(held)).expect("the part written");
+            }
+            let short = device.forget_idle_pipeline_cache(Duration::ZERO);
+            assert_eq!(short, 0, "{name}: parts their files do not hold");
+            for (held, path) in &files {
+                std::fs::write(path, held).expect("the part written");
+            }
+            let four = parts(&dir);
+            let held = bytes();
+            let gone = device.forget_idle_pipeline_cache(Duration::ZERO);
+            assert_eq!(read(&device), [false; 4], "{name}: no part in memory");
+            assert_eq!(bytes(), held - gone, "{name}: the bytes that left");
+            assert_eq!(device.core().caches.retired(), 0, "{name}: destroyed");
+            drop(states);
+            device.forget_idle_contents(Duration::ZERO);
+            let states = state_and_look(name, &device, first);
+            assert_eq!(answered(&device), [4, 0], "{name}: read again");
+            assert_eq!(read(&device), [false, false, false, true], "{name}");
             drop((states, device));
             assert_eq!(parts(&dir), four, "{name}: no part written");
 
@@ -3676,11 +3712,7 @@ attributes #1 = { convergent nounwind willreturn }
             for (file, ..) in &four {
                 let path = dir.join(file);
                 let held = std::fs::read(&path).expect("the part");
-                let data = crate::cache::part_data(&held).expect("its data");
-                let keys = &held[40..held.len() - data.len()];
-                let empty = [&data[..32], &[0; 4]].concat();
-                let bytes = [&crate::cache::part_head(keys, &empty)[..], keys, &empty].concat();
-                std::fs::write(&path, bytes).expect("the part written");
+                std::fs::write(&path, emptied(&held)).expect("the part written");
             }
             for (round, want) in [[0, 1], [0, 1], [1, 0]].into_iter().enumerate() {
                 let device = on();

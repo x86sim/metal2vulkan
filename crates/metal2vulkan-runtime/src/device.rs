@@ -1598,6 +1598,20 @@ impl Device {
         core.kernels.forget_idle(idle, &core.counters)
     }
 
+    /// No Metal counterpart (x86Sim): takes out of memory the full parts of the pipeline cache
+    /// (README, The pipeline cache) no creation asked for in the last `idle`. Each is whole in its
+    /// file (one whose last write failed stays), which the next creation that needs it reads again,
+    /// waiting for it
+    /// ([`Metrics::pipeline_cache_part_read_nanos`](crate::Metrics::pipeline_cache_part_read_nanos)).
+    /// For a long-lived consumer, which makes its pipelines in bursts and otherwise holds every part
+    /// any of them is in, up to 256 MiB, for the device's life. Answers the bytes of the parts'
+    /// data ([`Gauges::pipeline_cache_bytes`](crate::Gauges::pipeline_cache_bytes) falls by as many).
+    pub fn forget_idle_pipeline_cache(&self, idle: Duration) -> u64 {
+        let core = &self.shared.core;
+        // SAFETY: the caches are the core's device's.
+        unsafe { (core.caches).forget_idle_parts(idle, (&core.device, &core.counters)) }
+    }
+
     /// What lost the device: the Vulkan call and result of its first loss, a call of the
     /// runtime's or one the consumer reported ([`Device::report_loss`]), None while it is not
     /// lost. Metal's counterpart is the code and description of `MTLCommandBuffer.error`
