@@ -7263,6 +7263,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   at once; a later state of its content compiles it again, from the cache directory's lowerings
   where it holds them. An entry a live state holds stays, so a later state of its content shares
   it rather than compiling a second.
+- `Device::forget_idle_pipeline_cache(idle)` (x86Sim's, no Metal counterpart) takes out of memory
+  the full parts of the pipeline cache no creation asked for in the last `idle` (The pipeline cache,
+  below), and answers their bytes. The next creation that needs one reads its file again.
 - A content the map does not hold is lowered from the device's stage entries (the translator's
   `StageEntries`), which every compute and render creation of the device reads: a module is
   decoded once for the device and a stage specialized once for its function, constants, links

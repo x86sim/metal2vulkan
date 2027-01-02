@@ -1706,8 +1706,8 @@ struct Pipelines {
     slots: HashMap<u64, Slot>,
     /// The list of the parts as this device last read or wrote it ([`recent_text`]).
     recent: String,
-    /// The caches the open part taken up again replaced, or of a part removed, each destroyed once
-    /// no creation holds it.
+    /// The caches the open part taken up again replaced, or of a part removed or forgotten, each
+    /// destroyed once no creation holds it.
     retired: Vec<Arc<PipelineCache>>,
 }
 
@@ -1726,15 +1726,18 @@ enum Slot {
 }
 
 /// A full part of the pipeline cache: read into a `VkPipelineCache` by the first creation that needs
-/// it, or by the cache thread as the device starts, and never written again.
+/// it, or by the cache thread as the device starts, and never written again, so one no creation used
+/// for a while may leave memory and be read again ([`Caches::forget_idle_parts`]).
 struct Part {
     id: u64,
     /// The bytes of its data.
     len: u64,
     /// Its file; none where the device keeps none.
     file: Option<PathBuf>,
-    /// Its cache once read, none of one the file did not give.
-    cache: OnceLock<Option<Arc<PipelineCache>>>,
+    /// Its cache once read, none of one the file did not give; a new cell where it left memory.
+    cache: Mutex<Arc<OnceLock<Option<Arc<PipelineCache>>>>>,
+    /// When its cache was last asked for, in nanoseconds of [`host_time`].
+    asked: AtomicU64,
     /// Whether this device made a pipeline through it.
     used: AtomicBool,
 }
@@ -1758,7 +1761,32 @@ impl Part {
             let cache = unsafe { read_part(device, path, header?) }?;
             Some(Arc::new(PipelineCache(cache)))
         };
-        self.cache.get_or_init(read).clone()
+        self.asked.store(host_time(), Relaxed);
+        let cell = Arc::clone(&lock(&self.cache));
+        cell.get_or_init(read).clone()
+    }
+
+    /// Whether its file was read, or its cache made here.
+    fn is_read(&self) -> bool {
+        lock(&self.cache).get().is_some()
+    }
+
+    /// Its cache where it is in memory.
+    fn in_memory(&self) -> Option<Arc<PipelineCache>> {
+        lock(&self.cache).get().cloned().flatten()
+    }
+
+    /// Takes its cache out of memory where none asked for it since `before` and its file is there to
+    /// read it from again.
+    fn forget(&self, before: u64) -> Option<Arc<PipelineCache>> {
+        let mut cell = lock(&self.cache);
+        if self.asked.load(Relaxed) > before {
+            return None;
+        }
+        let cache = cell.get().cloned().flatten()?;
+        stamp(self.file.as_ref()?)?;
+        *cell = Arc::default();
+        Some(cache)
     }
 }
 
@@ -1806,11 +1834,10 @@ impl Pipelines {
 
     /// The bytes of data of the parts in memory, `open` of them the open one's.
     fn held(&self, open: u64) -> u64 {
-        let read = |part: &&Arc<Part>| part.cache.get().is_some_and(Option::is_some);
         open + self
             .parts
             .iter()
-            .filter(read)
+            .filter(|part| part.in_memory().is_some())
             .map(|part| part.len)
             .sum::<u64>()
     }
@@ -1834,7 +1861,8 @@ impl Pipelines {
             id: self.id,
             len: size,
             file,
-            cache: OnceLock::from(full),
+            cache: Mutex::new(Arc::new(OnceLock::from(full))),
+            asked: AtomicU64::new(host_time()),
             used: AtomicBool::new(true),
         });
         for key in self.keys.drain(..) {
@@ -1869,10 +1897,7 @@ impl Pipelines {
                 Slot::Full(part) => !gone.iter().any(|gone| Arc::ptr_eq(gone, part)),
             });
         }
-        (self.retired).extend(
-            gone.iter()
-                .filter_map(|part| part.cache.get().cloned().flatten()),
-        );
+        (self.retired).extend(gone.iter().filter_map(|part| part.in_memory()));
         let files = gone.iter().filter_map(|part| part.file.clone()).collect();
         (gone.len(), files)
     }
@@ -2117,7 +2142,7 @@ pub(crate) fn creation(core: &Core, key: Option<Key>) -> Creation<'_> {
     let mut cache = None;
     if let Some(part) = full {
         drop(pipelines);
-        let start = part.cache.get().is_none().then(host_time);
+        let start = (!part.is_read()).then(host_time);
         // SAFETY: the caches are the core's device's, whose driver writes the header.
         cache = unsafe { part.cache(&core.device, caches.header.get()) };
         if let Some(start) = start {
@@ -2315,9 +2340,8 @@ impl Caches {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn full_parts(&self) -> Vec<(u64, bool)> {
         let pipelines = lock(&self.pipelines);
-        let read = |part: &Part| part.cache.get().is_some_and(Option::is_some);
         (pipelines.parts.iter())
-            .map(|part| (part.len, read(part)))
+            .map(|part| (part.len, part.in_memory().is_some()))
             .collect()
     }
 
@@ -2643,7 +2667,8 @@ impl Caches {
                 id,
                 len,
                 file: Some(path),
-                cache: OnceLock::new(),
+                cache: Mutex::default(),
+                asked: AtomicU64::new(0),
                 used: AtomicBool::new(false),
             });
             // By number, so the latest part that lists a key is the one that answers it.
@@ -2873,6 +2898,35 @@ impl Caches {
         }
     }
 
+    /// Takes out of memory the full parts no creation asked for in the last `idle`, and destroys
+    /// their caches once no creation holds them; the next creation that needs one reads its file
+    /// again. Answers the bytes of their data.
+    ///
+    /// # Safety
+    ///
+    /// `device` is the device of the caches.
+    pub(crate) unsafe fn forget_idle_parts(
+        &self,
+        idle: Duration,
+        (device, counters): (&ash::Device, &Counters),
+    ) -> u64 {
+        let before = host_time().saturating_sub(idle.as_nanos() as u64);
+        let mut pipelines = lock(&self.pipelines);
+        let gone: Vec<_> = (pipelines.parts.iter())
+            .filter_map(|part| Some((part.len, part.forget(before)?)))
+            .collect();
+        if gone.is_empty() {
+            return 0;
+        }
+        let bytes = gone.iter().map(|&(len, _)| len).sum();
+        (pipelines.retired).extend(gone.into_iter().map(|(_, cache)| cache));
+        counters.set(Gauge::PipelineCacheBytes, pipelines.held(pipelines.written));
+        drop(pipelines);
+        // SAFETY: the caller's contract.
+        unsafe { self.reap(device) };
+        bytes
+    }
+
     /// Destroys each replaced cache that no creation holds.
     ///
     /// # Safety
@@ -3100,7 +3154,7 @@ impl Caches {
             self.write_recent(counters);
         }
         let mut pipelines = lock(&self.pipelines);
-        let read = |part: Arc<Part>| part.cache.get().cloned().flatten();
+        let read = |part: Arc<Part>| part.in_memory();
         pipelines.slots.clear();
         let parts: Vec<_> = pipelines.parts.drain(..).filter_map(read).collect();
         let open = pipelines.current.take();

@@ -3669,6 +3669,21 @@ attributes #1 = { convergent nounwind willreturn }
             );
             assert_eq!(answered(&device), [3, 0], "{name}: each in its part");
             assert_eq!(read(&device), [false, true, true, true], "{name}");
+
+            // Parts no creation asked for lately leave memory, and are read again when needed.
+            let bytes = || device.counters().gauges().pipeline_cache_bytes;
+            let lately = device.forget_idle_pipeline_cache(Duration::from_secs(3600));
+            assert_eq!(lately, 0, "{name}: parts asked for just now");
+            let held = bytes();
+            let gone = device.forget_idle_pipeline_cache(Duration::ZERO);
+            assert_eq!(read(&device), [false; 4], "{name}: no part in memory");
+            assert_eq!(bytes(), held - gone, "{name}: the bytes that left");
+            assert_eq!(device.core().caches.retired(), 0, "{name}: destroyed");
+            drop(states);
+            device.forget_idle_contents(Duration::ZERO);
+            let states = state_and_look(name, &device, first);
+            assert_eq!(answered(&device), [4, 0], "{name}: read again");
+            assert_eq!(read(&device), [false, false, false, true], "{name}");
             drop((states, device));
             assert_eq!(parts(&dir), four, "{name}: no part written");
 
